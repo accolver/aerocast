@@ -404,6 +404,9 @@ pub struct InlineProviderResult {
 /// Execution outcome returned by a plugin command or action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PluginActionOutcome {
+    PushSearch {
+        placeholder: String,
+    },
     Done {
         hide_overlay: bool,
         hud: Option<String>,
@@ -430,6 +433,16 @@ pub enum PluginActionOutcome {
 /// Universal Tier-0 in-process provider trait dogfooded by all built-in AeroCast plugins.
 pub trait BuiltinPlugin: Send + Sync {
     fn manifest(&self) -> PluginManifest;
+
+    /// Dedicated list results are ephemeral and run on a cancellable worker.
+    fn search(
+        &self,
+        _query: &str,
+        _limit: usize,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<CatalogEntry>, String> {
+        Err("Search unavailable".into())
+    }
 
     /// Populates cached Root Search entries (called on boot & live refresh, never blocking keystrokes).
     fn root_items(&self) -> Vec<CatalogEntry> {

@@ -86,6 +86,85 @@ fn files_disabled_removes_command() {
 }
 
 #[test]
+fn files_select_duplicate_basename_and_copy_exact_path_via_action_panel() {
+    let (mut b, updates, mock) = setup(true);
+    *mock.files.lock().unwrap() = vec!["/tmp/a/name".into(), "/tmp/二/name".into()];
+    enter(&mut b, &updates);
+    query(&mut b, "name");
+    updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut b);
+    let snap = b.state.snapshot();
+    let session_id = snap.session_id.unwrap();
+    let Some(ViewNode::List {
+        frame_id, view_gen, ..
+    }) = snap.active_view
+    else {
+        panic!()
+    };
+    b.handle_intent(UiIntent::MoveSelection {
+        session_id,
+        frame_id,
+        view_gen,
+        delta: 1,
+    });
+    b.handle_intent(UiIntent::ToggleActionPanel {
+        session_id,
+        frame_id,
+    });
+    query(&mut b, "interrupted");
+    assert_eq!(b.state.active_search().unwrap().2, "name");
+    b.handle_intent(UiIntent::ActionPanelMove {
+        session_id,
+        delta: 1,
+    });
+    b.handle_intent(UiIntent::ActionPanelRunSelected { session_id });
+    updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut b);
+    assert!(!b.state.is_visible());
+    assert!(mock.opened.lock().unwrap().is_empty());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while mock.clipboard.lock().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        mock.clipboard.lock().unwrap().as_deref(),
+        Some("/tmp/二/name")
+    );
+}
+
+#[test]
+fn files_reject_double_completion_and_foreign_or_destructive_rows() {
+    let (mut b, updates, _) = setup(true);
+    enter(&mut b, &updates);
+    query(&mut b, "test");
+    let (ticket, owner, _) = b.state.active_search().unwrap();
+    let mut foreign = b.plugins[owner].root_items().remove(0);
+    let mut destructive = foreign.clone();
+    foreign.plugin_id = PluginId::new("builtin.apps");
+    destructive.actions[0].destructive = true;
+    assert!(
+        b.state
+            .finish_search(ticket, Ok(vec![foreign, destructive]))
+    );
+    assert!(list(&b).1.is_empty());
+    assert!(!b.state.finish_search(ticket, Err("stale error".into())));
+    assert!(b.state.assert_invariants().is_ok());
+}
+
+#[test]
+fn files_ipc_hide_invalidates_even_a_queued_completion() {
+    let (mut b, updates, mock) = setup(true);
+    *mock.files.lock().unwrap() = vec!["/tmp/secret".into()];
+    enter(&mut b, &updates);
+    query(&mut b, "secret");
+    let late = updates.recv_timeout(Duration::from_secs(2)).unwrap();
+    b.handle_ipc(IpcRequest::Hide, None, OsProfile::Macos);
+    b.handle_ipc(IpcRequest::Show, None, OsProfile::Macos);
+    let before = b.state.snapshot();
+    late(&mut b);
+    assert_eq!(before, b.state.snapshot());
+    assert_eq!(b.state.active_root_query().unwrap().1, "");
+}
+
+#[test]
 fn files_pending_result_dropped_on_catalog_reload() {
     let (mut b, updates, mock) = setup(true);
     *mock.files.lock().unwrap() = vec!["/private/secret".into()];

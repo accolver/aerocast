@@ -26,6 +26,7 @@ use std::sync::Arc;
 
 #[cfg(test)]
 mod file_tests;
+mod files;
 
 /// Returns all default Tier-0 built-in plugins conforming to `BuiltinPlugin`.
 pub fn default_builtin_plugins(
@@ -37,6 +38,7 @@ pub fn default_builtin_plugins(
             backend: Arc::clone(&backend),
         }),
         Box::new(CalcPlugin),
+        Box::new(files::FilesPlugin(backend.clone())),
         Box::new(QuicklinksPlugin {
             config: config.clone(),
         }),

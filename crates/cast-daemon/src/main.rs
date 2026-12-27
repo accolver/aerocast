@@ -63,7 +63,8 @@ impl BrainHost {
         SimWallTime::from_epoch_secs(secs)
     }
 
-    fn publish_snapshot(&self) {
+    fn publish_snapshot(&mut self) {
+        self.sync_search();
         self.mailbox
             .publish(BrainToUi::Snapshot(self.state.snapshot()));
     }

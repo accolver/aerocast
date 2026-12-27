@@ -24,6 +24,7 @@ use zeroize::{Zeroize, Zeroizing};
 mod catalog;
 mod clipboard;
 mod registry;
+mod search_view;
 
 pub use catalog::{decay_frecency, fuzzy_score};
 pub use registry::{PluginRegistry, RegisteredPlugin};
@@ -106,6 +107,7 @@ enum FrameKind {
 
 #[derive(Debug, Clone)]
 struct ViewFrame {
+    search: Option<search_view::Search>,
     frame_id: FrameId,
     view_gen: ViewGen,
     query_gen: QueryGen,
@@ -280,6 +282,7 @@ impl LauncherState {
             session_id,
             origin_app,
             stack: vec![ViewFrame {
+                search: None,
                 frame_id,
                 view_gen,
                 query_gen,
@@ -333,6 +336,9 @@ impl LauncherState {
         } = &mut self.overlay
         {
             for frame in stack {
+                if let Some(search) = &mut frame.search {
+                    search.purge();
+                }
                 match &mut frame.kind {
                     FrameKind::RootSearch {
                         query,
@@ -441,6 +447,7 @@ impl LauncherState {
             self.next_view_gen += 1;
             let query_gen = allocate_query(&mut self.next_query_gen);
             stack.push(ViewFrame {
+                search: None,
                 frame_id,
                 view_gen,
                 query_gen,
@@ -501,6 +508,9 @@ impl LauncherState {
     ) -> Vec<CoreEffect> {
         let mut effects = Vec::new();
         if self.session_locked {
+            return effects;
+        }
+        if self.handle_search_input(&intent) {
             return effects;
         }
 
@@ -955,6 +965,10 @@ impl LauncherState {
                 };
 
                 if let Some((stable_key, item_title, is_destructive, query)) = resolved {
+                    if let Some(effect) = self.search_action(&target_item_id, &action_id) {
+                        effects.push(effect);
+                        return effects;
+                    }
                     // Check inline results first (e.g. builtin.calc)
                     if let Some((_, inline)) = self
                         .inline_results
@@ -1069,9 +1083,10 @@ impl LauncherState {
                     } => ViewNode::List {
                         frame_id: f.frame_id,
                         view_gen: f.view_gen,
-                        search_placeholder: "Search apps, commands, calculations...".into(),
+                        search_placeholder: f.search.as_ref().map(|s| s.placeholder.clone())
+                            .unwrap_or_else(|| "Search apps, commands, calculations...".into()),
                         query: query.clone(),
-                        is_loading: false,
+                        is_loading: f.search.as_ref().is_some_and(|s| s.loading),
                         sections: if rendered_items.is_empty() {
                             Vec::new()
                         } else {
@@ -1082,9 +1097,13 @@ impl LauncherState {
                         },
                         selected_index: f.selected_index,
                         detail_pane: None,
-                        empty_state: Some(EmptyState {
-                            title: "No Results".into(),
-                            description: "Try a different query or add a Quicklink in ~/.aerocast.toml".into(),
+                        empty_state: Some(if let Some(search) = &f.search {
+                            search.empty(query)
+                        } else {
+                            EmptyState {
+                                title: "No Results".into(),
+                                description: "Try a different query or add a Quicklink in ~/.aerocast.toml".into(),
+                            }
                         }),
                     },
                     FrameKind::Detail {

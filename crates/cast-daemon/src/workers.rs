@@ -1,5 +1,6 @@
 //! Bounded queues. Only the Brain thread owns and mutates LauncherState.
 use super::*;
+mod search;
 use cast_platform::FrontmostApp;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
@@ -101,6 +102,7 @@ fn lane() -> SyncSender<Job> {
 }
 
 pub(super) struct Workers {
+    search: search::Lane,
     actions: SyncSender<Job>,
     clipboard: SyncSender<Job>,
     storage: SyncSender<Job>,
@@ -126,6 +128,7 @@ impl Workers {
             }
         });
         Self {
+            search: search::Lane::new(),
             actions: lane(),
             clipboard: lane(),
             storage,
@@ -142,6 +145,7 @@ impl BrainHost {
     fn change_lock(&mut self, locked: bool) {
         if locked {
             let effects = self.state.on_session_locked();
+            self.sync_search();
             self.apply_effects(effects);
             // Wake an idle lane. A full queue already guarantees an epoch check.
             let _ = self.workers.storage.try_send(Box::new(|| {}));
@@ -228,10 +232,12 @@ impl BrainHost {
                     if !self.state.plugins().is_active(&plugin_id) {
                         continue;
                     }
-                    let Some(ticket) = self.state.active_root_query().map(|(t, _)| t) else {
+                    let Some(ticket) = self.state.active_list_ticket() else {
                         continue;
                     };
                     let cancelled = self.cancellation();
+                    let stale = self.workers.search.cancellation();
+                    let cancelled = move || cancelled() || stale();
                     let sender = self.sender.clone();
                     let backend = self.backend.clone();
                     Self::schedule(&mut self.state, &self.workers.actions, move || {
@@ -264,7 +270,7 @@ impl BrainHost {
                         }
                         let _ = sender.tx.send(Box::new(move |brain| {
                             if cancelled()
-                                || brain.state.active_root_query().map(|(t, _)| t) != Some(ticket)
+                                || brain.state.active_list_ticket() != Some(ticket)
                                 || !brain.state.plugins().is_active(&plugin_id)
                             {
                                 return;
@@ -315,6 +321,10 @@ impl BrainHost {
 
     fn complete(&mut self, plugin_id: PluginId, outcome: PluginActionOutcome) {
         let hide = match outcome {
+            PluginActionOutcome::PushSearch { placeholder } => {
+                self.state.push_search(plugin_id, placeholder);
+                false
+            }
             PluginActionOutcome::Done {
                 hide_overlay,
                 hud,

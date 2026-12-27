@@ -60,6 +60,15 @@ fn cancellation_interrupts_silent_child() {
 }
 
 #[test]
+fn silent_process_hits_deadline_without_cancellation() {
+    let start = Instant::now();
+    let mut cmd = Command::new("/bin/sleep");
+    cmd.arg("20");
+    assert!(run(cmd, 5, &|| false).is_err());
+    assert!((Duration::from_secs(5)..Duration::from_secs(10)).contains(&start.elapsed()));
+}
+
+#[test]
 fn blank_invalid_or_cancelled_queries_never_spawn() {
     for q in ["", "   ", "\0", "line\nbreak", &"x".repeat(1025)] {
         assert!(linux(q, "/missing".as_ref(), 5, &|| false).is_err());
@@ -69,6 +78,7 @@ fn blank_invalid_or_cancelled_queries_never_spawn() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn real_linux_search_matches_directory_and_literal_filename() {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join("A folder");
@@ -82,4 +92,23 @@ fn real_linux_search_matches_directory_and_literal_filename() {
             [file.to_str().unwrap()]
         );
     }
+}
+
+#[test]
+fn path_filter_runs_before_limit_and_rejects_unrelated_directories() {
+    let mut cmd = Command::new("/usr/bin/printf");
+    cmd.arg(r"/x/a.pdf\0/tmp/Work/A.pdf\0");
+    assert_eq!(
+        collect(cmd, 1, &|| false, Some("work/a")).unwrap(),
+        ["/tmp/Work/A.pdf"]
+    );
+}
+
+#[test]
+fn spawned_command_is_not_required_to_finish_after_the_limit() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", r"printf '/tmp/one\0'; exec /bin/sleep 20"]);
+    let start = Instant::now();
+    assert_eq!(run(cmd, 1, &|| false).unwrap(), ["/tmp/one"]);
+    assert!(start.elapsed() < Duration::from_secs(2));
 }

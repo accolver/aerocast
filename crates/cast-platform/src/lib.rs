@@ -208,8 +208,20 @@ pub enum KeychainError {
     Io(String),
 }
 
+pub trait FileSearchBackend: Send + Sync {
+    fn search_files(
+        &self,
+        query: &str,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<String>, PlatformError>;
+}
+
 /// Core platform backend trait implemented per OS (`cast-backend-macos`, etc.) and mocked in tests.
 pub trait PlatformBackend: Send + Sync {
+    fn file_search(&self) -> Option<&dyn FileSearchBackend> {
+        None
+    }
     fn profile(&self) -> OsProfile;
     fn capabilities(&self) -> BackendCapabilities;
     fn discover_apps(&self) -> Result<Vec<InstalledApp>, PlatformError>;
@@ -247,6 +259,7 @@ pub trait KeychainBackend: Send + Sync {
 /// Deterministic mock platform backend for L1/L4 tests and headless Linux development.
 #[derive(Debug, Default)]
 pub struct MockPlatformBackend {
+    pub files: Mutex<Vec<String>>,
     pub profile: Option<OsProfile>,
     pub caps: Option<BackendCapabilities>,
     pub apps: Mutex<Vec<InstalledApp>>,
@@ -266,7 +279,25 @@ impl MockPlatformBackend {
     }
 }
 
+impl FileSearchBackend for MockPlatformBackend {
+    fn search_files(
+        &self,
+        query: &str,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<String>, PlatformError> {
+        Ok(self.files.lock().unwrap().iter()
+            .filter(|p| !cancelled() && p.contains(query))
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+}
+
 impl PlatformBackend for MockPlatformBackend {
+    fn file_search(&self) -> Option<&dyn FileSearchBackend> {
+        Some(self)
+    }
     fn profile(&self) -> OsProfile {
         self.profile.unwrap_or_else(OsProfile::current_default)
     }
