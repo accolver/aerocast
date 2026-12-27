@@ -432,8 +432,10 @@ impl BuiltinPlugin for ScriptsPlugin {
                     .file_name()
                     .map(|f| f.to_string_lossy().to_string())
                     .unwrap_or_default();
+                // Never execute a lossy reconstruction of a filesystem path.
+                let Some(path) = path.to_str() else { continue };
                 let mut payload = BTreeMap::new();
-                payload.insert("path".into(), path.to_string_lossy().to_string());
+                payload.insert("path".into(), path.to_owned());
                 payload.insert(
                     "mode".into(),
                     match meta.mode {
@@ -449,7 +451,7 @@ impl BuiltinPlugin for ScriptsPlugin {
                     meta.needs_confirmation.to_string(),
                 );
                 out.push(CatalogEntry {
-                    stable_key: StableCommandKey::new("builtin.scripts", &rel),
+                    stable_key: StableCommandKey::new("builtin.scripts", path),
                     plugin_id: PluginId::new("builtin.scripts"),
                     title: meta.title,
                     subtitle: meta.description.or(meta.package_name),
@@ -481,6 +483,17 @@ impl BuiltinPlugin for ScriptsPlugin {
         payload: &BTreeMap<String, String>,
         fallback_text: Option<&str>,
     ) -> PluginActionOutcome {
+        self.execute_cancellable(_stable_key, _action_id, payload, fallback_text, &|| false)
+    }
+
+    fn execute_cancellable(
+        &self,
+        _: &StableCommandKey,
+        _: &str,
+        payload: &BTreeMap<String, String>,
+        fallback_text: Option<&str>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> PluginActionOutcome {
         let Some(path) = payload.get("path") else {
             return PluginActionOutcome::Error("script missing path".into());
         };
@@ -504,40 +517,12 @@ impl BuiltinPlugin for ScriptsPlugin {
         if let Some(parent) = std::path::Path::new(path).parent() {
             cmd.current_dir(parent);
         }
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => return PluginActionOutcome::Error(format!("failed to execute script: {e}")),
+        let timeout =
+            std::time::Duration::from_secs(self.config.scripts.default_timeout_secs.clamp(1, 300));
+        let (status, stdout_buf, stderr_buf) = match run_script(cmd, timeout, cancelled) {
+            Ok(output) => output,
+            Err(e) => return PluginActionOutcome::Error(format!("Script failed: {e}")),
         };
-        let timeout_ms = self.config.scripts.default_timeout_secs.clamp(1, 300) * 1000;
-        let mut waited_ms = 0u64;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break st,
-                Ok(None) => {
-                    if waited_ms >= timeout_ms {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return PluginActionOutcome::Error(format!(
-                            "Script timed out after {}s",
-                            self.config.scripts.default_timeout_secs
-                        ));
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                    waited_ms += 25;
-                }
-                Err(e) => return PluginActionOutcome::Error(format!("script wait failed: {e}")),
-            }
-        };
-        const MAX_OUTPUT_BYTES: u64 = 256 * 1024;
-        use std::io::Read;
-        let mut stdout_buf = Vec::new();
-        if let Some(out_pipe) = child.stdout.take() {
-            let _ = out_pipe.take(MAX_OUTPUT_BYTES).read_to_end(&mut stdout_buf);
-        }
-        let mut stderr_buf = Vec::new();
-        if let Some(err_pipe) = child.stderr.take() {
-            let _ = err_pipe.take(MAX_OUTPUT_BYTES).read_to_end(&mut stderr_buf);
-        }
         let stdout = String::from_utf8_lossy(&stdout_buf).trim().to_string();
         let stderr = String::from_utf8_lossy(&stderr_buf).trim().to_string();
         if !status.success() {
@@ -584,6 +569,68 @@ impl BuiltinPlugin for ScriptsPlugin {
             }
         }
     }
+}
+
+// Keep draining beyond the display limit so a full pipe cannot stall the child.
+async fn drain(mut pipe: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    const LIMIT: usize = 256 * 1024;
+    let mut bytes = Vec::new();
+    let mut buf = [0; 8192];
+    loop {
+        let n = pipe.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(bytes);
+        }
+        bytes.extend_from_slice(&buf[..n.min(LIMIT - bytes.len())]);
+    }
+}
+
+fn run_script(
+    cmd: Command,
+    deadline: std::time::Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> std::io::Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+    use std::io::Error;
+    use tokio::time::{sleep, Duration};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        if cancelled() {
+            return Err(Error::other("cancelled"));
+        }
+        let mut cmd = tokio::process::Command::from(cmd);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd.kill_on_drop(true).spawn()?;
+        #[cfg(unix)]
+        let group = child
+            .id()
+            .and_then(|id| rustix::process::Pid::from_raw(id as i32));
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::other("missing stdout"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| Error::other("missing stderr"))?;
+        let result = tokio::select! {
+            res = async { tokio::try_join!(child.wait(), drain(stdout), drain(stderr)) } => res,
+            _ = sleep(deadline) => Err(Error::other("timed out")),
+            _ = async { while !cancelled() { sleep(Duration::from_millis(20)).await; } } =>
+                Err(Error::other("cancelled")),
+        };
+        if result.is_err() {
+            #[cfg(unix)]
+            if let Some(group) = group {
+                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(1), child.kill()).await;
+        }
+        result
+    })
 }
 
 /// Tier-0 Plugin: `builtin.snippets` (dotfiles-friendly text templates)
@@ -946,6 +993,59 @@ fn dirs_config_path() -> String {
 mod tests {
     use super::*;
     use cast_platform::{MockPlatformBackend, OsProfile};
+
+    #[test]
+    fn scripts_in_distinct_roots_have_distinct_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = AeroCastConfig::default_for_profile(OsProfile::Macos);
+        config.scripts.directories.clear();
+        for name in ["alpha", "bravo"] {
+            let dir = root.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("run.sh"),
+                format!("# @raycast.schemaVersion 1\n# @raycast.title {name}\n# @raycast.mode compact\n")).unwrap();
+            config
+                .scripts
+                .directories
+                .push(dir.to_str().unwrap().into());
+        }
+        let items = ScriptsPlugin { config }.root_items();
+        assert_eq!(items.len(), 2);
+        assert_ne!(items[0].stable_key, items[1].stable_key);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drains_both_streams_and_bounds_wait_for_inherited_pipes() {
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+        let command = |script: &str| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", script])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            cmd
+        };
+        let (status, out, err) = run_script(
+            command("head -c 524288 /dev/zero >&2; head -c 524288 /dev/zero"),
+            Duration::from_secs(5),
+            &|| false,
+        )
+        .unwrap();
+        assert!(status.success());
+        assert_eq!((out.len(), err.len()), (262144, 262144));
+        let start = Instant::now();
+        let err =
+            run_script(command("sleep 10 &"), Duration::from_millis(150), &|| false).unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+        assert!(start.elapsed() < Duration::from_secs(3));
+        let start = Instant::now();
+        let err = run_script(command("sleep 10"), Duration::from_secs(5), &|| {
+            start.elapsed() > Duration::from_millis(50)
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+    }
 
     #[test]
     fn default_builtin_plugins_dogfood_manifest_and_inline_calc() {

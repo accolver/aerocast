@@ -313,8 +313,8 @@ impl PluginManifest {
     }
 
     pub fn validate(&self) -> Result<(), ManifestError> {
-        if self.id.as_str().trim().is_empty() {
-            return Err(ManifestError::Validation("plugin id must not be empty".into()));
+        if self.id.as_str().trim().is_empty() || self.id.as_str().contains(':') {
+            return Err(ManifestError::Validation("invalid plugin id".into()));
         }
         if self.api_version != 1 {
             return Err(ManifestError::Validation(format!(
@@ -450,6 +450,21 @@ pub trait BuiltinPlugin: Send + Sync {
         _fallback_text: Option<&str>,
     ) -> PluginActionOutcome {
         PluginActionOutcome::Error("unimplemented plugin action".into())
+    }
+
+    /// Long-running adapters must also observe cancellation while running.
+    fn execute_cancellable(
+        &self,
+        key: &StableCommandKey,
+        action: &str,
+        payload: &BTreeMap<String, String>,
+        text: Option<&str>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> PluginActionOutcome {
+        if cancelled() {
+            return PluginActionOutcome::Error("Cancelled".into());
+        }
+        self.execute(key, action, payload, text)
     }
 }
 

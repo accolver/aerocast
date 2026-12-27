@@ -229,6 +229,14 @@ pub trait PlatformBackend: Send + Sync {
         echo_nonce: [u8; 16],
     ) -> Result<PasteOutcome, PlatformError>;
     fn is_session_locked(&self) -> bool;
+
+    /// Runs on a dedicated watcher thread, never the UI or state owner.
+    fn watch_session(&self, notify: &mut dyn FnMut(bool)) {
+        loop {
+            notify(self.is_session_locked());
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
 }
 
 pub trait KeychainBackend: Send + Sync {

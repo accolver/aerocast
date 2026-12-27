@@ -325,9 +325,14 @@ pub enum UiIntent {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BrainToUi {
     Snapshot(UiSnapshot),
-    SessionLockedPurge { lock_epoch: u64 },
+    SessionLockedPurge {
+        lock_epoch: u64,
+    },
     /// UI-assisted clipboard write (used on Wayland / stock GNOME without `wl-copy`).
-    WriteClipboard { text: String },
+    WriteClipboard {
+        lock_epoch: u64,
+        text: String,
+    },
 }
 
 /// CLI / Daemon IPC v1 requests.

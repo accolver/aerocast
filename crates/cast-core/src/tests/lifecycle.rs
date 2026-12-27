@@ -1,0 +1,253 @@
+use super::*;
+
+const NOW: SimInstant = SimInstant(100);
+const WALL: SimWallTime = SimWallTime(100);
+
+fn launcher() -> LauncherState {
+    let mut state = LauncherState::new(
+        AeroCastConfig::default_for_profile(OsProfile::Macos),
+        BackendCapabilities::all(),
+    );
+    state
+        .configure_plugins(
+            [
+                test_manifest("builtin.scripts"),
+                test_manifest("builtin.calc"),
+            ],
+            &HashMap::new(),
+        )
+        .unwrap();
+    state.show(None, NOW, WALL);
+    state
+}
+
+fn entry(path: &str) -> CatalogEntry {
+    CatalogEntry {
+        plugin_id: PluginId::new("builtin.scripts"),
+        stable_key: StableCommandKey::new("builtin.scripts", path),
+        title: path.into(),
+        subtitle: None,
+        keywords: vec![],
+        icon: IconSpec::Emoji("S".into()),
+        category: "Scripts".into(),
+        priority: 0,
+        actions: vec![ActionNode {
+            id: ActionId("run".into()),
+            title: "Run".into(),
+            shortcut: None,
+            destructive: false,
+            section: None,
+        }],
+        payload: BTreeMap::from([("path".into(), path.into())]),
+    }
+}
+
+fn first(state: &LauncherState) -> ListItem {
+    let Some(ViewNode::List { sections, .. }) = state.snapshot().active_view else {
+        panic!()
+    };
+    sections[0].items[0].clone()
+}
+
+fn edit(state: &mut LauncherState, query: &str) {
+    let (t, _) = state.active_root_query().unwrap();
+    state.handle_intent(
+        UiIntent::QueryChanged {
+            session_id: t.session,
+            frame_id: t.frame,
+            query: query.into(),
+        },
+        NOW,
+        WALL,
+    );
+}
+
+#[test]
+fn dispatch_is_bound_to_the_displayed_revision() {
+    for reverse in [true, false] {
+        let mut s = launcher();
+        let a = entry("Alpha/run.sh");
+        let b = entry("Bravo/run.sh");
+        let pid = b.plugin_id.clone();
+        let mut rows = vec![a.clone(), b.clone()];
+        if reverse {
+            rows.reverse();
+        }
+        s.set_plugin_entries(&pid, rows, WALL).unwrap();
+        let mut duplicate = a;
+        duplicate.stable_key = b.stable_key.clone();
+        assert!(
+            s.set_plugin_entries(&pid, vec![duplicate, b.clone()], WALL)
+                .is_err()
+        );
+        edit(&mut s, "Bravo");
+        let t = s.active_root_query().unwrap().0;
+        let run = UiIntent::Activate {
+            session_id: t.session,
+            frame_id: t.frame,
+            target_item_id: first(&s).id,
+            action_id: ActionId("run".into()),
+        };
+        let effects = s.handle_intent(run.clone(), NOW, WALL);
+        assert!(
+            matches!(effects.last(), Some(CoreEffect::ExecutePluginAction { payload, .. })
+            if payload["path"] == "Bravo/run.sh")
+        );
+        let mut changed = b;
+        changed.payload.insert("path".into(), "new".into());
+        s.set_plugin_entries(&pid, vec![changed], WALL).unwrap();
+        assert!(s.handle_intent(run, NOW, WALL).is_empty());
+    }
+}
+
+#[test]
+fn reload_invalidates_confirmation_and_previous_session() {
+    let mut s = launcher();
+    let mut row = entry("test");
+    let pid = row.plugin_id.clone();
+    row.actions[0].destructive = true;
+    s.set_plugin_entries(&pid, vec![row], WALL).unwrap();
+    let t = s.active_root_query().unwrap().0;
+    s.handle_intent(
+        UiIntent::Activate {
+            session_id: t.session,
+            frame_id: t.frame,
+            target_item_id: first(&s).id,
+            action_id: ActionId("run".into()),
+        },
+        NOW,
+        WALL,
+    );
+    let confirm_gen = s.snapshot().confirmation.unwrap().confirm_gen;
+    s.handle_intent(
+        UiIntent::ConfirmationToggleFocus {
+            session_id: t.session,
+            confirm_gen,
+        },
+        NOW,
+        WALL,
+    );
+    let cfg = AeroCastConfig::parse_for_profile(
+        "[plugins.\"builtin.scripts\"]\nenabled=false",
+        OsProfile::Macos,
+    )
+    .unwrap();
+    let mut staged = LauncherState::new(cfg, BackendCapabilities::all());
+    staged
+        .configure_plugins([test_manifest("builtin.scripts")], &HashMap::new())
+        .unwrap();
+    s.install_catalog(staged, NOW, WALL);
+    assert!(!s.plugins().is_active(&pid));
+    assert_ne!(s.snapshot().session_id, Some(t.session));
+    assert!(s.snapshot().confirmation.is_none());
+    assert!(
+        s.handle_intent(
+            UiIntent::ConfirmationConfirm {
+                session_id: t.session,
+                confirm_gen,
+            },
+            SimInstant(1000),
+            WALL
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn late_results_and_forged_inline_owners_cannot_replace_rows() {
+    let mut s = launcher();
+    let row = entry("test");
+    s.set_plugin_entries(&row.plugin_id, vec![row.clone()], WALL)
+        .unwrap();
+    edit(&mut s, "test");
+    let old = s.active_root_query().unwrap().0;
+    let pid = PluginId::new("builtin.calc");
+    let mut result = InlineProviderResult {
+        plugin_id: pid.clone(),
+        item: first(&s),
+        copy_value: "old".into(),
+    };
+    let snap = s.snapshot();
+    s.set_inline_results(old, [(pid.clone(), Some(result.clone()))]);
+    assert_eq!(snap, s.snapshot());
+    result.item.stable_key = StableCommandKey::new("builtin.calc", "inline");
+    s.hide(false, NOW);
+    s.show(None, NOW, WALL);
+    let fresh = s.active_root_query().unwrap().0;
+    assert_ne!(old.generation, fresh.generation);
+    let before = s.snapshot();
+    s.set_inline_results(old, [(pid.clone(), Some(result.clone()))]);
+    assert_eq!(before, s.snapshot());
+    s.set_inline_results(fresh, [(pid.clone(), Some(result.clone()))]);
+    assert_eq!(first(&s).stable_key, result.item.stable_key);
+    s.on_session_locked();
+    let purge_epoch = s.lock_epoch();
+    s.on_session_unlocked();
+    assert!(s.lock_epoch() > purge_epoch);
+    s.show(None, NOW, WALL);
+    s.set_inline_results(fresh, [(pid, Some(result))]);
+    assert_eq!(first(&s).stable_key, row.stable_key);
+}
+
+#[test]
+fn only_authorized_unambiguous_replacements_suppress_providers() {
+    let mut registry = PluginRegistry::default();
+    let a = test_manifest("builtin.apps");
+    let mut b = test_manifest("ext.other");
+    b.runtime = PluginRuntimeKind::Stdio;
+    b.capabilities.clipboard_write = true;
+    b.replaces = Some(a.id.clone());
+    registry.register(b.clone(), true, 0).unwrap();
+    registry.register(a.clone(), true, 0).unwrap();
+    assert!(registry.is_active(&a.id));
+    registry
+        .approve_capabilities(&b.id, b.capabilities.canonical_hash())
+        .unwrap();
+    assert!(!registry.is_active(&a.id));
+    let mut c = test_manifest("builtin.third");
+    c.replaces = Some(a.id.clone());
+    assert!(registry.register(c, true, 0).is_err());
+    let mut cycle = a.clone();
+    cycle.replaces = Some(b.id.clone());
+    assert!(registry.register(cycle, true, 0).is_err());
+    registry.register(b, false, 0).unwrap();
+    assert!(registry.is_active(&a.id));
+}
+
+#[test]
+fn detail_panel_and_enter_copy_once_and_reject_stale_frames() {
+    let mut s = launcher();
+    s.push_detail(
+        PluginId::new("builtin.scripts"),
+        "Result".into(),
+        "content".into(),
+        vec![],
+    );
+    let session_id = s.snapshot().session_id.unwrap();
+    let Some(ViewNode::Detail { frame_id, .. }) = s.snapshot().active_view else {
+        panic!()
+    };
+    let enter = UiIntent::Activate {
+        session_id,
+        frame_id,
+        target_item_id: ItemId("detail".into()),
+        action_id: ActionId("copy".into()),
+    };
+    let direct = s.handle_intent(enter.clone(), NOW, WALL);
+    s.handle_intent(
+        UiIntent::ToggleActionPanel {
+            session_id,
+            frame_id,
+        },
+        NOW,
+        WALL,
+    );
+    let panel = s.handle_intent(UiIntent::ActionPanelRunSelected { session_id }, NOW, WALL);
+    for effects in [direct, panel] {
+        assert!(
+            matches!(effects.as_slice(), [CoreEffect::CopyToClipboard { text, .. }] if text == "content")
+        );
+    }
+    s.handle_intent(UiIntent::Escape { session_id }, NOW, WALL);
+    assert!(s.handle_intent(enter, NOW, WALL).is_empty());
+}

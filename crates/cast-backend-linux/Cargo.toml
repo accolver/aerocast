@@ -9,6 +9,9 @@ cast-platform.workspace = true
 dirs.workspace = true
 serde.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5.19"
+
 [dev-dependencies]
 tempfile.workspace = true
 

@@ -315,8 +315,48 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn is_session_locked(&self) -> bool {
-        false
+        #[cfg(target_os = "linux")]
+        return login_session()
+            .and_then(|s| s.get_property("LockedHint"))
+            .unwrap_or(true);
+        #[cfg(not(target_os = "linux"))]
+        true
     }
+
+    #[cfg(target_os = "linux")]
+    fn watch_session(&self, notify: &mut dyn FnMut(bool)) {
+        loop {
+            if let Ok(session) = login_session() {
+                let changes = session.receive_property_changed::<bool>("LockedHint");
+                if let Ok(initial) = session.get_property("LockedHint") {
+                    notify(initial);
+                    for event in changes {
+                        let Ok(locked) = event.get() else { break };
+                        notify(locked);
+                    }
+                }
+            }
+            // Losing the session bus is not evidence that the desktop unlocked.
+            notify(true);
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn login_session() -> zbus::Result<zbus::blocking::Proxy<'static>> {
+    use zbus::blocking::{Connection, Proxy};
+    const LOGIN: &str = "org.freedesktop.login1";
+    let bus = Connection::system()?;
+    let manager = Proxy::new(
+        &bus,
+        LOGIN,
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+    )?;
+    let id = std::env::var("XDG_SESSION_ID").unwrap_or_else(|_| "auto".into());
+    let path: zbus::zvariant::OwnedObjectPath = manager.call("GetSession", &(id,))?;
+    Proxy::new_owned(bus, LOGIN, path, "org.freedesktop.login1.Session")
 }
 
 fn pipe_to_clipboard_helper(bin: &Path, args: &[&str], text: &str) -> Result<(), PlatformError> {

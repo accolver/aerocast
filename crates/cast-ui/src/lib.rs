@@ -22,6 +22,7 @@ use gpui::{
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use zeroize::Zeroize;
 
 const OVERLAY_WIDTH: f32 = 740.0;
 const OVERLAY_HEIGHT: f32 = 470.0;
@@ -41,11 +42,64 @@ impl Default for OverlayOptions {
     }
 }
 
-/// Shared lock-free-friendly mailbox between Brain (`cast-daemon`) and GPUI UI thread.
+struct MailboxState {
+    revision: u64,
+    snapshot: UiSnapshot,
+    purged: bool,
+    clipboard: VecDeque<String>,
+}
+
+fn clear_private_text(snapshot: &mut UiSnapshot) {
+    match snapshot.active_view.as_mut() {
+        Some(
+            ViewNode::List {
+                query, sections, ..
+            }
+            | ViewNode::Grid {
+                query, sections, ..
+            },
+        ) => {
+            query.zeroize();
+            for item in sections.iter_mut().flat_map(|section| &mut section.items) {
+                item.title.zeroize();
+                item.subtitle.zeroize();
+            }
+        }
+        Some(ViewNode::Detail {
+            markdown, metadata, ..
+        }) => {
+            markdown.zeroize();
+            for item in metadata {
+                item.value.zeroize();
+            }
+        }
+        Some(ViewNode::Form { fields, .. }) => {
+            for field in fields {
+                field.value.zeroize();
+            }
+        }
+        None => {}
+    }
+    if let Some(panel) = &mut snapshot.action_panel {
+        panel.filter_query.zeroize();
+    }
+    if let Some(confirm) = &mut snapshot.confirmation {
+        confirm.title.zeroize();
+        confirm.message.zeroize();
+    }
+    if let Some(toast) = &mut snapshot.toast {
+        toast.title.zeroize();
+        toast.message.zeroize();
+    }
+    if let Some(hud) = &mut snapshot.hud {
+        hud.message.zeroize();
+    }
+}
+
+/// Snapshot and clipboard share a lock so a purge is a single transition.
 #[derive(Clone)]
 pub struct UiMailbox {
-    latest: Arc<Mutex<(u64, UiSnapshot)>>,
-    pending_clipboard: Arc<Mutex<VecDeque<String>>>,
+    latest: Arc<Mutex<MailboxState>>,
     intent_tx: Arc<dyn Fn(UiIntent) + Send + Sync>,
     on_ready: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
 }
@@ -56,8 +110,12 @@ impl UiMailbox {
         F: Fn(UiIntent) + Send + Sync + 'static,
     {
         Self {
-            latest: Arc::new(Mutex::new((0, initial))),
-            pending_clipboard: Arc::new(Mutex::new(VecDeque::new())),
+            latest: Arc::new(Mutex::new(MailboxState {
+                revision: 0,
+                snapshot: initial,
+                purged: false,
+                clipboard: VecDeque::new(),
+            })),
             intent_tx: Arc::new(intent_tx),
             on_ready: Arc::new(Mutex::new(None)),
         }
@@ -68,40 +126,90 @@ impl UiMailbox {
     }
 
     pub fn publish(&self, msg: BrainToUi) {
+        let mut state = self.latest.lock().expect("mailbox lock");
+        let epoch = state.snapshot.lock_epoch;
         match msg {
-            BrainToUi::Snapshot(snap) => {
-                let mut guard = self.latest.lock().expect("mailbox lock");
-                if snap.lock_epoch >= guard.1.lock_epoch {
-                    guard.0 = guard.0.wrapping_add(1);
-                    guard.1 = snap;
+            BrainToUi::Snapshot(mut snap) => {
+                if snap.lock_epoch < epoch || (state.purged && snap.lock_epoch == epoch) {
+                    clear_private_text(&mut snap);
+                    return;
                 }
+                if snap.lock_epoch > epoch {
+                    clear_private_text(&mut state.snapshot);
+                    state.clipboard.drain(..).for_each(|mut s| s.zeroize());
+                }
+                state.purged = false;
+                state.snapshot = snap;
             }
             BrainToUi::SessionLockedPurge { lock_epoch } => {
-                let mut guard = self.latest.lock().expect("mailbox lock");
-                guard.0 = guard.0.wrapping_add(1);
-                guard.1 = UiSnapshot::hidden(lock_epoch);
+                if lock_epoch < epoch {
+                    return;
+                }
+                state.purged = true;
+                clear_private_text(&mut state.snapshot);
+                state.snapshot = UiSnapshot::hidden(lock_epoch);
+                state.clipboard.drain(..).for_each(|mut s| s.zeroize());
             }
-            BrainToUi::WriteClipboard { text } => {
-                self.pending_clipboard
-                    .lock()
-                    .expect("clipboard queue lock")
-                    .push_back(text);
+            BrainToUi::WriteClipboard {
+                mut text,
+                lock_epoch,
+            } => {
+                if state.purged || lock_epoch != epoch || state.clipboard.len() >= 8 {
+                    text.zeroize();
+                } else {
+                    state.clipboard.push_back(text);
+                }
+                return;
             }
         }
+        state.revision = state.revision.wrapping_add(1);
     }
 
     pub fn read_latest(&self) -> (u64, UiSnapshot) {
-        self.latest.lock().expect("mailbox lock").clone()
+        let state = self.latest.lock().expect("mailbox lock");
+        (state.revision, state.snapshot.clone())
     }
 
-    pub fn drain_clipboard(&self) -> Vec<String> {
-        let mut q = self.pending_clipboard.lock().expect("clipboard queue lock");
-        q.drain(..).collect()
+    fn changed_since(&self, revision: u64) -> Option<(u64, UiSnapshot)> {
+        let state = self.latest.lock().expect("mailbox lock");
+        (state.revision != revision).then(|| (state.revision, state.snapshot.clone()))
+    }
+
+    fn consume_clipboard(&self, write: impl FnMut(String)) {
+        let mut state = self.latest.lock().expect("mailbox lock");
+        state.clipboard.drain(..).for_each(write);
     }
 
     pub fn emit(&self, intent: UiIntent) {
         (self.intent_tx)(intent);
     }
+}
+
+#[test]
+fn purge_rejects_queued_late_and_equal_epoch_writes_and_snapshots() {
+    let mailbox = UiMailbox::new(UiSnapshot::hidden(0), |_| {});
+    let write = |lock_epoch| {
+        mailbox.publish(BrainToUi::WriteClipboard {
+            text: format!("epoch {lock_epoch}"),
+            lock_epoch,
+        })
+    };
+    write(0);
+    mailbox.publish(BrainToUi::SessionLockedPurge { lock_epoch: 1 });
+    for epoch in [0, 1] {
+        write(epoch);
+        let mut old = UiSnapshot::hidden(epoch);
+        old.visible = true;
+        mailbox.publish(BrainToUi::Snapshot(old));
+    }
+    assert_eq!(mailbox.read_latest().1, UiSnapshot::hidden(1));
+    mailbox.consume_clipboard(|_| panic!("stale write"));
+    mailbox.publish(BrainToUi::Snapshot(UiSnapshot::hidden(2)));
+    write(1);
+    write(2);
+    let mut received = Vec::new();
+    mailbox.consume_clipboard(|text| received.push(text));
+    assert_eq!(received, ["epoch 2"]);
 }
 
 /// Runs the GPUI main-thread application loop hosting AeroCast's floating launcher overlay.
@@ -142,6 +250,7 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
 
             let mut last_gen = initial_gen;
             let mut was_visible = initial_snap.visible;
+            drop(initial_snap);
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(16))
@@ -149,19 +258,15 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
 
                 // Drain UI-assisted clipboard writes BEFORE closing any Wayland surface so the
                 // active focus serial is still valid for `wl_data_device.set_selection`.
-                let clipboard_items = mb_poll.drain_clipboard();
-                if !clipboard_items.is_empty() {
-                    cx.update(|cx| {
-                        for text in clipboard_items {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        }
-                    });
-                }
+                cx.update(|cx| {
+                    mb_poll.consume_clipboard(|text| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    })
+                });
 
-                let (next_gen, next_snap) = mb_poll.read_latest();
-                if next_gen == last_gen {
+                let Some((next_gen, next_snap)) = mb_poll.changed_since(last_gen) else {
                     continue;
-                }
+                };
                 let now_visible = next_snap.visible;
                 last_gen = next_gen;
 
@@ -171,6 +276,9 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                         if let Some(handle) = open_win {
                             let updated = cx.update(|cx| {
                                 handle.update(cx, |view, window, cx| {
+                                    if next_snap.lock_epoch != view.snapshot.lock_epoch {
+                                        clear_private_text(&mut view.snapshot);
+                                    }
                                     view.snapshot = next_snap.clone();
                                     if !was_visible {
                                         window.activate_window();
@@ -202,7 +310,8 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                         }
                     } else if let Some(handle) = open_win.take() {
                         cx.update(|cx| {
-                            let _ = handle.update(cx, |_, window, _| {
+                            let _ = handle.update(cx, |view, window, _| {
+                                clear_private_text(&mut view.snapshot);
                                 window.remove_window();
                             });
                         });
@@ -214,6 +323,9 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                     if let Some(handle) = open_win {
                         cx.update(|cx| {
                             let _ = handle.update(cx, |view, window, cx| {
+                                if next_snap.lock_epoch != view.snapshot.lock_epoch {
+                                    clear_private_text(&mut view.snapshot);
+                                }
                                 view.snapshot = next_snap;
                                 cx.notify();
                                 if now_visible && !was_visible {

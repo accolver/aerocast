@@ -10,6 +10,8 @@
 //!   and hosts the GPUI overlay (`LayerShell` with automatic `xdg_toplevel` fallback).
 
 mod stdio_host;
+mod workers;
+use workers::{BrainSender, Workers};
 
 use cast_config::AeroCastConfig;
 use cast_core::{CoreEffect, FrecencyRecord, LauncherState};
@@ -19,19 +21,31 @@ use cast_plugin_api::{BuiltinPlugin, PluginActionOutcome, PluginId, PluginManife
 use cast_plugins_builtin::default_builtin_plugins;
 use cast_protocol::{BrainToUi, IpcRequest, IpcResponse, ToastStyle, UiIntent};
 use cast_storage::Store;
-use cast_ui::{run_overlay_app_with_options, OverlayOptions, UiMailbox};
+use cast_ui::{OverlayOptions, UiMailbox, run_overlay_app_with_options};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+type Providers = HashMap<PluginId, Arc<dyn BuiltinPlugin>>;
+type Database = Arc<Mutex<Option<Store>>>;
+
 struct BrainHost {
+    backend: Arc<dyn PlatformBackend>,
     boot_instant: Instant,
     state: LauncherState,
-    backend: Arc<dyn PlatformBackend>,
-    plugins: HashMap<PluginId, Box<dyn BuiltinPlugin>>,
-    store: Option<Store>,
-    mailbox: Option<UiMailbox>,
+    plugins: Providers,
+    store: Database,
+    mailbox: UiMailbox,
+    workers: Workers,
+    sender: BrainSender,
+}
+
+fn error(code: &str, message: &str) -> IpcResponse {
+    IpcResponse::Error {
+        code: code.into(),
+        message: message.into(),
+    }
 }
 
 impl BrainHost {
@@ -48,166 +62,57 @@ impl BrainHost {
     }
 
     fn publish_snapshot(&self) {
-        if let Some(mb) = &self.mailbox {
-            mb.publish(BrainToUi::Snapshot(self.state.snapshot()));
-        }
-    }
-
-    /// Writes text to the OS clipboard, falling back to GPUI's UI-assisted clipboard on
-    /// Wayland/Linux environments where `wl-copy`/`xclip`/`xsel` is absent.
-    fn copy_text(&self, text: String, concealed: bool) {
-        if let Err(err) = self.backend.write_clipboard(&text, concealed, [0u8; 16]) {
-            tracing::debug!("platform clipboard helper unavailable ({err}); using UI-assisted clipboard");
-            if let Some(mb) = &self.mailbox {
-                mb.publish(BrainToUi::WriteClipboard { text });
-            }
-        }
+        self.mailbox
+            .publish(BrainToUi::Snapshot(self.state.snapshot()));
     }
 
     fn evaluate_inline_providers(&mut self) {
-        let Some((qgen, query)) = self.state.active_root_query() else {
+        let Some((ticket, query)) = self.state.active_root_query() else {
             return;
         };
         let wall = self.now_wall();
-        let results: Vec<(PluginId, Option<_>)> = self
+        let results: Vec<_> = self
             .plugins
             .iter()
-            .map(|(pid, plugin)| (pid.clone(), plugin.inline_query(&query, wall)))
+            .filter(|(id, _)| {
+                self.state.plugins().is_active(id)
+                    && self.state.plugins().get(id).is_some_and(|p| {
+                        p.manifest
+                            .commands
+                            .iter()
+                            .any(|cmd| cmd.mode == cast_plugin_api::CommandMode::InlineProvider)
+                    })
+            })
+            .map(|(id, plugin)| (id.clone(), plugin.inline_query(query, wall)))
             .collect();
-        for (pid, res) in results {
-            self.state.set_inline_result(qgen, res, &pid, wall);
-        }
+        self.state.set_inline_results(ticket, results);
     }
 
     fn handle_intent(&mut self, intent: UiIntent) {
         let now = self.now_monotonic();
         let wall = self.now_wall();
-        let is_query_change = matches!(intent, UiIntent::QueryChanged { .. });
+        let previous = self.state.active_root_query().map(|(t, _)| t);
         let effects = self.state.handle_intent(intent, now, wall);
-        if is_query_change {
+        if self.state.active_root_query().map(|(t, _)| t) != previous {
             self.evaluate_inline_providers();
         }
         self.apply_effects(effects);
         self.publish_snapshot();
     }
 
-    fn apply_effects(&mut self, effects: Vec<CoreEffect>) {
-        let now = self.now_monotonic();
-        for eff in effects {
-            match eff {
-                CoreEffect::PersistFrecency {
-                    stable_key,
-                    score,
-                    last_used_epoch_secs,
-                } => {
-                    if let Some(store) = &self.store {
-                        let _ = store.upsert_frecency(&stable_key, score, last_used_epoch_secs);
-                    }
-                }
-                CoreEffect::CopyToClipboard { text, concealed } => {
-                    self.copy_text(text, concealed);
-                }
-                CoreEffect::PasteToOriginApp { origin_app, text } => {
-                    if self
-                        .backend
-                        .paste_to_origin_app(&origin_app, &text, [0u8; 16])
-                        .is_err()
-                    {
-                        self.copy_text(text, false);
-                    }
-                }
-                CoreEffect::ExecutePluginAction {
-                    plugin_id,
-                    stable_key,
-                    action_id,
-                    payload,
-                    fallback_text,
-                } => {
-                    if let Some(plugin) = self.plugins.get(&plugin_id) {
-                        match plugin.execute(
-                            &stable_key,
-                            &action_id.0,
-                            &payload,
-                            fallback_text.as_deref(),
-                        ) {
-                            PluginActionOutcome::Done {
-                                hide_overlay,
-                                hud,
-                                toast,
-                            } => {
-                                if let Some(h) = hud {
-                                    self.state.show_hud(h);
-                                }
-                                if let Some(t) = toast {
-                                    self.state.show_toast(ToastStyle::Info, t, None);
-                                }
-                                if hide_overlay {
-                                    self.state.hide(false, now);
-                                }
-                            }
-                            PluginActionOutcome::CopyToClipboard {
-                                text,
-                                concealed,
-                                hud,
-                                hide_overlay,
-                            } => {
-                                self.copy_text(text, concealed);
-                                if let Some(h) = hud {
-                                    self.state.show_hud(h);
-                                }
-                                if hide_overlay {
-                                    self.state.hide(false, now);
-                                }
-                            }
-                            PluginActionOutcome::OpenTarget {
-                                target,
-                                hide_overlay,
-                            } => {
-                                if let Err(e) = self.backend.open_url_or_path(&target) {
-                                    self.state
-                                        .show_toast(ToastStyle::Failure, e.to_string(), None);
-                                } else if hide_overlay {
-                                    self.state.hide(false, now);
-                                }
-                            }
-                            PluginActionOutcome::PushDetail {
-                                title,
-                                markdown,
-                                metadata,
-                            } => {
-                                self.state.push_detail(plugin_id, title, markdown, metadata);
-                            }
-                            PluginActionOutcome::Error(msg) => {
-                                self.state.show_toast(ToastStyle::Failure, msg, None);
-                            }
-                        }
-                    }
-                }
-                CoreEffect::PersistClipboard {
-                    text,
-                    source_app_id,
-                    wall_now_secs,
-                } => {
-                    if let Some(store) = &self.store {
-                        let _ = store.upsert_clipboard_text(
-                            &text,
-                            source_app_id.as_deref(),
-                            wall_now_secs,
-                            self.state.config.clipboard.max_items,
-                        );
-                    }
-                }
-                CoreEffect::TerminateAllExternalPlugins => {}
-            }
+    fn handle_ipc(
+        &mut self,
+        req: IpcRequest,
+        origin: Option<cast_platform::FrontmostApp>,
+        profile: OsProfile,
+    ) -> IpcResponse {
+        if self.state.is_locked() && !matches!(req, IpcRequest::Status | IpcRequest::PluginList) {
+            return error("locked", "Session locked");
         }
-    }
-
-    fn handle_ipc(&mut self, req: IpcRequest) -> IpcResponse {
         let now = self.now_monotonic();
         let wall = self.now_wall();
         match req {
             IpcRequest::Toggle => {
-                let origin = self.backend.frontmost_app();
                 let visible = self.state.toggle(origin, now, wall);
                 self.publish_snapshot();
                 IpcResponse::Ok {
@@ -216,8 +121,9 @@ impl BrainHost {
                 }
             }
             IpcRequest::Show => {
-                let origin = self.backend.frontmost_app();
-                self.state.show(origin, now, wall);
+                if !self.state.show(origin, now, wall) {
+                    return error("hidden", "Show suppressed");
+                }
                 self.publish_snapshot();
                 IpcResponse::Ok {
                     message: Some("shown".into()),
@@ -236,45 +142,17 @@ impl BrainHost {
                 message: None,
                 data: Some(serde_json::json!({
                     "version": env!("CARGO_PKG_VERSION"),
-                    "profile": format!("{:?}", self.backend.profile()),
+                    "profile": format!("{:?}", profile),
                     "visible": self.state.is_visible(),
+                    "session_locked": self.state.is_locked(),
                     "plugins_loaded": self.plugins.len(),
                     "socket": default_socket_path().display().to_string(),
                 })),
             },
-            IpcRequest::Doctor => {
-                #[cfg(target_os = "linux")]
-                let linux_diag = Some(cast_backend_linux::LinuxBackend::with_profile(
-                    self.backend.profile(),
-                )
-                .diagnostics());
-                #[cfg(not(target_os = "linux"))]
-                let linux_diag: Option<serde_json::Value> = None;
-
-                let app_count = self
-                    .backend
-                    .discover_apps()
-                    .map(|apps| apps.len())
-                    .unwrap_or(0);
-
-                IpcResponse::Ok {
-                    message: None,
-                    data: Some(serde_json::json!({
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "profile": format!("{:?}", self.backend.profile()),
-                        "capabilities": format!("{:?}", self.backend.capabilities()),
-                        "hotkey": self.state.config.general.hotkey,
-                        "apps_discovered": app_count,
-                        "socket": default_socket_path().display().to_string(),
-                        "zero_boot_lazy_plugins": true,
-                        "linux": linux_diag,
-                    })),
-                }
-            }
             IpcRequest::PluginList => {
                 let list: Vec<_> = self
                     .state
-                    .plugins
+                    .plugins()
                     .iter()
                     .map(|p| {
                         serde_json::json!({
@@ -282,6 +160,7 @@ impl BrainHost {
                             "name": p.manifest.name,
                             "runtime": p.manifest.runtime,
                             "enabled": p.enabled,
+                            "active": self.state.plugins().is_active(&p.manifest.id),
                             "authorized": p.is_authorized(),
                         })
                     })
@@ -291,25 +170,11 @@ impl BrainHost {
                     data: Some(serde_json::json!(list)),
                 }
             }
-            IpcRequest::ReloadConfig => match load_config(self.backend.profile()) {
-                Ok(cfg) => {
-                    self.state.config = cfg;
-                    self.state
-                        .show_toast(ToastStyle::Success, "Config reloaded", None);
-                    self.publish_snapshot();
-                    IpcResponse::Ok {
-                        message: Some("config reloaded".into()),
-                        data: None,
-                    }
-                }
-                Err(e) => IpcResponse::Error {
-                    code: "config_invalid".into(),
-                    message: e,
-                },
-            },
+            IpcRequest::ReloadConfig | IpcRequest::Doctor => unreachable!("handled outside brain"),
             IpcRequest::OpenDeeplink { url } => {
-                let origin = self.backend.frontmost_app();
-                self.state.show(origin, now, wall);
+                if !self.state.show(origin, now, wall) {
+                    return error("hidden", "Show suppressed");
+                }
                 self.state.request_confirmation(
                     "Open External Deeplink?".into(),
                     format!("Target: {url}"),
@@ -366,7 +231,7 @@ fn store_path() -> PathBuf {
 }
 
 /// Statically indexes external `plugin.toml` / `package.json` manifests without running any code (`I11`).
-fn index_external_manifests(state: &mut LauncherState, profile: OsProfile) {
+fn index_external_manifests(manifests: &mut Vec<PluginManifest>, profile: OsProfile) {
     let dir = dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("aerocast/plugins");
@@ -396,7 +261,154 @@ fn index_external_manifests(state: &mut LauncherState, profile: OsProfile) {
             if !m.supports_profile(profile) {
                 continue;
             }
-            state.register_plugin(m);
+            manifests.push(m);
+        }
+    }
+}
+
+fn stage(
+    config: AeroCastConfig,
+    backend: &Arc<dyn PlatformBackend>,
+    store: &Database,
+) -> Result<(LauncherState, Providers), String> {
+    let mut manifests = Vec::new();
+    index_external_manifests(&mut manifests, backend.profile());
+    let grants = store
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(Store::load_ext_grants)
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    index_catalog(config, backend, manifests, &grants)
+}
+
+fn index_catalog(
+    config: AeroCastConfig,
+    backend: &Arc<dyn PlatformBackend>,
+    mut manifests: Vec<PluginManifest>,
+    grants: &HashMap<String, [u8; 32]>,
+) -> Result<(LauncherState, Providers), String> {
+    let mut state = LauncherState::new(config.clone(), backend.capabilities());
+    let mut plugins = Providers::new();
+    for plugin in default_builtin_plugins(backend.clone(), config) {
+        let manifest = plugin.manifest();
+        plugins.insert(manifest.id.clone(), plugin.into());
+        manifests.push(manifest);
+    }
+    state.configure_plugins(manifests, grants)?;
+    plugins.retain(|id, _| state.plugins().is_active(id));
+    for (id, plugin) in &plugins {
+        state.set_plugin_entries(id, plugin.root_items(), SimWallTime(0))?;
+    }
+    Ok((state, plugins))
+}
+
+#[test]
+fn staged_catalog_updates_quicklinks_and_removes_disabled_providers() {
+    let backend: Arc<dyn PlatformBackend> = Arc::new(cast_platform::MockPlatformBackend::default());
+    let make = |url: &str, enabled: bool| {
+        let config = AeroCastConfig::parse_for_profile(
+            &format!(
+                r#"
+            [scripts]
+            directories = []
+            [plugins."builtin.calc"]
+            enabled = {enabled}
+            [[quicklinks]]
+            id = "site"
+            name = "Site"
+            url = "{url}"
+        "#
+            ),
+            OsProfile::Macos,
+        )
+        .unwrap();
+        index_catalog(config, &backend, vec![], &HashMap::new()).unwrap()
+    };
+    let (mut state, first) = make("https://old.example", true);
+    let calc = PluginId::new("builtin.calc");
+    let links = PluginId::new("builtin.quicklinks");
+    assert!(first.contains_key(&calc));
+    let (staged, next) = make("https://new.example", false);
+    state.install_catalog(staged, SimInstant(1), SimWallTime(1));
+    assert!(!state.plugins().is_active(&calc));
+    assert!(!next.contains_key(&calc));
+    assert_eq!(
+        next[&links].root_items()[0].payload["url"],
+        "https://new.example"
+    );
+    assert_eq!(
+        state.config().quicklinks[0].url.as_deref(),
+        Some("https://new.example")
+    );
+}
+
+// IPC runs on a blocking worker. Only the final policy swap touches live state.
+fn dispatch(
+    sender: &BrainSender,
+    backend: &Arc<dyn PlatformBackend>,
+    store: &Database,
+    req: IpcRequest,
+) -> IpcResponse {
+    let profile = backend.profile();
+    match req {
+        IpcRequest::ReloadConfig => {
+            let result = load_config(profile).and_then(|cfg| stage(cfg, backend, store));
+            let (staged, plugins) = match result {
+                Ok(pair) => pair,
+                Err(e) => return error("config_invalid", &e),
+            };
+            sender.request(move |brain| {
+                if brain.state.is_locked() {
+                    return error("locked", "Session locked");
+                }
+                if staged.config().general.hotkey != brain.state.config().general.hotkey {
+                    return error("restart_required", "Hotkey changes require a restart");
+                }
+                brain.workers.invalidate();
+                brain
+                    .state
+                    .install_catalog(staged, brain.now_monotonic(), brain.now_wall());
+                brain.plugins = plugins;
+                brain
+                    .state
+                    .show_toast(ToastStyle::Success, "Config reloaded", None);
+                brain.publish_snapshot();
+                IpcResponse::Ok {
+                    message: Some("config reloaded".into()),
+                    data: None,
+                }
+            })
+        }
+        IpcRequest::Doctor => {
+            #[cfg(target_os = "linux")]
+            let linux = Some(cast_backend_linux::LinuxBackend::with_profile(profile).diagnostics());
+            #[cfg(not(target_os = "linux"))]
+            let linux: Option<serde_json::Value> = None;
+            let app_count = backend.discover_apps().map(|apps| apps.len()).unwrap_or(0);
+            let capabilities = backend.capabilities();
+            sender.request(move |brain| IpcResponse::Ok {
+                message: None,
+                data: Some(serde_json::json!({
+                    "version": env!("CARGO_PKG_VERSION"), "profile": format!("{profile:?}"),
+                    "capabilities": format!("{capabilities:?}"), "hotkey": brain.state.config().general.hotkey,
+                    "apps_discovered": app_count, "socket": default_socket_path().display().to_string(),
+                    "zero_boot_lazy_plugins": true, "linux": linux,
+                })),
+            })
+        }
+        _ => {
+            let origin = if matches!(
+                req,
+                IpcRequest::Show | IpcRequest::Toggle | IpcRequest::OpenDeeplink { .. }
+            ) {
+                backend.frontmost_app()
+            } else {
+                None
+            };
+            sender.request(move |brain| brain.handle_ipc(req, origin, profile))
         }
     }
 }
@@ -411,8 +423,7 @@ fn should_start_hidden() -> bool {
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 
@@ -436,9 +447,15 @@ fn main() {
         AeroCastConfig::default_for_profile(backend.profile())
     });
 
-    let mut state = LauncherState::new(config.clone(), backend.capabilities());
-    let store = Store::open(&store_path()).ok();
-    if let Some(st) = &store {
+    let store = Arc::new(Mutex::new(Store::open(&store_path()).ok()));
+    let (mut state, plugins) = match stage(config.clone(), &backend, &store) {
+        Ok(pair) => pair,
+        Err(err) => {
+            tracing::error!("Cannot initialize plugin catalog: {err}");
+            return;
+        }
+    };
+    if let Some(st) = store.lock().unwrap().as_ref() {
         if let Ok(raw) = st.load_frecency() {
             let map = raw
                 .into_iter()
@@ -456,42 +473,16 @@ fn main() {
         }
     }
 
-    // Register Tier-0 built-in plugins (dogfooding cast-plugin-api)
     let wall_now = SimWallTime::from_epoch_secs(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0),
     );
-    let mut plugin_map = HashMap::new();
-    let mut apps_indexed = 0usize;
-    for plugin in default_builtin_plugins(Arc::clone(&backend), config.clone()) {
-        let manifest = plugin.manifest();
-        let pid = manifest.id.clone();
-        state.register_plugin(manifest);
-        let items = plugin.root_items();
-        if pid.as_str() == "builtin.apps" {
-            apps_indexed = items.len();
-        }
-        state.set_plugin_entries(&pid, items, wall_now);
-        plugin_map.insert(pid, plugin);
-    }
-
-    // Statically index any external plugin manifests (zero code execution, I11)
-    index_external_manifests(&mut state, backend.profile());
-
-    // Load approved capability grants from store.db (I11)
-    if let Some(st) = &store {
-        if let Ok(grants) = st.load_ext_grants() {
-            for (ext_id, cap_hash) in grants {
-                state
-                    .plugins
-                    .approve_capabilities(&PluginId::new(ext_id), cap_hash);
-            }
-        }
-    }
-
-    if !should_start_hidden() {
+    if backend.is_session_locked() {
+        tracing::warn!("Desktop session locked or unavailable; waiting for unlock");
+        state.on_session_locked();
+    } else if !should_start_hidden() {
         // Start visible on interactive prototype launch so the user immediately sees the launcher.
         state.show(backend.frontmost_app(), SimInstant(0), wall_now);
     }
@@ -501,7 +492,7 @@ fn main() {
     {
         let diag = cast_backend_linux::LinuxBackend::with_profile(backend.profile()).diagnostics();
         tracing::info!(
-            "AeroCast Linux prototype ready (profile={:?}, desktop={}, os='{}', apps={apps_indexed}, wl_copy={})",
+            "AeroCast Linux prototype ready (profile={:?}, desktop={}, os='{}', wl_copy={})",
             diag.profile,
             diag.desktop,
             diag.os_pretty_name,
@@ -510,25 +501,32 @@ fn main() {
         tracing::info!("Hotkey setup: {}", diag.hotkey_hint);
     }
 
-    let brain = Arc::new(Mutex::new(BrainHost {
+    let (sender, updates) = BrainSender::channel(state.lock_epoch());
+    let ui = sender.clone();
+    let mailbox = UiMailbox::new(initial_snap, move |intent| ui.ui(intent));
+    if state.is_locked() {
+        mailbox.publish(BrainToUi::SessionLockedPurge {
+            lock_epoch: state.lock_epoch(),
+        });
+    }
+    let mut brain = BrainHost {
+        backend: backend.clone(),
         boot_instant: Instant::now(),
         state,
-        backend,
-        plugins: plugin_map,
-        store,
-        mailbox: None,
-    }));
-
-    let brain_for_ui = Arc::clone(&brain);
-    let mailbox = UiMailbox::new(initial_snap, move |intent| {
-        if let Ok(mut guard) = brain_for_ui.lock() {
-            guard.handle_intent(intent);
+        plugins,
+        store: store.clone(),
+        workers: Workers::new(&sender, store.clone()),
+        sender: sender.clone(),
+        mailbox: mailbox.clone(),
+    };
+    std::thread::spawn(move || {
+        for update in updates {
+            update(&mut brain);
         }
     });
-    brain.lock().expect("brain lock").mailbox = Some(mailbox.clone());
-
-    // Spawn background Tokio runtime for IPC server
-    let brain_for_ipc = Arc::clone(&brain);
+    sender.watch(backend.clone(), mailbox.clone());
+    #[cfg(target_os = "macos")]
+    let hotkey = (sender.clone(), backend.clone(), store.clone());
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -537,16 +535,8 @@ fn main() {
         rt.block_on(async move {
             let sock = default_socket_path();
             tracing::info!("AeroCast IPC listening at {}", sock.display());
-            if let Err(e) = serve_unix(sock, move |req| {
-                brain_for_ipc
-                    .lock()
-                    .map(|mut b| b.handle_ipc(req))
-                    .unwrap_or_else(|_| IpcResponse::Error {
-                        code: "internal".into(),
-                        message: "brain lock poisoned".into(),
-                    })
-            })
-            .await
+            if let Err(e) =
+                serve_unix(sock, move |req| dispatch(&sender, &backend, &store, req)).await
             {
                 tracing::error!("IPC server error: {e}");
             }
@@ -556,15 +546,18 @@ fn main() {
     #[cfg(target_os = "macos")]
     {
         let hotkey_spec = config.general.hotkey.clone();
-        let brain_for_hotkey = Arc::clone(&brain);
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        std::thread::spawn(move || {
+            for () in rx {
+                dispatch(&hotkey.0, &hotkey.1, &hotkey.2, IpcRequest::Toggle);
+            }
+        });
         mailbox.set_on_ready(move || {
             cast_backend_macos::configure_accessory_app();
             if let Err(e) = cast_backend_macos::register_global_hotkey(
                 &hotkey_spec,
                 Box::new(move || {
-                    if let Ok(mut guard) = brain_for_hotkey.lock() {
-                        let _ = guard.handle_ipc(IpcRequest::Toggle);
-                    }
+                    let _ = tx.try_send(());
                 }),
             ) {
                 tracing::warn!("global hotkey registration warning: {e}");
@@ -578,7 +571,8 @@ fn main() {
     run_overlay_app_with_options(
         mailbox,
         OverlayOptions {
-            dismiss_on_blur: config.general.dismiss_on_blur,
+            // Always forward blur events; the live core policy decides whether to hide.
+            dismiss_on_blur: true,
         },
     );
 }

@@ -237,7 +237,9 @@ pub mod server {
                             return;
                         }
                     };
-                    let resp = h(req);
+                    let Ok(resp) = tokio::task::spawn_blocking(move || h(req)).await else {
+                        return;
+                    };
                     if let Ok(frame) = encode_json_frame(&resp, MAX_CLI_FRAME_BYTES) {
                         let _ = stream.write_all(&frame).await;
                         let _ = stream.flush().await;

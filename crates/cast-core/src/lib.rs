@@ -15,11 +15,18 @@ use cast_protocol::{
     FrameId, HudModel, ItemId, ListItem, ListSection, MetadataEntry, QueryGen, SessionId,
     StableCommandKey, ToastModel, ToastStyle, UiIntent, UiSnapshot, ViewGen, ViewNode,
 };
-use slotmap::{new_key_type, SlotMap};
+use slotmap::{new_key_type, Key, SlotMap};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use thiserror::Error;
 use url::Url;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
+
+mod catalog;
+mod clipboard;
+mod registry;
+
+pub use catalog::{decay_frecency, fuzzy_score};
+pub use registry::{PluginRegistry, RegisteredPlugin};
 
 new_key_type! {
     pub struct EntryId;
@@ -35,77 +42,6 @@ const CLIPBOARD_PREVIEW_MAX_BYTES: usize = 4096;
 pub struct FrecencyRecord {
     pub score: f64,
     pub last_used_epoch_secs: i64,
-}
-
-#[derive(Debug, Clone)]
-pub struct RegisteredPlugin {
-    pub manifest: PluginManifest,
-    pub enabled: bool,
-    pub priority: i32,
-    pub approved_cap_hash: Option<[u8; 32]>,
-}
-
-impl RegisteredPlugin {
-    pub fn is_authorized(&self) -> bool {
-        if self.manifest.id.is_builtin() || self.manifest.capabilities.is_empty() {
-            return true;
-        }
-        self.approved_cap_hash == Some(self.manifest.capabilities.canonical_hash())
-    }
-}
-
-/// Universal microkernel registry for Tier 0–3 plugins (`I11`).
-#[derive(Debug, Clone, Default)]
-pub struct PluginRegistry {
-    plugins: BTreeMap<PluginId, RegisteredPlugin>,
-    superseded: HashSet<PluginId>,
-}
-
-impl PluginRegistry {
-    pub fn register(&mut self, manifest: PluginManifest, enabled: bool, priority: i32) {
-        if enabled {
-            if let Some(target) = &manifest.replaces {
-                self.superseded.insert(target.clone());
-            }
-        }
-        self.plugins.insert(
-            manifest.id.clone(),
-            RegisteredPlugin {
-                manifest,
-                enabled,
-                priority,
-                approved_cap_hash: None,
-            },
-        );
-    }
-
-    pub fn approve_capabilities(&mut self, id: &PluginId, hash: [u8; 32]) {
-        if let Some(p) = self.plugins.get_mut(id) {
-            p.approved_cap_hash = Some(hash);
-        }
-    }
-
-    pub fn is_active(&self, id: &PluginId) -> bool {
-        if self.superseded.contains(id) {
-            return false;
-        }
-        self.plugins
-            .get(id)
-            .map(|p| p.enabled && p.is_authorized())
-            .unwrap_or(false)
-    }
-
-    pub fn priority_of(&self, id: &PluginId) -> i32 {
-        self.plugins.get(id).map(|p| p.priority).unwrap_or(0)
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = &RegisteredPlugin> {
-        self.plugins.values()
-    }
-
-    pub fn get(&self, id: &PluginId) -> Option<&RegisteredPlugin> {
-        self.plugins.get(id)
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -215,10 +151,13 @@ enum OverlayState {
 
 #[derive(Debug, Clone)]
 pub struct LauncherState {
-    pub config: AeroCastConfig,
+    config: AeroCastConfig,
     pub capabilities: BackendCapabilities,
-    pub plugins: PluginRegistry,
+    plugins: PluginRegistry,
     entries: SlotMap<EntryId, CatalogEntry>,
+    titles: slotmap::SecondaryMap<EntryId, String>,
+    by_key: HashMap<StableCommandKey, EntryId>,
+    ranked: Vec<ListItem>,
     inline_results: BTreeMap<PluginId, (QueryGen, InlineProviderResult)>,
     frecency: HashMap<StableCommandKey, FrecencyRecord>,
     clipboard_index: VecDeque<ClipboardSearchEntry>,
@@ -249,6 +188,20 @@ pub enum InvariantError {
     DisabledPluginEntry,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueryTicket {
+    session: SessionId,
+    frame: FrameId,
+    generation: QueryGen,
+    epoch: u64,
+}
+
+fn allocate_query(next: &mut u64) -> QueryGen {
+    let generation = QueryGen(*next);
+    *next += 1;
+    generation
+}
+
 impl LauncherState {
     pub fn new(config: AeroCastConfig, capabilities: BackendCapabilities) -> Self {
         Self {
@@ -256,6 +209,9 @@ impl LauncherState {
             capabilities,
             plugins: PluginRegistry::default(),
             entries: SlotMap::with_key(),
+            titles: slotmap::SecondaryMap::new(),
+            by_key: HashMap::new(),
+            ranked: Vec::new(),
             inline_results: BTreeMap::new(),
             frecency: HashMap::new(),
             clipboard_index: VecDeque::new(),
@@ -287,85 +243,6 @@ impl LauncherState {
         self.frecency = records;
     }
 
-    pub fn register_plugin(&mut self, manifest: PluginManifest) {
-        let enabled = self.config.is_plugin_enabled(manifest.id.as_str());
-        let priority = self
-            .config
-            .plugin_overrides
-            .get(manifest.id.as_str())
-            .map(|o| o.priority)
-            .unwrap_or(0);
-        self.plugins.register(manifest, enabled, priority);
-        // Immediately purge entries of any newly superseded or inactive plugin (I11)
-        let plugins = &self.plugins;
-        self.entries.retain(|_, e| plugins.is_active(&e.plugin_id));
-        debug_assert!(self.assert_invariants().is_ok());
-    }
-
-    /// Replaces all cached catalog entries belonging to `plugin_id` (`I11` enforced).
-    pub fn set_plugin_entries(
-        &mut self,
-        plugin_id: &PluginId,
-        new_entries: Vec<CatalogEntry>,
-        wall_now: SimWallTime,
-    ) {
-        self.entries.retain(|_, e| &e.plugin_id != plugin_id);
-        if self.plugins.is_active(plugin_id) {
-            for entry in new_entries {
-                if &entry.plugin_id == plugin_id {
-                    self.entries.insert(entry);
-                }
-            }
-        }
-        self.recompute_root_items(wall_now);
-        debug_assert!(self.assert_invariants().is_ok());
-    }
-
-    /// Accepts an async/live inline-provider result only if `query_gen` matches active root frame (`I8`).
-    pub fn set_inline_result(
-        &mut self,
-        query_gen: QueryGen,
-        result: Option<InlineProviderResult>,
-        plugin_id: &PluginId,
-        wall_now: SimWallTime,
-    ) {
-        if !self.plugins.is_active(plugin_id) {
-            self.inline_results.remove(plugin_id);
-            return;
-        }
-        let active_qgen = match &self.overlay {
-            OverlayState::Visible { stack, .. } => stack.first().map(|f| f.query_gen),
-            OverlayState::Hidden { .. } => None,
-        };
-        if active_qgen != Some(query_gen) {
-            return;
-        }
-        match result {
-            Some(r) => {
-                self.inline_results.insert(plugin_id.clone(), (query_gen, r));
-            }
-            None => {
-                self.inline_results.remove(plugin_id);
-            }
-        }
-        self.recompute_root_items(wall_now);
-        debug_assert!(self.assert_invariants().is_ok());
-    }
-
-    pub fn active_root_query(&self) -> Option<(QueryGen, String)> {
-        if let OverlayState::Visible { stack, .. } = &self.overlay {
-            if let Some(ViewFrame {
-                query_gen,
-                kind: FrameKind::RootSearch { query, .. },
-                ..
-            }) = stack.first()
-            {
-                return Some((*query_gen, query.clone()));
-            }
-        }
-        None
-    }
-
     pub fn show(
         &mut self,
         origin_app: Option<FrontmostApp>,
@@ -393,8 +270,7 @@ impl LauncherState {
         self.next_frame_id += 1;
         let view_gen = ViewGen(self.next_view_gen);
         self.next_view_gen += 1;
-        let query_gen = QueryGen(self.next_query_gen);
-        self.next_query_gen += 1;
+        let query_gen = allocate_query(&mut self.next_query_gen);
 
         self.inline_results.clear();
         self.toast = None;
@@ -423,6 +299,7 @@ impl LauncherState {
     }
 
     pub fn hide(&mut self, blur_triggered: bool, now: SimInstant) {
+        self.ranked.clear();
         self.overlay = OverlayState::Hidden {
             last_blur_hide_at: if blur_triggered { Some(now) } else { None },
         };
@@ -445,6 +322,75 @@ impl LauncherState {
     }
 
     pub fn on_session_locked(&mut self) -> Vec<CoreEffect> {
+        if self.session_locked {
+            return Vec::new();
+        }
+        if let OverlayState::Visible {
+            stack,
+            action_panel,
+            confirmation,
+            ..
+        } = &mut self.overlay
+        {
+            for frame in stack {
+                match &mut frame.kind {
+                    FrameKind::RootSearch {
+                        query,
+                        rendered_items,
+                    } => {
+                        query.zeroize();
+                        for item in rendered_items {
+                            item.title.zeroize();
+                            item.subtitle.zeroize();
+                        }
+                    }
+                    FrameKind::Detail {
+                        markdown, metadata, ..
+                    } => {
+                        markdown.zeroize();
+                        for entry in metadata {
+                            entry.value.zeroize();
+                        }
+                    }
+                }
+            }
+            if let Some(panel) = action_panel {
+                panel.filter_query.zeroize();
+            }
+            if let Some(confirm) = confirmation {
+                confirm.title.zeroize();
+                confirm.message.zeroize();
+                match &mut confirm.pending_effect {
+                    CoreEffect::ExecutePluginAction {
+                        fallback_text,
+                        payload,
+                        ..
+                    } => {
+                        fallback_text.zeroize();
+                        for value in payload.values_mut() {
+                            value.zeroize();
+                        }
+                    }
+                    CoreEffect::CopyToClipboard { text, .. }
+                    | CoreEffect::PersistClipboard { text, .. }
+                    | CoreEffect::PasteToOriginApp { text, .. } => text.zeroize(),
+                    _ => {}
+                }
+            }
+        }
+        for (_, result) in self.inline_results.values_mut() {
+            result.copy_value.zeroize();
+            result.item.title.zeroize();
+            result.item.subtitle.zeroize();
+        }
+        if let Some(toast) = &mut self.toast {
+            toast.title.zeroize();
+            toast.message.zeroize();
+        }
+        if let Some(hud) = &mut self.hud {
+            hud.message.zeroize();
+        }
+        self.ranked.clear();
         self.session_locked = true;
         self.lock_epoch += 1;
         self.overlay = OverlayState::Hidden {
@@ -459,140 +405,20 @@ impl LauncherState {
         vec![CoreEffect::TerminateAllExternalPlugins]
     }
 
-    /// Arms a 128-bit nonce + normalized-content hash echo guard before AeroCast writes the clipboard.
-    pub fn arm_paste_echo(&mut self, echo_nonce: [u8; 16], text: &str, now: SimInstant) {
-        self.paste_echo.retain(|g| g.expires_at > now);
-        while self.paste_echo.len() >= PASTE_ECHO_MAX_SLOTS {
-            self.paste_echo.pop_front();
-        }
-        let normalized_hash = normalized_clipboard_hash(text);
-        self.paste_echo.push_back(PasteEchoGuard {
-            echo_nonce,
-            normalized_hash,
-            expires_at: now.saturating_add_ms(PASTE_ECHO_TTL_MS),
-        });
-        debug_assert!(self.assert_invariants().is_ok());
-    }
-
-    /// Evaluates an incoming OS clipboard capture against `I4` (lock/concealed/denylist),
-    /// multi-slot echo suppression, size cap, deduplication, and `I7` bounds.
-    pub fn on_clipboard_capture(
-        &mut self,
-        capture: ClipboardCapture,
-        now: SimInstant,
-        wall_now: SimWallTime,
-    ) -> Option<CoreEffect> {
-        if !self.config.clipboard.enabled || self.session_locked {
-            return None; // I4: never capture while locked
-        }
-        if capture.sensitivity != ClipboardSensitivity::Normal {
-            return None; // I4: reject Concealed / Transient / AutoGenerated
-        }
-        let effective_source = capture
-            .source_app_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        match effective_source {
-            Some(app) => {
-                let norm = app.to_ascii_lowercase();
-                if self.config.clipboard.excluded_apps.iter().any(|d| d == &norm) {
-                    return None; // I4: denylisted password manager
-                }
-            }
-            None if !self.config.clipboard.allow_unknown_source => {
-                return None; // I4: strict unknown-source policy
-            }
-            None => {}
-        }
-
-        // Gate 2: Multi-slot echo guard (survives OS \n -> \r\n normalization)
-        self.paste_echo.retain(|g| g.expires_at > now);
-        let norm_hash = normalized_clipboard_hash(&capture.text);
-        if let Some(pos) = self.paste_echo.iter().position(|g| {
-            capture.echo_nonce == Some(g.echo_nonce) || g.normalized_hash == norm_hash
-        }) {
-            self.paste_echo.remove(pos);
-            return None;
-        }
-
-        // Gate 3: Per-item size cap
-        let max_bytes = self.config.clipboard.max_item_mb * 1024 * 1024;
-        if capture.text.is_empty() || capture.text.len() > max_bytes {
-            return None;
-        }
-
-        // Deduplicate & preserve pinned status
-        if let Some(pos) = self
-            .clipboard_index
-            .iter()
-            .position(|e| e.dedup_hash == norm_hash)
-        {
-            if let Some(mut existing) = self.clipboard_index.remove(pos) {
-                existing.last_used_epoch_secs = wall_now.epoch_secs();
-                self.clipboard_index.push_front(existing);
-            }
-        } else {
-            let preview = truncate_utf8_core(&capture.text, CLIPBOARD_PREVIEW_MAX_BYTES);
-            self.clipboard_index.push_front(ClipboardSearchEntry {
-                dedup_hash: norm_hash,
-                preview: Zeroizing::new(preview),
-                source_app_id: capture.source_app_id.clone(),
-                last_used_epoch_secs: wall_now.epoch_secs(),
-                pinned: false,
-            });
-            // Evict oldest unpinned beyond max_items (I7)
-            while self.clipboard_index.len() > self.config.clipboard.max_items {
-                if let Some(idx) = self.clipboard_index.iter().rposition(|e| !e.pinned) {
-                    self.clipboard_index.remove(idx);
-                } else {
-                    break;
-                }
-            }
-        }
-
-        debug_assert!(self.assert_invariants().is_ok());
-        Some(CoreEffect::PersistClipboard {
-            text: capture.text,
-            source_app_id: capture.source_app_id,
-            wall_now_secs: wall_now.epoch_secs(),
-        })
-    }
-
-    /// Toggles pin status enforcing the `I7` pinned sub-quota (`pinned <= max_items / 2`).
-    pub fn set_clipboard_pin(&mut self, dedup_hash: [u8; 32], pin: bool) -> bool {
-        let max_pinned = (self.config.clipboard.max_items / 2).max(1);
-        let cur_pinned = self.clipboard_index.iter().filter(|e| e.pinned).count();
-        if let Some(entry) = self
-            .clipboard_index
-            .iter_mut()
-            .find(|e| e.dedup_hash == dedup_hash)
-        {
-            if pin && !entry.pinned && cur_pinned >= max_pinned {
-                self.show_toast(
-                    ToastStyle::Warning,
-                    "Pinned clipboard quota reached",
-                    Some(format!("Unpin an item first (max {max_pinned} pinned)")),
-                );
-                return false;
-            }
-            entry.pinned = pin;
-            debug_assert!(self.assert_invariants().is_ok());
-            return true;
-        }
-        false
-    }
-
-    pub fn clipboard_entries(&self) -> &VecDeque<ClipboardSearchEntry> {
-        &self.clipboard_index
-    }
-
     pub fn on_session_unlocked(&mut self) {
+        if self.session_locked {
+            self.lock_epoch += 1;
+        }
         self.session_locked = false;
         debug_assert!(self.assert_invariants().is_ok());
     }
 
-    pub fn show_toast(&mut self, style: ToastStyle, title: impl Into<String>, message: Option<String>) {
+    pub fn show_toast(
+        &mut self,
+        style: ToastStyle,
+        title: impl Into<String>,
+        message: Option<String>,
+    ) {
         self.toast = Some(ToastModel {
             style,
             title: title.into(),
@@ -613,8 +439,7 @@ impl LauncherState {
             self.next_frame_id += 1;
             let view_gen = ViewGen(self.next_view_gen);
             self.next_view_gen += 1;
-            let query_gen = QueryGen(self.next_query_gen);
-            self.next_query_gen += 1;
+            let query_gen = allocate_query(&mut self.next_query_gen);
             stack.push(ViewFrame {
                 frame_id,
                 view_gen,
@@ -712,8 +537,7 @@ impl LauncherState {
                     {
                         if !query.is_empty() {
                             query.clear();
-                            self.next_query_gen += 1;
-                            *query_gen = QueryGen(self.next_query_gen);
+                            *query_gen = allocate_query(&mut self.next_query_gen);
                             need_recompute = true;
                         } else {
                             should_hide = true;
@@ -820,8 +644,7 @@ impl LauncherState {
                             } = frame.kind
                             {
                                 *q = query;
-                                self.next_query_gen += 1;
-                                frame.query_gen = QueryGen(self.next_query_gen);
+                                frame.query_gen = allocate_query(&mut self.next_query_gen);
                                 changed = true;
                             }
                         }
@@ -912,7 +735,9 @@ impl LauncherState {
                                     .and_then(|i| rendered_items.get(i))
                                     .map(|item| (Some(item.id.clone()), item.actions.clone()))
                                     .unwrap_or((None, Vec::new())),
-                                FrameKind::Detail { actions, .. } => (None, actions.clone()),
+                                FrameKind::Detail { actions, .. } => {
+                                    (Some(ItemId("detail".into())), actions.clone())
+                                }
                             };
                             if !actions.is_empty() {
                                 *action_panel = Some(ActionPanelState {
@@ -1067,8 +892,14 @@ impl LauncherState {
                     if *cur_sid == session_id {
                         stack.last().and_then(|frame| {
                             if frame.frame_id == frame_id {
-                                if let FrameKind::Detail { markdown, .. } = &frame.kind {
-                                    if action_id.0 == "copy" {
+                                if let FrameKind::Detail {
+                                    markdown, actions, ..
+                                } = &frame.kind
+                                {
+                                    if target_item_id.0 == "detail"
+                                        && action_id.0 == "copy"
+                                        && actions.iter().any(|a| a.id == action_id)
+                                    {
                                         return Some(markdown.clone());
                                     }
                                 }
@@ -1165,9 +996,10 @@ impl LauncherState {
                         }
                         self.hide(false, now);
                     } else if let Some(entry) = self
-                        .entries
-                        .values()
-                        .find(|e| e.stable_key == stable_key)
+                        .by_key
+                        .get(&stable_key)
+                        .and_then(|id| self.entries.get(*id))
+                        .filter(|e| self.plugins.is_active(&e.plugin_id))
                         .cloned()
                     {
                         let needs_confirm = is_destructive
@@ -1208,173 +1040,6 @@ impl LauncherState {
 
         debug_assert!(self.assert_invariants().is_ok());
         effects
-    }
-
-    fn record_usage(&mut self, key: &StableCommandKey, wall_now: SimWallTime) -> FrecencyRecord {
-        let decayed = self
-            .frecency
-            .get(key)
-            .map(|r| decay_frecency(r, wall_now))
-            .unwrap_or(0.0);
-        let rec = FrecencyRecord {
-            score: decayed + 1.0,
-            last_used_epoch_secs: wall_now.epoch_secs(),
-        };
-        self.frecency.insert(key.clone(), rec.clone());
-        rec
-    }
-
-    fn recompute_root_items(&mut self, wall_now: SimWallTime) {
-        let query = match &self.overlay {
-            OverlayState::Visible { stack, .. } => match stack.first() {
-                Some(ViewFrame {
-                    kind: FrameKind::RootSearch { query, .. },
-                    ..
-                }) => query.clone(),
-                _ => return,
-            },
-            OverlayState::Hidden { .. } => return,
-        };
-
-        let mut items: Vec<ListItem> = Vec::new();
-
-        // 1. Live inline-provider results (top of root search)
-        for (_, (_, res)) in &self.inline_results {
-            items.push(res.item.clone());
-        }
-
-        // 2. Indexed root catalog ranked deterministically (I3)
-        let q_trim = query.trim();
-        let q_lower = q_trim.to_ascii_lowercase();
-
-        let mut scored: Vec<(
-            bool,   // exact alias
-            bool,   // exact prefix
-            i64,    // fuzzy score
-            i64,    // frecency scaled
-            i32,    // plugin + entry priority
-            String, // lowercase title
-            StableCommandKey,
-            &CatalogEntry,
-        )> = Vec::new();
-
-        for entry in self.entries.values() {
-            if !self.plugins.is_active(&entry.plugin_id) {
-                continue;
-            }
-            let alias_match = self
-                .config
-                .aliases
-                .get(entry.stable_key.as_str())
-                .is_some_and(|a| !q_lower.is_empty() && a.eq_ignore_ascii_case(&q_lower));
-
-            let fuzzy = if q_lower.is_empty() {
-                Some(0)
-            } else if alias_match {
-                Some(10_000)
-            } else {
-                let title_score = fuzzy_score(&q_lower, &entry.title);
-                let kw_score = entry
-                    .keywords
-                    .iter()
-                    .filter_map(|k| fuzzy_score(&q_lower, k))
-                    .max();
-                match (title_score, kw_score) {
-                    (Some(a), Some(b)) => Some(a.max(b - 5)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b - 5),
-                    (None, None) => None,
-                }
-            };
-
-            let Some(fuzzy_pts) = fuzzy else { continue };
-            let title_lower = entry.title.to_ascii_lowercase();
-            let prefix_match = !q_lower.is_empty() && title_lower.starts_with(&q_lower);
-            let frecency_pts = self
-                .frecency
-                .get(&entry.stable_key)
-                .map(|r| (decay_frecency(r, wall_now) * 1000.0) as i64)
-                .unwrap_or(0);
-            let priority = entry.priority + self.plugins.priority_of(&entry.plugin_id);
-
-            scored.push((
-                alias_match,
-                prefix_match,
-                fuzzy_pts,
-                frecency_pts,
-                priority,
-                title_lower,
-                entry.stable_key.clone(),
-                entry,
-            ));
-        }
-
-        // Canonical total ordering (I3)
-        scored.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| b.2.cmp(&a.2))
-                .then_with(|| b.3.cmp(&a.3))
-                .then_with(|| b.4.cmp(&a.4))
-                .then_with(|| a.5.cmp(&b.5))
-                .then_with(|| a.6.cmp(&b.6))
-        });
-
-        let limit = self.config.search.max_results;
-        for (_, _, _, _, _, _, _, entry) in scored.into_iter().take(limit) {
-            items.push(ListItem {
-                id: ItemId(entry.stable_key.0.clone()),
-                stable_key: entry.stable_key.clone(),
-                title: entry.title.clone(),
-                subtitle: entry.subtitle.clone(),
-                icon: entry.icon.clone(),
-                accessories: vec![cast_protocol::Accessory {
-                    text: entry.category.clone(),
-                    tag: false,
-                }],
-                actions: entry.actions.clone(),
-            });
-        }
-
-        // 3. Fallback commands when query is non-empty and no local hits matched
-        if !q_lower.is_empty() && items.is_empty() {
-            for fb_key in &self.config.search.fallback_commands {
-                if let Some(entry) = self
-                    .entries
-                    .values()
-                    .find(|e| e.stable_key.as_str() == fb_key)
-                {
-                    items.push(ListItem {
-                        id: ItemId(format!("fallback:{}", entry.stable_key.0)),
-                        stable_key: entry.stable_key.clone(),
-                        title: format!("{} \"{}\"", entry.title, q_trim),
-                        subtitle: Some("Fallback Command".into()),
-                        icon: entry.icon.clone(),
-                        accessories: vec![cast_protocol::Accessory {
-                            text: "Fallback".into(),
-                            tag: true,
-                        }],
-                        actions: entry.actions.clone(),
-                    });
-                }
-            }
-        }
-
-        if let OverlayState::Visible { stack, .. } = &mut self.overlay {
-            if let Some(frame) = stack.first_mut() {
-                self.next_view_gen += 1;
-                frame.view_gen = ViewGen(self.next_view_gen);
-                let new_len = items.len();
-                if let FrameKind::RootSearch { rendered_items, .. } = &mut frame.kind {
-                    *rendered_items = items;
-                }
-                frame.selected_index = if new_len == 0 {
-                    None
-                } else {
-                    Some(frame.selected_index.unwrap_or(0).min(new_len - 1))
-                };
-            }
-        }
     }
 
     pub fn snapshot(&self) -> UiSnapshot {
@@ -1526,11 +1191,6 @@ impl LauncherState {
     }
 }
 
-pub fn decay_frecency(record: &FrecencyRecord, wall_now: SimWallTime) -> f64 {
-    let dt_secs = (wall_now.epoch_secs() - record.last_used_epoch_secs).max(0) as f64;
-    record.score * 0.5_f64.powf(dt_secs / (7.0 * 86400.0))
-}
-
 fn move_bounded_index(current: Option<usize>, len: usize, delta: i32) -> Option<usize> {
     if len == 0 {
         return None;
@@ -1538,47 +1198,6 @@ fn move_bounded_index(current: Option<usize>, len: usize, delta: i32) -> Option<
     let cur = current.unwrap_or(0) as isize;
     let next = (cur + delta as isize).rem_euclid(len as isize) as usize;
     Some(next)
-}
-
-/// Deterministic subsequence fuzzy scorer with word-boundary & consecutive match bonuses (`I3`).
-pub fn fuzzy_score(query_lower: &str, candidate: &str) -> Option<i64> {
-    if query_lower.is_empty() {
-        return Some(0);
-    }
-    let q_chars: Vec<char> = query_lower.chars().collect();
-    let c_chars: Vec<char> = candidate.chars().collect();
-    let c_lower: Vec<char> = candidate.chars().map(|c| c.to_ascii_lowercase()).collect();
-
-    let mut qi = 0usize;
-    let mut score: i64 = 0;
-    let mut prev_match: Option<usize> = None;
-
-    for (ci, &ch) in c_lower.iter().enumerate() {
-        if qi < q_chars.len() && ch == q_chars[qi] {
-            score += 10;
-            if ci == 0 {
-                score += 25;
-            } else if prev_match == Some(ci - 1) {
-                score += 15;
-            } else {
-                let prev = c_chars[ci - 1];
-                if prev == ' ' || prev == '-' || prev == '_' || prev == '.' || (prev.is_lowercase() && c_chars[ci].is_uppercase()) {
-                    score += 20;
-                }
-            }
-            if let Some(pm) = prev_match {
-                score -= (ci - pm - 1) as i64;
-            }
-            prev_match = Some(ci);
-            qi += 1;
-        }
-    }
-
-    if qi == q_chars.len() {
-        Some(score - (c_chars.len() as i64 / 4))
-    } else {
-        None
-    }
 }
 
 /// Strips/escapes Unicode BiDi overrides/marks, zero-width chars, and ASCII/C1 control bytes (`I6`).
@@ -1652,22 +1271,6 @@ pub fn sanitize_quicklink_url(
         return Err(format!("disallowed URL scheme '{}'", final_url.scheme()));
     }
     Ok(final_url.to_string())
-}
-
-fn normalized_clipboard_hash(text: &str) -> [u8; 32] {
-    let norm = text.replace("\r\n", "\n");
-    *blake3::hash(norm.as_bytes()).as_bytes()
-}
-
-fn truncate_utf8_core(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_string()
 }
 
 /// 2-Stage Local Path Quicklink sanitizer (TDD §5.1):
@@ -1957,6 +1560,8 @@ mod tests {
         assert!(state.assert_invariants().is_ok());
     }
 
+    mod lifecycle;
+
     proptest! {
         #[test]
         fn proptest_invariants_hold_under_random_ui_sequences(
@@ -1965,7 +1570,7 @@ mod tests {
             let cfg = AeroCastConfig::default_for_profile(OsProfile::Macos);
             let mut state = LauncherState::new(cfg, BackendCapabilities::all());
             let pid = PluginId::new("builtin.apps");
-            state.register_plugin(test_manifest("builtin.apps"));
+            state.configure_plugins([test_manifest("builtin.apps")], &HashMap::new()).unwrap();
             state.set_plugin_entries(
                 &pid,
                 vec![
@@ -1989,7 +1594,7 @@ mod tests {
                     },
                 ],
                 SimWallTime(1000),
-            );
+            ).unwrap();
 
             let mut t = 1000u64;
             for op in ops {

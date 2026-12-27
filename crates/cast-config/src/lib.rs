@@ -282,12 +282,22 @@ impl AeroCastConfig {
             errors.push("plugins.runtime.default-memory-limit-mb must be within 16..=256".into());
         }
 
+        let mut ids = std::collections::HashSet::new();
         for ql in &cfg.quicklinks {
+            if !ids.insert(&ql.id) {
+                errors.push(format!("duplicate quicklink id '{}'", ql.id));
+            }
             if ql.url.is_some() && ql.path.is_some() {
-                errors.push(format!("quicklink '{}' cannot set both `url` and `path`", ql.id));
+                errors.push(format!(
+                    "quicklink '{}' cannot set both `url` and `path`",
+                    ql.id
+                ));
             }
             if ql.url.is_none() && ql.path.is_none() {
-                errors.push(format!("quicklink '{}' must set either `url` or `path`", ql.id));
+                errors.push(format!(
+                    "quicklink '{}' must set either `url` or `path`",
+                    ql.id
+                ));
             }
         }
 
@@ -419,11 +429,17 @@ fn apply_layer(cfg: &mut AeroCastConfig, table: &toml::map::Map<String, toml::Va
             }
             if let Some(pt) = val.as_table() {
                 let entry = cfg.plugin_overrides.entry(plugin_id.clone()).or_default();
-                if let Some(b) = pt.get("enabled").and_then(|v| v.as_bool()) {
-                    entry.enabled = b;
+                if let Some(enabled) = pt.get("enabled") {
+                    match enabled.as_bool() {
+                        Some(b) => entry.enabled = b,
+                        None => errors.push(format!("invalid enabled flag for '{plugin_id}'")),
+                    }
                 }
                 if let Some(n) = pt.get("priority").and_then(|v| v.as_integer()) {
-                    entry.priority = n as i32;
+                    match i32::try_from(n) {
+                        Ok(priority) => entry.priority = priority,
+                        Err(_) => errors.push(format!("invalid priority for '{plugin_id}'")),
+                    }
                 }
                 if let Some(s) = pt.get("prefix").and_then(|v| v.as_str()) {
                     entry.prefix = Some(s.to_string());
@@ -537,6 +553,13 @@ excluded-apps = ["com.example.secretapp"]
             assert!(cfg.clipboard.excluded_apps.contains(&"com.example.secretapp".into()));
             assert!(cfg.clipboard.excluded_apps.len() >= 6);
         }
+    }
+
+    #[test]
+    fn duplicate_quicklinks_are_rejected() {
+        let link = "[[quicklinks]]\nid='test'\nname='Test'\nurl='https://example.org'\n";
+        let err = AeroCastConfig::parse_for_profile(&link.repeat(2), OsProfile::Macos).unwrap_err();
+        assert!(err.to_string().contains("duplicate quicklink"));
     }
 
     #[test]

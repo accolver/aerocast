@@ -132,7 +132,10 @@ impl PlatformBackend for MacOsBackend {
     }
 
     fn is_session_locked(&self) -> bool {
-        false
+        #[cfg(target_os = "macos")]
+        return macos_native::session_locked();
+        #[cfg(not(target_os = "macos"))]
+        true
     }
 }
 
@@ -242,6 +245,34 @@ mod macos_native {
     use std::sync::OnceLock;
 
     static HOTKEY_CALLBACK: OnceLock<Box<dyn Fn() + Send + Sync + 'static>> = OnceLock::new();
+
+    pub fn session_locked() -> bool {
+        use core_foundation::{
+            base::{CFType, TCFType},
+            boolean::CFBoolean,
+            dictionary::{CFDictionary, CFDictionaryRef},
+            string::CFString,
+        };
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
+        }
+        // SAFETY: Copy returns a retained dictionary, or null outside a GUI session.
+        let raw = unsafe { CGSessionCopyCurrentDictionary() };
+        if raw.is_null() {
+            return true;
+        }
+        let session: CFDictionary<CFString, CFType> =
+            unsafe { CFDictionary::wrap_under_create_rule(raw) };
+        let flag = |name: &str| {
+            session
+                .find(&CFString::new(name))
+                .and_then(|v| v.downcast::<CFBoolean>())
+                .map(bool::from)
+        };
+        flag("CGSSessionScreenIsLocked").unwrap_or(false)
+            || flag("kCGSessionOnConsoleKey") == Some(false)
+    }
 
     pub fn configure_accessory_app() {
         if let Some(mtm) = MainThreadMarker::new() {
