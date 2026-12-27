@@ -185,17 +185,23 @@ pub struct ClipboardCapture {
 
 /// Contract for foreground plain-text clipboard access. Providers must enforce
 /// the deadline, source/format checks and size limit *before* reading payloads.
+/// Recheck `live` after blocking steps and before requesting or fetching text.
 /// File lists, URI offers, concealed/transient data and unattributed offers
 /// are not eligible even when the OS can coerce them into strings.
 pub struct ClipboardTextPolicy {
     pub excluded_apps: Vec<String>,
     pub max_bytes: usize,
     pub deadline: std::time::Instant,
+    pub cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl ClipboardTextPolicy {
+    pub fn live(&self) -> bool {
+        std::time::Instant::now() < self.deadline && !(self.cancelled)()
+    }
+
     pub fn permits(&self, capture: &ClipboardCapture) -> bool {
-        std::time::Instant::now() < self.deadline
+        self.live()
             && capture.sensitivity == ClipboardSensitivity::Normal
             && !capture.text.is_empty()
             && capture.text.len() <= self.max_bytes

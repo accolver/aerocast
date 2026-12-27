@@ -131,6 +131,23 @@ fn snippets_revalidate_before_dequeued_side_effect() {
 }
 
 #[test]
+fn snippets_read_policy_revoked_by_dismissal_or_lock_even_before_brain_drains_lock() {
+    for lock in [false, true] {
+        let (mut brain, _updates, _) = activate("test", false);
+        let policy = brain.snippet_read_policy();
+        assert!(policy.permits(&normal()));
+        if lock {
+            brain.sender.session_event(true, &brain.mailbox);
+            assert!(!brain.state.is_locked());
+        } else {
+            brain.handle_ipc(IpcRequest::Hide, None, OsProfile::LinuxX11);
+        }
+        assert!(!policy.live());
+        assert!(!policy.permits(&normal()));
+    }
+}
+
+#[test]
 fn snippets_raw_ui_read_must_not_supply_unattributed_text() {
     let (mut brain, updates, mock) = activate("{clipboard}", false);
     updates.recv_timeout(Duration::from_secs(3)).unwrap()(&mut brain);
@@ -168,7 +185,7 @@ fn activate_with(
     .unwrap();
     let config = AeroCastConfig::parse_for_profile(
         &format!(
-            "[scripts]\ndirectories=[]\n[snippets]\nfile='{}'",
+            "[clipboard]\nenabled=true\n[scripts]\ndirectories=[]\n[snippets]\nfile='{}'",
             file.display()
         ),
         OsProfile::LinuxX11,
