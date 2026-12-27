@@ -31,6 +31,9 @@ move, arrows to cycle dropdown choices, Backspace to delete, Enter to run,
 and Esc to cancel. Ctrl+C or Esc stops a foreground run. Hiding, locking and
 reloading also cancel work. The form is keyboard driven; there is no clipboard
 paste, cursor editing or IME composition in this input path.
+If private input overflows the launcher queue, the form clears all values
+and blocks further typing and submission until Esc. Cancellation uses a
+session- and form-specific signal independent of that queue.
 
 ## Contract
 
@@ -45,12 +48,16 @@ paste, cursor editing or IME composition in this input path.
 - `argument1` through `argument3` must be consecutive. Types are `text`,
   `password` and `dropdown` (nonempty `data` with string `title` and `value`).
   Optional empty positions remain `""`. `percentEncoded: true` encodes UTF-8
-  bytes per RFC 3986. Each input is limited to 8192 bytes. Search text never
-  becomes an argument.
+  bytes per RFC 3986. Each input is limited to 8192 bytes before encoding.
+  Exceeding the limit clears that field and blocks submission until Backspace
+  acknowledges the error. Validation focuses the offending field. Search
+  text never becomes an argument.
 - Password input uses redacted, zeroizing `SecretString`s, a private local
   edit channel, and bullet-only snapshots. No argument values are saved in
   frecency, CLI status or logs. Both child output streams are discarded for
-  any password schema, including failures. **Raycast v1 passes passwords in
+  any password schema, including failures. The supervisor kills remaining
+  process-group members on password-script exit, including successful exits.
+  **Raycast v1 passes passwords in
   argv, visible to OS process inspection while the script runs.** The script
   itself has the user's privileges and can record or disclose its arguments.
 - The launcher executes the absolute path directly with argv and null stdin.
@@ -71,6 +78,9 @@ paste, cursor editing or IME composition in this input path.
   With `refreshTime` (`10s` minimum, units `s/m/h/d`), up to ten scripts in
   path order automatically run on show when stale, then after the interval
   from completion. Hidden overlays stop the timers and cancel in-flight work.
+  Cancellation keeps the slot occupied until the supervisor acknowledges
+  termination, then starts the full interval. Manual activation of a scheduled
+  script respects the same deadline. Reloading retains outstanding slots.
   Others run manually. Auto-refresh scripts run **without prompting**.
 
 Windows has no native daemon/Job Object supervisor in this checkout. Only
@@ -99,3 +109,15 @@ with `RUST_FONTCONFIG_DLOPEN=1`, `CARGO_TARGET_DIR=$PWD/target`, and both
    descendant cancellation, lock fencing, password output suppression,
    argument injection attempts, inline scheduling, timeout and pipe pressure.
    No graphical desktop or macOS runtime was exercised.
+
+### Adversarial review follow-up
+
+With the same environment and heavy-run reservations, `cargo test --offline
+-j 3 -p cast-daemon --quiet workers::scripts` initially failed six new tests:
+lost Tab exposed input in a plain field; saturated cancellation and password
+descendants each left marker files; hide/show reclaimed an active refresh;
+oversize submitted a prefix; validation focused the wrong argument. After
+the fixes the previous password test timed out because its extra Tab now
+moved away from the automatically focused password. Updated it to assert
+the new focus and added a cross-reindex ten-slot and deadline test. The
+five-package command above then passed **44 tests, 1 ignored** on Linux.

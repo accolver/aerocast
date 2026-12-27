@@ -35,10 +35,13 @@ impl SecretString {
         &self.0
     }
 
-    pub fn append(&mut self, text: &str) {
-        if self.0.len() + text.len() <= 8192 {
-            self.0.push_str(text);
+    pub fn append(&mut self, text: &str) -> Result<(), &'static str> {
+        if self.0.len().saturating_add(text.len()) > 8192 {
+            self.0.zeroize();
+            return Err("Over 8192 bytes. Field cleared; press Backspace to retry.");
         }
+        self.0.push_str(text);
+        Ok(())
     }
 
     pub fn backspace(&mut self) {

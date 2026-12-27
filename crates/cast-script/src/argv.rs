@@ -1,23 +1,27 @@
 use super::*;
 
 impl ScriptMetadata {
-    pub fn argv(&self, values: &[SecretString]) -> Result<Vec<SecretString>, &'static str> {
+    pub fn argv(
+        &self,
+        values: &[SecretString],
+    ) -> Result<Vec<SecretString>, (usize, &'static str)> {
         if values.len() != self.arguments.len() {
-            return Err("Incorrect argument count");
+            return Err((0, "Incorrect argument count"));
         }
         self.arguments
             .iter()
             .zip(values)
-            .map(|(arg, value)| {
+            .enumerate()
+            .map(|(i, (arg, value))| {
                 let s = value.expose();
                 if s.contains('\0') || s.len() > 8192 || (s.is_empty() && !arg.optional) {
-                    return Err("Check required fields and argument length");
+                    return Err((i, "Required field missing or invalid (8192 bytes maximum)"));
                 }
                 if arg.arg_type == "dropdown"
                     && !s.is_empty()
                     && !arg.data.iter().any(|choice| choice.value == s)
                 {
-                    return Err("Invalid choice");
+                    return Err((i, "Invalid choice"));
                 }
                 Ok(if arg.percent_encoded {
                     SecretString::new(percent_encode_rfc3986(s))

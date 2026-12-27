@@ -209,7 +209,7 @@ pub fn run(
     }
     let args = match meta.argv(values) {
         Ok(a) => a,
-        Err(e) => return Error(e.into()),
+        Err((_, e)) => return Error(e.into()),
     };
     let cwd = meta
         .current_directory_path
@@ -353,11 +353,15 @@ fn supervise(
             _ = async { while !cancelled() { sleep(Duration::from_millis(20)).await; } } =>
                 Err(Error::other("cancelled")),
         };
-        if result.is_err() {
-            #[cfg(unix)]
+        // Private runs use null streams: a background descendant can outlive
+        // its parent without holding a pipe. End its group even on success.
+        #[cfg(unix)]
+        if private || result.is_err() {
             if let Some(group) = group {
                 let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
             }
+        }
+        if result.is_err() {
             let _ = tokio::time::timeout(Duration::from_secs(1), child.kill()).await;
         }
         result

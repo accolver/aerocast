@@ -7,7 +7,7 @@ use cast_protocol::{
 };
 use cast_script::{Edit, ScriptMetadata, ScriptMode, SecretString};
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::time::Duration;
 
 #[cfg(test)]
@@ -20,6 +20,7 @@ struct Form {
     values: Vec<SecretString>,
     focus: usize,
     error: Option<&'static str>,
+    oversized: BTreeMap<usize, &'static str>,
 }
 
 impl Form {
@@ -42,6 +43,7 @@ impl Form {
             values,
             focus: 0,
             error: None,
+            oversized: Default::default(),
         }
     }
     fn edit(&mut self, edit: Edit) {
@@ -53,8 +55,15 @@ impl Form {
         match edit {
             Edit::Next => self.focus = (i + 1) % len,
             Edit::Previous => self.focus = (i + len - 1) % len,
-            Edit::Insert(s) if arg.data.is_empty() => value.append(s.expose()),
-            Edit::Backspace if arg.data.is_empty() => value.backspace(),
+            Edit::Insert(s) if arg.data.is_empty() && !self.oversized.contains_key(&i) => {
+                if let Err(message) = value.append(s.expose()) {
+                    self.oversized.insert(i, message);
+                }
+            }
+            Edit::Backspace if arg.data.is_empty() => {
+                self.oversized.remove(&i);
+                value.backspace();
+            }
             Edit::Left | Edit::Right if !arg.data.is_empty() => {
                 let count = arg.data.len() + usize::from(arg.optional);
                 let pos = arg
@@ -135,55 +144,88 @@ impl Form {
                 .error
                 .map(|e| (self.focus.to_string(), e.into()))
                 .into_iter()
+                .chain(
+                    self.oversized
+                        .iter()
+                        .map(|(i, e)| (i.to_string(), (*e).into())),
+                )
                 .collect(),
         }
     }
 }
 
 #[derive(Default)]
-struct Refresh(BTreeMap<String, (u64, Option<u64>)>);
+struct Refresh {
+    intervals: BTreeMap<String, u64>,
+    // Only a worker acknowledgement can release a lease. Survives hide,
+    // reload and lock even when the old output is no longer eligible.
+    running: BTreeMap<String, u64>,
+    deadlines: BTreeMap<String, u64>,
+}
 impl Refresh {
     fn add(&mut self, id: String, secs: u64) -> bool {
-        if self.0.len() >= 10 {
+        if self.intervals.len() >= 10 {
             return false;
         }
-        self.0
-            .insert(id, (secs.max(10).saturating_mul(1000), Some(0)));
+        self.intervals.insert(id, secs.max(10).saturating_mul(1000));
+        true
+    }
+    fn claim(&mut self, id: &str, now: u64) -> bool {
+        if self.running.contains_key(id) || self.deadlines.get(id).is_some_and(|&t| t > now) {
+            return false;
+        }
+        if let Some(&interval) = self.intervals.get(id) {
+            if self.running.len() >= 10 {
+                return false;
+            }
+            self.running.insert(id.into(), interval);
+        }
         true
     }
     fn due(&mut self, now: u64, visible: bool) -> Vec<String> {
-        self.0
-            .iter_mut()
-            .filter_map(|(id, (_, next))| {
-                if visible && next.is_some_and(|t| t <= now) {
-                    *next = None;
-                    Some(id.clone())
-                } else {
-                    None
-                }
-            })
-            .collect()
+        if !visible {
+            return vec![];
+        }
+        let keys: Vec<_> = self.intervals.keys().cloned().collect();
+        keys.into_iter().filter(|id| self.claim(id, now)).collect()
+    }
+    fn next(&self) -> Option<u64> {
+        if self.running.len() >= 10 {
+            return None;
+        }
+        self.intervals
+            .keys()
+            .filter(|id| !self.running.contains_key(*id))
+            .filter_map(|id| self.deadlines.get(id).copied())
+            .min()
     }
     fn finished(&mut self, id: &str, now: u64) {
-        if let Some((interval, next)) = self.0.get_mut(id) {
-            *next = Some(now.saturating_add(*interval));
+        if let Some(interval) = self.running.remove(id) {
+            let interval = interval.max(self.intervals.get(id).copied().unwrap_or_default());
+            self.deadlines
+                .insert(id.into(), now.saturating_add(interval));
         }
     }
 }
 
+// Out-of-band signal for the current UI generation. Queue congestion must
+// never lose a cancel, or let later keystrokes land in the wrong field.
+pub(super) type Signal = Arc<Mutex<Option<(SessionId, u64, Arc<AtomicU8>)>>>;
+const OVERFLOW: u8 = 1;
+const CANCEL: u8 = 2;
 struct Modal {
     ticket: QueryTicket,
     token: u64,
     key: StableCommandKey,
     payload: Payload,
     form: Option<Form>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<AtomicU8>,
     progress: Arc<Mutex<Vec<u8>>>,
     shown: usize,
 }
 impl Drop for Modal {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.stop.store(CANCEL, Ordering::Release);
     }
 }
 
@@ -201,37 +243,70 @@ pub(super) struct Scripts {
 impl BrainSender {
     pub(crate) fn script_edit(&self, session: SessionId, token: u64, edit: Edit) {
         let epoch = self.epoch();
-        let _ = self.tx.try_send(Box::new(move |brain| {
-            if epoch != brain.sender.epoch()
-                || brain.state.lock_epoch() != epoch
-                || brain.state.snapshot().session_id != Some(session)
-            {
-                return;
-            }
-            let Some(m) = brain
-                .workers
-                .scripts
-                .modal
-                .as_mut()
-                .filter(|m| m.token == token)
-            else {
-                return;
-            };
-            if matches!(edit, Edit::Cancel) {
-                brain.close_script();
-                brain.state.show_toast(ToastStyle::Info, "Cancelled", None);
-            } else if let Some(form) = &mut m.form {
-                if matches!(edit, Edit::Submit) {
-                    match form.meta.argv(&form.values) {
-                        Err(e) => form.error = Some(e),
-                        Ok(_) => brain.start_script(),
-                    }
-                } else {
-                    form.edit(edit);
+        let signal = self
+            .script_signal
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(s, t, _)| (*s, *t) == (session, token))
+            .map(|(_, _, stop)| stop.clone());
+        let Some(signal) = signal else { return };
+        if matches!(edit, Edit::Cancel) {
+            signal.store(CANCEL, Ordering::Release);
+        }
+        if self
+            .tx
+            .try_send(Box::new(move |brain| {
+                if epoch != brain.sender.epoch()
+                    || brain.state.lock_epoch() != epoch
+                    || brain.state.snapshot().session_id != Some(session)
+                {
+                    return;
                 }
-            }
-            brain.publish_snapshot();
-        }));
+                if brain.consume_script_signal() {
+                    return;
+                }
+                let Some(m) = brain
+                    .workers
+                    .scripts
+                    .modal
+                    .as_mut()
+                    .filter(|m| m.token == token)
+                else {
+                    return;
+                };
+                if m.stop.load(Ordering::Acquire) != 0 {
+                    return;
+                }
+                if let Some(form) = &mut m.form {
+                    if matches!(edit, Edit::Submit) {
+                        match form
+                            .oversized
+                            .first_key_value()
+                            .map(|(&i, &e)| Err((i, e)))
+                            .unwrap_or_else(|| form.meta.argv(&form.values))
+                        {
+                            Err((index, e)) => {
+                                form.focus = index;
+                                form.error = Some(e);
+                            }
+                            Ok(_) => brain.start_script(),
+                        }
+                    } else {
+                        form.edit(edit);
+                    }
+                }
+                brain.publish_snapshot();
+            }))
+            .is_err()
+        {
+            signal.fetch_max(OVERFLOW, Ordering::AcqRel);
+            // The owner may have drained the queue between try_send and
+            // setting the flag. Wake it, or it already has work to process.
+            let _ = self.tx.try_send(Box::new(|brain| {
+                brain.consume_script_signal();
+            }));
+        }
     }
 }
 
@@ -246,17 +321,41 @@ fn subtitle(outcome: PluginActionOutcome) -> String {
 }
 
 impl BrainHost {
-    fn close_script(&mut self) {
-        let now = self.now_monotonic().0;
-        let scripts = &mut self.workers.scripts;
-        if let Some(m) = scripts.modal.take() {
-            scripts.refresh.finished(&m.key.0, now);
+    fn consume_script_signal(&mut self) -> bool {
+        let Some(m) = &mut self.workers.scripts.modal else {
+            return false;
+        };
+        match m.stop.load(Ordering::Acquire) {
+            0 => return false,
+            OVERFLOW if m.form.is_some() => {
+                let form = m.form.as_mut().unwrap();
+                const ERROR: &str = "Input interrupted. Press Esc and reopen the script.";
+                if form.error == Some(ERROR) {
+                    return true;
+                }
+                *form = Form::new(form.meta.clone());
+                form.error = Some(ERROR);
+            }
+            _ => {
+                self.close_script();
+                self.state.show_toast(ToastStyle::Info, "Cancelled", None);
+            }
         }
+        self.publish_snapshot();
+        true
+    }
+    fn close_script(&mut self) {
+        *self.sender.script_signal.lock().unwrap() = None;
+        self.workers.scripts.modal = None;
     }
     pub(crate) fn reset_scripts(&mut self) {
+        *self.sender.script_signal.lock().unwrap() = None;
         let old = &mut self.workers.scripts;
         old.pause.store(true, Ordering::Release);
+        let mut refresh = std::mem::take(&mut old.refresh);
+        refresh.intervals.clear();
         *old = Scripts {
+            refresh,
             serial: old.serial,
             ..Default::default()
         };
@@ -274,22 +373,30 @@ impl BrainHost {
             return;
         };
         let ready = meta.arguments.is_empty();
+        let Some(session) = self.state.snapshot().session_id else {
+            return;
+        };
+        let now = self.now_monotonic().0;
         let scripts = &mut self.workers.scripts;
-        if let Some((_, next)) = scripts.refresh.0.get_mut(&key.0) {
-            if next.take().is_none() {
-                self.state
-                    .show_toast(ToastStyle::Info, "Already refreshing", None);
-                return;
-            }
+        if !scripts.refresh.claim(&key.0, now) {
+            self.state.show_toast(
+                ToastStyle::Info,
+                "Refresh already running or not yet due",
+                None,
+            );
+            return;
         }
         scripts.serial += 1;
+        let token = (1 << 63) | scripts.serial;
+        let stop = Arc::new(AtomicU8::new(0));
+        *self.sender.script_signal.lock().unwrap() = Some((session, token, stop.clone()));
         scripts.modal = Some(Modal {
             ticket,
-            token: (1 << 63) | scripts.serial,
+            token,
             key,
             payload,
             form: Some(Form::new(meta)),
-            stop: Arc::default(),
+            stop,
             progress: Arc::default(),
             shown: 0,
         });
@@ -310,28 +417,35 @@ impl BrainHost {
             m.progress.clone(),
         );
         let tx = self.sender.tx.clone();
+        let leased = self.workers.scripts.refresh.running.contains_key(&key.0);
+        let failed_key = key.clone();
         let job = move || {
-            let cancel = || cancelled() || stop.load(Ordering::Acquire);
-            if cancel() {
-                return;
-            }
-            let outcome = run(
-                &config,
-                &key,
-                &payload,
-                &form.values,
-                &cancel,
-                &|_, bytes| {
-                    if form.meta.mode == ScriptMode::FullOutput {
-                        progress.lock().unwrap().extend_from_slice(bytes);
-                    }
-                },
-            );
-            if cancel() {
+            let cancel = || cancelled() || stop.load(Ordering::Acquire) != 0;
+            let outcome = (!cancel()).then(|| {
+                run(
+                    &config,
+                    &key,
+                    &payload,
+                    &form.values,
+                    &cancel,
+                    &|_, bytes| {
+                        if form.meta.mode == ScriptMode::FullOutput {
+                            progress.lock().unwrap().extend_from_slice(bytes);
+                        }
+                    },
+                )
+            });
+            if cancel() && !leased {
                 return;
             }
             let _ = tx.send(Box::new(move |brain| {
+                if leased {
+                    let now = brain.now_monotonic().0;
+                    brain.workers.scripts.refresh.finished(&key.0, now);
+                }
+                let Some(outcome) = outcome else { return };
                 if cancelled()
+                    || stop.load(Ordering::Acquire) != 0
                     || brain
                         .workers
                         .scripts
@@ -355,6 +469,7 @@ impl BrainHost {
             }));
         };
         if self.workers.actions.try_send(Box::new(job)).is_err() {
+            self.workers.scripts.refresh.running.remove(&failed_key.0);
             self.close_script();
             self.state
                 .show_toast(ToastStyle::Failure, "Worker busy, try again", None);
@@ -373,13 +488,7 @@ impl BrainHost {
         }
         let scripts = &mut self.workers.scripts;
         if !snap.visible {
-            if !scripts.pause.swap(true, Ordering::AcqRel) {
-                for (_, next) in scripts.refresh.0.values_mut() {
-                    if next.is_none() {
-                        *next = Some(0);
-                    }
-                }
-            }
+            scripts.pause.store(true, Ordering::Release);
             return;
         }
         if let Some(m) = &mut scripts.modal {
@@ -410,6 +519,7 @@ impl BrainHost {
         }
     }
     pub(crate) fn script_tick(&mut self) -> Option<Duration> {
+        self.consume_script_signal();
         if !self.state.is_visible() {
             return None;
         }
@@ -431,6 +541,10 @@ impl BrainHost {
                     scripts.auto.insert(key.clone(), payload.clone());
                 }
             }
+            scripts
+                .refresh
+                .deadlines
+                .retain(|id, _| scripts.auto.contains_key(id));
         }
         if scripts.pause.load(Ordering::Acquire) {
             scripts.pause = Arc::default();
@@ -443,10 +557,7 @@ impl BrainHost {
         } else {
             scripts
                 .refresh
-                .0
-                .values()
-                .filter_map(|(_, t)| *t)
-                .min()
+                .next()
                 .map(|t| Duration::from_millis(t.saturating_sub(now).min(86400000)))
         };
         if changed {
@@ -460,24 +571,24 @@ impl BrainHost {
             let tx = self.sender.tx.clone();
             std::thread::spawn(move || {
                 let cancel = || pause.load(Ordering::Acquire) || cancelled();
-                if cancel() {
-                    return;
-                }
-                let result = run(
-                    &config,
-                    &StableCommandKey(key.clone()),
-                    &payload,
-                    &[],
-                    &cancel,
-                    &|_, _| {},
-                );
+                let result = (!cancel()).then(|| {
+                    run(
+                        &config,
+                        &StableCommandKey(key.clone()),
+                        &payload,
+                        &[],
+                        &cancel,
+                        &|_, _| {},
+                    )
+                });
                 let _ = tx.send(Box::new(move |brain| {
-                    if pause.load(Ordering::Acquire) || cancelled() {
-                        return;
-                    }
                     let now = brain.now_monotonic().0;
                     let scripts = &mut brain.workers.scripts;
                     scripts.refresh.finished(&key, now);
+                    let Some(result) = result else { return };
+                    if pause.load(Ordering::Acquire) || cancelled() {
+                        return;
+                    }
                     scripts.subtitles.insert(key, subtitle(result));
                     brain.publish_snapshot();
                 }));

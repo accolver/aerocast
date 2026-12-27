@@ -12,6 +12,7 @@ type Update = Box<dyn FnOnce(&mut BrainHost) + Send>;
 
 #[derive(Clone)]
 pub(super) struct BrainSender {
+    script_signal: scripts::Signal,
     tx: SyncSender<Update>,
     // Odd epochs are locked. The watcher invalidates work immediately, even
     // when the state owner has a backlog.
@@ -24,6 +25,7 @@ impl BrainSender {
         (
             Self {
                 tx,
+                script_signal:Default::default(),
                 epoch: Arc::new(AtomicU64::new(epoch)),
             },
             rx,

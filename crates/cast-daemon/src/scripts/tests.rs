@@ -87,6 +87,133 @@ mod integration {
     }
 
     #[test]
+    fn overflow_invalidates_form_before_password_can_reach_plain_field() {
+        let mut l = Launcher::new(
+            "silent\n# @raycast.argument1 {\"type\":\"text\",\"optional\":true}\n# @raycast.argument2 {\"type\":\"password\",\"optional\":true}\ntouch leaked",
+        );
+        let session = l.activate();
+        let Some(ViewNode::Form { frame_id, .. }) = l.snap().active_view else {
+            panic!()
+        };
+        for _ in 0..128 {
+            l.brain.sender.tx.try_send(Box::new(|_| {})).unwrap();
+        }
+        l.brain.sender.script_edit(session, frame_id.0, Edit::Next);
+        for _ in 0..128 {
+            l.update();
+        }
+        l.brain.script_tick();
+        l.edit(
+            frame_id.0,
+            Edit::Insert(SecretString::new("private".into())),
+        );
+        assert!(!format!("{:?}", l.snap()).contains("private"));
+        l.edit(frame_id.0, Edit::Submit);
+        assert!(
+            matches!(l.snap().active_view,Some(ViewNode::Form{validation_errors,..}) if !validation_errors.is_empty())
+        );
+        l.edit(frame_id.0, Edit::Cancel);
+        assert!(!l.brain.script_modal());
+    }
+
+    #[test]
+    fn cancellation_bypasses_saturated_queue() {
+        let mut l = Launcher::new("silent\nsleep 0.4; touch leaked");
+        let session = l.activate();
+        let Some(ViewNode::Detail { frame_id, .. }) = l.snap().active_view else {
+            panic!()
+        };
+        for _ in 0..128 {
+            l.brain.sender.tx.try_send(Box::new(|_| {})).unwrap();
+        }
+        l.brain
+            .sender
+            .script_edit(session, frame_id.0, Edit::Cancel);
+        std::thread::sleep(Duration::from_millis(650));
+        assert!(!l.dir.path().join("leaked").exists());
+        l.brain.script_tick();
+        assert!(!l.brain.script_modal());
+    }
+
+    #[test]
+    fn validation_focus_tracks_invalid_field_and_oversize_is_sticky() {
+        let mut l = Launcher::new(
+            "silent\n# @raycast.argument1 {\"type\":\"password\"}\n# @raycast.argument2 {\"type\":\"text\",\"optional\":true}\ntouch leaked",
+        );
+        l.activate();
+        let Some(ViewNode::Form { frame_id, .. }) = l.snap().active_view else {
+            panic!()
+        };
+        l.edit(frame_id.0, Edit::Next);
+        l.edit(frame_id.0, Edit::Submit);
+        assert!(
+            matches!(l.snap().active_view,Some(ViewNode::Form{fields,validation_errors,..}) if fields[0].label.starts_with('▶') && validation_errors.contains_key("0"))
+        );
+        l.edit(
+            frame_id.0,
+            Edit::Insert(SecretString::new("x".repeat(8192))),
+        );
+        l.edit(frame_id.0, Edit::Insert(SecretString::new("é".into())));
+        l.edit(frame_id.0, Edit::Next);
+        l.edit(frame_id.0, Edit::Submit);
+        assert!(
+            matches!(l.snap().active_view,Some(ViewNode::Form{validation_errors,..}) if validation_errors["0"].contains("8192"))
+        );
+    }
+
+    #[test]
+    fn oversized_input_never_executes_prefix() {
+        let mut l = Launcher::new("silent\n# @raycast.argument1 {\"type\":\"text\"}\ntouch leaked");
+        l.activate();
+        let Some(ViewNode::Form { frame_id, .. }) = l.snap().active_view else {
+            panic!()
+        };
+        l.edit(frame_id.0, Edit::Insert(SecretString::new("ok".into())));
+        l.edit(
+            frame_id.0,
+            Edit::Insert(SecretString::new("x".repeat(8192))),
+        );
+        l.edit(frame_id.0, Edit::Submit);
+        assert!(
+            matches!(l.snap().active_view,Some(ViewNode::Form{validation_errors,..}) if validation_errors["0"].contains("8192"))
+        );
+    }
+
+    #[test]
+    fn rapid_hide_show_keeps_ownership_until_cancel_ack_then_waits_interval() {
+        let mut l = Launcher::new("inline\n# @raycast.refreshTime 10s\nsleep 2; echo stale");
+        l.brain.script_tick();
+        for _ in 0..4 {
+            l.brain.handle_ipc(IpcRequest::Hide, None, OsProfile::Macos);
+            l.brain.handle_ipc(IpcRequest::Show, None, OsProfile::Macos);
+            assert!(l.brain.workers.scripts.refresh.due(100000, true).is_empty());
+            l.brain.script_tick();
+        }
+        l.update();
+        assert!(l.brain.script_tick().unwrap() > Duration::from_secs(9));
+        assert!(l.brain.workers.scripts.subtitles.is_empty());
+    }
+
+    #[test]
+    fn password_descendants_do_not_outlive_supervision() {
+        let mut l = Launcher::new(
+            "silent\n# @raycast.argument1 {\"type\":\"password\"}\n(sleep 0.5; touch leaked) &\necho \"$1\"",
+        );
+        l.activate();
+        let Some(ViewNode::Form { frame_id, .. }) = l.snap().active_view else {
+            panic!()
+        };
+        l.edit(
+            frame_id.0,
+            Edit::Insert(SecretString::new("password".into())),
+        );
+        l.edit(frame_id.0, Edit::Submit);
+        l.update();
+        std::thread::sleep(Duration::from_millis(650));
+        assert!(!l.dir.path().join("leaked").exists());
+    }
+
+    #[test]
     fn launcher_confirmation_dwell_then_password_form_and_real_argv() {
         let mut l = Launcher::new(
             r#"compact
@@ -118,8 +245,11 @@ echo "$2"; echo "$2" >&2"#,
             panic!()
         };
         l.edit(frame_id.0, Edit::Submit);
-        assert!(matches!(l.snap().active_view, Some(ViewNode::Form { .. })));
-        l.edit(frame_id.0, Edit::Next);
+        // Validation already moved focus from the optional field to the password.
+        assert!(
+            matches!(l.snap().active_view, Some(ViewNode::Form { fields,validation_errors,.. })
+            if fields[1].label.starts_with('▶') && validation_errors.contains_key("1"))
+        );
         l.edit(
             frame_id.0,
             Edit::Insert(SecretString::new("secret;$(touch injected)".into())),
@@ -235,4 +365,25 @@ fn refresh_limit_no_overlap_and_stale_only() {
     assert!(clock.due(29999, true).is_empty());
     assert!(clock.due(30000, false).is_empty());
     assert_eq!(clock.due(50000, true), ["3"]);
+}
+
+#[test]
+fn reindex_cannot_exceed_global_limit_or_reclaim_before_deadline() {
+    let mut clock = Refresh::default();
+    for n in 0..10 {
+        clock.add(n.to_string(), 10);
+    }
+    assert_eq!(clock.due(0, true).len(), 10);
+    clock.intervals.clear();
+    for n in 9..19 {
+        clock.add(n.to_string(), 10);
+    }
+    assert!(clock.due(50000, true).is_empty());
+    clock.finished("9", 50000);
+    assert!(!clock.claim("9", 59999));
+    assert_eq!(clock.due(50000, true).len(), 1);
+    assert!(!clock.claim("9", 60000));
+    clock.finished("1", 60000);
+    assert!(clock.claim("9", 60000));
+    assert!(!clock.claim("9", 70000));
 }
