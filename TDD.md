@@ -2,37 +2,39 @@
 
 - **Repository:** `github.com/accolver/aerocast`
 - **Sibling Architecture Reference:** [AeroGrid](https://github.com/accolver/aerogrid)
-- **Status:** Hardened Rev 5 (Gate 1 Pass 1–4 Findings Resolved — Final Verification Ready)
-- **Target Platforms & Delivery Order:** **Pure Core & GPUI Spike (`v0.1.0`)** → **macOS 13+ (`v0.2.0`)** → **Linux Wayland & X11 (`v0.3.0`)** → **Windows 10 1809+ / 11 (`v0.4.0`)** → **Utilities, Extensions & GA (`v0.5.0`–`v1.0.0`)**
+- **Status:** Hardened Rev 6 (Pluggable Microkernel Architecture + Gate 1 Security Hardening)
+- **Target Platforms & Delivery Order:** **Pure Microkernel Core, Plugin Contracts & GPUI Spike (`v0.1.0`)** → **macOS 13+ (`v0.2.0`)** → **Linux Wayland & X11 (`v0.3.0`)** → **Windows 10 1809+ / 11 (`v0.4.0`)** → **Utilities, Polyglot Plugins & GA (`v0.5.0`–`v1.0.0`)**
 - **UI Framework:** Standalone [`gpui` + `gpui_platform`](https://github.com/zed-industries/gpui) (Metal on macOS, Vulkan on Linux Wayland/X11 with `gpui::layer_shell`, DirectX on Windows)
-- **Companion Documents:** [README.md](./README.md) · [PRD.md](./PRD.md)
+- **Companion Documents:** [README.md](./README.md) · [PRD.md](./PRD.md) · [docs/PLUGIN_ARCHITECTURE_RESEARCH.md](./docs/PLUGIN_ARCHITECTURE_RESEARCH.md)
 
 ---
 
 ## Table of Contents
 
-1. [Overview, Architectural Mandate & Process Topology](#1-overview-architectural-mandate--process-topology)
+1. [Overview, Architectural Mandates & Process Topology](#1-overview-architectural-mandates--process-topology)
 2. [Workspace & Crate Dependency Architecture](#2-workspace--crate-dependency-architecture)
-3. [Core Domain Model, Invariants (`I1`–`I10`) & Algorithms (`cast-core`)](#3-core-domain-model-invariants-i1i10--algorithms-cast-core)
-4. [Configuration Schema & 5-Profile Layering (`cast-config`)](#4-configuration-schema--5-profile-layering-cast-config)
+3. [Microkernel Domain Model, Invariants (`I1`–`I11`) & Algorithms (`cast-core`)](#3-microkernel-domain-model-invariants-i1i11--algorithms-cast-core)
+4. [Configuration Schema, Plugin Overrides & 5-Profile Layering (`cast-config`)](#4-configuration-schema-plugin-overrides--5-profile-layering-cast-config)
 5. [CLI, Untrusted Deeplinks & Hardened IPC (`cast-cli-args`, `cast-ipc`, `cast-cli`)](#5-cli-untrusted-deeplinks--hardened-ipc-cast-cli-args-cast-ipc-cast-cli)
 6. [Declarative UI Protocol, GPUI Lifecycle & Concurrency (`cast-protocol`, `cast-ui`, `cast-daemon`)](#6-declarative-ui-protocol-gpui-lifecycle--concurrency-cast-protocol-cast-ui-cast-daemon)
 7. [Platform Backend Specifications (`cast-backend-*`)](#7-platform-backend-specifications-cast-backend-)
-8. [OS-Sandboxed Extension Host (`cast-ext-host` — `v0.6.0`)](#8-os-sandboxed-extension-host-cast-ext-host--v060)
+8. [Pluggable Architecture & OS-Sandboxed Plugin Runtimes (`cast-plugin-api`, `cast-ext-host`)](#8-pluggable-architecture--os-sandboxed-plugin-runtimes-cast-plugin-api-cast-ext-host)
 9. [Storage, Cryptography & Security Threat Model (`cast-storage`)](#9-storage-cryptography--security-threat-model-cast-storage)
-10. [AeroGrid Sibling Integration](#10-aerogrid-sibling-integration)
+10. [AeroGrid Sibling Integration (`builtin.aerogrid`)](#10-aerogrid-sibling-integration-builtinaerogrid)
 11. [5-Layer Verification Plan & Calibrated Performance Budgets](#11-5-layer-verification-plan--calibrated-performance-budgets)
 12. [Versioned Roadmap (`v0.1.0` → `v1.0.0`) & Risk Register](#12-versioned-roadmap-v010--v100--risk-register)
 
 ---
 
-## 1. Overview, Architectural Mandate & Process Topology
+## 1. Overview, Architectural Mandates & Process Topology
 
-### 1.1 Hard Separation Mandate
-AeroCast enforces the same core-purity invariants proven in AeroGrid:
+### 1.1 Hard Separation & Pluggable Microkernel Mandates
+AeroCast combines AeroGrid's core-purity invariants with a **pluggable microkernel architecture** (informed by comparative research across Raycast, Vicinae, Microsoft Command Palette, Project Gauntlet, VS Code, Zed, Pop!_OS Launcher, and Sunbeam — see [docs/PLUGIN_ARCHITECTURE_RESEARCH.md](./docs/PLUGIN_ARCHITECTURE_RESEARCH.md)):
 
-- **Pure Core Crates (`cast-core`, `cast-config`, `cast-cli-args`, `cast-protocol`, `cast-calc`, `cast-script`, `cast-platform`):** MUST carry `#![forbid(unsafe_code, clippy::disallowed_methods, clippy::disallowed_types)]`, **zero** OS-windowing or FFI dependencies, **zero** syscalls/network I/O, and **zero** wall-clock reads (`std::time::Instant` and `SystemTime` are banned via `clippy.toml`; inject `SimInstant` and `SimWallTime` via `cast-platform`).
-- **Thin UI Shell (`cast-ui`):** Renders declarative `ViewNode` snapshots from `cast-core` via GPUI and emits `UiIntent` events back. `cast-ui` NEVER owns ranking logic, clipboard privacy rules, SQLite queries, script spawning, or extension lifecycle.
+- **Pure Microkernel Core (`cast-core`, `cast-plugin-api`, `cast-config`, `cast-cli-args`, `cast-protocol`, `cast-calc`, `cast-script`, `cast-platform`):** MUST carry `#![forbid(unsafe_code, clippy::disallowed_methods, clippy::disallowed_types)]`, **zero** OS-windowing or FFI dependencies, **zero** syscalls/network I/O, and **zero** wall-clock reads (`std::time::Instant` and `SystemTime` are banned via `clippy.toml`; inject `SimInstant` and `SimWallTime` via `cast-platform`).
+- **Everything-Is-A-Plugin Dogfooding Mandate (From `v0.1.0`):** `cast-core` NEVER hardcodes feature silos for apps, calculator, clipboard, quicklinks, snippets, scripts, AeroGrid, file search, emoji, or system commands. All built-in features ship inside `cast-plugins-builtin` as **Tier-0 Built-In Plugins** conforming to the exact same `PluginManifest`, `ContributionPoints`, `ViewNode`, `ActionNode`, `Preferences`, `Fallback`, and `Capability` contracts as third-party plugins. Any built-in plugin can be disabled, aliased, re-prioritized, or replaced by a third-party plugin in `~/.aerocast.toml`.
+- **Zero-Boot Lazy Activation & One Unified Wire Protocol (`aerocast-plugin-v1`):** External plugins NEVER execute code at daemon startup. `cast-daemon` indexes static manifests only; workers spawn lazily on invocation/trigger and hibernate/reap after idle TTL (`60 s` default). All out-of-process plugin runtimes (WASM/WIT, QuickJS/React, Stdio JSON-RPC, and optional Node.js/Bun compat adapters — never Deno) plug behind one `PluginRuntimeHost` trait speaking `aerocast-plugin-v1`.
+- **Thin UI Shell (`cast-ui`):** Renders declarative `ViewNode` snapshots from `cast-core` via GPUI and emits `UiIntent` events back. `cast-ui` NEVER owns ranking logic, clipboard privacy rules, SQLite queries, script spawning, or plugin lifecycle.
 - **Thin Platform Backends (`cast-backend-*`):** Own OS FFI only (hotkeys, app/file discovery, clipboard hooks, paste injection, active-app & screen-lock detection, keychain, system actions). Backends NEVER own search state, view stacks, or persistence.
 - **Thin CLI (`cast-cli`):** Carries `#![forbid(unsafe_code)]` and depends ONLY on `cast-cli-args` and `cast-ipc` (blocking `std` client; zero Tokio, zero GPUI, zero OS-windowing/D-Bus/Win32 crates) so cold-start + IPC round-trip stays `< 5 ms` p95. All OS transport FFI (including Windows `AllowSetForegroundWindow`) is encapsulated inside `cast-ipc`.
 
@@ -46,7 +48,7 @@ A launcher balances sub-16 ms show latency against OS permission identity and GP
   - Using `SOCK_STREAM` (over our length-prefixed framing) avoids Linux's `SOCK_SEQPACKET` `sk_sndbuf`/`wmem_max` (~208 KiB) `EMSGSIZE` cap on snapshots and thumbnails, while completely isolating `UiSession` from the public CLI UDS so no third-party same-UID process can ever attach or sniff decrypted clipboard previews.
   - Both ends run decoupled async reader and writer loops with latest-`UiPatch` coalescing, bounded thumbnail queues (cap `4`), and a `5 s` write deadline that triggers supervisor kill+respawn on stall (preventing bidirectional buffer deadlocks).
   - If the Wayland compositor restarts (`wl_display` EOF) or Vulkan hits `VK_ERROR_DEVICE_LOST`, `aerocast-daemon` respawns `aerocast-ui` cleanly without losing clipboard history, SQLite WAL, or CLI responsiveness.
-- **Extension Host (Always Out-of-Process + OS-Sandboxed):** `aerocast-ext-host` runs as a separate OS-sandboxed process on all 3 OSes (§8.1).
+- **Plugin / Extension Host (Always Out-of-Process + OS-Sandboxed):** `aerocast-ext-host` runs as a separate OS-sandboxed process on all 3 OSes (§8.3).
 
 ---
 
@@ -63,8 +65,10 @@ flowchart TD
     UI --> IPC
 
     DAEMON[cast-daemon] --> CORE[cast-core]
+    DAEMON --> PLUGAPI[cast-plugin-api]
+    DAEMON --> BUILTINS[cast-plugins-builtin]
     DAEMON --> CFG[cast-config]
-    DAEMON --> ARGS
+    DAEMON --> ARGS[cast-cli-args]
     DAEMON --> PROTO
     DAEMON --> IPC
     DAEMON --> PLAT[cast-platform]
@@ -76,15 +80,27 @@ flowchart TD
     DAEMON -. "cfg(windows)" .-> WIN[cast-backend-windows]
 
     EXT[cast-ext-host] --> PROTO
+    EXT --> PLUGAPI
 
     CORE --> PROTO
+    CORE --> PLUGAPI
     CORE --> CFG
-    CORE --> CALC[cast-calc]
-    CORE --> SCRIPT[cast-script]
     CORE --> PLAT
 
+    BUILTINS --> PLUGAPI
+    BUILTINS --> PROTO
+    BUILTINS --> CFG
+    BUILTINS --> CALC[cast-calc]
+    BUILTINS --> SCRIPT[cast-script]
+    BUILTINS --> PLAT
+    BUILTINS --> STORE
+    BUILTINS --> IPC
+
+    PLUGAPI --> PROTO
+    PLUGAPI --> PLAT
     CFG --> ARGS
     CFG --> PLAT
+    CFG --> PLUGAPI
     CALC --> PLAT
     SCRIPT --> PROTO
     STORE --> PROTO
@@ -104,42 +120,48 @@ flowchart TD
 | Crate | `unsafe` | Role & Dependency Rules |
 |---|---|---|
 | `cast-cli-args` | `#![forbid]` | CLI subcommands, `aerocast://` deeplink parser, `ExitCode` (`0 \| 1 \| 2`). Zero heavy deps. |
-| `cast-protocol` | `#![forbid]` | Declarative UI AST (`ViewNode`, `ActionNode`, `ConfirmationDialog`, `Toast`, `Hud`), identity/generation-tagged `UiIntent`, IPC `v1` wire messages, extension JSON-RPC types. |
+| `cast-protocol` | `#![forbid]` | Declarative UI AST (`ViewNode`, `ActionNode`, `ConfirmationDialog`, `Toast`, `Hud`), identity/generation-tagged `UiIntent`, IPC `v1` wire messages, and `aerocast-plugin-v1` JSON-RPC wire protocol. |
+| `cast-plugin-api` | `#![forbid]` | Pure universal plugin contracts: `PluginManifest` (`plugin.toml` + Raycast `package.json` importer), `ContributionPoints`, `CapabilitySet`, `PreferenceSchema`, `PluginProvider` / `PluginSession` traits, `HostCall` / `HostResponse` types, and `PluginRuntimeHost` adapter trait. |
 | `cast-platform` | `#![forbid]` | `PlatformBackend` + sub-traits (`SystemActionsBackend`, `FileSearchBackend`, `KeychainBackend`), `BackendCapabilities`, `SimInstant`, `SimWallTime`, `SimClock`, feature-gated `MockPlatformBackend`. |
-| `cast-config` | `#![forbid]` | `toml` + `toml_edit` span-aware config parser, two-axis 5-profile layering, additive denylist defaults, hard numeric bounds, Levenshtein diagnostics. |
-| `cast-calc` | `#![forbid]` | Pure deterministic `rust_decimal` math, unit/base/timezone/offline-currency evaluator with strict AST depth/node caps and bundled IANA TZDB (`jiff-tzdb`). Zero I/O. |
-| `cast-script` | `#![forbid]` | Pure `@raycast.schemaVersion 1` header parser, argument schema validator, RFC 3986 percent-encoder, positional empty-arg preserver, `SecretString` redactor, cross-OS `ScriptLaunchSpec` builder. Zero process spawning. |
-| `cast-core` | `#![forbid]` | Deterministic `LauncherState`, `SlotMap` registries, `StableCommandKey`, fuzzy+frecency ranker, view-stack/ActionPanel/Confirmation FSM, clipboard privacy/dedup/echo/lock-epoch FSM, quicklink URL/path sanitizer. |
-| `cast-storage` | `#![forbid]` | Bundled SQLite (WAL + `secure_delete = ON` + `wal_checkpoint(TRUNCATE)` on delete/prune/shutdown), domain-separated BLAKE3-KDF subkeys, padded XChaCha20-Poly1305 AEAD, `key_meta` canary + `KeyState` lock zeroization, `frecency` (`v0.2.0`) + `clipboard_items` (`v0.5.0`) + `ext_local_storage` (`v0.6.0`). |
+| `cast-config` | `#![forbid]` | `toml` + `toml_edit` span-aware config parser, two-axis 5-profile layering, `[[plugins]]` & `[plugins."<id>"]` config validation (rejecting secret `password` preferences in plaintext TOML), additive denylist defaults, hard numeric bounds, Levenshtein diagnostics. |
+| `cast-calc` | `#![forbid]` | Pure deterministic `rust_decimal` math, unit/base/timezone/offline-currency evaluator with strict AST depth/node caps and bundled IANA TZDB (`jiff-tzdb`). Zero I/O. Consumed by `builtin.calc`. |
+| `cast-script` | `#![forbid]` | Pure `@raycast.schemaVersion 1` header parser, argument schema validator, RFC 3986 percent-encoder, positional empty-arg preserver, `SecretString` redactor, cross-OS `ScriptLaunchSpec` builder. Zero process spawning. Consumed by `builtin.scripts`. |
+| `cast-core` | `#![forbid]` | Pure deterministic microkernel `LauncherState`: `PluginRegistry`, `SlotMap` catalog arenas, canonical `<plugin-id>:<command-id>` `StableCommandKey`, fuzzy+frecency ranker, query router (indexed / inline / fallback / active session), view-stack/ActionPanel/Confirmation FSM, clipboard privacy/dedup/echo/lock-epoch FSM, quicklink URL/path sanitizer. |
+| `cast-plugins-builtin` | `#![forbid]` | Tier-0 built-in plugins dogfooding `cast-plugin-api`: `builtin.apps`, `builtin.calc`, `builtin.quicklinks`, `builtin.aerogrid`, `builtin.clipboard`, `builtin.snippets`, `builtin.scripts`, `builtin.files`, `builtin.emoji`, `builtin.system`. |
+| `cast-storage` | `#![forbid]` | Bundled SQLite (WAL + `secure_delete = ON` + `wal_checkpoint(TRUNCATE)` on delete/prune/shutdown), domain-separated BLAKE3-KDF subkeys, padded XChaCha20-Poly1305 AEAD, `key_meta` canary + `KeyState` lock zeroization, `frecency` (`v0.2.0`), `clipboard_items` (`v0.5.0`), `ext_grants` + `ext_local_storage` + `ext_cache` (`v0.6.0`). |
 | `cast-ipc` | Thin OS FFI | Explicit handshake + length-prefixed `v1` UDS / session-scoped Windows Named Pipe server (`server` feature) & blocking `std` client (default, including Windows `GetNamedPipeServerProcessId` + `AllowSetForegroundWindow`), binary thumbnail frame tag, mutual peer auth, AeroGrid `v2` IPC client adapter. |
-| `cast-ui` | Thin GPUI | `gpui` + `gpui_platform` renderer for `ViewNode`, virtualized lists, Action Panel, ConfirmationDialog, IME handling, themes, platform overlay lifecycle. Standalone binary `aerocast-ui` on Linux; embedded crate on macOS/Windows. |
+| `cast-ui` | Thin GPUI | `gpui` + `gpui_platform` renderer for `ViewNode`, virtualized lists, Action Panel, ConfirmationDialog, IME handling, declarative theme plugins, platform overlay lifecycle. Standalone binary `aerocast-ui` on Linux; embedded crate on macOS/Windows. |
 | `cast-backend-*` | Audited FFI | Target-gated OS backends (`macos`, `linux-common`, `linux-wayland`, `linux-x11`, `windows`). Every `unsafe` block requires `// SAFETY:` + `catch_unwind` at FFI callbacks. |
-| `cast-ext-host` | Audited Sandbox | Out-of-process OS-sandboxed QuickJS extension runner (`v0.6.0`), zero direct FS/net access (bundle delivered over stdio), length-prefixed JSON-RPC, memory/interrupt limits. |
-| `cast-daemon` | Orchestrator | 2-Lane Brain actor, indexers, clipboard watcher, script supervisor, capability broker, config watcher, IPC server, AeroGrid bridge, Linux `aerocast-ui` supervisor. |
+| `cast-ext-host` | Audited Sandbox | Out-of-process OS-sandboxed polyglot plugin host (`v0.6.0`): executes **WASM Component Model (WIT / Wasmtime)** and **QuickJS (`@aerocast/api` + JSX/React reconciler)** with zero direct FS/net access (bundle delivered over stdio), length-prefixed `aerocast-plugin-v1` JSON-RPC, memory/fuel/interrupt limits. |
+| `cast-daemon` | Orchestrator | 2-Lane Brain actor, `PluginManager` (manifest discovery, lazy activation, idle reaping, `PluginRuntimeHost` adapters for Tier 0–3), capability broker + `OAuth.PKCEClient`, indexers, clipboard watcher, script supervisor, config watcher, IPC server, Linux `aerocast-ui` supervisor. |
 | `cast-cli` | `#![forbid]` | Thin `< 5 ms` console binary (`aerocast`) depending ONLY on `cast-cli-args` + `cast-ipc`. Zero OS FFI. |
 | `xtask` | Tooling | `verify-deps`, built-in SAST, `check`, `security` (mirroring AeroGrid's mechanical gates). |
 
 ---
 
-## 3. Core Domain Model, Invariants (`I1`–`I10`) & Algorithms (`cast-core`)
+## 3. Microkernel Domain Model, Invariants (`I1`–`I11`) & Algorithms (`cast-core`)
 
-### 3.1 Owned State, `StableCommandKey` & Sealed Mutators (`LauncherState`)
-Every catalog item carries a canonical, collision-free `StableCommandKey`:
-- `builtin:<id>` (e.g., `builtin:clipboard-history`, `builtin:empty-trash`)
-- `app:<normalized-os-app-id>` (macOS bundle ID, Linux `.desktop` ID, Windows AUMID/normalized exe key)
-- `script:<canonical-rel-path>`
-- `quicklink:<id>`
-- `snippet:<id>`
-- `aerogrid:<command-id>`
-- `ext:<extension-id>:<command-id>`
+### 3.1 Owned State, `PluginRegistry`, `StableCommandKey` & Sealed Mutators (`LauncherState`)
+Every catalog item originates from a registered plugin (Tier 0 built-in or Tier 1–3 external) and carries a canonical, collision-free `StableCommandKey` scoped by `<plugin_id>:<command_id>`:
+- `builtin.apps:<normalized-os-app-id>` (macOS bundle ID, Linux `.desktop` ID, Windows AUMID/normalized exe key)
+- `builtin.calc:inline` / `builtin.calc:history`
+- `builtin.clipboard:history`
+- `builtin.quicklinks:<id>`
+- `builtin.snippets:<id>`
+- `builtin.scripts:<canonical-rel-path>`
+- `builtin.aerogrid:<command-id>`
+- `builtin.files:search`, `builtin.emoji:picker`, `builtin.system:<action-id>`
+- `ext.<plugin-id>:<command-id>` (Tier 2 WASM/Stdio and Tier 3 TS/React plugins)
 
-`LauncherState: Clone + Send` holds all live domain state inside typed `SlotMap` arenas and closed enums:
-- `entries: SlotMap<EntryId, CatalogEntry>`
+`LauncherState: Clone + Send` is a pure microkernel holding all live domain state inside typed `SlotMap` arenas and closed enums:
+- `plugins: PluginRegistry` (registered manifests across Tiers 0–3, enabled/disabled state, `replaces` mappings, prefix triggers, fallback order, priority weights, approved `CapabilityGrantState`, and required-preference completeness)
+- `entries: SlotMap<EntryId, CatalogEntry>` (unified root catalog populated by all enabled `root-item-provider` plugins + static command contributions)
+- `inline_results: HashMap<PluginId, InlineResultSlot>` (`QueryGen`-tagged live instant results contributed by `inline-provider` plugins such as `builtin.calc` or third-party converters)
 - `frecency: HashMap<StableCommandKey, FrecencyRecord>` (`score: f64`, `last_used_epoch_secs: i64`)
 - `overlay: OverlayState`:
   - `Hidden { last_blur_hide_at: Option<SimInstant> }`
   - `Visible { session_id: SessionId, origin_app: Option<FrontmostApp>, origin_aerogrid_window_id: Option<u64>, stack: Vec1<ViewFrame>, action_panel: Option<ActionPanelState>, confirmation: Option<ConfirmationState> }`
-- `ViewFrame`: `{ frame_id: FrameId, view_gen: ViewGen, query_gen: QueryGen, view: FrameKind, selected_index: Option<usize> }`
+- `ViewFrame`: `{ frame_id: FrameId, view_gen: ViewGen, query_gen: QueryGen, owner_plugin: PluginId, view: FrameKind, selected_index: Option<usize> }`
 - `ActionPanelState`: `{ filter_query: String, filtered_actions: Vec<ActionId>, selected_index: Option<usize> }`
 - `ConfirmationState`: `{ confirm_gen: u64, opened_at: SimInstant, focus: ConfirmFocus, title: String, message: String, confirm_label: String, destructive: bool, pending_action: PendingConfirmedAction }` (`focus` ALWAYS initializes to `ConfirmFocus::Cancel`; `message` pins the resolved executable/scheme/host at the top and escapes Unicode BiDi overrides `U+202A..=U+202E`/`U+2066..=U+2069`, control bytes, and excessive newlines)
 - `clipboard_index: VecDeque<ClipboardSearchEntry>` (bounded metadata + capped `<= 4 KiB` UTF-8 `Zeroizing<String>` searchable preview; wiped on `SessionLocked`)
@@ -150,7 +172,7 @@ Every catalog item carries a canonical, collision-free `StableCommandKey`:
 
 All mutations execute strictly through sealed mutators calling `debug_assert!(self.assert_invariants().is_ok())` (unconditional in L1 `proptest`).
 
-### 3.2 Core Invariants (`I1`–`I10`)
+### 3.2 Core Invariants (`I1`–`I11`)
 - **`I1` Non-Empty View Stack & Modal Hierarchy:** Whenever `overlay` is `Visible`, `stack.len() >= 1` and `stack[0]` is a valid root view. Popping the final frame transitions to `Hidden`. `Esc` unwinds strictly in order: `confirmation` -> `action_panel` -> non-empty query clear -> pop frame -> `Hidden`.
 - **`I2` Valid Selection Bounds Everywhere:** In every `List`/`Grid` frame AND in `ActionPanelState::filtered_actions`, `selected_index` is `None` iff the rendered item list is empty, and `Some(i)` with `i < items.len()` otherwise.
 - **`I3` Deterministic Total Ordering:** Ranking for `(query, wall_now, catalog, frecency)` is strictly deterministic across all OSes; ties break canonically by `(exact_alias, exact_prefix, frecency_score, entry_kind_priority, lowercase_title, stable_key)`.
@@ -164,9 +186,18 @@ All mutations execute strictly through sealed mutators calling `debug_assert!(se
 - **`I8` Generation- & Lock-Epoch-Tagged Async & UI Results:** Async query results tagged with `gen < active_frame.query_gen` (or mismatched `frame_id`) MUST be discarded. Every Lane 2 decrypt/preview/thumbnail job, `UiSnapshot`, `UiPatch`, `WriteClipboard`, and binary thumbnail frame (`frame_tag = 0x02`) carries `lock_epoch: u64`; any completion or UI frame with `msg_lock_epoch != current_lock_epoch` (or `<= purged_lock_epoch` in `cast-ui`) MUST be zeroized and discarded immediately.
 - **`I9` Dual Injected Deterministic Clocks:** `cast-core` reads zero OS clocks. Monotonic `SimInstant` governs `PasteEchoGuard`, `last_blur_hide_at` coalescing, debounce, script timeouts, and crash backoff; `SimWallTime` (Unix epoch seconds, clamped non-negative on backward NTP jumps) governs persisted `frecency` decay, 30-day clipboard TTL pruning, and `cast-calc` date math.
 - **`I10` Paste Target Integrity:** `PasteToOriginApp` is emitted ONLY when `origin_app` was captured pre-open, is NOT AeroCast, and `BackendCapabilities::SYNTHETIC_PASTE` is supported; otherwise `cast-core` deterministically emits `CopyToClipboard + Hud("Copied — press Ctrl+V / Cmd+V")`.
+- **`I11` Plugin Isolation, Zero-Boot Purity & Capability Pinning:**
+  - Zero external plugin code (`Tier 1`–`Tier 3`) may execute during daemon startup; `PluginRegistry` indexes static manifests only.
+  - No external plugin command/provider/tool may execute unless its `manifest_cap_hash` matches an approved grant in `ext_grants` (or its capability set is empty, e.g., pure `theme` plugins); any capability diff MUST open `ConfirmationState` (`Cancel` default, `>= 500 ms` dwell) before activation.
+  - A disabled or replaced plugin (built-in or third-party) MUST contribute zero `CatalogEntry`, `InlineResult`, `Fallback`, or `BackgroundRefresh` effects.
+  - Every cross-plugin `launchCommand` invocation MUST validate target existence, non-reentrant depth cap (`<= 4`), and either a manifest-declared `cross_plugin` grant or explicit `ConfirmationState`.
+  - On `SessionLocked`, `cast-core` emits `CoreEffect::TerminateAllExternalPlugins` alongside UI/RAM zeroization (`I4`).
 
-### 3.3 Fuzzy + Frecency Ranking & `cast-calc`
-- **Fuzzy Matcher:** Case-insensitive ASCII + Unicode-normalized subsequence DP scorer (consecutive bonus, word-boundary/camelCase/separator bonus, prefix bonus, gap penalty). Exact `[aliases]` match receives top-tier priority.
+### 3.3 Query Routing, Fuzzy + Frecency Ranking & `cast-calc`
+Borrowing query-routing discipline from Albert (`IndexQueryHandler` vs `TriggerQueryHandler`), Vicinae (`RootItemProvider`), and CmdPal (`IFallbackCommandItem`), Root Search executes a strict 3-tier pipeline that preserves `< 1 ms` local ranking without ever blocking on IPC:
+1. **Indexed Root Catalog (`< 1 ms` p99, zero IPC):** `root-item-provider` plugins push compact `CatalogEntry` snapshots asynchronously on Lane 2 into `LauncherState::entries`. Keystrokes rank exclusively over in-memory entries using case-insensitive ASCII + Unicode-normalized subsequence DP scoring (consecutive bonus, word-boundary/camelCase/separator bonus, prefix bonus, gap penalty, plugin priority weight). Exact `[aliases]` match receives top-tier priority.
+2. **Inline & Prefix-Triggered Providers (async `< 25 ms` budget, `QueryGen`-tagged):** Enabled `inline-provider` plugins matching the query or its prefix (`=`, `> `, custom trigger) execute synchronously if Tier-0 pure (`builtin.calc`) or asynchronously on Lane 2 with `QueryGen` superseding (`I8`) so stale keystrokes are dropped immediately.
+3. **Fallback Commands:** When local matches are empty (or pinned at the bottom per config), configured `fallback` commands (`[search] fallback-commands`) surface with `fallbackText = query` without polling external processes on every keystroke.
 - **Frecency Decay (`SimWallTime`):**
   - `dt_secs = (wall_now.epoch_secs() - record.last_used_epoch_secs).max(0) as f64`
   - `decayed = record.score * 0.5_f64.powf(dt_secs / (7.0 * 86400.0))`
@@ -196,13 +227,13 @@ All mutations execute strictly through sealed mutators calling `debug_assert!(se
   - Windows: discovers `.ps1`, `.py`, `.js`, `.ts`, `.sh`, `.bat`, `.cmd` in `[scripts] directories` and dispatches via safe explicit interpreters:
     - `.ps1` -> `pwsh.exe` (fallback `powershell.exe`) with `-NoProfile -ExecutionPolicy Bypass -File <path> <args...>` (scoped strictly to user-configured `[scripts] directories` so Windows' default `Restricted` policy does not break user scripts).
     - `.py` -> `py.exe` / `python.exe <path> <args...>`.
-    - `.js` / `.ts` -> `bun.exe` (fallback `node.exe` / `deno.exe`) `<path> <args...>`.
-    - `.sh` -> parses shebang basename strictly against an allowlist (`sh`, `bash`, `zsh`, `dash`, `fish`, `python`, `python3`, `node`, `bun`, `deno`, `ruby`, `perl`) resolved via trusted `PATH` (never executes arbitrary/UNC shebang paths!).
+    - `.js` / `.ts` -> `bun.exe` (fallback `node.exe`) `<path> <args...>`.
+    - `.sh` -> parses shebang basename strictly against an allowlist (`sh`, `bash`, `zsh`, `dash`, `fish`, `python`, `python3`, `node`, `bun`, `ruby`, `perl`) resolved via trusted `PATH` (never executes arbitrary/UNC shebang paths!).
     - `.bat` / `.cmd` -> requires explicit `[scripts] allow-windows-batch = true` opt-in and enforces a strict safe-argument filter rejecting `\r`, `\n`, `\0`, `"`, `(`, `)`, `&`, `|`, `<`, `>`, `^`, `%`, `!`.
 
 ---
 
-## 4. Configuration Schema & 5-Profile Layering (`cast-config`)
+## 4. Configuration Schema, Plugin Overrides & 5-Profile Layering (`cast-config`)
 
 Configuration lives at `~/.aerocast.toml` (override via `AEROCAST_CONFIG` or `--config`).
 
@@ -237,7 +268,7 @@ max-results = 50
 show-calculator = true
 currency-refresh = "off" # "off" | "manual" | "daily" (live refresh lands in v0.5.0)
 excluded-apps = []
-fallback-commands = ["quicklink:web-search"]
+fallback-commands = ["builtin.quicklinks:web-search"]
 
 [security]
 allowed-url-schemes = ["https", "http", "mailto"]
@@ -270,11 +301,38 @@ enabled = "auto" # "auto" | "always" | "off"
 # socket-path = "" # optional override; auto-discovered by default
 
 [aliases]
-"builtin:clipboard-history" = "cb"
-"aerogrid:switch-window" = "w"
+"builtin.clipboard:history" = "cb"
+"builtin.aerogrid:switch-window" = "w"
 
 [hotkeys]
-"builtin:clipboard-history" = "mod-shift-v"
+"builtin.clipboard:history" = "mod-shift-v"
+
+# --- Pluggable Architecture & Dotfiles-First Plugin Config ---
+[plugins.runtime]
+idle-reap-secs = 60          # hibernate idle out-of-process plugin workers (10..=600)
+default-memory-limit-mb = 64 # per-worker heap cap (16..=256)
+inline-timeout-ms = 25       # soft budget for inline-provider root queries
+
+# Override, disable, re-prioritize, or replace any built-in (Tier-0) or external plugin:
+[plugins."builtin.calc"]
+enabled = true
+priority = 100
+
+[plugins."builtin.aerogrid"]
+enabled = true
+# Example: swap built-in AeroGrid provider for a community Hyprland/Yabai plugin:
+# enabled = false
+
+# Declarative third-party plugins synced cleanly in git dotfiles:
+# [[plugins]]
+# id = "ext.github"
+# source = "git+https://github.com/example/aerocast-github.git#v1.2.0"
+# enabled = true
+# prefix = "gh "
+# [plugins."ext.github".preferences]
+# default-org = "my-org"
+# # Note: `type = "password"` preferences are REJECTED in plaintext TOML and stored
+# # exclusively in encrypted store.db via GPUI Settings or `aerocast plugin prefs`.
 
 [[quicklinks]]
 id = "web-search"
@@ -352,12 +410,13 @@ layer-shell = "off"
   - `aerocast clipboard list [--json] [--limit N] | copy <id> | paste <id> | clear [--include-pinned]`
   - `aerocast security reset-key` (requests daemon-controlled overlay `ConfirmationState` — NEVER trusts a client-side TTY flag over IPC; rejects while `session_locked`. For headless/daemon-stopped recovery, run `aerocast-daemon --reset-key-offline` while the daemon is stopped, acquiring the exclusive single-instance lock before executing the exact same atomic rotation sequence)
   - `aerocast script list [--json] | run <id>`
+  - `aerocast plugin list [--json] | init <name> [--template wasm|ts|stdio|theme] | dev <path> | install <path|git-url> | inspect <id> | verify <path> | remove <id>`
   - `aerocast install-bridge gnome`
   - `aerocast reload-config`
   - `aerocast status [--json]`
   - `aerocast doctor`
 - Exit codes: `0` = ok, `1` = false / empty / cancelled, `2` = error.
-- **Fail-Closed Untrusted `aerocast://` Deeplinks:** Because browsers and chat apps can trigger OS URL handlers without user intent, `aerocast open` may ONLY open the overlay to a view or prefill search/form arguments. **Every** execution intent originating from a deeplink (scripts, quicklinks, snippets, AeroGrid commands, system commands, extensions) MUST open `ConfirmationState` (default focus **Cancel**, `>= 500 ms` dwell guard, resolved scheme/host/executable pinned at top with BiDi overrides and control bytes escaped) inside the overlay rather than executing silently.
+- **Fail-Closed Untrusted `aerocast://` Deeplinks & OAuth Callbacks:** Because browsers and chat apps can trigger OS URL handlers without user intent, `aerocast open` may ONLY open the overlay to a view or prefill search/form arguments. **Every** execution intent originating from a deeplink (scripts, quicklinks, snippets, AeroGrid commands, system commands, extensions) MUST open `ConfirmationState` (default focus **Cancel**, `>= 500 ms` dwell guard, resolved scheme/host/executable pinned at top with BiDi overrides and control bytes escaped) inside the overlay rather than executing silently. The sole non-UI exception is `aerocast://oauth/callback?state=<csrf>&code=<auth_code>`, which is accepted ONLY when an active host-initiated `OAuth.PKCEClient` flow with a matching single-use 256-bit `state` token is pending (TTL `5 min`, zeroized immediately on consume or expiry).
 - **Quicklink URL & Local Path Sanitization (2-Stage Validation):**
   - **URL Quicklinks:** Allowed schemes strictly match `[security] allowed-url-schemes` (`https`, `http`, `mailto` by default). Placeholders are forbidden in the URL scheme or authority/host. Query-position placeholders are RFC 3986 percent-encoded; path-position placeholders (`{argument name="repo"}` or explicit `{argument name="path" encoding="path-segments"}`) encode individual path segments while rejecting `..`, `?`, `#`, `\`, and NUL.
   - **Local Path Quicklinks (Stage 1 — Static Base Template):** Allows Unix absolute `/...`, `~/...`, and Windows `C:\...`; rejects `..` traversal, ASCII control chars (`0x00..=0x1F`, `0x7F`), UNC/device prefixes (`\\`, `//`, `\??\`, `\\?\`, `\\.\`), drive-relative paths (`C:foo`), and NTFS Alternate Data Stream colons outside Windows drive-letter index `1`.
@@ -489,28 +548,71 @@ Split into capability-gated traits (`BackendCapabilities` bitflags: `GLOBAL_HOTK
 
 ---
 
-## 8. OS-Sandboxed Extension Host (`cast-ext-host` — `v0.6.0`)
+## 8. Pluggable Architecture & OS-Sandboxed Plugin Runtimes (`cast-plugin-api`, `cast-ext-host`)
 
-### 8.1 Zero-Direct-I/O OS Sandbox
-`cast-daemon` loads extension bundle bytes in the daemon and sends them to `aerocast-ext-host` over stdio JSON-RPC `Init`, allowing the OS sandbox to deny **100%** of direct filesystem and network access:
-- **Linux:** Landlock (empty ruleset — zero FS access) + `seccomp-bpf` syscall allowlist (blocking `socket`/`connect`/`openat` after init) + `PR_SET_PDEATHSIG(SIGKILL)` + `setpgid` + cgroup v2 `memory.max` (when available) + JS runtime memory cap (never overly tight `RLIMIT_AS` that breaks Rust allocator virtual reservations).
-- **macOS:** Post-init Seatbelt profile starting with `(version 1) (deny default)` with only minimal non-I/O runtime rules (`(allow signal (target self))` + verified narrow `sysctl-name` allowlist; zero `mach-lookup`, zero `process-fork`/`process-exec`, zero `network*`, zero `file-read*`/`file-write*`), applied after QuickJS and watchdog thread initialization and strictly before evaluating untrusted JS, plus `setpgid`.
-- **Unix Parent-Liveness Watchdog (macOS & Linux):** `aerocast-daemon` creates a dedicated unwritten **parent-liveness pipe** (parent holds write end with `O_CLOEXEC` and never writes; child receives read end). A dedicated watchdog thread inside `aerocast-ext-host` blocks on `read()` of that pipe and triggers QuickJS interrupt + `_exit(1)` immediately on EOF — avoiding Seatbelt `EPERM` on `kevent(EVFILT_PROC)`, avoiding `ppid`-reparent races, and avoiding `stdin` JSON-RPC contention.
+### 8.1 Universal Plugin Contract (`cast-plugin-api`) & `aerocast-plugin-v1` Wire Protocol
+Every plugin in AeroCast—from Tier-0 built-ins to Tier-3 TypeScript/React extensions—registers through a single manifest and contribution contract (`cast-plugin-api`) and renders through `cast-protocol::ViewNode`:
+
+- **Static Declarative Manifest (`plugin.toml` or Raycast-compatible `package.json`):** Indexed at daemon boot with **zero code execution** (`I11`):
+  - **Identity & Compatibility:** `id`, `version`, `api_version = 1`, `runtime` (`builtin | script | wasm | stdio | quickjs | node-compat`), `platforms` (`macos | linux | windows`, optional compositor tags), `replaces` (optional built-in ID to supersede when enabled).
+  - **Contribution Points:**
+    - `commands`: `{ id, title, subtitle, icon, mode: "view" | "no-view" | "inline-provider" | "root-item-provider" | "fallback" | "background-refresh", keywords, prefix, interval_secs (>= 60), arguments (<= 3: text|password|dropdown), preferences }`
+    - `tools`: `{ id, description, input_schema, output_schema }` — headless typed capabilities invocable via CLI (`aerocast run`), cross-plugin `launchCommand`, or local/BYOK automation without coupling AeroCast to any hosted AI service.
+    - `themes`: Pure declarative TOML/JSON token bundles (colors, radii, typography) requiring zero code execution or capabilities.
+  - **Global & Command `preferences`:** Typed schema (`text`, `password`, `checkbox`, `dropdown`, `file`, `directory`, `required`). If a command is launched with missing required preferences, `cast-core` automatically pushes a native GPUI `Form` setup view before spawning the plugin worker. Plaintext `password` preferences in `~/.aerocast.toml` are rejected at config parse time (`cast-config`) with a diagnostic directing the user to encrypted `store.db` storage.
+  - **Default-Deny `capabilities`:** Explicit declarations for `network` (domain allowlist), `filesystem` (scoped paths + read/write mode), `clipboard` (`read`, `write`, `paste`), `exec` (binary allowlist + allowed env keys), `oauth` (allowed authorize/token hosts), and `cross_plugin` (target `<plugin-id>:<command-id>` allowlist).
+- **Lazy Activation & Idle Worker Reaping:**
+  - Out-of-process plugin workers NEVER start at boot. They activate lazily on first command invocation, matching `prefix`, `fallback` execution, or `background-refresh` tick (paused while `session_locked` or hidden unless explicitly opted in).
+  - Idle workers with no open `ViewFrame` are gracefully shut down (`Shutdown` RPC -> `500 ms` grace -> `SIGKILL` / Job Object) after `[plugins.runtime] idle-reap-secs` (default `60 s`), preserving AeroCast's `< 45 MB` warm-hidden memory budget.
+- **Unified Wire Protocol (`aerocast-plugin-v1`):**
+  - Strictly length-prefixed (`[len: u32 LE][utf8 json-rpc]`, reject `len == 0 || len > 2 MiB`) over anonymous stdio pipes.
+  - **Daemon → Plugin:** `Init { manifest, bundle_bytes, preferences, environment, capabilities }`, `InvokeCommand { session_id, command_id, launch_type, arguments, fallback_text, launch_context }`, `QueryChanged { session_id, frame_id, query_gen, query }`, `UiIntent { session_id, frame_id, target_item_id, action_id, form_values, activation_token }`, `IndexRefresh`, `InvokeTool { tool_id, input_json }`, `Shutdown`.
+  - **Plugin → Daemon:** `RenderTree { session_id, frame_id, view_node }` / `RenderPatch { session_id, frame_id, patch }` (diffed into `cast-core::ViewFrame`), `PublishRootItems { items }`, `PublishInlineResult { query_gen, result }`, `HostCall { req_id, call }` (`NetworkFetch`, `FsRead`, `FsWrite`, `ClipboardRead`, `ClipboardWrite { concealed }`, `ClipboardPaste { activation_token }`, `LocalStorage*`, `Cache*`, `OAuthAuthorize`, `OAuthGetTokens`, `OAuthSetTokens`, `LaunchCommand`, `ShowToast`, `ShowHud`, `OpenUrlOrPath`, `Exec`), `CommandComplete`.
+
+### 8.2 Four Progressive Execution Tiers & Pluggable `PluginRuntimeHost` Adapters
+`cast-daemon`'s `PluginManager` dispatches external plugins strictly through the `PluginRuntimeHost` trait, decoupling the launcher core from any single VM:
+
+| Tier | Runtime Host | Authoring Experience | Key Strengths & Trade-Offs |
+|---|---|---|---|
+| **Tier 0** | `BuiltinHost` (`cast-plugins-builtin`, `v0.1.0`–`v0.5.0`) | Pure Rust in-process | `< 1 ms` latency; dogfoods 100% of `cast-plugin-api`; disableable & replaceable in `~/.aerocast.toml`. |
+| **Tier 1** | `ScriptCommandAdapter` (`builtin.scripts`, `v0.5.0`) | Single-file `@raycast.schemaVersion 1` Bash/Python/PowerShell/Bun | Zero build step; `argv`-only execution (zero shell interpolation); cross-OS safe interpreter dispatch (§3.5). |
+| **Tier 2A** | `WasmComponentHost` (`aerocast-ext-host --runtime wasm`, `v0.6.0`) | **WebAssembly Component Model (`wasm32-wasip2` + WIT via Wasmtime)** — Rust, Go, Zig, C, Python | Near-native speed; single portable `.wasm` binary across macOS/Linux/Windows & ARM64/x86_64; double-sandboxed (Wasmtime linear memory + fuel metering + OS sandbox); compile-time strongly typed `.wit` contract mirroring `aerocast-plugin-v1`. |
+| **Tier 2B** | `StdioJsonRpcHost` (`v0.6.0`) | Any executable speaking `aerocast-plugin-v1` over stdin/stdout | Sunbeam / Pop-Launcher / Flow Launcher freedom: zero SDK lock-in for local CLI tools; runs inside OS sandbox profile when configured. |
+| **Tier 3** | `QuickJsReactHost` (`aerocast-ext-host --runtime quickjs`, `v0.6.0`) + **Pluggable Compat Slot** | **TypeScript / React (`@aerocast/api` + `@raycast/api` shim)** | Bundled zero-dependency QuickJS (`rquickjs`) with built-in lightweight JSX/React reconciler projecting `<List>`, `<List.Dropdown>`, `<List.Item.Detail>`, `<Grid>`, `<Detail>`, `<Detail.Metadata>`, `<Form>`, `<ActionPanel>`, `<Action.Push>`, `useNavigation`, `useCachedPromise` directly to GPUI `ViewNode`s. Optional pluggable `NodeCompatHost` adapter can plug into the same `PluginRuntimeHost` trait post-`v0.6.0` for npm-heavy community Raycast extensions without bloating default installs. |
+
+### 8.3 Zero-Direct-I/O OS Sandbox (`aerocast-ext-host`)
+`cast-daemon` loads extension bundle bytes (`.wasm` or bundled `.js`) in the daemon and sends them to `aerocast-ext-host` over stdio JSON-RPC `Init`, allowing the OS sandbox to deny **100%** of direct filesystem and network access:
+- **Linux:** Landlock (empty ruleset — zero FS access) + `seccomp-bpf` syscall allowlist (blocking `socket`/`connect`/`openat` after init) + `PR_SET_PDEATHSIG(SIGKILL)` + `setpgid` + cgroup v2 `memory.max` (when available) + runtime memory cap (never overly tight `RLIMIT_AS` that breaks Rust allocator or Wasmtime virtual memory reservations).
+- **macOS:** Post-init Seatbelt profile starting with `(version 1) (deny default)` with only minimal non-I/O runtime rules (`(allow signal (target self))` + verified narrow `sysctl-name` allowlist; zero `mach-lookup`, zero `process-fork`/`process-exec`, zero `network*`, zero `file-read*`/`file-write*`), applied after QuickJS/Wasmtime engine and watchdog thread initialization and strictly before evaluating untrusted plugin code, plus `setpgid`.
+- **Unix Parent-Liveness Watchdog (macOS & Linux):** `aerocast-daemon` creates a dedicated unwritten **parent-liveness pipe** (parent holds write end with `O_CLOEXEC` and never writes; child receives read end). A dedicated watchdog thread inside `aerocast-ext-host` blocks on `read()` of that pipe and triggers QuickJS interrupt / Wasmtime epoch interruption + `_exit(1)` immediately on EOF — avoiding Seatbelt `EPERM` on `kevent(EVFILT_PROC)`, avoiding `ppid`-reparent races, and avoiding `stdin` JSON-RPC contention.
 - **Windows:** **Zero-capability AppContainer** (`PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` with empty capability list — blocks both Winsock network AND arbitrary file reads!) + Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, `JOB_OBJECT_LIMIT_JOB_MEMORY`). `aerocast-ext-host.exe` and its runtime DLLs live in a dedicated `bin\` subdirectory (separate from `%LOCALAPPDATA%\AeroCast\store.db`), launched with `lpCurrentDirectory = bin\`; both the WiX MSI installer and dev/portable startup explicitly grant `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE` ACEs for the AppContainer SID (or `S-1-15-2-1`) strictly on `bin\aerocast-ext-host.exe` and its sibling DLLs (never on `store.db` or user data) prior to `CreateProcessW`.
 - **Transport:** Strictly **length-prefixed** (`[len: u32 LE][utf8 json-rpc]`, reject `len == 0 || len > 2 MiB`) over anonymous stdio pipes: on Unix, parent pipe ends carry `O_CLOEXEC` and child ends are `dup2`'d onto fds `0`/`1` in `pre_exec`; on Windows, ONLY the two child stdin/stdout pipe ends (plus optional bounded stderr pipe, or `hStdError = NULL`) set `bInheritHandle = TRUE` combined with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (all parent ends and other daemon handles remain `bInheritHandle = FALSE`).
-- **JS Engine:** Embedded QuickJS (`rquickjs`) with hard `Runtime::set_memory_limit` (`64 MiB` default), interrupt callback enforcing per-turn CPU budget (`500 ms`), microtask/timer event loop driving a built-in JSX reconciler for `@aerocast/api`, and `Promise`-suspended `HostCall` requests routed strictly to `cast-daemon`'s capability broker.
+- **Runtime Resource Guardrails:**
+  - **QuickJS (`rquickjs`):** Hard `Runtime::set_memory_limit` (`64 MiB` default, configurable `16..=256 MiB`), interrupt callback enforcing per-turn CPU budget (`500 ms`), microtask/timer event loop driving the built-in JSX/React reconciler, and `Promise`-suspended `HostCall` requests routed strictly to `cast-daemon`.
+  - **Wasmtime (WASM Component Model / WIT):** `StoreLimits` linear memory cap (`64 MiB` default), fuel / epoch interruption (`500 ms` per turn), zero ambient WASI FS/socket preopens — all external I/O routes exclusively through typed WIT host imports mapped 1:1 to `cast-daemon`'s `HostCall` broker.
 
-### 8.2 Hardened Capability Broker (`manifest.json`)
-Every privileged `HostCall` is enforced inside `cast-daemon`. **Capability Consent & Pinning:** `store.db` (`ext_grants` table) persists the SHA-256/BLAKE3 hash of each installed extension's approved `manifest.json` capabilities; any first install or capability escalation (e.g., after a `git pull`) blocks execution until the user explicitly approves the permission diff inside `ConfirmationState`.
+### 8.4 Hardened Capability Broker, Host Services & Developer Tooling
+Every privileged `HostCall` is enforced inside `cast-daemon`. **Capability Consent & Pinning:** `store.db` (`ext_grants` table) persists the BLAKE3 hash of each installed plugin's approved capability manifest; any first install or capability escalation (e.g., after a `git pull`) blocks execution until the user explicitly approves the permission diff inside `ConfirmationState` (`I11`).
 - **`network`:**
-  - Parse URLs strictly into `(scheme, host, port, path)` (reject userinfo `@`, require `https` unless explicitly allowed); reject extension-supplied `Host` or hop-by-hop headers.
+  - Parse URLs strictly into `(scheme, host, port, path)` (reject userinfo `@`, require `https` unless explicitly allowed, match manifest domain allowlist); reject plugin-supplied `Host` or hop-by-hop headers.
   - **DNS-Rebinding-Safe, Proxy-Free Connector (`.no_proxy()`):** Explicitly disables `HTTP_PROXY`/`HTTPS_PROXY`/system proxies so proxies cannot bypass SSRF checks. Resolves DNS once, canonicalizes IPv4-mapped IPv6 addresses (`ip.to_ipv4_mapped()`), enforces a strict **global-unicast allowlist** (rejecting loopback, unspecified `0.0.0.0/8`/`::`, link-local, RFC1918/ULA private, CGNAT `100.64.0.0/10`, benchmark `198.18.0.0/15`, reserved `240.0.0.0/4`, IPv6 transition/deprecated `64:ff9b::/96`, `64:ff9b:1::/48`, `2001::/32` Teredo, `2002::/16`, `::/96`, `fec0::/10`, multicast, and broadcast unless explicitly opted in), and **pins the validated `SocketAddr` directly into the HTTP client connector** while preserving `Host` and TLS SNI!
   - Disable auto-redirects; re-validate every redirect hop (max `5`) through the exact same URL + pinned-IP pipeline, stripping `Authorization`, `Proxy-Authorization`, and `Cookie` headers on any cross-origin redirect.
-  - Enforce hard caps: `10 s` connect timeout, `30 s` total request timeout, `10 MiB` max response body, max `4` concurrent requests per extension.
-- **`filesystem`:** Confined via `cap-std` directory handles (`openat` with `O_NOFOLLOW | O_NONBLOCK`), verifying `metadata.is_file()` (rejecting FIFOs/device nodes that would stall daemon workers), capping single reads/writes at `<= 2 MiB` and total extension write quota at `<= 16 MiB`.
-- **`clipboard`:** Split into `clipboard.read`, `clipboard.write`, and `clipboard.paste` (never exposes clipboard history dumps). `clipboard.read` MUST pass the full `I4` privacy gate (rejected if `session_locked`, concealed/transient/auto-generated, or denylisted `source_app`) and MUST ONLY succeed while the extension is foregrounded in `OverlayState::Visible`. `clipboard.write` requires `!session_locked`, `OverlayState::Visible`, payload `<= max-item-mb`, and routes through `PasteEchoGuard`. `clipboard.paste` requires a daemon-issued **one-shot user-activation token** minted per `UiIntent` (invalidated on consume, hide, or next intent) and routes through `I10` + `PasteEchoGuard`.
+  - Enforce hard caps: `10 s` connect timeout, `30 s` total request timeout, `10 MiB` max response body, max `4` concurrent requests per plugin.
+- **`filesystem`:** Confined via `cap-std` directory handles (`openat` with `O_NOFOLLOW | O_NONBLOCK`), verifying `metadata.is_file()` (rejecting FIFOs/device nodes that would stall daemon workers), capping single reads/writes at `<= 2 MiB` and total plugin write quota at `<= 16 MiB`.
+- **`clipboard`:** Split into `clipboard.read`, `clipboard.write`, and `clipboard.paste` (never exposes clipboard history dumps). `clipboard.read` MUST pass the full `I4` privacy gate (rejected if `session_locked`, concealed/transient/auto-generated, or denylisted `source_app`) and MUST ONLY succeed while the plugin is foregrounded in `OverlayState::Visible`. `clipboard.write` requires `!session_locked`, `OverlayState::Visible`, payload `<= max-item-mb`, supports `concealed: true` (marking the write concealed so AeroCast and OS clipboard managers ignore it), and routes through `PasteEchoGuard`. `clipboard.paste` requires a daemon-issued **one-shot user-activation token** minted per `UiIntent` (invalidated on consume, hide, or next intent) and routes through `I10` + `PasteEchoGuard`.
 - **`exec`:** Explicit allowed binary path + argument policy; spawns with **`env_clear()`** passing only minimal safe base vars + manifest-declared `env` keys, strictly blocking linker/interpreter/daemon/shell injection variables (`LD_*`, `DYLD_*`, `NODE_OPTIONS`, `PYTHONPATH`, `PYTHONSTARTUP`, `BASH_ENV`, `ENV`, `ZDOTDIR`, `PERL5OPT`, `RUBYOPT`, `JAVA_TOOL_OPTIONS`, `GIT_SSH_COMMAND`, `GCONV_PATH`, `PATH`, `AEROCAST_*`, `AEROGRID_*`); launched in its own process group / Job Object killed on cancel/timeout; never runs through a shell.
-- **`LocalStorage` & Preferences:** Stored in `ext_local_storage` namespaced strictly by `ext_id`, capped at `5 MiB` per extension, with `secret` values encrypted under the dedicated `ext-secret-aead` subkey.
+- **`OAuth.PKCEClient` (Host-Managed Authentication):**
+  - Plugins declare allowed `oauth` provider hosts in their manifest and call `OAuthAuthorize` / `OAuthGetTokens` / `OAuthSetTokens` rather than implementing raw OAuth flows.
+  - `cast-daemon` generates the CSPRNG PKCE `code_verifier` (S256 challenge) and 256-bit `state` nonce, binds either an ephemeral `127.0.0.1:<port>` loopback listener (with `5 min` TTL) or handles `aerocast://oauth/callback`, opens the user's browser via `open_url_or_path` (validated against the manifest's `oauth` host allowlist), verifies `state` on callback, and persists tokens strictly inside encrypted `ext_local_storage` (`is_secret = 1`, `ext-secret-aead`).
+- **`LocalStorage`, `Cache` & `Preferences`:**
+  - `LocalStorage` and secret (`type = "password"`) `Preferences` live in `ext_local_storage` namespaced strictly by `ext_id`, capped at `5 MiB` per plugin, with `is_secret = 1` encrypted under `ext-secret-aead`.
+  - `Cache` provides a per-plugin disk-backed bounded LRU (`<= 16 MiB` default, non-secret data stored under `$DATA_DIR/cache/<ext_id>/` with atomic rename writes, wiped on uninstall) so plugin workers keep RAM lean.
+- **`Cross-Plugin launchCommand` & `environment.canAccess(...)`:**
+  - `launchCommand({ pluginId, commandId, arguments, context, fallbackText })` enforces `I11` (allowlisted `cross_plugin` capability or `ConfirmationState`, max reentrancy depth `4`).
+  - `environment.canAccess(capability)` lets cross-platform plugins probe OS capabilities (e.g., `SYNTHETIC_PASTE`, `CLIPBOARD_SOURCE_APP`, `LAYER_SHELL`, `DARK_MODE_TOGGLE`) and granted permissions cleanly without brittle OS sniffing.
+- **First-Class Plugin Developer Tooling (`aerocast plugin dev`):**
+  - `aerocast plugin init` scaffolds typed templates for Rust/WASM (`wit-bindgen`), TypeScript/React (`@aerocast/api`), Stdio JSON-RPC (Python/Go), or declarative TOML themes.
+  - `aerocast plugin dev <path>` watches source files, rebuilds/re-bundles, reloads the plugin into the live GPUI overlay via `cast-ipc`, surfaces syntax/runtime stack traces in an inline error view, and prints structured `HostCall` latency/memory telemetry.
 
 ---
 
@@ -555,8 +657,9 @@ Every privileged `HostCall` is enforced inside `cast-daemon`. **Capability Conse
   - `key_meta (id INTEGER PRIMARY KEY CHECK (id = 1), nonce BLOB, ciphertext BLOB, created_epoch_secs INTEGER)` — AAD: `len_prefixed("key_meta", schema_version)`.
   - `clipboard_items (item_uid BLOB PRIMARY KEY, kind INTEGER, keyed_dedup_hash BLOB UNIQUE, padded_blob_len INTEGER, created_epoch_secs INTEGER, last_used_epoch_secs INTEGER, pinned INTEGER, nonce BLOB, ciphertext BLOB)` — caller-generated 16-byte random `item_uid`; AAD: `len_prefixed("clipboard", item_uid, kind, schema_version)`; padded `ciphertext` holds `{ payload, preview_4kb, source_app_id, exact_byte_len }`.
   - `frecency (stable_key TEXT PRIMARY KEY, score REAL, last_used_epoch_secs INTEGER)` — lands in **`v0.2.0`**.
-  - `ext_grants (ext_id TEXT PRIMARY KEY, manifest_cap_hash BLOB, approved_epoch_secs INTEGER)` — pins user-approved extension capabilities (`v0.6.0`).
-  - `ext_local_storage (ext_id TEXT, storage_key TEXT, is_secret INTEGER, nonce BLOB, value BLOB, updated_epoch_secs INTEGER, PRIMARY KEY (ext_id, storage_key))` — AAD for secrets: `len_prefixed("ext_secret", ext_id, storage_key, schema_version)` (prevents variable-length boundary collisions).
+  - `ext_grants (ext_id TEXT PRIMARY KEY, manifest_cap_hash BLOB, approved_epoch_secs INTEGER)` — pins user-approved plugin capabilities (`v0.6.0`).
+  - `ext_local_storage (ext_id TEXT, storage_key TEXT, is_secret INTEGER, nonce BLOB, value BLOB, updated_epoch_secs INTEGER, PRIMARY KEY (ext_id, storage_key))` — stores plugin `LocalStorage`, encrypted `OAuth.PKCEClient` tokens, and `type = "password"` preferences; AAD for secrets: `len_prefixed("ext_secret", ext_id, storage_key, schema_version)` (prevents variable-length boundary collisions).
+  - `ext_cache` (non-secret bounded disk LRU metadata per plugin, capped `<= 16 MiB`/plugin under `$DATA_DIR/cache/<ext_id>/`, purged on uninstall).
 
 ### 9.2 Security Threat Matrix
 
@@ -569,11 +672,13 @@ Every privileged `HostCall` is enforced inside `cast-daemon`. **Capability Conse
 | Local clipboard sniffing (CLI UDS or Linux session D-Bus) | `aerocast-ui` isolated on private anonymous `socketpair`; CLI clipboard default-deny (`[ipc] allow-cli-clipboard = false`); GNOME bridge uses private `0600` UDS with mutual `SO_PEERCRED` verification (`org.gnome.Shell` PID & `aerocast.service` `MainPID`, avoiding session D-Bus `BecomeMonitor`; note same-UID root/ptrace adversaries remain outside OS user-session boundary). |
 | Untrusted `aerocast://` deeplink / confirm-jacking / Quicklink traversal | Fail-closed deeplink `ConfirmationState` (default focus **Cancel**, `>= 500 ms` dwell guard, verbatim target/args) + `--` URL handler; safe URL scheme allowlist, path-segment encoding, UNC/NT-device/ADS/drive-relative rejection, mandatory confirmation on dynamic path quicklinks. |
 | Script injection & Windows batch/shebang traps | Zero shell interpolation; Windows safe interpreter dispatch, shebang allowlist, strict `.bat` opt-in + metacharacter rejection (`I5` documents upstream `argv` OS visibility caveat). |
-| Extension sandbox escape / SSRF / clipboard spying / daemon OOM | Zero-direct-I/O OS sandbox (Landlock+seccomp, `(deny default)` Seatbelt + parent-liveness pipe, Windows zero-capability AppContainer in `bin\` + Job Object); `ext_grants` capability pinning; daemon broker enforces `.no_proxy()` + pinned global-unicast IP + cross-origin header strip, `cap-std` regular-file FS with read/write caps, `I4`-gated `clipboard.read` + one-shot `clipboard.paste`, `env_clear()` exec. |
+| Plugin sandbox escape / SSRF / clipboard spying / OAuth CSRF / daemon OOM | Zero-direct-I/O OS sandbox (Landlock+seccomp, `(deny default)` Seatbelt + parent-liveness pipe, Windows zero-capability AppContainer in `bin\` + Job Object) + Wasmtime linear-memory/fuel or QuickJS heap/interrupt limits; `ext_grants` capability pinning (`I11`); daemon broker enforces `.no_proxy()` + pinned global-unicast IP + cross-origin header strip, `cap-std` regular-file FS with read/write caps, `I4`-gated `clipboard.read` + one-shot `clipboard.paste`, `env_clear()` exec, host-managed PKCE S256 + 256-bit `state` CSRF verification, idle worker reaping, and process-group/Job-Object teardown. |
 
 ---
 
-## 10. AeroGrid Sibling Integration
+## 10. AeroGrid Sibling Integration (`builtin.aerogrid`)
+
+Implemented as a Tier-0 built-in plugin (`builtin.aerogrid`) dogfooding `cast-plugin-api` (so users on Hyprland, Niri, Sway, or Yabai can disable or replace it with a community window-manager plugin via `~/.aerocast.toml`!):
 
 - `cast-ipc::aerogrid_client` speaks AeroGrid's `v2` JSON-framed IPC protocol using AeroGrid's exact platform socket discovery:
   - macOS: `~/.local/state/aerogrid/s.sock` (with `> 103`-byte `_CS_DARWIN_USER_CACHE_DIR` fallback)
@@ -582,22 +687,23 @@ Every privileged `HostCall` is enforced inside `cast-daemon`. **Capability Conse
   - Supports AeroGrid's optional `[ipc] require-session-token = true` by reading AeroGrid's `0600` `session.token` alongside the socket when present.
 - Runs strictly on Lane 2 (`250 ms` query timeout); **never performs blocking IPC on the overlay show path** (preserving the `< 16 ms` show budget).
 - **Accurate Cache Invalidation:** Uses AeroGrid's `subscribe` (`FocusChanged`, `FocusedMonitorChanged`, `FocusedWorkspaceChanged`, `ModeChanged`, `WindowDetected`, `BindingTriggered`) strictly as a cache-invalidation trigger kicking off debounced async `list-windows --all --json` and `list-workspaces --all --json` refreshes, plus an async on-open refresh guarded by `QueryGen` (`I8`).
-- **Pre-Overlay Target Capture:** Immediately before showing the overlay, AeroCast snapshots `origin_aerogrid_window_id` from its in-memory `FocusChanged` cache (zero blocking IPC!) so `aerogrid:move-window-to-workspace` passes `--window-id <origin_aerogrid_window_id>` and never moves AeroCast's own overlay window.
+- **Pre-Overlay Target Capture:** Immediately before showing the overlay, AeroCast snapshots `origin_aerogrid_window_id` from its in-memory `FocusChanged` cache (zero blocking IPC!) so `builtin.aerogrid:move-window-to-workspace` passes `--window-id <origin_aerogrid_window_id>` and never moves AeroCast's own overlay window.
 
 ---
 
 ## 11. 5-Layer Verification Plan & Calibrated Performance Budgets
 
 ### 11.1 5-Layer Test Pyramid
-- **L1 (`proptest` State-Machine Invariants):** Randomized sequences of queries, navigation pushes/pops, ActionPanel/Confirmation transitions, background refreshes vs item-targeted activations (`I6`), pinned-quota saturation (`I7`), stale async `QueryGen` & `lock_epoch` completions (`I8`), clipboard captures (normal, concealed, denylisted, duplicates, nonce echoes, `SessionLocked`/`Unlocked`), and dual-clock (`SimInstant` + `SimWallTime` with backward NTP jumps) asserting `LauncherState::assert_invariants()` (`I1`–`I10`).
+- **L1 (`proptest` State-Machine Invariants):** Randomized sequences of queries, navigation pushes/pops, ActionPanel/Confirmation transitions, background refreshes vs item-targeted activations (`I6`), plugin enable/disable/replace transitions and capability-hash escalations (`I11`), pinned-quota saturation (`I7`), stale async `QueryGen` & `lock_epoch` completions (`I8`), clipboard captures (normal, concealed, denylisted, duplicates, nonce echoes, `SessionLocked`/`Unlocked`), and dual-clock (`SimInstant` + `SimWallTime` with backward NTP jumps) asserting `LauncherState::assert_invariants()` (`I1`–`I11`).
 - **L2 (Unit, Snapshots & Corpora):**
-  - `cast-config` two-axis merge & additive denylist tests across all **5 runnable OS profiles** + `insta` diagnostic snapshots.
+  - `cast-config` two-axis merge, plugin override/replacement validation, plaintext `password`-preference rejection, and additive denylist tests across all **5 runnable OS profiles** + `insta` diagnostic snapshots.
+  - `cast-plugin-api` manifest parser (`plugin.toml` + Raycast `package.json` importer), capability hash stability, preference schema validation, and `aerocast-plugin-v1` JSON-RPC / WIT schema round-trip tests.
   - `cast-calc` decimal precision, overflow/AST-DoS caps, unit/base/timezone/currency tests.
   - `cast-script` Raycast `schemaVersion 1` corpus (Bash, Python, Bun, PowerShell, `.bat` rejection, shebang allowlist, `inline`/`refreshTime`, positional empty optional args, `percentEncoded`, `SecretString` redaction).
   - `cast-storage` padded XChaCha20-Poly1305 round-trip, length-prefixed domain-separated AAD tamper detection, keyed-dedup uniqueness, full 10-row `KeyState` startup matrix (`AccessDenied` non-retrying), `security reset-key` store-first rollback test, `wal_checkpoint(TRUNCATE)` (`busy == 0`) verification, and full key + UI/daemon/ext-host RAM zeroization on `SessionLocked`.
 - **L3 (Compatibility Fixtures):** Parity fixtures against Raycast Script Command `v1` semantics and AeroGrid `v2` IPC wire snapshots.
 - **L4 (Adversarial `MockPlatformBackend` + `SimClock` + Fuzz):**
-  - Fault injection: rapid toggle + blur bounce, multi-paste echo storms with OS format normalization, macOS deactivate-vs-activate password-manager race, keychain locked-at-boot -> `SessionUnlocked` migration, stale `origin_app` HWND/PID reuse, fail-closed deeplinks, Quicklink UNC/`..`/scheme injection, extension SSRF redirect/DNS-rebinding/IPv4-mapped-IPv6/symlink/env-leak tests, `len == 0` & oversized IPC DoS frames, Linux `aerocast-ui` `socketpair` stall & crash-loop circuit breaker.
+  - Fault injection: rapid toggle + blur bounce, multi-paste echo storms with OS format normalization, macOS deactivate-vs-activate password-manager race, keychain locked-at-boot -> `SessionUnlocked` migration, stale `origin_app` HWND/PID reuse, fail-closed deeplinks, Quicklink UNC/`..`/scheme injection, plugin SSRF redirect/DNS-rebinding/IPv4-mapped-IPv6/symlink/env-leak/OAuth-CSRF/cross-plugin-reentrancy/idle-reap/WASM-fuel-exhaustion tests, `len == 0` & oversized IPC DoS frames, Linux `aerocast-ui` `socketpair` stall & crash-loop circuit breaker.
   - `cargo-fuzz` targets on `cast-script` header parser, `cast-calc` parser, `cast-ipc` frame decoder, `cast-cli-args` deeplink parser, and `cast-protocol` extension JSON-RPC decoder.
 - **L5 (Real-OS E2E & Binary Audits):**
   - macOS: `NSPanel` fullscreen-Space E2E, `windowDidResignKey:` dismiss, Carbon hotkey smoke, `otool -L` asserting zero `ScreenCaptureKit` / direct `HIToolbox` linkage.
@@ -622,12 +728,12 @@ Every privileged `HostCall` is enforced inside `cast-daemon`. **Capability Conse
 ## 12. Versioned Roadmap (`v0.1.0` → `v1.0.0`) & Risk Register
 
 ### 12.1 Milestones
-- **`v0.1.0` Pure Core, Guardrails & GPUI Spike:** Cargo workspace, `xtask verify-deps` & SAST, `cast-core`, `cast-config`, `cast-cli-args`, `cast-calc`, `cast-script`, `cast-protocol`, `cast-platform`, `cast-ipc`, `cast-cli`, L1/L2/L4 green on all 3 OSes, plus the GPUI platform spike pinning `gpui`/`gpui_platform` window hooks, Linux X11 packaging (`dlopen` vs split UI binaries), and warm-hidden memory baseline.
-- **`v0.2.0` GPUI Shell, Storage Base & macOS:** `cast-ui` (`List`, `Detail`, `ActionPanel`, `ConfirmationDialog`, `HUD`, `Toast`, theming), `cast-storage` (SQLite WAL + persisted `frecency`), `cast-backend-macos` (`NSPanel` + `Accessory`, Carbon hotkeys, app index), calculator, quicklinks, AeroGrid IPC.
-- **`v0.3.0` Linux Wayland & X11:** Supervised split `aerocast-daemon` + `aerocast-ui` over private `SOCK_STREAM` `socketpair`, `cast-backend-linux-wayland` (`gpui::layer_shell` + GNOME `xdg_activation_v1` & optional private-UDS EGO-compliant GNOME bridge, XDG Portal `GlobalShortcuts`, `.desktop` index), `cast-backend-linux-x11` (pure-Rust `x11rb` + EWMH dialog overlay + `XFIXES`/`XTEST`).
-- **`v0.4.0` Windows:** `cast-backend-windows` (DirectX GPUI `PerMonitorV2`, `RegisterHotKey`, Start Menu / UWP index, session-scoped Named Pipe SDDL IPC + `AllowSetForegroundWindow` inside `cast-ipc`, tray).
-- **`v0.5.0` Clipboard, Snippets, Script Commands, File Search & System Actions:** `cast-storage` encrypted clipboard (padded XChaCha20-Poly1305 + domain-separated keys + `key_meta` canary + `SessionLocked` full key/RAM zeroization + `wal_checkpoint(TRUNCATE)`), clipboard watcher + additive per-OS 6-app denylist, snippets, Raycast Script Commands `v1` (all 3 OSes including Windows), OS file search, and built-in system commands.
-- **`v0.6.0` OS-Sandboxed Extensions:** `cast-ext-host` (Landlock+seccomp / Seatbelt / Windows zero-capability AppContainer + Job Object sandboxed QuickJS worker + capability broker), `Grid` & `Form` GPUI views, `@aerocast/api` SDK, and reference extensions.
+- **`v0.1.0` Pure Microkernel Core, Plugin Contracts, Guardrails & GPUI Spike:** Cargo workspace, `xtask verify-deps` & SAST, `cast-core` microkernel + `PluginRegistry`, `cast-plugin-api` (`aerocast-plugin-v1` manifest, contribution points, capabilities, `PluginRuntimeHost` trait), `cast-config` (including `[[plugins]]` & per-plugin overrides), `cast-cli-args`, `cast-calc`, `cast-script`, `cast-protocol`, `cast-platform`, `cast-ipc`, `cast-cli`, L1/L2/L4 green on all 3 OSes (`I1`–`I11`), plus the GPUI platform spike pinning `gpui`/`gpui_platform` window hooks, Linux X11 packaging (`dlopen` vs split UI binaries), and warm-hidden memory baseline.
+- **`v0.2.0` GPUI Shell, Storage Base, First Tier-0 Plugins & macOS:** `cast-ui` (`List`, `Detail`, `ActionPanel`, `ConfirmationDialog`, `HUD`, `Toast`, declarative theme plugins), `cast-storage` (SQLite WAL + persisted `frecency`), `cast-backend-macos` (`NSPanel` + `Accessory`, Carbon hotkeys), and first Tier-0 built-in plugins (`builtin.apps`, `builtin.calc`, `builtin.quicklinks`, `builtin.aerogrid`) dogfooding `cast-plugin-api`.
+- **`v0.3.0` Linux Wayland & X11:** Supervised split `aerocast-daemon` + `aerocast-ui` over private `SOCK_STREAM` `socketpair`, `cast-backend-linux-wayland` (`gpui::layer_shell` + GNOME `xdg_activation_v1` & optional private-UDS EGO-compliant GNOME bridge, XDG Portal `GlobalShortcuts`, `.desktop` app provider), `cast-backend-linux-x11` (pure-Rust `x11rb` + EWMH dialog overlay + `XFIXES`/`XTEST`).
+- **`v0.4.0` Windows:** `cast-backend-windows` (DirectX GPUI `PerMonitorV2`, `RegisterHotKey`, Start Menu / UWP app provider, session-scoped Named Pipe SDDL IPC + `AllowSetForegroundWindow` inside `cast-ipc`, tray).
+- **`v0.5.0` Power Utilities & Tier-1 Plugins:** Tier-0 built-in plugins for encrypted clipboard history (`builtin.clipboard`: padded XChaCha20-Poly1305 + domain-separated keys + `key_meta` canary + `SessionLocked` full key/RAM zeroization + `wal_checkpoint(TRUNCATE)` + additive per-OS 6-app denylist), `builtin.snippets`, `builtin.files`, `builtin.emoji`, and `builtin.system`, plus Tier-1 Raycast Script Commands `v1` (`builtin.scripts`) across all 3 OSes.
+- **`v0.6.0` Polyglot OS-Sandboxed Plugin Runtimes (Tiers 2 & 3):** `cast-ext-host` (Landlock+seccomp / Seatbelt / Windows zero-capability AppContainer + Job Object sandboxed **Wasmtime WASM/WIT** + **QuickJS** worker), `StdioJsonRpcHost` adapter, pluggable `PluginRuntimeHost` architecture, capability broker + `OAuth.PKCEClient` + `Cache` + `LocalStorage` + `launchCommand`, `Grid` & `Form` GPUI views, `@aerocast/api` SDK + `@raycast/api` compat shim, `aerocast plugin init|dev|verify` DevTools, and reference plugins across Rust/WASM, TypeScript/React, and Python/Stdio.
 - **`v0.7.0` Hardening & Polish:** Fuzz corpus expansion, `cargo-mutants` on `cast-core`/`cast-calc`/`cast-script`, performance profiling against all budgets, and IME/accessibility audit.
 - **`v1.0.0` GA & Distribution:** Signed macOS DMG, Linux Homebrew formula + systemd unit + AppImage, Windows per-user WiX MSI, complete user & extension docs.
 
@@ -640,4 +746,4 @@ Every privileged `HostCall` is enforced inside `cast-daemon`. **Capability Conse
 | Clipboard plaintext/hash/key leakage or silent DB bricking | Critical | Domain-separated XChaCha20-Poly1305 + Padmé padding + keyed BLAKE3 dedup + `key_meta` canary + `SessionLocked` full key/RAM zeroization + `lock_epoch` + `wal_checkpoint(TRUNCATE)`. |
 | Wayland compositors blocking synthetic `Ctrl+V` paste | High | First-class `PasteOutcome::FallbackCopiedOnly` UX (copy + HUD notice) with opt-in compositor bridge for auto-paste. |
 | Extension sandbox bypass (AppContainer/SSRF/DNS rebinding/symlink/orphan) | High | Zero-direct-I/O OS sandbox + daemon broker enforcing pinned-IP DNS checks, redirect re-checks, body/timeout caps, `cap-std` FS, `env_clear()` exec, and process-group/Job-Object teardown. |
-| Extension API scope creep (`@raycast/api` full React/Node parity) | Medium | Scope `v0.6.0` strictly to declarative UI primitives (`List`, `Grid`, `Detail`, `Form`, `ActionPanel`) over QuickJS + capability manifest. |
+| Plugin API fragmentation or `@raycast/api` parity creep | Medium | Unify all runtimes behind one versioned `aerocast-plugin-v1` wire protocol + `PluginRuntimeHost` trait; scope bundled `v0.6.0` hosts strictly to Wasmtime (WIT), QuickJS (`@aerocast/api` + cross-platform `@raycast/api` shim), and Stdio JSON-RPC; report unsupported OS-specific APIs cleanly via `environment.canAccess(...)` and keep any opt-in Node.js/Bun compat adapter cleanly decoupled behind the same host trait (never Deno). |

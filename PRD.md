@@ -2,10 +2,10 @@
 
 - **Project:** AeroCast (`aerocast`)
 - **Sibling Project:** [AeroGrid](https://github.com/accolver/aerogrid)
-- **Status:** Rev 5 (Aligned with Gate 1 Hardened TDD Rev 5)
+- **Status:** Rev 6 (Pluggable Microkernel Architecture — Aligned with Hardened TDD Rev 6)
 - **Target Platforms:** macOS 13+ · Linux (Wayland: KDE Plasma 6 / Bazzite, GNOME 46–51, wlroots/Niri; X11) · Windows 10 1809+ / Windows 11
 - **License:** MIT OR Apache-2.0 (open source, local-first)
-- **Companion Documents:** [README.md](./README.md) · [TDD.md](./TDD.md)
+- **Companion Documents:** [README.md](./README.md) · [TDD.md](./TDD.md) · [docs/PLUGIN_ARCHITECTURE_RESEARCH.md](./docs/PLUGIN_ARCHITECTURE_RESEARCH.md)
 
 ---
 
@@ -17,7 +17,7 @@ Raycast set the bar for keyboard-driven desktop launchers: sub-frame responsiven
 2. **Closed Source & Subscription Walls:** Core workflows like sync, advanced history, and deep customization sit behind closed binaries and cloud accounts.
 3. **Dotfiles Drift:** Power users moving between macOS, Linux, and Windows end up maintaining three separate launchers with incompatible configs, shortcuts, and scripts.
 
-**AeroCast** solves this with a single open-source, local-first, GPU-accelerated launcher built in Rust and GPUI. It delivers Raycast-grade speed and ergonomics across macOS, Linux, and Windows from one declarative `~/.aerocast.toml` file that lives cleanly in git dotfiles, and integrates natively with [AeroGrid](https://github.com/accolver/aerogrid).
+**AeroCast** solves this with a single open-source, local-first, GPU-accelerated launcher built in Rust and GPUI on a **pluggable microkernel architecture**. It delivers Raycast-grade speed, native declarative UI ergonomics, and deep multi-language extensibility across macOS, Linux, and Windows from one declarative `~/.aerocast.toml` file that lives cleanly in git dotfiles, and integrates natively with [AeroGrid](https://github.com/accolver/aerogrid).
 
 ---
 
@@ -28,8 +28,8 @@ Raycast set the bar for keyboard-driven desktop launchers: sub-frame responsiven
    - Wants identical muscle memory (hotkey trigger, `Mod+K` Action Panel, clipboard history, quicklinks, calculator) synced via dotfiles with zero account sign-in.
 2. **Keyboard-First Power User / Scripter:**
    - Already maintains a folder of Bash, Python, PowerShell, or Bun scripts (including Raycast Script Commands) and wants instant invocation with argument prompts and clean output views.
-3. **Extension Author:**
-   - Wants to build fast, keyboard-centric tools (`List`, `Grid`, `Detail`, `Form`, `ActionPanel`) with strict OS sandboxing and native performance, without shipping an Electron app.
+3. **Extension & Plugin Author:**
+   - Wants to build fast, keyboard-centric tools (`List`, `Grid`, `Detail`, `Form`, `ActionPanel`, inline providers, fallbacks, themes, or headless tools) in TypeScript/React (`@aerocast/api` + `@raycast/api` shim), WebAssembly/WIT (Rust, Go, Zig, C, Python), or stdio JSON-RPC executables—with strict OS sandboxing, batteries-included host services (`OAuth`, `Cache`, `LocalStorage`, `Preferences`), and native GPUI performance, without shipping an Electron app or depending on a closed store.
 
 ---
 
@@ -40,13 +40,14 @@ Raycast set the bar for keyboard-driven desktop launchers: sub-frame responsiven
 - **True Cross-Platform Parity:** Identical core semantics, ranking, Action Panel grammar, and TOML config across macOS, Linux (Wayland & X11), and Windows, with honest platform capability reporting where Wayland compositors impose protocol limits.
 - **Privacy by Default:** Zero telemetry, zero mandatory cloud accounts, padded XChaCha20-Poly1305 AEAD encryption + keyed deduplication for clipboard history, full key + RAM zeroization on screen lock, and strict password-manager exclusion.
 - **Low Resource Footprint:** `< 45 MB` private dirty memory on Linux (`< 55 MB` on macOS/Windows) when warm-hidden (excluding GPU driver shared mappings and active thumbnail LRU), `< 0.1%` idle CPU.
-- **Dotfiles-First Configuration:** Human-editable `~/.aerocast.toml` with additive defaults and layered `[os.*]` overrides, live hot-reload, and actionable `file:line:col` diagnostics.
+- **Pluggable Microkernel Architecture (Core Tenet from `v0.1.0`):** Built-in features (Apps, Calculator, Quicklinks, Clipboard, Snippets, Scripts, AeroGrid, File Search, Emoji, System) dogfood the **exact same** manifest, provider, command, view, action, preference, and fallback contract as third-party plugins. Any built-in plugin can be enabled, disabled, aliased, or replaced in `~/.aerocast.toml`. External plugins plug into one versioned protocol (`aerocast-plugin-v1`) across 4 progressive tiers (Built-in Rust, Raycast Script Commands, Polyglot WASM/WIT & Stdio JSON-RPC, and TypeScript/React with pluggable runtime host adapters) with zero-boot lazy activation and idle worker reaping.
+- **Dotfiles-First Configuration & Decentralized Plugins:** Human-editable `~/.aerocast.toml` with additive defaults, layered `[os.*]` overrides, declarative plugin sources (local paths, pinned Git URLs, or open JSON indexes), live hot-reload, and actionable `file:line:col` diagnostics.
 - **AeroGrid Companion Experience:** Automatic local IPC integration with AeroGrid for window/workspace switching without subprocess lag.
 
 ### Explicit Non-Goals (Up to `v1.0.0`)
 - **No Cloud Account, Sync Service, or Telemetry:** Config and snippets sync via the user's git/dotfiles or sync folder; encrypted clipboard stays local to the machine.
 - **No Built-In Hosted AI / LLM Subscription:** AI workflows can be built by users as Script Commands or Extensions bringing their own keys/endpoints.
-- **No Electron or WebView UI:** All native UI renders through GPUI.
+- **No Electron, WebView UI, or Deno Runtime:** All native UI renders through GPUI, and AeroCast never uses or embeds Deno.
 - **No Custom Full-Text File Content Indexing Engine:** File Search (`v0.5.0`) queries native OS indexes (Spotlight `mdfind`, Baloo/Tracker, Windows Search) or user-configured `fd` rather than running a duplicate background crawler.
 - **No SIP Disabling, Kernel Drivers, or `input`-Group Keylogger Daemons:** Operates strictly through documented OS user-space APIs (never asks Linux users to join the privileged `input` group).
 - **No Closed Extension Store Lock-In:** Extensions load from local paths or open git/manifest repositories.
@@ -55,7 +56,21 @@ Raycast set the bar for keyboard-driven desktop launchers: sub-frame responsiven
 
 ## 4. Functional Requirements
 
-### FR-1: Root Search & Application Launcher (`P0` — `v0.2.0`)
+### FR-0: Pluggable Microkernel, Provider Registry & Unified Plugin Contract (`P0` — `v0.1.0`)
+- **Dogfooded Built-In Providers:** Every built-in capability (`builtin.apps`, `builtin.calc`, `builtin.quicklinks`, `builtin.aerogrid`, `builtin.clipboard`, `builtin.snippets`, `builtin.scripts`, `builtin.files`, `builtin.emoji`, `builtin.system`) implements the universal plugin contract (`PluginManifest` + `ContributionPoints` + `ViewNode`/`ActionNode` + `Preferences`) rather than hardcoded core silos. Users can disable, re-prioritize, or swap any built-in provider in `~/.aerocast.toml` (e.g., swapping `builtin.aerogrid` for a Hyprland/Yabai plugin or `builtin.calc` for Qalculate).
+- **Declarative Contribution Points & Zero-Boot Lazy Activation:** Plugins declare static manifests (`plugin.toml` or Raycast-compatible `package.json`) indexed at startup without executing plugin code. Supported contribution points:
+  - `view` commands (`List`, `List.Dropdown`, `List.Item.Detail`, `Grid`, `Detail`, `Detail.Metadata`, `Form`)
+  - `no-view` commands (silent/toast/HUD/clipboard/IPC actions)
+  - `root-item-provider` (asynchronously cached items indexed directly into Root Search for `< 1 ms` lookup)
+  - `inline-provider` (live top-of-search instant answers or prefix-triggered results bounded by strict latency & `QueryGen` cancellation)
+  - `fallback` commands (receiving unmatched `fallbackText` when Root Search has no local hit)
+  - `background-refresh` (`interval >= 60 s`, paused while locked)
+  - `tool` (typed JSON-schema headless capabilities invocable via CLI, `launchCommand`, or local/BYOK automation)
+  - `theme` (pure declarative visual token bundles requiring zero code execution or capabilities)
+- **Typed Preferences & Inline Arguments:** Global and per-command declarative preferences (`text`, `password`, `checkbox`, `dropdown`, `file`, `directory`) editable in GPUI Settings or `[plugins."<id>".preferences]` in `~/.aerocast.toml` (`password` secrets stored exclusively in encrypted `store.db`, never plaintext TOML); missing required preferences auto-render a native Setup Form before launching the command. Commands may declare up to 3 inline root-search arguments (`text`, `password`, `dropdown`).
+- **Decentralized, Dotfiles-First Distribution:** Plugins load from local folders (`~/.config/aerocast/plugins/`), pinned Git repositories (`git+https://...#v1.2.0`), or open registry index JSONs, declarable in `~/.aerocast.toml` (`[[plugins]]`) for reproducible cross-machine sync.
+
+### FR-1: Root Search & Application Launcher (`P0` — `v0.2.0`, Built-In Provider `builtin.apps`)
 - Launch installed desktop applications across macOS (`.app` bundles + system utilities), Linux (XDG `.desktop` entries honoring `NoDisplay`/`OnlyShowIn`/`NotShowIn`/`Hidden`, Flatpak exports, and AppImage desktop entries), and Windows (Start Menu `.lnk`, `App Paths`, and UWP `shell:AppsFolder`).
 - Fuzzy subsequence matching with word-boundary bonuses, acronym matching (`vsc` -> `Visual Studio Code`), and persisted exponential-decay frecency scoring (`cast-storage` SQLite).
 - Custom command aliases, per-command direct global hotkeys, hiding/excluding noisy apps, and configurable `[search] fallback-commands` when no local item matches.
@@ -135,11 +150,23 @@ Raycast set the bar for keyboard-driven desktop launchers: sub-frame responsiven
   - Emoji & Unicode Symbol Picker (bundled offline CLDR dataset with keyword search and frecency)
   - Reload Config, Open Config in `$EDITOR`, Restart AeroCast, Export Diagnostics (`doctor`)
 
-### FR-10: Sandboxed Extension Runtime (`P1` — `v0.6.0`)
-- Out-of-process, OS-sandboxed extension host (Landlock + seccomp on Linux, Seatbelt denying direct FS/net on macOS, zero-capability AppContainer + Job Object on Windows) executing TypeScript/JavaScript extensions isolated from the daemon and UI.
-- Typed length-prefixed JSON-RPC declarative UI protocol (`List`, `Grid`, `Detail`, `Form`, `ActionPanel`, `Toast`, `Hud`, namespaced encrypted `LocalStorage`).
-- **Capability Manifest (`manifest.json`):** Default-deny permissions pinned by an approved capability hash in `store.db` (re-confirming in `ConfirmationDialog` on install or privilege escalation) and enforced in `cast-daemon` for `network` (strict URL parse, `.no_proxy()`, pinned resolved global-unicast IP, redirect re-checks stripping cross-origin credentials, response/timeout caps), `filesystem` (directory-handle `cap-std`, regular files only, read/write byte caps, zero symlink escape), `clipboard` (`clipboard.read` gated by `I4` + foreground-visible only, `clipboard.write` gated by visible + unlocked + size cap, `clipboard.paste` gated by one-shot user-activation token + `I10`), `exec` (scrubbed env + binary/arg policy), and `env`.
-- **`@aerocast/api` SDK:** Declarative component/hook API modeled closely on `@raycast/api` primitives (`List`, `Detail`, `Form`, `Grid`, `ActionPanel`, `Action`, `showToast`, `showHUD`, `Clipboard`, `LocalStorage`, `getPreferenceValues`) so porting community extensions is low-friction without chasing proprietary macOS-only Raycast internals.
+### FR-10: Polyglot Sandboxed Plugin Runtimes, Host Services & `@aerocast/api` (`P0` Core Protocol `v0.1.0` · Out-of-Process Hosts `v0.6.0`)
+- **One Protocol (`aerocast-plugin-v1`), Four Progressive Tiers:**
+  - **Tier 0 (`v0.1.0`–`v0.5.0`):** Built-in Rust providers compiled in-process (`< 1 ms` latency, 100% dogfooding the universal plugin contract).
+  - **Tier 1 (`v0.5.0`):** Raycast-compatible Script Commands (`@raycast.schemaVersion 1`) automatically adapted into standard commands.
+  - **Tier 2 (`v0.6.0`):** Polyglot out-of-process plugins via **WebAssembly Component Model (`wasm32-wasip2` + WIT via Wasmtime)** (single portable `.wasm` binary across all 3 OSes/architectures for Rust, Go, Zig, C, Python) AND **Stdio JSON-RPC executables** (Sunbeam / Pop-Launcher / Flow Launcher model for zero-SDK local CLI plugins).
+  - **Tier 3 (`v0.6.0`):** TypeScript/React extensions via **`@aerocast/api`** (custom JSX/React reconciler projecting `<List>`, `<List.Dropdown>`, `<List.Item.Detail>`, `<Grid>`, `<Detail>`, `<Detail.Metadata>`, `<Form>`, `<ActionPanel>`, `<Action.Push>`, `useNavigation`, `showToast`, `showHUD`, `Clipboard`, `LocalStorage`, `Cache`, `OAuth.PKCEClient`, `getPreferenceValues`, `launchCommand`, `environment.canAccess`) plus an opt-in **`@raycast/api` compatibility shim** (`@aerocast/raycast-compat`) that maps cross-platform Raycast primitives cleanly and reports unsupported macOS-only APIs honestly via `environment.canAccess(...)`.
+- **Pluggable Runtime Host Adapters:** Because `cast-daemon` communicates exclusively via the `PluginRuntimeHost` trait over `aerocast-plugin-v1`, AeroCast bundles lightweight zero-dependency **QuickJS** + **Wasmtime** hosts inside OS-sandboxed `aerocast-ext-host` by default, while allowing an opt-in **Node.js / Bun Raycast-Compat Host Adapter** (for npm-heavy community Raycast extensions; never Deno) to plug into the exact same capability broker and native GPUI renderer without bloating default installs.
+- **Zero-Direct-I/O OS Sandbox & Idle Reaping:** Every out-of-process host runs inside an OS sandbox (Landlock + seccomp on Linux, `(deny default)` Seatbelt on macOS, zero-capability AppContainer + Job Object on Windows) with lazy activation on demand, idle worker hibernation/reaping (`60 s` default TTL) to protect warm-hidden RAM, and immediate termination on `SessionLocked` (`I4`).
+- **Capability Manifest & Host Services:** Default-deny permissions pinned by cryptographic hash in `store.db` (`ext_grants`, re-confirming in `ConfirmationDialog` on install or privilege escalation) and enforced in `cast-daemon` for:
+  - `network` (strict URL parse, `.no_proxy()`, pinned resolved global-unicast IP, redirect re-checks stripping cross-origin credentials, response/timeout caps)
+  - `filesystem` (directory-handle `cap-std`, regular files only, read/write byte caps, zero symlink escape)
+  - `clipboard` (`clipboard.read` gated by `I4` + foreground-visible only, `clipboard.write` gated by visible + unlocked + size cap + `concealed: true` support, `clipboard.paste` gated by one-shot user-activation token + `I10`)
+  - `exec` (scrubbed `env_clear()` + binary/arg policy) and `env`
+  - `oauth` (host-managed `OAuth.PKCEClient` browser auth flow, loopback/`aerocast://oauth/callback` redirect handling, and encrypted token storage in `store.db` so plugins never implement raw auth flows or handle client secrets)
+  - `cross-plugin` (`launchCommand` between plugins with manifest allowlist or explicit user consent)
+  - `LocalStorage` (namespaced encrypted KV) & `Cache` (bounded disk-backed LRU per plugin)
+- **First-Class Plugin Developer Tooling:** `aerocast plugin init | dev | install | list | inspect | verify | remove` with live hot-reload into the active GPUI overlay, structured error overlays, manifest/capability linting, and latency/memory inspection.
 
 ---
 
@@ -162,12 +189,12 @@ Raycast set the bar for keyboard-driven desktop launchers: sub-frame responsiven
 
 ## 6. Release Milestones & Exit Criteria
 
-1. **`v0.1.0` Pure Core, Contracts & GPUI Spike:** Workspace crate DAG enforced by `xtask verify-deps`; `cast-core`, `cast-config`, `cast-cli-args`, `cast-calc`, `cast-script`, `cast-protocol`, `cast-platform`, `cast-ipc`, `cast-cli` passing L1 `proptest` invariants, L2 snapshots, and L4 fault-injection tests on all 3 OSes in CI; GPUI platform spike verifying macOS `NSPanel`, Wayland `layer-shell` recreate/monitor targeting, Windows `SW_HIDE`/`SW_SHOW`, Linux X11 packaging (`dlopen` vs split UI binaries), and warm-hidden memory baseline.
-2. **`v0.2.0` GPUI Shell, Storage Base & macOS Daily Driver:** Resident GPUI `NSPanel` overlay (`ActivationPolicy::Accessory`), `cast-storage` (SQLite + persisted frecency), Carbon hotkeys, `.app` launcher, calculator/units, quicklinks, Action Panel, ConfirmationDialog, AeroGrid IPC, and CLI working natively on macOS 13+.
-3. **`v0.3.0` Linux Daily Driver:** Supervised split `aerocast-daemon` + `aerocast-ui` over private `socketpair`, native Wayland `gpui::layer_shell` (KDE Plasma 6 / wlroots / Niri) + GNOME `xdg_toplevel` (`xdg_activation_v1` + optional GNOME Shell bridge over private UDS), XDG Portal `GlobalShortcuts`, pure-Rust X11 daemon backend (`zero libxcb`), and `.desktop` launcher.
-4. **`v0.4.0` Windows Daily Driver:** DirectX GPUI `PerMonitorV2` overlay, `RegisterHotKey`, Start Menu / UWP launcher, session-scoped Named Pipe SDDL IPC + `AllowSetForegroundWindow` handoff inside `cast-ipc`, and tray icon.
-5. **`v0.5.0` Power Utilities:** Encrypted clipboard history (OS keychain + domain-separated XChaCha20-Poly1305 + keyed dedup + lock-screen key/RAM zeroization + per-OS additive password manager denylist), snippets, Raycast Script Commands (`schemaVersion 1`), OS file search, and built-in system commands across all 3 OSes.
-6. **`v0.6.0` Sandboxed Extensions:** OS-sandboxed out-of-process QuickJS extension host, capability broker, `Grid` & `Form` GPUI views, `@aerocast/api` SDK, and first-party reference extensions.
+1. **`v0.1.0` Pure Microkernel Core, Plugin Contracts & GPUI Spike:** Workspace crate DAG enforced by `xtask verify-deps`; `cast-core` microkernel + universal plugin/provider registry (`cast-plugin-api` / `cast-protocol` `aerocast-plugin-v1` manifest, contribution points, `ViewNode`/`ActionNode`, capability & host-service contracts), `cast-config` (including `[[plugins]]` & per-plugin preferences/overrides), `cast-cli-args`, `cast-calc`, `cast-script`, `cast-platform`, `cast-ipc`, `cast-cli` passing L1 `proptest` invariants, L2 snapshots, and L4 fault-injection tests on all 3 OSes in CI; GPUI platform spike verifying macOS `NSPanel`, Wayland `layer-shell` recreate/monitor targeting, Windows `SW_HIDE`/`SW_SHOW`, Linux X11 packaging (`dlopen` vs split UI binaries), and warm-hidden memory baseline.
+2. **`v0.2.0` GPUI Shell, Storage Base & macOS Daily Driver:** Resident GPUI `NSPanel` overlay (`ActivationPolicy::Accessory`), `cast-storage` (SQLite + persisted frecency), Carbon hotkeys, first Tier-0 built-in plugins (`builtin.apps`, `builtin.calc`, `builtin.quicklinks`, `builtin.aerogrid`), Action Panel, ConfirmationDialog, theme plugin loader, and CLI working natively on macOS 13+.
+3. **`v0.3.0` Linux Daily Driver:** Supervised split `aerocast-daemon` + `aerocast-ui` over private `socketpair`, native Wayland `gpui::layer_shell` (KDE Plasma 6 / wlroots / Niri) + GNOME `xdg_toplevel` (`xdg_activation_v1` + optional GNOME Shell bridge over private UDS), XDG Portal `GlobalShortcuts`, pure-Rust X11 daemon backend (`zero libxcb`), and `.desktop` app provider.
+4. **`v0.4.0` Windows Daily Driver:** DirectX GPUI `PerMonitorV2` overlay, `RegisterHotKey`, Start Menu / UWP app provider, session-scoped Named Pipe SDDL IPC + `AllowSetForegroundWindow` handoff inside `cast-ipc`, and tray icon.
+5. **`v0.5.0` Power Utilities & Tier-1 Plugins:** Tier-0 built-in plugins for encrypted clipboard history (OS keychain + domain-separated XChaCha20-Poly1305 + keyed dedup + lock-screen key/RAM zeroization + per-OS additive password manager denylist), snippets, OS file search, emoji picker, and system commands across all 3 OSes, plus Tier-1 Raycast Script Commands (`schemaVersion 1`) adapter.
+6. **`v0.6.0` Polyglot Sandboxed Plugin Runtimes (Tiers 2 & 3):** OS-sandboxed out-of-process `aerocast-ext-host` (WASM Component Model / WIT via Wasmtime + QuickJS JS/TS host + Stdio JSON-RPC adapter), pluggable `PluginRuntimeHost` adapter architecture (enabling optional Node.js/Bun Raycast-compat host), capability broker + `OAuth.PKCEClient` + `Cache` + `LocalStorage` + `launchCommand`, `Grid` & `Form` GPUI views, `@aerocast/api` SDK + `@raycast/api` compat shim, `aerocast plugin init|dev|verify` DevTools, and first-party reference plugins across Rust/WASM, TypeScript/React, and Python/Stdio.
 7. **`v0.7.0` Hardening & Polish:** Fuzz corpus expansion, `cargo-mutants` on pure core crates, performance profiling against all NFR budgets, and accessibility/IME audit.
 8. **`v1.0.0` GA & Distribution:** Signed macOS DMG, Linux Homebrew formula + systemd unit + AppImage, Windows per-user WiX MSI, clean SAST/audit gates, and full documentation.
 
@@ -178,3 +205,4 @@ Raycast set the bar for keyboard-driven desktop launchers: sub-frame responsiven
 1. **GPUI Upstream vs Pinned Patchset & Linux X11 Packaging:** Validate during the `v0.1.0` spike whether upstream `gpui`/`gpui_platform` exposes all required window hooks and whether Linux ships a `dlopen`-based X11/Wayland `aerocast-ui` or split `aerocast-ui-{wayland,x11}` binaries.
 2. **Wayland Paste-to-Frontmost-App UX:** Confirmed default is honest `CopyToClipboard + HUD ("Copied — press Ctrl+V")` on compositors without synthetic paste, with opt-in GNOME bridge support for seamless auto-paste (KDE Plasma 6 uses `org_kde_plasma_window_management` for active-window attribution and defaults to copy + HUD).
 3. **Snippet Auto-Expansion (`post-v0.5.0`):** Launcher-triggered snippet pasting ships in `v0.5.0`; background keystroke auto-expansion is explicitly deferred post-`v0.5.0` pending secure per-OS input monitoring design (with `IsSecureEventInputEnabled` suppression on macOS and zero `input`-group requirement on Linux).
+4. **Optional Node.js / Bun Raycast-Compat Runtime Adapter (`v0.6.0+`):** Default bundled `aerocast-ext-host` ships zero-dependency QuickJS + Wasmtime (WASM/WIT) for minimal footprint and strict zero-direct-I/O OS sandboxing (never Deno). Because runtime hosts plug into `cast-daemon` behind `aerocast-plugin-v1`, decide post-`v0.6.0` whether to ship an opt-in Node.js/Bun compat adapter for npm-heavy community Raycast extensions (using user-installed Node.js/Bun) under a documented relaxed-sandbox trust tier or keep strict QuickJS/WASM-only sandboxing.
