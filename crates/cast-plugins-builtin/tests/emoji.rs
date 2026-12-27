@@ -2,7 +2,7 @@ use cast_config::AeroCastConfig;
 use cast_core::{CoreEffect, FrecencyRecord, LauncherState};
 use cast_platform::{BackendCapabilities, OsProfile, SimInstant, SimWallTime};
 use cast_plugin_api::{BuiltinPlugin, CatalogEntry, PluginActionOutcome, PluginId};
-use cast_plugins_builtin::EmojiPlugin;
+use cast_plugins_builtin::{CalcPlugin, EmojiPlugin};
 use cast_protocol::{ActionId, IconSpec, ListItem, StableCommandKey, UiIntent, ViewNode};
 use std::collections::{HashMap, HashSet};
 
@@ -43,6 +43,10 @@ fn legacy_keys_survive_and_copy_rejects_bad_actions_and_forged_payloads() {
     let entries = EmojiPlugin.root_items();
     for (id, g) in [
         ("rocket", "🚀"),
+        ("sparkles", "✨"),
+        ("fire", "🔥"),
+        ("check", "✅"),
+        ("lock", "🔒"),
         ("warning", "⚠️"),
         ("cmd", "⌘"),
         ("arrow-right", "→"),
@@ -71,7 +75,7 @@ fn legacy_keys_survive_and_copy_rejects_bad_actions_and_forged_payloads() {
                 "copy",
                 [("glyph".into(), "🚀\u{202e}bad".into())].into(),
             ),
-            (key.clone(), "copy", [("glyph".into(), "🔥".into())].into()),
+            (key.clone(), "copy", [("glyph".into(), "🌮".into())].into()),
         ] {
             assert!(
                 matches!(
@@ -86,9 +90,19 @@ fn legacy_keys_survive_and_copy_rejects_bad_actions_and_forged_payloads() {
 
 fn launcher(records: HashMap<StableCommandKey, FrecencyRecord>) -> LauncherState {
     let config = AeroCastConfig::default_for_profile(OsProfile::Macos);
+    configured_launcher(config, records)
+}
+
+fn configured_launcher(
+    config: AeroCastConfig,
+    records: HashMap<StableCommandKey, FrecencyRecord>,
+) -> LauncherState {
     let mut s = LauncherState::new(config, BackendCapabilities::all());
-    s.configure_plugins([EmojiPlugin.manifest()], &HashMap::new())
-        .unwrap();
+    s.configure_plugins(
+        [EmojiPlugin.manifest(), CalcPlugin.manifest()],
+        &HashMap::new(),
+    )
+    .unwrap();
     s.set_plugin_entries(
         &PluginId::new("builtin.emoji"),
         EmojiPlugin.root_items(),
@@ -98,6 +112,79 @@ fn launcher(records: HashMap<StableCommandKey, FrecencyRecord>) -> LauncherState
     s.load_frecency(records);
     assert!(s.show(None, SimInstant(1), SimWallTime(10)));
     s
+}
+
+#[test]
+fn custom_prefix_filters_fallbacks_and_obeys_result_limit() {
+    let config = AeroCastConfig::parse_for_profile(
+        r#"
+        [plugins."builtin.emoji"]
+        prefix = "glyph"
+        [aliases]
+        "builtin.emoji:picker" = "pick"
+        [search]
+        max-results = 5
+        fallback-commands = ["builtin.emoji:rocket"]
+        "#,
+        OsProfile::Macos,
+    )
+    .unwrap();
+    let mut s = configured_launcher(config, Default::default());
+    let picker = search(&mut s, "pick").remove(0);
+    activate(&mut s, &picker, "open");
+    assert_eq!(s.active_root_query().unwrap().1, "glyph ");
+    let first = search(&mut s, "GLYPH   ");
+    assert_eq!(first.len(), 5);
+    assert!(first.iter().all(|row| row.actions[0].id.0 == "copy"));
+    assert_eq!(first, search(&mut s, "glyph "));
+    assert!(search(&mut s, "glyph nonexistentqwerty").is_empty());
+    let ticket = s.active_root_query().unwrap().0;
+    let calc = CalcPlugin.inline_query("2+2", SimWallTime(13)).unwrap();
+    s.set_inline_results(ticket, [(calc.plugin_id.clone(), Some(calc))]);
+    assert!(
+        matches!(s.snapshot().active_view, Some(ViewNode::List{sections,..}) if sections.is_empty())
+    );
+    assert!(search(&mut s, "glyph \u{202e}rocket").is_empty());
+    assert_eq!(
+        search(&mut s, "glyph 1️⃣")[0].icon,
+        IconSpec::Emoji("1️⃣".into())
+    );
+}
+
+#[test]
+fn decay_and_repeated_activation_change_browse_order_without_merging_variants() {
+    let old = StableCommandKey::new("builtin.emoji", "rocket");
+    let recent = StableCommandKey::new("builtin.emoji", "fire");
+    let mut s = launcher(
+        [
+            (
+                old.clone(),
+                FrecencyRecord {
+                    score: 10.,
+                    last_used_epoch_secs: 11 - 7 * 86400 * 4,
+                },
+            ),
+            (
+                recent.clone(),
+                FrecencyRecord {
+                    score: 1.,
+                    last_used_epoch_secs: 11,
+                },
+            ),
+        ]
+        .into(),
+    );
+    assert_eq!(search(&mut s, "emoji ")[0].stable_key, recent);
+    let item = search(&mut s, "emoji rocket").remove(0);
+    assert_eq!(item.stable_key, old);
+    activate(&mut s, &item, "copy");
+    assert_eq!(search(&mut s, "emoji ")[0].stable_key, old);
+    let effects = activate(&mut s, &item, "copy");
+    assert!(matches!(effects.first(),Some(CoreEffect::PersistFrecency {score,..}) if *score>2.6));
+    assert_ne!(
+        search(&mut s, "emoji 👍🏽")[0].stable_key,
+        search(&mut s, "emoji 👍🏻")[0].stable_key
+    );
 }
 
 fn search(s: &mut LauncherState, q: &str) -> Vec<ListItem> {
@@ -140,6 +227,7 @@ fn activate(s: &mut LauncherState, item: &ListItem, action: &str) -> Vec<CoreEff
 #[test]
 fn picker_opens_in_launcher_and_scoped_search_handles_cldr_codes_and_zwj() {
     let mut s = launcher(HashMap::new());
+    assert_eq!(search(&mut s, "").len(), 1, "do not flood an idle launcher");
     let picker = search(&mut s, "emoji").remove(0);
     assert_eq!(picker.stable_key.command_id(), Some("picker"));
     assert!(activate(&mut s, &picker, "open").is_empty());
@@ -158,6 +246,11 @@ fn picker_opens_in_launcher_and_scoped_search_handles_cldr_codes_and_zwj() {
     }
     assert!(search(&mut s, "emoji zzzzzzzzzzzzzzz").is_empty());
     assert!(search(&mut s, "emoji U+D800").is_empty());
+    assert!(search(&mut s, &format!("emoji {}", "a ".repeat(5000))).is_empty());
+    assert_eq!(
+        search(&mut s, "emoji U+1F469")[0].icon,
+        IconSpec::Emoji("👩".into())
+    );
 }
 
 #[test]

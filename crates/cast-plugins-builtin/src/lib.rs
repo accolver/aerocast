@@ -7,6 +7,9 @@
 //! - `builtin.aerogrid`: Sibling AeroGrid IPC integration (auto-hidden if AeroGrid is absent)
 //! - `builtin.system`: Built-in AeroCast & system utility commands
 
+mod emoji;
+pub use emoji::EmojiPlugin;
+
 use cast_config::AeroCastConfig;
 use cast_core::{sanitize_quicklink_path, sanitize_quicklink_url};
 use cast_ipc::discover_aerogrid_socket;
@@ -704,84 +707,6 @@ impl BuiltinPlugin for SnippetsPlugin {
             text: body,
             concealed: false,
             hud: Some("Snippet Copied".into()),
-            hide_overlay: true,
-        }
-    }
-}
-
-/// Tier-0 Plugin: `builtin.emoji` (offline bundled Emoji & Unicode Symbol picker)
-pub struct EmojiPlugin;
-
-impl BuiltinPlugin for EmojiPlugin {
-    fn manifest(&self) -> PluginManifest {
-        builtin_manifest(
-            "builtin.emoji",
-            "Emoji & Symbols",
-            "Offline emoji and Unicode symbol picker",
-            vec![CommandContribution {
-                id: "picker".into(),
-                title: "Emoji Picker".into(),
-                subtitle: None,
-                mode: CommandMode::RootItemProvider,
-                keywords: vec!["emoji".into(), "symbol".into()],
-                prefix: None,
-                interval_secs: None,
-                arguments: Vec::new(),
-                preferences: Vec::new(),
-            }],
-        )
-    }
-
-    fn root_items(&self) -> Vec<CatalogEntry> {
-        let symbols = [
-            ("rocket", "🚀", "Rocket", vec!["launch", "ship", "fast"]),
-            ("sparkles", "✨", "Sparkles", vec!["magic", "new", "clean"]),
-            ("fire", "🔥", "Fire", vec!["hot", "lit", "flame"]),
-            ("check", "✅", "Check Mark", vec!["done", "pass", "ok"]),
-            ("warning", "⚠️", "Warning", vec!["alert", "caution"]),
-            ("lock", "🔒", "Locked", vec!["security", "crypto", "safe"]),
-            ("arrow-right", "→", "Right Arrow", vec!["arrow", "next"]),
-            ("cmd", "⌘", "Command Key", vec!["mac", "apple", "mod"]),
-        ];
-        symbols
-            .into_iter()
-            .map(|(id, glyph, name, kws)| {
-                let mut payload = BTreeMap::new();
-                payload.insert("glyph".into(), glyph.into());
-                CatalogEntry {
-                    stable_key: StableCommandKey::new("builtin.emoji", id),
-                    plugin_id: PluginId::new("builtin.emoji"),
-                    title: format!("{glyph}  {name}"),
-                    subtitle: Some("Emoji & Symbol".into()),
-                    keywords: kws.into_iter().map(String::from).collect(),
-                    icon: IconSpec::Emoji(glyph.into()),
-                    category: "Symbol".into(),
-                    priority: -5,
-                    actions: vec![ActionNode {
-                        id: ActionId("copy".into()),
-                        title: "Copy Symbol".into(),
-                        shortcut: Some("Enter".into()),
-                        destructive: false,
-                        section: None,
-                    }],
-                    payload,
-                }
-            })
-            .collect()
-    }
-
-    fn execute(
-        &self,
-        _stable_key: &StableCommandKey,
-        _action_id: &str,
-        payload: &BTreeMap<String, String>,
-        _fallback_text: Option<&str>,
-    ) -> PluginActionOutcome {
-        let glyph = payload.get("glyph").cloned().unwrap_or_default();
-        PluginActionOutcome::CopyToClipboard {
-            text: glyph.clone(),
-            concealed: false,
-            hud: Some(format!("Copied {glyph}")),
             hide_overlay: true,
         }
     }

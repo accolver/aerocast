@@ -161,22 +161,31 @@ impl LauncherState {
         let mut items: Vec<ListItem> = Vec::new();
 
         // 2. Indexed root catalog ranked deterministically (I3)
-        let q_trim = query.trim();
-        let q_lower = q_trim.to_ascii_lowercase();
+        let scope = self.scope(&query);
+        let q_lower = scope
+            .as_ref()
+            .map_or(query.trim(), |(_, rest)| *rest)
+            .to_ascii_lowercase();
+        let picker = scope::PickerFilter::new(self, &q_lower, scope.map(|(key, _)| key));
 
         let mut scored = Vec::with_capacity(self.entries.len());
 
         for (id, entry) in &self.entries {
+            if !picker.includes(entry) {
+                continue;
+            }
             let alias_match = self
                 .config
                 .aliases
                 .get(entry.stable_key.as_str())
                 .is_some_and(|a| !q_lower.is_empty() && a.eq_ignore_ascii_case(&q_lower));
 
-            let fuzzy = if q_lower.is_empty() {
-                Some(0)
-            } else if alias_match {
+            let fuzzy = if alias_match {
                 Some(10_000)
+            } else if picker.handles(entry) {
+                picker.score(&self.titles[id], entry)
+            } else if q_lower.is_empty() {
+                Some(0)
             } else {
                 let title_score = fuzzy_score(&q_lower, &entry.title);
                 let kw_score = entry
@@ -241,14 +250,16 @@ impl LauncherState {
             return;
         };
         let q_trim = query.trim();
+        let scoped = self.scope(query).is_some();
         let mut items: Vec<_> = self
             .inline_results
             .values()
+            .filter(|_| !scoped)
             .map(|(_, r)| r.item.clone())
             .chain(self.ranked.iter().cloned())
             .collect();
         // 3. Fallback commands when query is non-empty and no local hits matched
-        if !q_trim.is_empty() && items.is_empty() {
+        if !scoped && !q_trim.is_empty() && items.is_empty() {
             for fb_key in &self.config.search.fallback_commands {
                 if let Some(entry) = self
                     .by_key

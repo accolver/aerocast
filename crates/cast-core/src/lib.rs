@@ -24,6 +24,7 @@ use zeroize::{Zeroize, Zeroizing};
 mod catalog;
 mod clipboard;
 mod registry;
+mod scope;
 
 pub use catalog::{decay_frecency, fuzzy_score};
 pub use registry::{PluginRegistry, RegisteredPlugin};
@@ -955,6 +956,19 @@ impl LauncherState {
                 };
 
                 if let Some((stable_key, item_title, is_destructive, query)) = resolved {
+                    if action_id.0 == "open" && !is_destructive {
+                        if let Some(prefix) = self.catalog_prefix(&stable_key) {
+                            return self.handle_intent(
+                                UiIntent::QueryChanged {
+                                    session_id,
+                                    frame_id,
+                                    query: format!("{prefix} "),
+                                },
+                                now,
+                                wall_now,
+                            );
+                        }
+                    }
                     // Check inline results first (e.g. builtin.calc)
                     if let Some((_, inline)) = self
                         .inline_results

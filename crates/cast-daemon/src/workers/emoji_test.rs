@@ -50,6 +50,8 @@ fn emoji_through_default_catalog_worker_clipboard_and_sqlite() {
         panic!()
     };
     let item = &sections[0].items[0];
+    assert_eq!(item.stable_key.plugin_id(), Some(id.as_str()));
+    assert_eq!(item.actions[0].id.0, "copy");
     assert!(item.title.contains("👩🏽‍💻"));
     sender.ui(UiIntent::Activate {
         session_id,
