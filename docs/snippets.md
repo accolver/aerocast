@@ -19,6 +19,16 @@ name = "Thank you"
 text = "Thank you, {cursor}!"
 ```
 
+For `{clipboard}` reads, explicitly enable clipboard access in
+`~/.aerocast.toml`. The clipboard history integration changes the default to
+`false`. This setting also enables clipboard history in that integration;
+templates without `{clipboard}` do not require it.
+
+```toml
+[clipboard]
+enabled = true
+```
+
 Run `aerocast reload-config` or restart the daemon. Search for the name, ID
 or “snippet”, select the entry and press **Enter**. Entries using the clipboard
 are labeled. The template body does not appear in the search catalog.
@@ -75,7 +85,12 @@ window or history. It requires XFixes and a selection owner with a complete
 `WM_CLASS` (two nonempty ASCII fields, at most 1 KiB together). Both fields
 are checked against the configured exclusions before requesting `TARGETS`.
 The reader rechecks the window ID and both fields before and after the text
-transfer and rejects selection changes. Attribution is required even if
+transfer and rejects selection changes. The activation and lock checks also
+run after blocking steps, before requesting text, and before retrieving its
+bytes. Dismissing the launcher or locking while `TARGETS` is pending prevents
+the text request. A request already sent cannot be recalled; if cancellation
+occurs during conversion, the reader skips the subsequent property fetch.
+Attribution is required even if
 history allows unknown sources. `WM_CLASS` is client-supplied, not authenticated;
 an intermediary clipboard manager may be the owner instead of the original
 application. Owners without a usable class are rejected.
@@ -136,3 +151,12 @@ paths and `RUST_FONTCONFIG_DLOPEN=1`, via `heavy.cjs wait` / `claim`:
   passed eight backend tests and twelve daemon tests. Mock transport tests
   include byte/target limits and a blocked exchange. No real X server,
   desktop clipboard or native paste was exercised.
+
+### In-flight cancellation regression
+
+* Red: `cargo test -j 3 -p cast-backend-linux x11_snippet_cancel` failed
+  both delayed-response tests with “retrieved text after cancellation”.
+* Green: `cargo test -j 3 -p cast-backend-linux -p cast-daemon --no-fail-fast snippet`
+  passed 10 backend and 13 daemon tests. The mock transport pauses at
+  `TARGETS` and at payload notification. The daemon test verifies dismissal
+  and immediate lock-epoch revocation before the Brain processes the lock.

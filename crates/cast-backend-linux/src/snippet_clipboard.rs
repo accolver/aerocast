@@ -17,16 +17,17 @@ const MAX_TARGETS: usize = 128;
 
 pub(super) fn read(policy: &ClipboardTextPolicy) -> Option<ClipboardCapture> {
     static BUSY: AtomicBool = AtomicBool::new(false);
-    if policy.max_bytes == 0 || Instant::now() >= policy.deadline {
+    if policy.max_bytes == 0 || !policy.live() {
         return None;
     }
     let policy = ClipboardTextPolicy {
         excluded_apps: policy.excluded_apps.clone(),
         max_bytes: policy.max_bytes.min(MAX_TEXT),
         deadline: policy.deadline.min(Instant::now() + Duration::from_secs(2)),
+        cancelled: policy.cancelled.clone(),
     };
     bounded(&BUSY, policy.deadline, move || {
-        let mut x = x11::Selection::open(policy.deadline)?;
+        let mut x = x11::Selection::open(&policy)?;
         fetch(&mut x, &policy)
     })
 }
@@ -72,7 +73,8 @@ trait Transport {
     fn owner(&mut self) -> Option<(Window, GetPropertyReply)>;
     fn targets(&mut self) -> Option<GetPropertyReply>;
     fn name(&mut self, atom: Atom) -> Option<String>;
-    fn data(&mut self, target: Atom, cap: usize) -> Option<GetPropertyReply>;
+    fn request_data(&mut self, target: Atom) -> Option<()>;
+    fn retrieve_data(&mut self, cap: usize) -> Option<GetPropertyReply>;
 }
 
 fn complete(reply: &GetPropertyReply, kind: Atom, format: u8, cap: usize) -> bool {
@@ -93,7 +95,7 @@ struct Owner {
 }
 
 fn identity(x: &mut impl Transport, p: &ClipboardTextPolicy) -> Option<Owner> {
-    if Instant::now() >= p.deadline {
+    if !p.live() {
         return None;
     }
     let (window, reply) = x.owner()?;
@@ -120,14 +122,14 @@ fn identity(x: &mut impl Transport, p: &ClipboardTextPolicy) -> Option<Owner> {
     })
 }
 
-fn plain_text_target(x: &mut impl Transport, deadline: Instant) -> Option<Atom> {
+fn plain_text_target(x: &mut impl Transport, p: &ClipboardTextPolicy) -> Option<Atom> {
     let targets = x.targets()?;
     if !complete(&targets, AtomEnum::ATOM.into(), 32, MAX_TARGETS * 4) {
         return None;
     }
     let mut best = None;
     for atom in targets.value32()? {
-        if atom == 0 || Instant::now() >= deadline {
+        if atom == 0 || !p.live() {
             return None;
         }
         // Inspect the entire offer even after finding UTF8_STRING. An allowlist
@@ -153,14 +155,18 @@ fn fetch(x: &mut impl Transport, p: &ClipboardTextPolicy) -> Option<ClipboardCap
         return None;
     }
     let owner = identity(x, p)?;
-    if Instant::now() >= p.deadline {
+    if !p.live() {
         return None;
     }
-    let target = plain_text_target(x, p.deadline)?;
-    if identity(x, p)? != owner || Instant::now() >= p.deadline {
+    let target = plain_text_target(x, p)?;
+    if identity(x, p)? != owner || !p.live() {
         return None;
     }
-    let reply = x.data(target, cap)?;
+    x.request_data(target)?;
+    if !p.live() {
+        return None;
+    }
+    let reply = x.retrieve_data(cap)?;
     let valid = complete(&reply, target, 8, cap);
     let raw = Zeroizing::new(reply.value);
     if !valid || identity(x, p)? != owner || raw.contains(&0) {

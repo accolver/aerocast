@@ -17,28 +17,32 @@ impl BrainHost {
         move || cancelled() || (activated && generation.load(Ordering::Acquire) != expected)
     }
 
+    pub(super) fn snippet_read_policy(&self) -> ClipboardTextPolicy {
+        let cfg = &self.state.config().clipboard;
+        ClipboardTextPolicy {
+            excluded_apps: cfg.excluded_apps.clone(),
+            max_bytes: cfg.max_item_mb.saturating_mul(1024 * 1024).min(1024 * 1024),
+            deadline: Instant::now() + Duration::from_secs(2),
+            cancelled: Arc::new(self.action_cancellation(true)),
+        }
+    }
+
     pub(super) fn expand_template(&mut self, template: String) {
         let Some((ticket, _)) = self.state.active_root_query() else {
             return;
         };
-        let cfg = &self.state.config().clipboard;
-        let read = if cfg.enabled && template.contains("{clipboard}") {
-            let policy = ClipboardTextPolicy {
-                excluded_apps: cfg.excluded_apps.clone(),
-                max_bytes: cfg.max_item_mb.saturating_mul(1024 * 1024).min(1024 * 1024),
-                deadline: Instant::now() + Duration::from_secs(2),
-            };
+        let read = if self.state.config().clipboard.enabled && template.contains("{clipboard}") {
+            let policy = self.snippet_read_policy();
             let deadline = policy.deadline;
             let backend = self.backend.clone();
-            let cancelled = self.action_cancellation(true);
             let (tx, rx) = sync_channel(1);
             // One bounded lane, never one thread per clipboard request. A
             // misbehaving provider cannot hold the action worker indefinitely.
             let read = move || {
-                if cancelled() || Instant::now() >= deadline || backend.is_session_locked() {
+                if !policy.live() || backend.is_session_locked() {
                     return;
                 }
-                if cancelled() || Instant::now() >= deadline {
+                if !policy.live() {
                     return;
                 }
                 let value = backend

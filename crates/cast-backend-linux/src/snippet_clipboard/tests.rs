@@ -1,12 +1,14 @@
 use super::*;
 use cast_platform::{ClipboardSensitivity, OsProfile, PlatformBackend};
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 fn policy() -> ClipboardTextPolicy {
     ClipboardTextPolicy {
         excluded_apps: vec!["Bitwarden".into()],
         max_bytes: 7,
         deadline: Instant::now() + Duration::from_secs(1),
+        cancelled: Arc::new(|| false),
     }
 }
 
@@ -31,6 +33,9 @@ struct Mock {
     payload: GetPropertyReply,
     requests: Vec<(Atom, usize)>,
     target_reads: usize,
+    pending: Option<Atom>,
+    on_targets: Option<Box<dyn FnOnce() + Send>>,
+    on_notify: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Mock {
@@ -45,6 +50,9 @@ impl Mock {
             payload: property(100u32, 8, "héllo!".as_bytes()),
             requests: vec![],
             target_reads: 0,
+            pending: None,
+            on_targets: None,
+            on_notify: None,
         }
     }
 }
@@ -55,15 +63,72 @@ impl Transport for Mock {
     }
     fn targets(&mut self) -> Option<GetPropertyReply> {
         self.target_reads += 1;
+        if let Some(f) = self.on_targets.take() {
+            f();
+        }
         Some(self.offered.clone())
     }
     fn name(&mut self, id: Atom) -> Option<String> {
         self.names.get(id.checked_sub(100)? as usize).cloned()
     }
-    fn data(&mut self, target: Atom, cap: usize) -> Option<GetPropertyReply> {
+    fn request_data(&mut self, target: Atom) -> Option<()> {
+        self.pending = Some(target);
+        if let Some(f) = self.on_notify.take() {
+            f();
+        }
+        Some(())
+    }
+    fn retrieve_data(&mut self, cap: usize) -> Option<GetPropertyReply> {
+        let target = self.pending.take()?;
         self.requests.push((target, cap));
         Some(self.payload.clone())
     }
+}
+
+#[test]
+fn x11_snippet_cancel_during_targets_never_requests_text() {
+    delayed_response(true);
+}
+
+#[test]
+fn x11_snippet_cancel_during_notify_never_retrieves_text() {
+    delayed_response(false);
+}
+
+fn delayed_response(targets: bool) {
+    let mut x = Mock::new(&["UTF8_STRING"]);
+    let (started, ready) = sync_channel(1);
+    let (release, wait) = sync_channel(1);
+    let block = Box::new(move || {
+        started.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(2)).unwrap();
+    });
+    if targets {
+        x.on_targets = Some(block);
+    } else {
+        x.on_notify = Some(block);
+    }
+    let revoked = Arc::new(AtomicBool::new(false));
+    let flag = revoked.clone();
+    let p = ClipboardTextPolicy {
+        cancelled: Arc::new(move || flag.load(Ordering::Acquire)),
+        ..policy()
+    };
+    let worker = std::thread::spawn(move || {
+        let result = fetch(&mut x, &p);
+        (x, result)
+    });
+    ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    revoked.store(true, Ordering::Release);
+    release.send(()).unwrap();
+    let (x, result) = worker.join().unwrap();
+    assert!(x.requests.is_empty(), "retrieved text after cancellation");
+    assert_eq!(
+        x.pending,
+        (!targets).then_some(100),
+        "requested text after cancellation"
+    );
+    assert!(result.is_none());
 }
 
 #[test]
