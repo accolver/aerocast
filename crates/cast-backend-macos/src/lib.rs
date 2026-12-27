@@ -91,6 +91,15 @@ impl PlatformBackend for MacOsBackend {
             scan_app_dir(&dir, 0, &mut seen_ids, &mut apps);
         }
 
+        let finder_path = Path::new("/System/Library/CoreServices/Finder.app");
+        if finder_path.exists() {
+            if let Some(app) = parse_app_bundle(finder_path) {
+                if seen_ids.insert(app.app_id.clone()) {
+                    apps.push(app);
+                }
+            }
+        }
+
         apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         Ok(apps)
     }
@@ -234,6 +243,11 @@ fn parse_app_bundle(bundle_path: &Path) -> Option<InstalledApp> {
     if let Some(short) = app_id.split('.').next_back() {
         keywords.push(short.to_string());
     }
+    for alias in app_aliases(&app_id) {
+        if !keywords.iter().any(|k| k.eq_ignore_ascii_case(alias)) {
+            keywords.push((*alias).to_string());
+        }
+    }
 
     Some(InstalledApp {
         app_id,
@@ -241,6 +255,70 @@ fn parse_app_bundle(bundle_path: &Path) -> Option<InstalledApp> {
         path: bundle_path.to_path_buf(),
         keywords,
     })
+}
+
+fn app_aliases(bundle_id: &str) -> &'static [&'static str] {
+    match bundle_id.to_ascii_lowercase().as_str() {
+        "com.apple.systempreferences" => &[
+            "system preferences",
+            "preferences",
+            "prefs",
+            "settings",
+            "control panel",
+            "config",
+            "update",
+            "software update",
+        ],
+        "com.apple.finder" => &["files", "explorer", "folders", "file manager"],
+        "com.apple.activitymonitor" => &[
+            "task manager",
+            "cpu",
+            "memory",
+            "ram",
+            "processes",
+            "top",
+            "htop",
+            "performance",
+        ],
+        "com.apple.terminal" => &[
+            "shell",
+            "console",
+            "cli",
+            "bash",
+            "zsh",
+            "command line",
+            "prompt",
+        ],
+        "com.mitchellh.ghostty"
+        | "com.googlecode.iterm2"
+        | "net.kovidgoyal.kitty"
+        | "org.alacritty"
+        | "dev.warp.warp-stable" => &["terminal", "shell", "console", "cli", "bash", "zsh"],
+        "com.apple.safari"
+        | "com.google.chrome"
+        | "com.brave.browser"
+        | "org.mozilla.firefox"
+        | "company.thebrowser.browser" => &["browser", "web", "internet"],
+        "com.apple.calculator" => &["math", "calc"],
+        "com.apple.screenshot.launcher" => &["screenshot", "capture", "snip", "screen recording"],
+        "com.apple.diskutility" => &["storage", "drive", "disk", "format", "partition", "ssd"],
+        "com.apple.keychainaccess" => &["passwords", "certificates", "secrets", "credentials"],
+        "com.apple.passwords" => &["keychain", "login", "credentials", "2fa", "passkeys"],
+        "com.apple.console" => &["logs", "syslog", "crash"],
+        "com.apple.preview" => &["pdf", "image viewer", "photos"],
+        "com.apple.notes" => &["memo", "notepad", "pad"],
+        "com.apple.ical" => &["calendar", "schedule", "events", "date"],
+        "com.apple.mail" => &["email", "inbox", "messages"],
+        "com.apple.mobilesms" => &["imessage", "sms", "text", "chat"],
+        "com.apple.facetime" => &["video call", "call", "meeting"],
+        "com.apple.appstore" => &["install", "software", "updates", "apps"],
+        "com.apple.textedit" => &["editor", "notepad", "txt", "rtf"],
+        "com.apple.music" => &["itunes", "songs", "audio"],
+        "com.apple.photos" => &["images", "pictures", "gallery"],
+        "com.apple.dt.xcode" => &["ide", "swift", "ios", "developer"],
+        "com.microsoft.vscode" => &["code", "editor", "ide", "vscode"],
+        _ => &[],
+    }
 }
 
 /// Configures `NSApplicationActivationPolicy::Accessory` on macOS so AeroCast
@@ -377,11 +455,114 @@ mod macos_native {
         notify(Unavailable);
     }
 
+    /// Extracts searchable text from an already-validated PNG image using macOS Vision (`VNRecognizeTextRequest`).
+    /// Operates strictly on in-memory `NSData` inside `autoreleasepool` + `objc2::exception::catch` with `Fast` level.
+    pub(crate) fn recognize_text_from_png(png_bytes: &[u8]) -> Option<String> {
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyClass, AnyObject};
+        use objc2::{msg_send, sel};
+        use objc2_foundation::{NSArray, NSData, NSDictionary, NSError};
+        use zeroize::Zeroizing;
+
+        if png_bytes.is_empty() {
+            return None;
+        }
+
+        #[link(name = "Vision", kind = "framework")]
+        unsafe extern "C" {
+            // Concrete symbol reference prevents ld64/ld-prime from dead-stripping Vision.framework.
+            static VNImageOptionProperties: *const c_void;
+        }
+        if std::ptr::addr_of!(VNImageOptionProperties).is_null() {
+            return None;
+        }
+
+        // SAFETY: Catches any Objective-C NSException from Vision before it can unwind across Rust FFI.
+        let caught = unsafe {
+            objc2::exception::catch(std::panic::AssertUnwindSafe(|| {
+                objc2::rc::autoreleasepool(|_| {
+                    let handler_cls = AnyClass::get(c"VNImageRequestHandler")?;
+                    let req_cls = AnyClass::get(c"VNRecognizeTextRequest")?;
+
+                    let ns_data = NSData::with_bytes(png_bytes);
+                    let options: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::new();
+
+                    // SAFETY: Valid ObjC alloc/init with non-nil `NSData` and non-nil empty `NSDictionary`.
+                    let handler: Option<Retained<AnyObject>> = {
+                        let raw: *mut AnyObject = msg_send![handler_cls, alloc];
+                        let init: *mut AnyObject =
+                            msg_send![raw, initWithData: &*ns_data, options: &*options];
+                        Retained::from_raw(init)
+                    };
+                    let handler = handler?;
+
+                    // SAFETY: Valid ObjC alloc/init for `VNRecognizeTextRequest` returning a +1 retained object.
+                    let request: Option<Retained<AnyObject>> = {
+                        let raw: *mut AnyObject = msg_send![req_cls, alloc];
+                        let init: *mut AnyObject = msg_send![raw, init];
+                        Retained::from_raw(init)
+                    };
+                    let request = request?;
+
+                    // 1 = VNRequestTextRecognitionLevelFast (low latency, bounded memory).
+                    let _: () = msg_send![&*request, setRecognitionLevel: 1isize];
+                    let _: () = msg_send![&*request, setUsesLanguageCorrection: true];
+
+                    let requests = NSArray::from_slice(&[&*request]);
+                    let mut err: *mut NSError = std::ptr::null_mut();
+                    let ok: bool =
+                        msg_send![&*handler, performRequests: &*requests, error: &mut err];
+                    if !ok || !err.is_null() {
+                        return None;
+                    }
+
+                    let results: Option<Retained<NSArray<AnyObject>>> =
+                        msg_send![&*request, results];
+                    let results = results?;
+
+                    let mut out = Zeroizing::new(String::new());
+                    for obs in results.iter() {
+                        let can_top: bool =
+                            msg_send![&*obs, respondsToSelector: sel!(topCandidates:)];
+                        if !can_top {
+                            continue;
+                        }
+                        let candidates: Option<Retained<NSArray<AnyObject>>> =
+                            msg_send![&*obs, topCandidates: 1usize];
+                        let Some(candidates) = candidates else {
+                            continue;
+                        };
+                        if let Some(best) = candidates.firstObject() {
+                            let s: Option<Retained<NSString>> = msg_send![&*best, string];
+                            if let Some(s) = s {
+                                let line = Zeroizing::new(s.to_string());
+                                let trimmed = line.trim();
+                                if !trimmed.is_empty() {
+                                    if !out.is_empty() {
+                                        out.push(' ');
+                                    }
+                                    out.push_str(trimmed);
+                                    if out.len() >= 1536 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (!out.is_empty()).then(|| std::mem::take(&mut *out))
+                })
+            }))
+        };
+        caught.ok().flatten()
+    }
+
     pub fn watch(watch: &dyn cast_platform::clipboard::Watch) {
-        use cast_platform::clipboard::{choose, decode};
+        use cast_platform::clipboard::{choose, decode_with_ocr};
         use zeroize::Zeroizing;
         let mut last = None;
-        watch.status("NSPasteboard: owner unknown; foreground can only veto a capture");
+        watch.status(
+            "NSPasteboard: best-effort frontmost app attribution; background writers cannot be verified",
+        );
         loop {
             std::thread::sleep(std::time::Duration::from_millis(200));
             let Some(policy) = watch.policy() else {
@@ -394,23 +575,28 @@ mod macos_native {
                 last = None;
                 continue;
             }
-            watch.status("NSPasteboard owner unknown; foreground veto only, background copies cannot be attributed");
+            watch.status(
+                "NSPasteboard: best-effort frontmost app attribution; background writers cannot be verified",
+            );
             objc2::rc::autoreleasepool(|_| {
                 let pb = NSPasteboard::generalPasteboard();
                 let count = pb.changeCount();
-                let source = frontmost_app().map(|a| (a.pid, a.app_id));
+                let front = frontmost_app().map(|a| (a.pid, a.app_id, a.name));
+                let source_id = front
+                    .as_ref()
+                    .map(|(pid, app_id, _)| (*pid, app_id.clone()));
                 let Some((e, r, n, before)) =
-                    last.replace((policy.epoch, policy.revision, count, source.clone()))
+                    last.replace((policy.epoch, policy.revision, count, source_id.clone()))
                 else {
                     return;
                 };
                 if e != policy.epoch
                     || r != policy.revision
                     || n == count
-                    || before != source
+                    || before != source_id
                     || !policy.allows_foreground(
                         before.as_ref().map(|a| a.1.as_str()),
-                        source.as_ref().map(|a| a.1.as_str()),
+                        source_id.as_ref().map(|a| a.1.as_str()),
                     )
                 {
                     return;
@@ -423,13 +609,34 @@ mod macos_native {
                 };
                 if data.length() > policy.cap
                     || pb.changeCount() != count
-                    || frontmost_app().map(|a| (a.pid, a.app_id)) != source
+                    || frontmost_app().map(|a| (a.pid, a.app_id)) != source_id
                 {
                     return;
                 }
+                let source_label = front.as_ref().and_then(|(_, app_id, name)| {
+                    let raw = if !name.trim().is_empty() {
+                        name.trim()
+                    } else {
+                        app_id.trim()
+                    };
+                    if raw.is_empty() {
+                        None
+                    } else {
+                        // Bound source label length on a UTF-8 char boundary to prevent bloat from hostile names.
+                        Some(raw.chars().take(128).collect::<String>())
+                    }
+                });
                 let bytes = Zeroizing::new(data.to_vec());
-                if let Some(text) = decode(mime, &bytes, policy.cap) {
-                    watch.submit(&policy, None, Zeroizing::new(text));
+                if let Some(text) =
+                    decode_with_ocr(mime, &bytes, policy.cap, recognize_text_from_png)
+                {
+                    // Re-check policy after OCR to ensure lock/sleep/config changes drop the capture (I4).
+                    let still_valid = watch
+                        .policy()
+                        .is_some_and(|now| now.epoch == policy.epoch && now.revision == policy.revision);
+                    if still_valid {
+                        watch.submit(&policy, source_label, Zeroizing::new(text));
+                    }
                 }
             });
         }
@@ -640,5 +847,36 @@ mod macos_native {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::app_aliases;
+
+    #[test]
+    fn app_aliases_matches_case_insensitively_and_returns_empty_for_unknown() {
+        assert!(app_aliases("com.apple.ActivityMonitor").contains(&"task manager"));
+        assert!(app_aliases("com.apple.systempreferences").contains(&"preferences"));
+        assert!(app_aliases("COM.APPLE.FINDER").contains(&"file manager"));
+        assert!(app_aliases("com.example.unknown").is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vision_ocr_handles_empty_malformed_and_valid_png_safely() {
+        use super::macos_native::recognize_text_from_png;
+
+        assert_eq!(recognize_text_from_png(&[]), None);
+        assert_eq!(recognize_text_from_png(b"not a png at all"), None);
+        // Valid 1x1 white PNG: exercises full Vision.framework FFI + exception catch without crashing.
+        const ONE_BY_ONE_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xFF, 0xFF, 0x3F, 0x00, 0x05, 0xFE, 0x02, 0xFE, 0xDC, 0xCC, 0x59,
+            0xE7, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        assert_eq!(recognize_text_from_png(ONE_BY_ONE_PNG), None);
     }
 }

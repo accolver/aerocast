@@ -35,12 +35,13 @@ accepts history actions, including with `allow-cli-clipboard = true`.
 `aerocast doctor` reports the watcher, unknown-source policy, and storage mode.
 No item data or application names are included.
 
-* macOS: NSPasteboard change count, marker checks, Apple Keychain. The owner
-  is **unknown**. Set `allow-unknown-source = true` to allow capture. A change
-  of foreground PID/bundle between samples or during the read vetoes capture,
-  as does a denylisted foreground app. A background writer and fast transitions
-  between samples cannot be identified; the foreground ID is never stored as
-  the owner. The writer attaches
+* macOS: NSPasteboard change count, marker checks, Apple Keychain. The
+  clipboard owner is **unknown**, so strict `allow-unknown-source = false`
+  still disables capture on macOS. Set `allow-unknown-source = true` to allow
+  capture; when enabled, the frontmost app name is stored as a best-effort
+  source label. A change of foreground PID/bundle between samples or during the
+  read vetoes capture, as does a denylisted foreground app. A background writer
+  and fast transitions between samples cannot be identified. The writer attaches
   `io.aerocast.self-echo`. Polling can miss rapid copies.
 * Linux X11: XFixes CLIPBOARD owner notifications, owner WM_CLASS when
   present, TARGETS checks. Owners can omit or spoof their identity. Large
@@ -63,8 +64,9 @@ No item data or application names are included.
 UTF-8 text, HTML fallback, local file URIs as paths, PNG, BMP and macOS TIFF
 are supported. Text projections are plain text; RTF-only and remote URI
 offers are skipped. Images are normalized to PNG under decode limits and use
-a small RGB preview, not the shared GPUI image cache. Source and UTC timestamp
-are shown with type/pin badges, not native source icons.
+a small RGB preview, not the shared GPUI image cache. Source and local-time
+timestamp (without a timezone suffix) are shown with type/pin badges, not
+native source icons.
 
 ## Storage and lifecycle
 

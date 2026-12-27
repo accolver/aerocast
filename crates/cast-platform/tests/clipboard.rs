@@ -45,7 +45,7 @@ fn image_envelopes_round_trip_without_text_spoofing() {
         .unwrap();
     let image = decode("image/bmp", bytes.get_ref(), 65536).unwrap();
     let thumb = preview(&image).unwrap();
-    assert!(thumb.starts_with("\0PNG 32×16\n24:12:"));
+    assert!(thumb.starts_with("\0PNG 32×16\nJ:32:16:"));
     assert!(thumb.len() < 4096);
     assert!(png_bytes(thumb).is_none());
     assert!(decode("text/plain", image.as_bytes(), 65536).is_none());
@@ -90,4 +90,32 @@ fn foreground_is_not_ownership_and_transitions_are_ambiguous() {
     assert!(!p.allows_foreground(Some("editor"), Some("other")));
     assert!(!p.allows_foreground(Some("Secret"), Some("secret")));
     assert!(p.allows_foreground(Some("editor"), Some("editor")));
+}
+
+#[test]
+fn image_ocr_envelope_stays_under_preview_budget_and_validates_strictly() {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(32, 32, image::Rgb([13, 52, 87]))
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    let long_ocr = format!("Magic\nat\u{202E} your\tfingertips {}", "x".repeat(4000));
+    let encoded = decode_with_ocr("image/png", bytes.get_ref(), 65536, |_| {
+        Some(long_ocr.clone())
+    })
+    .unwrap();
+    let prev = preview(&encoded).unwrap();
+    assert!(prev.len() <= 4096, "preview exceeded 4096 bytes: {}", prev.len());
+    let ocr = ocr_text(prev).unwrap();
+    assert!(ocr.starts_with("Magic at your fingertips "));
+    assert!(!ocr.contains('\n') && !ocr.contains('\u{202E}'));
+    // Preview-only strings (even 3-line with OCR) must return None from preview() and png_bytes().
+    assert!(preview(prev).is_none());
+    assert!(png_bytes(prev).is_none());
+    assert!(png_bytes("\0PNG 1×1\nAAAA").is_none());
+    assert!(preview("\0PNG 1×1\n1:1:AAAA\n").is_none());
+    assert!(png_bytes("\0PNG 1×1\n1:1:AAAA\n").is_none());
+    assert!(png_bytes("\0PNG 1×1\n1:1:AAAA\nOCR:hello\n").is_none());
+    // Full envelope roundtrips PNG bytes cleanly.
+    let png = png_bytes(&encoded).unwrap();
+    assert!(!png.is_empty());
 }

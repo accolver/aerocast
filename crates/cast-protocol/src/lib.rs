@@ -97,6 +97,8 @@ pub enum ViewNode {
         selected_index: Option<usize>,
         detail_pane: Option<DetailPane>,
         empty_state: Option<EmptyState>,
+        #[serde(default)]
+        filter: Option<ListFilter>,
     },
     Grid {
         frame_id: FrameId,
@@ -134,6 +136,18 @@ pub struct ListSection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilterOption {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListFilter {
+    pub options: Vec<FilterOption>,
+    pub selected: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListItem {
     pub id: ItemId,
     pub stable_key: StableCommandKey,
@@ -150,6 +164,7 @@ pub enum IconSpec {
     Emoji(String),
     Symbol(String),
     AppPath(String),
+    FilePath { path: String, is_dir: bool },
     Badge { text: String, accent: String },
 }
 
@@ -264,6 +279,13 @@ pub enum FormFieldKind {
     Dropdown { options: Vec<(String, String)> },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryDeleteUnit {
+    Word,
+    Line,
+}
+
 /// Typed user interaction intents emitted from `cast-ui` to Brain (`cast-daemon`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -275,6 +297,37 @@ pub enum UiIntent {
         frame_id: FrameId,
         panel: bool,
         insert: Option<String>,
+    },
+    /// Delete a word (`Alt+Backspace` / Linux `Ctrl+Backspace`) or full line (`Cmd+Backspace`).
+    DeleteQuery {
+        session_id: SessionId,
+        frame_id: FrameId,
+        panel: bool,
+        unit: QueryDeleteUnit,
+    },
+    /// Auto-complete the selected directory item into the query bar (`Tab`).
+    AutocompleteSelection {
+        session_id: SessionId,
+        frame_id: FrameId,
+        view_gen: ViewGen,
+        target_item_id: ItemId,
+    },
+    /// Open the completed directory path when `Enter` is pressed on an empty directory listing.
+    SubmitCurrentPath {
+        session_id: SessionId,
+        frame_id: FrameId,
+        view_gen: ViewGen,
+    },
+    /// Cycle the top-right list filter dropdown (`Cmd+P` on macOS, `Alt+P` on Linux).
+    CycleListFilter {
+        session_id: SessionId,
+        frame_id: FrameId,
+    },
+    /// Explicitly select a filter option by id from the top-right dropdown.
+    SetListFilter {
+        session_id: SessionId,
+        frame_id: FrameId,
+        filter_id: String,
     },
     QueryChanged {
         session_id: SessionId,

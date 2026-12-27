@@ -52,10 +52,125 @@ fn escaped(text: &str, special: &str) -> String {
     out
 }
 
+pub fn is_path_query(query: &str) -> bool {
+    let q = query.trim();
+    q == "~" || q.starts_with("~/") || q.starts_with('/')
+}
+
+fn expand_tilde(query: &str, home: Option<&Path>) -> Option<String> {
+    let q = query.trim();
+    if q == "~" || q.starts_with("~/") {
+        let h = home.filter(|p| p.is_absolute() && p.parent().is_some())?;
+        let hs = h.to_str()?;
+        if q == "~" {
+            return Some(format!("{}/", hs.trim_end_matches('/')));
+        }
+        if let Some(rest) = q.strip_prefix("~/") {
+            return Some(format!("{}/{}", hs.trim_end_matches('/'), rest));
+        }
+    }
+    Some(q.to_owned())
+}
+
+pub fn browse_path(
+    query: &str,
+    home: Option<&Path>,
+    limit: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Results {
+    validate(query, limit, cancelled)?;
+    let Some(expanded) = expand_tilde(query, home) else {
+        return Ok(Vec::new());
+    };
+    let (dir, prefix, show_hidden) = if let Some(parent) = expanded.strip_suffix("/.") {
+        let dir_str = if parent.is_empty() { "/" } else { parent };
+        (Path::new(dir_str).to_path_buf(), ".".to_string(), true)
+    } else if expanded.ends_with('/') {
+        (Path::new(&expanded).to_path_buf(), String::new(), false)
+    } else {
+        let p = Path::new(&expanded);
+        if p.is_dir() {
+            (p.to_path_buf(), String::new(), false)
+        } else {
+            let parent = p
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("/"));
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let hidden = name.starts_with('.');
+            (parent.to_path_buf(), name, hidden)
+        }
+    };
+
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Ok(Vec::new());
+    };
+    let prefix_lower = prefix.to_lowercase();
+    let scan_cap = if prefix.is_empty() { 500 } else { 2000 };
+    let mut matches: Vec<(u8, u8, String, String)> = Vec::new();
+    let mut seen = HashSet::new();
+
+    for (idx, entry) in entries.enumerate() {
+        if idx >= scan_cap {
+            break;
+        }
+        if idx % 64 == 0 && cancelled() {
+            return Err(failed());
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        let name_lower = name.to_lowercase();
+        let match_rank = if prefix_lower.is_empty() {
+            0
+        } else if name_lower.starts_with(&prefix_lower) {
+            0
+        } else if !show_hidden && name_lower.contains(&prefix_lower) {
+            1
+        } else {
+            continue;
+        };
+        let path = entry.path();
+        let Some(path_str) = path.to_str() else {
+            continue;
+        };
+        if !valid_file_search_path(path_str) || !seen.insert(path_str.to_owned()) {
+            continue;
+        }
+        let is_dir = entry
+            .file_type()
+            .map(|ft| ft.is_dir() || (ft.is_symlink() && path.is_dir()))
+            .unwrap_or(false);
+        let dir_rank = u8::from(!is_dir);
+        matches.push((match_rank, dir_rank, name_lower, path_str.to_owned()));
+    }
+
+    matches.sort_by(|a, b| (a.0, a.1, &a.2, &a.3).cmp(&(b.0, b.1, &b.2, &b.3)));
+    Ok(matches
+        .into_iter()
+        .take(limit.min(50))
+        .map(|(_, _, _, p)| p)
+        .collect())
+}
+
 pub fn linux(query: &str, home: &Path, limit: usize, cancelled: &dyn Fn() -> bool) -> Results {
     validate(query, limit, cancelled)?;
     if !home.is_absolute() || home.parent().is_none() {
         return Err(failed());
+    }
+    if is_path_query(query) {
+        return browse_path(query, Some(home), limit, cancelled);
     }
     for binary in ["/usr/bin/fd", "/usr/bin/fdfind"] {
         if Path::new(binary).is_file() {
@@ -75,8 +190,16 @@ fn find(query: &str, home: &Path) -> Command {
     cmd
 }
 
+#[cfg(test)]
 fn spotlight(name: &str) -> Command {
+    spotlight_in(name, None)
+}
+
+fn spotlight_in(name: &str, scope: Option<&Path>) -> Command {
     let mut cmd = Command::new("/usr/bin/mdfind");
+    if let Some(dir) = scope {
+        cmd.arg("-onlyin").arg(dir);
+    }
     cmd.arg("-0").arg(format!(
         r#"kMDItemFSName == "*{}*"cd"#,
         escaped(name, "\\\"*?")
@@ -84,13 +207,135 @@ fn spotlight(name: &str) -> Command {
     cmd
 }
 
+fn path_priority_tier(path: &str, home: Option<&Path>) -> u8 {
+    let p = Path::new(path);
+    let Some(h) = home.filter(|h| h.is_absolute() && h.parent().is_some()) else {
+        return if path.starts_with("/Library/")
+            || path.starts_with("/System/")
+            || path.starts_with("/usr/")
+            || path.starts_with("/private/")
+        {
+            3
+        } else {
+            0
+        };
+    };
+    let Ok(rel) = p.strip_prefix(h) else {
+        return 3;
+    };
+    let mut components = rel.components().filter_map(|c| c.as_os_str().to_str());
+    let first = components.next().unwrap_or("");
+    if first == "Library" {
+        return 2;
+    }
+    let has_hidden_or_build = std::iter::once(first).chain(components).any(|seg| {
+        seg.starts_with('.')
+            || matches!(
+                seg,
+                "node_modules" | "target" | "__pycache__" | "DerivedData" | "dist"
+            )
+    });
+    if has_hidden_or_build { 1 } else { 0 }
+}
+
+pub(crate) fn rank_search_paths(
+    paths: Vec<String>,
+    query_name: &str,
+    home: Option<&Path>,
+    limit: usize,
+) -> Vec<String> {
+    let needle = query_name.to_lowercase();
+    let mut ranked: Vec<(u8, u8, usize, String, String)> = paths
+        .into_iter()
+        .map(|path| {
+            let tier = path_priority_tier(&path, home);
+            let file_name = Path::new(&path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let name_rank = if file_name == needle {
+                0
+            } else if file_name.starts_with(&needle) {
+                1
+            } else {
+                2
+            };
+            let depth = path.bytes().filter(|&b| b == b'/').count();
+            let lower = path.to_lowercase();
+            (tier, name_rank, depth, lower, path)
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        (a.0, a.1, a.2, &a.3, &a.4).cmp(&(b.0, b.1, b.2, &b.3, &b.4))
+    });
+    ranked.into_iter().take(limit).map(|r| r.4).collect()
+}
+
 pub fn macos(query: &str, limit: usize, cancelled: &dyn Fn() -> bool) -> Results {
     validate(query, limit, cancelled)?;
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|h| h.is_absolute() && h.parent().is_some());
+    if is_path_query(query) {
+        return browse_path(query, home.as_deref(), limit, cancelled);
+    }
     // Spotlight does not index kMDItemPath for predicates. Narrow by basename,
     // then check path-qualified input before counting a result.
-    let name = query.rsplit('/').next().unwrap_or_default();
-    let path = query.contains('/').then(|| query.to_lowercase());
-    collect(spotlight(name), limit, cancelled, path.as_deref())
+    let trimmed = query.trim_end_matches('/');
+    let name = trimmed.rsplit('/').next().unwrap_or_default();
+    if name.is_empty() {
+        return Ok(Vec::new());
+    }
+    let path_filter = query.contains('/').then(|| query.to_lowercase());
+    let candidate_cap = (limit.saturating_mul(10)).clamp(150, 400);
+    let mut collected = Vec::new();
+    let mut seen = HashSet::new();
+
+    // Search inside $HOME first so user files are never crowded out by /System or /Library.
+    // Propagate errors/cancellations immediately instead of spawning a second 5s mdfind.
+    if let Some(h) = home.as_deref() {
+        let home_hits = collect(
+            spotlight_in(name, Some(h)),
+            candidate_cap,
+            cancelled,
+            path_filter.as_deref(),
+        )?;
+        for p in home_hits {
+            if seen.insert(p.clone()) {
+                collected.push(p);
+            }
+        }
+    }
+
+    if cancelled() {
+        return Err(failed());
+    }
+
+    // Only fall back to global Spotlight if $HOME did not already satisfy `limit`.
+    if collected.len() < limit {
+        match collect(
+            spotlight_in(name, None),
+            candidate_cap,
+            cancelled,
+            path_filter.as_deref(),
+        ) {
+            Ok(global_hits) => {
+                for p in global_hits {
+                    if seen.insert(p.clone()) {
+                        collected.push(p);
+                    }
+                }
+            }
+            Err(e) if collected.is_empty() || cancelled() => return Err(e),
+            Err(_) => {}
+        }
+    }
+
+    if cancelled() {
+        return Err(failed());
+    }
+    Ok(rank_search_paths(collected, name, home.as_deref(), limit))
 }
 
 fn run(cmd: Command, limit: usize, cancelled: &dyn Fn() -> bool) -> Results {
@@ -161,7 +406,7 @@ fn collect(
                         && filter.is_none_or(|q| path.to_lowercase().contains(q))
                         && seen.insert(path.to_owned()) {
                         paths.push(path.to_owned());
-                        if paths.len() >= limit.min(100) { return Ok(paths); }
+                        if paths.len() >= limit.min(400) { return Ok(paths); }
                     }
                     record.clear();
                 }

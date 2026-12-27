@@ -60,6 +60,23 @@ impl BuiltinPlugin for Clipboard {
     }
 }
 
+fn format_timestamp_in_tz(epoch: i64, tz: jiff::tz::TimeZone) -> String {
+    jiff::Timestamp::from_second(epoch)
+        .ok()
+        .map(|ts| {
+            let local = ts.to_zoned(tz);
+            format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}",
+                local.year(),
+                local.month(),
+                local.day(),
+                local.hour(),
+                local.minute()
+            )
+        })
+        .unwrap_or_else(|| "Unknown date".into())
+}
+
 pub fn row(
     uid: [u8; 16],
     preview: &str,
@@ -68,9 +85,7 @@ pub fn row(
     pinned: bool,
 ) -> ListItem {
     let id = format!("{:032x}", u128::from_be_bytes(uid));
-    let timestamp = time::OffsetDateTime::from_unix_timestamp(epoch)
-        .map(|t| format!("{} {:02}:{:02} UTC", t.date(), t.hour(), t.minute()))
-        .unwrap_or_else(|_| "Unknown date".into());
+    let timestamp = format_timestamp_in_tz(epoch, jiff::tz::TimeZone::system());
     let image = preview.starts_with("\0PNG ");
     let mut actions = vec![
         action("paste", "Paste", Some("Enter")),
@@ -122,5 +137,35 @@ pub fn row(
         ),
         accessories: vec![],
         actions,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_formats_local_timestamp_without_utc_and_handles_out_of_range() {
+        // 2023-11-14 22:13:20 UTC
+        let epoch = 1_700_000_000;
+        let mst = jiff::tz::TimeZone::fixed(jiff::tz::offset(-7));
+        assert_eq!(format_timestamp_in_tz(epoch, mst), "2023-11-14 15:13");
+        let ist = jiff::tz::TimeZone::fixed(
+            jiff::tz::Offset::from_seconds(5 * 3600 + 1800).unwrap(),
+        );
+        assert_eq!(format_timestamp_in_tz(epoch, ist), "2023-11-15 03:43");
+
+        let item = row([0x11; 16], "hello", Some("Safari"), epoch, false);
+        let subtitle = item.subtitle.expect("subtitle");
+        assert!(subtitle.starts_with("Safari · "), "got {subtitle}");
+        assert!(!subtitle.contains("UTC"), "unexpected UTC suffix: {subtitle}");
+        let expected = format_timestamp_in_tz(epoch, jiff::tz::TimeZone::system());
+        assert_eq!(subtitle.strip_prefix("Safari · "), Some(expected.as_str()));
+
+        let bad = row([0x22; 16], "hello", None, i64::MAX, false);
+        assert_eq!(
+            bad.subtitle.as_deref(),
+            Some("Unknown source · Unknown date")
+        );
     }
 }

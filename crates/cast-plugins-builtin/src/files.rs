@@ -7,11 +7,11 @@ const TITLE: &str = "Search Files";
 
 pub(super) struct FilesPlugin(pub Arc<dyn PlatformBackend>);
 
-fn action(id: &str, title: &str, shortcut: &str) -> ActionNode {
+fn action(id: &str, title: &str, shortcut: Option<&str>) -> ActionNode {
     ActionNode {
         id: ActionId(id.into()),
         title: title.into(),
-        shortcut: Some(shortcut.into()),
+        shortcut: shortcut.map(str::to_owned),
         destructive: false,
         section: None,
     }
@@ -27,7 +27,7 @@ fn command() -> CatalogEntry {
         category: "Command".into(),
         priority: 10,
         icon: IconSpec::Symbol("folder".into()),
-        actions: vec![action("search", TITLE, "Enter")],
+        actions: vec![action("search", TITLE, Some("Enter"))],
         payload: BTreeMap::new(),
     }
 }
@@ -74,23 +74,47 @@ impl BuiltinPlugin for FilesPlugin {
         let paths = backend
             .search_files(query, limit, cancelled)
             .map_err(|e| e.to_string())?;
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .filter(|h| h.is_absolute() && h.parent().is_some());
         Ok(paths
             .into_iter()
             .filter(|p| valid(p))
             .take(limit)
-            .map(|path| CatalogEntry {
-                title: Path::new(&path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&path)
-                    .into(),
-                subtitle: Some(path.clone()),
-                payload: BTreeMap::from([("path".into(), path)]),
-                actions: vec![
-                    action("open", "Open", "Enter"),
-                    action("copy_path", "Copy Path", "Mod+Enter"),
-                ],
-                ..command()
+            .map(|path| {
+                let p = Path::new(&path);
+                let is_dir = p.is_dir();
+                let subtitle = home
+                    .as_deref()
+                    .and_then(|h| p.strip_prefix(h).ok())
+                    .map(|rel| {
+                        if rel.as_os_str().is_empty() {
+                            "~".into()
+                        } else {
+                            format!("~/{}", rel.display())
+                        }
+                    })
+                    .unwrap_or_else(|| path.clone());
+                CatalogEntry {
+                    title: p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&path)
+                        .into(),
+                    subtitle: Some(subtitle),
+                    icon: IconSpec::FilePath {
+                        path: path.clone(),
+                        is_dir,
+                    },
+                    payload: BTreeMap::from([("path".into(), path)]),
+                    actions: vec![
+                        action("open", "Open", Some("Enter")),
+                        action("copy_path", "Copy Path", Some("Mod+Enter")),
+                        action("reveal", "Show in Finder / File Manager", None),
+                        action("copy_name", "Copy Name", None),
+                    ],
+                    ..command()
+                }
             })
             .collect())
     }
@@ -124,6 +148,30 @@ impl BuiltinPlugin for FilesPlugin {
                 hud: Some("Path copied".into()),
                 hide_overlay: true,
             },
+            "reveal" => {
+                let parent = Path::new(path)
+                    .parent()
+                    .and_then(|p| p.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(path);
+                PluginActionOutcome::OpenTarget {
+                    target: parent.to_string(),
+                    hide_overlay: true,
+                }
+            }
+            "copy_name" => {
+                let name = Path::new(path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(path);
+                PluginActionOutcome::CopyToClipboard {
+                    text: name.to_string(),
+                    concealed: false,
+                    hud: Some("Name copied".into()),
+                    hide_overlay: true,
+                }
+            }
             _ => PluginActionOutcome::Error("Unknown file action".into()),
         }
     }

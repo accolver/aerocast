@@ -1,11 +1,84 @@
 //! Session-only plugin rows never participate in indexing, inline providers or frecency.
 use super::*;
-use cast_protocol::DetailPane;
+use cast_protocol::{DetailPane, FilterOption, ListFilter};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClipboardFilter {
+    All,
+    Images,
+    Text,
+    Links,
+    Pinned,
+}
+
+impl ClipboardFilter {
+    pub(crate) fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "all" => Some(Self::All),
+            "images" => Some(Self::Images),
+            "text" => Some(Self::Text),
+            "links" => Some(Self::Links),
+            "pinned" => Some(Self::Pinned),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_id(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Images => "images",
+            Self::Text => "text",
+            Self::Links => "links",
+            Self::Pinned => "pinned",
+        }
+    }
+
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Self::All => Self::Images,
+            Self::Images => Self::Text,
+            Self::Text => Self::Links,
+            Self::Links => Self::Pinned,
+            Self::Pinned => Self::All,
+        }
+    }
+
+    pub(crate) fn to_model(self) -> ListFilter {
+        ListFilter {
+            options: vec![
+                FilterOption { id: "all".into(), label: "All Types".into() },
+                FilterOption { id: "images".into(), label: "Images Only".into() },
+                FilterOption { id: "text".into(), label: "Text Only".into() },
+                FilterOption { id: "links".into(), label: "Links".into() },
+                FilterOption { id: "pinned".into(), label: "Pinned".into() },
+            ],
+            selected: self.as_id().into(),
+        }
+    }
+}
+
+fn is_http_url(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("");
+    host.contains('.') && host.split('.').all(|label| !label.is_empty())
+}
 
 #[derive(Debug, Clone)]
 pub struct PrivateRow {
     pub characters: usize,
     pub words: usize,
+    pub pinned: bool,
     pub item: ListItem,
     pub preview: Zeroizing<String>,
 }
@@ -44,6 +117,10 @@ impl Drop for ViewFrame {
 }
 
 impl ViewFrame {
+    pub(super) fn list_filter(&self) -> Option<ListFilter> {
+        self.filter.map(ClipboardFilter::to_model)
+    }
+
     pub(super) fn detail_pane(&self) -> Option<DetailPane> {
         let FrameKind::RootSearch { rendered_items, .. } = &self.kind else {
             return None;
@@ -181,9 +258,11 @@ impl LauncherState {
         {
             frame.private = Some(rows);
         } else {
+            let filter = (owner.as_str() == "builtin.clipboard").then_some(ClipboardFilter::All);
             stack.push(ViewFrame {
                 search: None,
                 private: Some(rows),
+                filter,
                 frame_id: FrameId(self.next_frame_id),
                 view_gen: ViewGen(0),
                 query_gen: allocate_query(&mut self.next_query_gen),
@@ -193,10 +272,70 @@ impl LauncherState {
                     rendered_items: vec![],
                 },
                 selected_index: None,
+                completed_dir_path: None,
             });
             self.next_frame_id += 1;
         }
         self.filter_private_list();
+    }
+
+    pub(super) fn set_list_filter(
+        &mut self,
+        session_id: SessionId,
+        frame_id: FrameId,
+        filter_id: &str,
+    ) -> bool {
+        let Some(next) = ClipboardFilter::from_id(filter_id) else {
+            return false;
+        };
+        let OverlayState::Visible {
+            session_id: active,
+            stack,
+            action_panel: None,
+            confirmation: None,
+            ..
+        } = &mut self.overlay
+        else {
+            return false;
+        };
+        if *active != session_id {
+            return false;
+        }
+        let Some(f) = stack.last_mut() else {
+            return false;
+        };
+        if f.frame_id != frame_id || f.filter.is_none() || f.filter == Some(next) {
+            return false;
+        }
+        f.filter = Some(next);
+        self.filter_private_list()
+    }
+
+    pub(super) fn cycle_list_filter(&mut self, session_id: SessionId, frame_id: FrameId) -> bool {
+        let OverlayState::Visible {
+            session_id: active,
+            stack,
+            action_panel: None,
+            confirmation: None,
+            ..
+        } = &mut self.overlay
+        else {
+            return false;
+        };
+        if *active != session_id {
+            return false;
+        }
+        let Some(f) = stack.last_mut() else {
+            return false;
+        };
+        let Some(current) = f.filter else {
+            return false;
+        };
+        if f.frame_id != frame_id {
+            return false;
+        }
+        f.filter = Some(current.next());
+        self.filter_private_list()
     }
 
     pub(super) fn filter_private_list(&mut self) -> bool {
@@ -207,6 +346,7 @@ impl LauncherState {
             return false;
         };
         let Some(rows) = &f.private else { return false };
+        let active_filter = f.filter.unwrap_or(ClipboardFilter::All);
         let FrameKind::RootSearch {
             query,
             rendered_items,
@@ -226,12 +366,44 @@ impl LauncherState {
         *rendered_items = rows
             .iter()
             .filter(|r| {
-                needle.is_empty()
-                    || Zeroizing::new(r.preview.to_lowercase()).contains(needle.as_str())
-                    || r.item
+                let is_image = r.preview.starts_with("\0PNG ");
+                let type_ok = match active_filter {
+                    ClipboardFilter::All => true,
+                    ClipboardFilter::Images => is_image,
+                    ClipboardFilter::Text => !is_image,
+                    ClipboardFilter::Links => !is_image && is_http_url(&r.preview),
+                    ClipboardFilter::Pinned => r.pinned,
+                };
+                if !type_ok {
+                    return false;
+                }
+                if needle.is_empty() {
+                    return true;
+                }
+                if is_image {
+                    let header_match = r
+                        .preview
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .trim_start_matches('\0')
+                        .to_lowercase()
+                        .contains(needle.as_str());
+                    let ocr_match = cast_platform::clipboard::ocr_text(&r.preview)
+                        .is_some_and(|ocr| Zeroizing::new(ocr.to_lowercase()).contains(needle.as_str()));
+                    let sub_match = r
+                        .item
                         .subtitle
                         .as_ref()
-                        .is_some_and(|s| s.to_lowercase().contains(needle.as_str()))
+                        .is_some_and(|s| s.to_lowercase().contains(needle.as_str()));
+                    header_match || ocr_match || sub_match
+                } else {
+                    Zeroizing::new(r.preview.to_lowercase()).contains(needle.as_str())
+                        || r.item
+                            .subtitle
+                            .as_ref()
+                            .is_some_and(|s| s.to_lowercase().contains(needle.as_str()))
+                }
             })
             .map(|r| r.item.clone())
             .collect();

@@ -59,7 +59,9 @@ impl LauncherState {
                 rendered_items: vec![],
             },
             selected_index: None,
+            completed_dir_path: None,
             private: None,
+            filter: None,
             search: Some(Search {
                 placeholder,
                 loading: false,
@@ -132,6 +134,7 @@ impl LauncherState {
                 frame_id,
                 query: next,
             } if current == session_id && *frame_id == f.frame_id => {
+                f.completed_dir_path = None;
                 if next.len() > cast_platform::MAX_SEARCH_QUERY_BYTES {
                     query.clear();
                     error = Some("Search text exceeds 1,024 bytes".into());
@@ -142,9 +145,14 @@ impl LauncherState {
             UiIntent::Escape { session_id } if session_id == current => {
                 if query.is_empty() {
                     stack.pop();
+                    let popped_to_root = stack.len() == 1;
+                    if popped_to_root {
+                        self.clear_toast();
+                    }
                     return true;
                 }
                 query.clear();
+                f.completed_dir_path = None;
             }
             _ => return false,
         }

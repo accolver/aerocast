@@ -12,22 +12,38 @@
 
 use cast_protocol::{
     ActionPanelModel, BrainToUi, ConfirmFocus, ConfirmationDialogModel, IconSpec, ListItem,
-    UiIntent, UiSnapshot, ViewNode,
+    QueryDeleteUnit, UiIntent, UiSnapshot, ViewNode,
 };
 use gpui::{
-    div, prelude::*, px, rgb, rgba, size, App, Application, AsyncApp, Bounds, ClipboardItem,
-    Context, FocusHandle, Focusable, KeyDownEvent, QuitMode, SharedString, Window, WindowBounds,
-    WindowDecorations, WindowHandle, WindowKind, WindowOptions,
+    div, img, point, prelude::*, px, rgb, rgba, size, App, Application, AsyncApp, Bounds,
+    ClipboardItem, Context, FocusHandle, Focusable, KeyDownEvent, Pixels, QuitMode, SharedString,
+    Window, WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions,
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use zeroize::Zeroize;
 mod clipboard_preview;
+mod icons;
 
 const OVERLAY_WIDTH: f32 = 740.0;
 const OVERLAY_HEIGHT: f32 = 470.0;
+/// Vertical offset from the top of the visible display area (matches Raycast's upper-third placement).
+const OVERLAY_TOP_FRACTION: f32 = 0.13;
 const LINUX_APP_ID: &str = "io.aerocast.AeroCast";
+
+fn overlay_bounds(cx: &App) -> Bounds<Pixels> {
+    let target = size(px(OVERLAY_WIDTH), px(OVERLAY_HEIGHT));
+    let Some(display) = cx.primary_display() else {
+        return Bounds::centered(None, target, cx);
+    };
+    let visible = display.visible_bounds();
+    let clamped = target.min(&visible.size);
+    let x = visible.origin.x + (visible.size.width - clamped.width) * 0.5;
+    let max_y_offset = (visible.size.height - clamped.height).max(px(0.0));
+    let y = visible.origin.y + (visible.size.height * OVERLAY_TOP_FRACTION).min(max_y_offset);
+    Bounds::new(point(x, y), clamped)
+}
 
 mod script_editor;
 
@@ -83,6 +99,9 @@ fn clear_private_text(snapshot: &mut UiSnapshot) {
             for item in sections.iter_mut().flat_map(|section| &mut section.items) {
                 item.title.zeroize();
                 item.subtitle.zeroize();
+                if let IconSpec::FilePath { path, .. } = &mut item.icon {
+                    path.zeroize();
+                }
             }
         }
         Some(ViewNode::Detail {
@@ -300,6 +319,7 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
         cx.spawn(async move |cx: &mut AsyncApp| {
             let mut layer_shell_supported =
                 cfg!(all(target_os = "linux", feature = "linux-wayland"));
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
             let mut open_win: Option<WindowHandle<LauncherView>> =
                 if initial_snap.visible || cfg!(target_os = "macos") {
                     open_overlay_window(
@@ -387,6 +407,35 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                     if let Some(handle) = open_win {
                         cx.update(|cx| {
                             let _ = handle.update(cx, |view, window, cx| {
+                                if next_snap.lock_epoch > view.snapshot.lock_epoch {
+                                    view.icons.purge(window);
+                                    view.preview_image.purge(window);
+                                }
+                                if !next_snap.visible {
+                                    view.preview_image.purge(window);
+                                }
+                                let prev_frame = view.active_frame_id();
+                                let next_frame = match &next_snap.active_view {
+                                    Some(ViewNode::List { frame_id, .. })
+                                    | Some(ViewNode::Grid { frame_id, .. })
+                                    | Some(ViewNode::Detail { frame_id, .. })
+                                    | Some(ViewNode::Form { frame_id, .. }) => Some(*frame_id),
+                                    None => None,
+                                };
+                                let has_filter = matches!(
+                                    &next_snap.active_view,
+                                    Some(ViewNode::List { filter: Some(_), .. })
+                                );
+                                if !next_snap.visible
+                                    || next_snap.lock_epoch != view.snapshot.lock_epoch
+                                    || next_snap.session_id != view.snapshot.session_id
+                                    || next_snap.action_panel.is_some()
+                                    || next_snap.confirmation.is_some()
+                                    || prev_frame != next_frame
+                                    || !has_filter
+                                {
+                                    view.filter_menu_open = false;
+                                }
                                 clear_private_text(&mut view.snapshot);
                                 view.snapshot = next_snap;
                                 cx.notify();
@@ -468,7 +517,7 @@ async fn open_overlay_window(
     let _ = layer_shell_supported;
     let mb_clone = mailbox.clone();
     let task = cx.update(|cx| {
-        let bounds = Bounds::centered(None, size(px(OVERLAY_WIDTH), px(OVERLAY_HEIGHT)), cx);
+        let bounds = overlay_bounds(cx);
         let kind = if cfg!(target_os = "linux") {
             WindowKind::Normal
         } else {
@@ -534,6 +583,9 @@ fn build_launcher_view(
             snapshot,
             focus_handle: focus,
             has_been_active: window.is_window_active(),
+            icons: icons::IconCache::default(),
+            preview_image: clipboard_preview::PreviewImageCache::default(),
+            filter_menu_open: false,
         }
     })
 }
@@ -543,6 +595,9 @@ struct LauncherView {
     snapshot: UiSnapshot,
     focus_handle: FocusHandle,
     has_been_active: bool,
+    icons: icons::IconCache,
+    preview_image: clipboard_preview::PreviewImageCache,
+    filter_menu_open: bool,
 }
 
 impl Focusable for LauncherView {
@@ -593,9 +648,11 @@ impl LauncherView {
             }
         }
         // 2. ActionPanel modal takes exclusive keyboard ownership (I6)
+        let active_frame = self.active_frame_id();
+        let mb_edit = self.mailbox.clone();
         let edit = |panel, insert| {
-            if let Some(frame_id) = self.active_frame_id() {
-                self.mailbox.emit(UiIntent::EditQuery {
+            if let Some(frame_id) = active_frame {
+                mb_edit.emit(UiIntent::EditQuery {
                     session_id,
                     frame_id,
                     panel,
@@ -603,6 +660,18 @@ impl LauncherView {
                 });
             }
         };
+        let mb_del = self.mailbox.clone();
+        let delete_query = |panel, unit| {
+            if let Some(frame_id) = active_frame {
+                mb_del.emit(UiIntent::DeleteQuery {
+                    session_id,
+                    frame_id,
+                    panel,
+                    unit,
+                });
+            }
+        };
+        let word_delete_mod = mods.alt || (!cfg!(target_os = "macos") && mods.control);
         if let Some(ap) = &self.snapshot.action_panel {
             match key {
                 "escape" => self.mailbox.emit(UiIntent::Escape { session_id }),
@@ -626,6 +695,12 @@ impl LauncherView {
                     if let Some(intent) = ap.run_selected(session_id) {
                         self.mailbox.emit(intent);
                     }
+                }
+                "backspace" | "delete" if mods.platform => {
+                    delete_query(true, QueryDeleteUnit::Line)
+                }
+                "backspace" | "delete" if word_delete_mod => {
+                    delete_query(true, QueryDeleteUnit::Word)
                 }
                 "backspace" => edit(true, None),
                 "k" if mod_pressed => {
@@ -651,8 +726,39 @@ impl LauncherView {
 
         // 3. Active View navigation
         if key == "escape" {
+            if self.filter_menu_open {
+                self.filter_menu_open = false;
+                _cx.notify();
+                return;
+            }
             self.mailbox.emit(UiIntent::Escape { session_id });
             return;
+        }
+
+        let cycle_filter_mod = (cfg!(target_os = "macos")
+            && mods.platform
+            && !mods.control
+            && !mods.alt)
+            || (!cfg!(target_os = "macos") && mods.alt && !mods.control && !mods.platform);
+        if key == "p" && cycle_filter_mod {
+            if let Some(ViewNode::List {
+                frame_id,
+                filter: Some(_),
+                ..
+            }) = &self.snapshot.active_view
+            {
+                self.filter_menu_open = false;
+                self.mailbox.emit(UiIntent::CycleListFilter {
+                    session_id,
+                    frame_id: *frame_id,
+                });
+                _cx.notify();
+                return;
+            }
+        }
+        if self.filter_menu_open {
+            self.filter_menu_open = false;
+            _cx.notify();
         }
 
         if key == "k" && mod_pressed {
@@ -722,7 +828,29 @@ impl LauncherView {
                                 action_id: action.id.clone(),
                             });
                         }
+                    } else if flat_items.is_empty() && !mod_pressed {
+                        self.mailbox.emit(UiIntent::SubmitCurrentPath {
+                            session_id,
+                            frame_id: *frame_id,
+                            view_gen: *view_gen,
+                        });
                     }
+                }
+                "tab" => {
+                    if let Some(item) = selected_index.and_then(|i| flat_items.get(i)) {
+                        self.mailbox.emit(UiIntent::AutocompleteSelection {
+                            session_id,
+                            frame_id: *frame_id,
+                            view_gen: *view_gen,
+                            target_item_id: item.id.clone(),
+                        });
+                    }
+                }
+                "backspace" | "delete" if mods.platform => {
+                    delete_query(false, QueryDeleteUnit::Line)
+                }
+                "backspace" | "delete" if word_delete_mod => {
+                    delete_query(false, QueryDeleteUnit::Word)
                 }
                 "backspace" => edit(false, None),
                 _ => {
@@ -787,6 +915,7 @@ impl Render for LauncherView {
                 selected_index,
                 empty_state,
                 detail_pane,
+                filter,
                 ..
             }) => {
                 let items: Vec<&ListItem> = sections.iter().flat_map(|s| s.items.iter()).collect();
@@ -823,20 +952,49 @@ impl Render for LauncherView {
                         );
                     }
                 } else {
-                    const VISIBLE_ROWS: usize = 9;
+                    let mut flat: Vec<(usize, Option<&str>, Option<&str>, &ListItem)> = Vec::new();
+                    for sec in sections {
+                        let sec_title = sec.title.as_deref();
+                        for (i, item) in sec.items.iter().enumerate() {
+                            let is_first = (i == 0).then_some(sec_title).flatten();
+                            flat.push((flat.len(), is_first, sec_title, item));
+                        }
+                    }
+                    let has_titled_section = sections.iter().any(|s| s.title.is_some());
+                    let visible_rows: usize = if has_titled_section { 8 } else { 9 };
                     let sel = selected_index.unwrap_or(0);
-                    let start = sel.saturating_sub(VISIBLE_ROWS / 2);
-                    let end = (start + VISIBLE_ROWS).min(items.len());
-                    let start = end.saturating_sub(VISIBLE_ROWS);
+                    let start = sel.saturating_sub(visible_rows / 2);
+                    let end = (start + visible_rows).min(flat.len());
+                    let start = end.saturating_sub(visible_rows);
 
-                    for (idx, item) in items[start..end].iter().enumerate() {
-                        let abs_idx = start + idx;
+                    for (win_idx, &(abs_idx, first_header, sec_title, item)) in
+                        flat[start..end].iter().enumerate()
+                    {
+                        let header_to_show = if win_idx == 0 {
+                            first_header.or(sec_title)
+                        } else {
+                            first_header
+                        };
+                        if let Some(title) = header_to_show {
+                            list_col = list_col.child(
+                                div()
+                                    .px(px(12.0))
+                                    .pt(px(if win_idx == 0 { 2.0 } else { 8.0 }))
+                                    .pb(px(2.0))
+                                    .text_xs()
+                                    .text_color(text_muted)
+                                    .child(SharedString::from(title.to_owned())),
+                            );
+                        }
                         let selected = *selected_index == Some(abs_idx);
                         let row_bg = if selected { rgb(0x252b3b) } else { bg };
+                        let native_icon = self.icons.get_or_load(&item.icon, _window);
                         let badge_label = match &item.icon {
                             IconSpec::Emoji(e) => e.clone(),
                             IconSpec::Badge { text, .. } => text.clone(),
                             IconSpec::AppPath(_) => "APP".into(),
+                            IconSpec::FilePath { is_dir: true, .. } => "DIR".into(),
+                            IconSpec::FilePath { is_dir: false, .. } => "FILE".into(),
                             IconSpec::Symbol(s) => s.clone(),
                         };
                         let accessory_text = item
@@ -887,7 +1045,13 @@ impl Render for LauncherView {
                                         .flex()
                                         .items_center()
                                         .gap(px(10.0))
-                                        .child(
+                                        .child(if let Some(icon_img) = native_icon {
+                                            img(icon_img)
+                                                .w(px(22.0))
+                                                .h(px(22.0))
+                                                .flex_shrink_0()
+                                                .into_any_element()
+                                        } else {
                                             div()
                                                 .px(px(6.0))
                                                 .py(px(2.0))
@@ -895,8 +1059,9 @@ impl Render for LauncherView {
                                                 .bg(rgb(0x312e81))
                                                 .text_color(rgb(0xe0e7ff))
                                                 .text_xs()
-                                                .child(SharedString::from(badge_label)),
-                                        )
+                                                .child(SharedString::from(badge_label))
+                                                .into_any_element()
+                                        })
                                         .child(
                                             div()
                                                 .when(detail_pane.is_some(), |d| {
@@ -927,6 +1092,36 @@ impl Render for LauncherView {
                     }
                 }
 
+                let filter_pill = filter.as_ref().map(|f| {
+                    let active_label = f
+                        .options
+                        .iter()
+                        .find(|o| o.id == f.selected)
+                        .map(|o| o.label.clone())
+                        .unwrap_or_else(|| "All Types".into());
+                    div()
+                        .id("list-filter-pill")
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .bg(rgb(0x1f2433))
+                        .border_1()
+                        .border_color(border)
+                        .text_xs()
+                        .text_color(text_primary)
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|view, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                view.filter_menu_open = !view.filter_menu_open;
+                                cx.notify();
+                            }),
+                        )
+                        .child(SharedString::from(format!("{active_label} ▾")))
+                });
+
                 div()
                     .flex_1()
                     .flex()
@@ -937,8 +1132,12 @@ impl Render for LauncherView {
                             .py(px(14.0))
                             .border_b_1()
                             .border_color(border)
-                            .text_lg()
-                            .child(search_display),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(div().flex_1().min_w_0().text_lg().child(search_display))
+                            .when_some(filter_pill, |d, pill| d.child(pill)),
                     )
                     .child(
                         div()
@@ -948,10 +1147,14 @@ impl Render for LauncherView {
                             .child(list_col.min_w_0().overflow_hidden())
                             .when_some(detail_pane.as_ref(), |d, pane| {
                                 d.child(
-                                    clipboard_preview::pane(pane)
-                                        .border_l_1()
-                                        .border_color(border)
-                                        .text_color(text_primary),
+                                    clipboard_preview::pane(
+                                        pane,
+                                        &mut self.preview_image,
+                                        _window,
+                                    )
+                                    .border_l_1()
+                                    .border_color(border)
+                                    .text_color(text_primary),
                                 )
                             }),
                     )
@@ -1107,8 +1310,78 @@ impl Render for LauncherView {
             .flex()
             .flex_col()
             .relative()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|view, _ev, _win, cx| {
+                    if view.filter_menu_open {
+                        view.filter_menu_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .child(content)
             .child(footer);
+
+        if self.filter_menu_open
+            && self.snapshot.action_panel.is_none()
+            && self.snapshot.confirmation.is_none()
+        {
+            if let Some(ViewNode::List {
+                frame_id,
+                filter: Some(f),
+                ..
+            }) = &self.snapshot.active_view
+            {
+                let fid = *frame_id;
+                let mut menu = div()
+                    .id("list-filter-menu")
+                    .absolute()
+                    .top(px(50.0))
+                    .right(px(14.0))
+                    .w(px(170.0))
+                    .p(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(0x161925))
+                    .border_1()
+                    .border_color(rgb(0x3b4261))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0));
+                for (i, opt) in f.options.iter().enumerate() {
+                    let is_sel = opt.id == f.selected;
+                    let opt_id = opt.id.clone();
+                    let label = opt.label.clone();
+                    menu = menu.child(
+                        div()
+                            .id(SharedString::from(format!("filter-opt-{i}")))
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(if is_sel { rgb(0x252b3b) } else { rgb(0x161925) })
+                            .text_xs()
+                            .text_color(if is_sel { text_primary } else { text_muted })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(move |view, _ev, _win, cx| {
+                                    cx.stop_propagation();
+                                    view.filter_menu_open = false;
+                                    if let Some(sid) = view.snapshot.session_id {
+                                        view.mailbox.emit(UiIntent::SetListFilter {
+                                            session_id: sid,
+                                            frame_id: fid,
+                                            filter_id: opt_id.clone(),
+                                        });
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(SharedString::from(label)),
+                    );
+                }
+                root = root.child(menu);
+            }
+        }
 
         if let Some(ap) = &self.snapshot.action_panel {
             root = root.child(render_action_panel(ap));

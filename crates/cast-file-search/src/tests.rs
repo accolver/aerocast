@@ -163,3 +163,100 @@ fn spawned_command_is_not_required_to_finish_after_the_limit() {
     assert_eq!(run(cmd, 1, &|| false).unwrap(), ["/tmp/one"]);
     assert!(start.elapsed() < Duration::from_secs(2));
 }
+
+#[test]
+fn browse_path_expands_tilde_lists_exact_dir_and_handles_dotfiles() {
+    let home = tempfile::tempdir().unwrap();
+    let downloads = home.path().join("Downloads");
+    let docs = home.path().join("Documents");
+    std::fs::create_dir(&downloads).unwrap();
+    std::fs::create_dir(&docs).unwrap();
+    std::fs::write(home.path().join("down_notes.txt"), "").unwrap();
+    std::fs::write(downloads.join("report.pdf"), "").unwrap();
+    std::fs::write(downloads.join(".hidden"), "").unwrap();
+    std::fs::create_dir(downloads.join("Archive")).unwrap();
+
+    // Prefix filter puts matching directories before files
+    let prefix = browse_path("~/Down", Some(home.path()), 10, &|| false).unwrap();
+    assert_eq!(
+        prefix,
+        vec![
+            downloads.to_str().unwrap().to_string(),
+            home.path().join("down_notes.txt").to_str().unwrap().to_string(),
+        ]
+    );
+
+    // Exact directory (without trailing slash) immediately lists contents (dirs first, skipping dotfiles)
+    let contents = browse_path("~/Downloads", Some(home.path()), 10, &|| false).unwrap();
+    assert_eq!(
+        contents,
+        vec![
+            downloads.join("Archive").to_str().unwrap().to_string(),
+            downloads.join("report.pdf").to_str().unwrap().to_string(),
+        ]
+    );
+
+    // Trailing `/.` lists dotfiles with clean paths (no `/./`)
+    let hidden = browse_path("~/Downloads/.", Some(home.path()), 10, &|| false).unwrap();
+    assert_eq!(hidden, vec![downloads.join(".hidden").to_str().unwrap().to_string()]);
+
+    // `~foo` is NOT a tilde path query
+    assert!(!is_path_query("~foo"));
+    assert!(is_path_query("~"));
+    assert!(is_path_query("~/Downloads"));
+    assert!(is_path_query("/tmp"));
+}
+
+#[test]
+fn rank_search_paths_prioritizes_user_files_over_library_and_system() {
+    let home = Path::new("/Users/alice");
+    let ranked = rank_search_paths(
+        vec![
+            "/System/Library/Speech/voice.plist".into(),
+            "/Library/Audio/voice.aiff".into(),
+            "/Users/alice/Library/Caches/voice.db".into(),
+            "/Users/alice/dev/app/target/debug/voice.d".into(),
+            "/Users/alice/dev/nullclaw/src/voice.zig".into(),
+        ],
+        "voice",
+        Some(home),
+        5,
+    );
+    assert_eq!(
+        ranked,
+        vec![
+            "/Users/alice/dev/nullclaw/src/voice.zig",
+            "/Users/alice/dev/app/target/debug/voice.d",
+            "/Users/alice/Library/Caches/voice.db",
+            "/Library/Audio/voice.aiff",
+            "/System/Library/Speech/voice.plist",
+        ]
+    );
+
+    // Spotlight `-onlyin` scope placement and limit truncation + name_rank ordering
+    let scoped_cmd = spotlight_in("voice", Some(home));
+    let args: Vec<_> = scoped_cmd
+        .as_std()
+        .get_args()
+        .map(|a| a.to_str().unwrap())
+        .collect();
+    assert_eq!(
+        args,
+        ["-onlyin", "/Users/alice", "-0", r#"kMDItemFSName == "*voice*"cd"#]
+    );
+
+    let name_ordered = rank_search_paths(
+        vec![
+            "/Users/alice/my_voice_note.txt".into(),
+            "/Users/alice/voice_memo.txt".into(),
+            "/Users/alice/voice".into(),
+        ],
+        "voice",
+        Some(home),
+        2,
+    );
+    assert_eq!(
+        name_ordered,
+        vec!["/Users/alice/voice", "/Users/alice/voice_memo.txt"]
+    );
+}

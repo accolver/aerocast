@@ -9,3 +9,6 @@ clap.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 url.workspace = true
+
+[lints]
+workspace = true

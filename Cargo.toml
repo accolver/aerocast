@@ -69,12 +69,12 @@ plist = "1.11"
 
 # GPUI
 gpui = "0.3.0"
-gpui_platform = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "font-kit"] }
 
 # macOS FFI
-objc2 = "0.6.5"
-objc2-foundation = { version = "0.3.2", features = ["NSString", "NSArray", "NSURL", "NSDictionary", "NSBundle", "NSProcessInfo"] }
-objc2-app-kit = { version = "0.3.2", features = ["NSApplication", "NSRunningApplication", "NSWorkspace", "NSPasteboard", "NSWindow", "NSPanel", "NSScreen"] }
+objc2 = { version = "0.6.5", features = ["exception"] }
+objc2-foundation = { version = "0.3.2", features = ["NSString", "NSArray", "NSURL", "NSDictionary", "NSBundle", "NSProcessInfo", "NSGeometry", "NSData", "NSError"] }
+objc2-app-kit = { version = "0.3.2", features = ["NSApplication", "NSRunningApplication", "NSWorkspace", "NSPasteboard", "NSWindow", "NSPanel", "NSScreen", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphicsContext", "NSGraphics"] }
 
 # Testing
 proptest = "1.12"

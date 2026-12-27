@@ -14,8 +14,6 @@ linux-wayland = ["cast-ui/linux-wayland"]
 linux-x11 = ["cast-ui/linux-x11"]
 
 [dependencies]
-cast-backend-linux.workspace = true
-cast-backend-macos.workspace = true
 cast-cli-args.workspace = true
 cast-config.workspace = true
 cast-core.workspace = true
@@ -37,9 +35,11 @@ tracing-subscriber.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+cast-backend-linux.workspace = true
 keyring = { version = "3", features = ["async-secret-service", "async-io", "crypto-rust"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+cast-backend-macos.workspace = true
 keyring = { version = "3", features = ["apple-native"] }
 
 [dev-dependencies]

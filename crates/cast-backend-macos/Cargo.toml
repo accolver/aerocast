@@ -20,3 +20,6 @@ objc2-foundation = { workspace = true, features = ["block2", "NSNotification","N
 block2 = "0.6"
 core-foundation = "0.10"
 zeroize.workspace = true
+
+[lints]
+workspace = true

@@ -114,12 +114,14 @@ enum FrameKind {
 struct ViewFrame {
     search: Option<search_view::Search>,
     private: Option<Vec<PrivateRow>>,
+    filter: Option<private_list::ClipboardFilter>,
     frame_id: FrameId,
     view_gen: ViewGen,
     query_gen: QueryGen,
     owner_plugin: PluginId,
     kind: FrameKind,
     selected_index: Option<usize>,
+    completed_dir_path: Option<(Zeroizing<String>, Zeroizing<String>, ViewGen)>,
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +162,52 @@ enum OverlayState {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct RootFileRow {
+    pub(crate) item: ListItem,
+    pub(crate) plugin_id: PluginId,
+    pub(crate) payload: BTreeMap<String, String>,
+}
+
+fn zeroize_icon(icon: &mut cast_protocol::IconSpec) {
+    if let cast_protocol::IconSpec::FilePath { path, .. } = icon {
+        path.zeroize();
+    }
+}
+
+fn delete_prev_word(query: &mut String) {
+    while query
+        .chars()
+        .next_back()
+        .is_some_and(|c| !c.is_alphanumeric() && c != '_')
+    {
+        query.pop();
+    }
+    while query
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    {
+        query.pop();
+    }
+}
+
+pub(crate) fn is_path_query(query: &str) -> bool {
+    let q = query.trim();
+    q == "~" || q.starts_with("~/") || q.starts_with('/')
+}
+
+fn format_dir_autocomplete(path: &str, subtitle: Option<&str>) -> String {
+    let display = subtitle
+        .filter(|s| *s == "~" || s.starts_with("~/") || s.starts_with('/'))
+        .unwrap_or(path);
+    if display.ends_with('/') {
+        display.to_string()
+    } else {
+        format!("{display}/")
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct LauncherState {
     config: AeroCastConfig,
     pub capabilities: BackendCapabilities,
@@ -170,6 +218,7 @@ pub struct LauncherState {
     search_index: scope::SearchIndex,
     ranked: Vec<ListItem>,
     inline_results: BTreeMap<PluginId, (QueryGen, InlineProviderResult)>,
+    root_file_results: Vec<RootFileRow>,
     frecency: HashMap<StableCommandKey, FrecencyRecord>,
     clipboard_index: VecDeque<ClipboardSearchEntry>,
     paste_echo: VecDeque<PasteEchoGuard>,
@@ -226,6 +275,7 @@ impl LauncherState {
             search_index: scope::SearchIndex::default(),
             ranked: Vec::new(),
             inline_results: BTreeMap::new(),
+            root_file_results: Vec::new(),
             frecency: HashMap::new(),
             clipboard_index: VecDeque::new(),
             paste_echo: VecDeque::new(),
@@ -287,7 +337,8 @@ impl LauncherState {
         let query_gen = allocate_query(&mut self.next_query_gen);
 
         self.inline_results.clear();
-        self.toast = None;
+        self.purge_root_files();
+        self.clear_toast();
         self.hud = None;
 
         self.overlay = OverlayState::Visible {
@@ -296,6 +347,7 @@ impl LauncherState {
             stack: vec![ViewFrame {
                 search: None,
                 private: None,
+                filter: None,
                 frame_id,
                 view_gen,
                 query_gen,
@@ -305,6 +357,7 @@ impl LauncherState {
                     rendered_items: Vec::new(),
                 },
                 selected_index: None,
+                completed_dir_path: None,
             }],
             action_panel: None,
             confirmation: None,
@@ -320,7 +373,21 @@ impl LauncherState {
             last_blur_hide_at: if blur_triggered { Some(now) } else { None },
         };
         self.inline_results.clear();
+        self.purge_root_files();
+        self.clear_toast();
         debug_assert!(self.assert_invariants().is_ok());
+    }
+
+    pub(crate) fn purge_root_files(&mut self) {
+        for row in &mut self.root_file_results {
+            row.item.title.zeroize();
+            row.item.subtitle.zeroize();
+            zeroize_icon(&mut row.item.icon);
+            for value in row.payload.values_mut() {
+                value.zeroize();
+            }
+        }
+        self.root_file_results.clear();
     }
 
     pub fn toggle(
@@ -349,6 +416,7 @@ impl LauncherState {
         } = &mut self.overlay
         {
             for frame in stack {
+                frame.completed_dir_path = None;
                 if let Some(search) = &mut frame.search {
                     search.purge();
                 }
@@ -361,6 +429,7 @@ impl LauncherState {
                         for item in rendered_items {
                             item.title.zeroize();
                             item.subtitle.zeroize();
+                            zeroize_icon(&mut item.icon);
                         }
                     }
                     FrameKind::Detail {
@@ -409,11 +478,10 @@ impl LauncherState {
             result.copy_value.zeroize();
             result.item.title.zeroize();
             result.item.subtitle.zeroize();
+            zeroize_icon(&mut result.item.icon);
         }
-        if let Some(toast) = &mut self.toast {
-            toast.title.zeroize();
-            toast.message.zeroize();
-        }
+        self.purge_root_files();
+        self.clear_toast();
         if let Some(hud) = &mut self.hud {
             hud.message.zeroize();
         }
@@ -427,7 +495,6 @@ impl LauncherState {
         self.clipboard_index.clear();
         self.paste_echo.clear();
         self.echo_key.zeroize();
-        self.toast = None;
         self.hud = None;
         debug_assert!(self.assert_invariants().is_ok());
         vec![CoreEffect::TerminateAllExternalPlugins]
@@ -439,6 +506,14 @@ impl LauncherState {
         }
         self.session_locked = false;
         debug_assert!(self.assert_invariants().is_ok());
+    }
+
+    pub(crate) fn clear_toast(&mut self) {
+        if let Some(toast) = &mut self.toast {
+            toast.title.zeroize();
+            toast.message.zeroize();
+        }
+        self.toast = None;
     }
 
     pub fn show_toast(
@@ -473,6 +548,7 @@ impl LauncherState {
             stack.push(ViewFrame {
                 search: None,
                 private: None,
+                filter: None,
                 frame_id,
                 view_gen,
                 query_gen,
@@ -493,6 +569,7 @@ impl LauncherState {
                     }],
                 },
                 selected_index: None,
+                completed_dir_path: None,
             });
         }
         debug_assert!(self.assert_invariants().is_ok());
@@ -541,15 +618,126 @@ impl LauncherState {
 
         match intent {
             UiIntent::ActivateSelection { session_id, frame_id, view_gen, target_item_id, action_id } => {
-                let OverlayState::Visible { stack, .. } = &self.overlay else { return effects };
-                let Some(frame) = stack.last() else { return effects };
-                let FrameKind::RootSearch { rendered_items, .. } = &frame.kind else { return effects };
-                if frame.view_gen != view_gen
-                    || frame.selected_index.and_then(|i| rendered_items.get(i))
-                        .is_none_or(|item| item.id != target_item_id)
-                {
+                let (selected_dir_autocomplete, open_completed_dir) = {
+                    let OverlayState::Visible {
+                        session_id: active,
+                        stack,
+                        action_panel,
+                        confirmation,
+                        ..
+                    } = &self.overlay
+                    else {
+                        return effects;
+                    };
+                    let Some(frame) = stack.last() else {
+                        return effects;
+                    };
+                    let FrameKind::RootSearch {
+                        query,
+                        rendered_items,
+                    } = &frame.kind
+                    else {
+                        return effects;
+                    };
+                    if *active != session_id
+                        || frame.frame_id != frame_id
+                        || frame.view_gen != view_gen
+                        || frame
+                            .selected_index
+                            .and_then(|i| rendered_items.get(i))
+                            .is_none_or(|item| item.id != target_item_id)
+                    {
+                        return effects;
+                    }
+                    let mut open_completed = None;
+                    let mut dir_autocomplete = None;
+                    if action_id.0 == "open"
+                        && action_panel.is_none()
+                        && confirmation.is_none()
+                        && frame.private.is_none()
+                    {
+                        if let Some((cq, abs_path, _)) = &frame.completed_dir_path {
+                            if cq.as_str() == query.as_str() {
+                                open_completed = Some(abs_path.clone());
+                            }
+                        }
+                        if open_completed.is_none() && is_path_query(query) {
+                            let files_pid = PluginId::new("builtin.files");
+                            if self.plugins.is_active(&files_pid) {
+                                if let Some(item) = frame
+                                    .selected_index
+                                    .and_then(|i| rendered_items.get(i))
+                                {
+                                    if item.stable_key.plugin_id() == Some("builtin.files") {
+                                        if let cast_protocol::IconSpec::FilePath { path, is_dir: true } =
+                                            &item.icon
+                                        {
+                                            if !path.to_ascii_lowercase().ends_with(".app")
+                                                && cast_platform::valid_file_search_path(path)
+                                            {
+                                                let completed = format_dir_autocomplete(
+                                                    path,
+                                                    item.subtitle.as_deref(),
+                                                );
+                                                if completed != *query {
+                                                    dir_autocomplete = Some((completed, path.clone()));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (dir_autocomplete, open_completed)
+                };
+
+                if let Some(abs_path) = open_completed_dir {
+                    if let OverlayState::Visible { stack, .. } = &mut self.overlay {
+                        if let Some(frame) = stack.last_mut() {
+                            frame.completed_dir_path = None;
+                        }
+                    }
+                    let files_pid = PluginId::new("builtin.files");
+                    if self.plugins.is_active(&files_pid)
+                        && cast_platform::valid_file_search_path(&abs_path)
+                    {
+                        effects.push(CoreEffect::ExecutePluginAction {
+                            plugin_id: files_pid,
+                            stable_key: StableCommandKey::new("builtin.files", "search"),
+                            action_id: ActionId("open".into()),
+                            payload: BTreeMap::from([("path".into(), abs_path.to_string())]),
+                            fallback_text: None,
+                        });
+                    }
+                    debug_assert!(self.assert_invariants().is_ok());
                     return effects;
                 }
+
+                if let Some((completed, abs_path)) = selected_dir_autocomplete {
+                    let fx = self.handle_intent(
+                        UiIntent::QueryChanged {
+                            session_id,
+                            frame_id,
+                            query: completed.clone(),
+                        },
+                        now,
+                        wall_now,
+                    );
+                    if let OverlayState::Visible { stack, .. } = &mut self.overlay {
+                        if let Some(frame) = stack.last_mut() {
+                            if frame.frame_id == frame_id {
+                                frame.completed_dir_path = Some((
+                                    Zeroizing::new(completed),
+                                    Zeroizing::new(abs_path),
+                                    frame.view_gen,
+                                ));
+                            }
+                        }
+                    }
+                    return fx;
+                }
+
                 return self.handle_intent(
                     UiIntent::Activate { session_id, frame_id, target_item_id, action_id },
                     now,
@@ -589,6 +777,187 @@ impl LauncherState {
                 };
                 return self.handle_intent(change, now, wall_now);
             }
+            UiIntent::DeleteQuery { session_id, frame_id, panel, unit } => {
+                let OverlayState::Visible {
+                    session_id: active, stack, action_panel, confirmation: None, ..
+                } = &self.overlay else { return effects };
+                let Some(frame) = stack.last() else { return effects };
+                let from_parent = frame.search.is_some() && action_panel.is_none()
+                    && stack.first().is_some_and(|parent| parent.frame_id == frame_id);
+                if session_id != *active || (!from_parent
+                    && (frame_id != frame.frame_id || panel != action_panel.is_some())) {
+                    return effects;
+                }
+                let panel = action_panel.is_some();
+                let frame_id = frame.frame_id;
+                let mut query = match action_panel {
+                    Some(ap) => ap.filter_query.clone(),
+                    None => match &frame.kind {
+                        FrameKind::RootSearch { query, .. } => query.clone(),
+                        _ => return effects,
+                    },
+                };
+                if query.is_empty() {
+                    return effects;
+                }
+                let before_len = query.len();
+                match unit {
+                    cast_protocol::QueryDeleteUnit::Word => delete_prev_word(&mut query),
+                    cast_protocol::QueryDeleteUnit::Line => query.clear(),
+                }
+                if query.len() == before_len {
+                    return effects;
+                }
+                let change = if panel {
+                    UiIntent::ActionPanelQueryChanged { session_id, query }
+                } else {
+                    UiIntent::QueryChanged { session_id, frame_id, query }
+                };
+                return self.handle_intent(change, now, wall_now);
+            }
+            UiIntent::AutocompleteSelection {
+                session_id,
+                frame_id,
+                view_gen,
+                target_item_id,
+            } => {
+                let OverlayState::Visible {
+                    session_id: active,
+                    stack,
+                    action_panel: None,
+                    confirmation: None,
+                    ..
+                } = &self.overlay
+                else {
+                    return effects;
+                };
+                let Some(frame) = stack.last() else {
+                    return effects;
+                };
+                if *active != session_id || frame.frame_id != frame_id || frame.view_gen != view_gen {
+                    return effects;
+                }
+                let FrameKind::RootSearch { rendered_items, .. } = &frame.kind else {
+                    return effects;
+                };
+                let Some(item) = frame
+                    .selected_index
+                    .and_then(|i| rendered_items.get(i))
+                    .filter(|item| item.id == target_item_id)
+                else {
+                    return effects;
+                };
+                let files_pid = PluginId::new("builtin.files");
+                if self.plugins.is_active(&files_pid)
+                    && item.stable_key.plugin_id() == Some("builtin.files")
+                {
+                    if let cast_protocol::IconSpec::FilePath { path, is_dir: true } = &item.icon {
+                        if !path.to_ascii_lowercase().ends_with(".app")
+                            && cast_platform::valid_file_search_path(path)
+                        {
+                            let query = format_dir_autocomplete(path, item.subtitle.as_deref());
+                            let abs_path = path.clone();
+                            let fx = self.handle_intent(
+                                UiIntent::QueryChanged {
+                                    session_id,
+                                    frame_id,
+                                    query: query.clone(),
+                                },
+                                now,
+                                wall_now,
+                            );
+                            if let OverlayState::Visible { stack, .. } = &mut self.overlay {
+                                if let Some(frame) = stack.last_mut() {
+                                    if frame.frame_id == frame_id {
+                                        frame.completed_dir_path = Some((
+                                            Zeroizing::new(query),
+                                            Zeroizing::new(abs_path),
+                                            frame.view_gen,
+                                        ));
+                                    }
+                                }
+                            }
+                            return fx;
+                        }
+                    }
+                }
+                return effects;
+            }
+            UiIntent::SubmitCurrentPath {
+                session_id,
+                frame_id,
+                view_gen,
+            } => {
+                let open_path = if let OverlayState::Visible {
+                    session_id: active,
+                    stack,
+                    action_panel: None,
+                    confirmation: None,
+                    ..
+                } = &mut self.overlay
+                {
+                    if *active != session_id {
+                        None
+                    } else if let Some(frame) = stack.last_mut() {
+                        if frame.frame_id == frame_id && frame.private.is_none() {
+                            if let FrameKind::RootSearch { query, .. } = &frame.kind {
+                                // Accept `view_gen` from armed state or after async directory population
+                                // (since `completed_dir_path` is cleared on any query edit or selection move).
+                                if frame.completed_dir_path.as_ref().is_some_and(
+                                    |(cq, _, armed_vg)| {
+                                        cq.as_str() == query.as_str()
+                                            && view_gen >= *armed_vg
+                                            && view_gen <= frame.view_gen
+                                    },
+                                ) {
+                                    frame
+                                        .completed_dir_path
+                                        .take()
+                                        .map(|(_, abs_path, _)| abs_path)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(abs_path) = open_path {
+                    let files_pid = PluginId::new("builtin.files");
+                    if self.plugins.is_active(&files_pid)
+                        && cast_platform::valid_file_search_path(&abs_path)
+                    {
+                        effects.push(CoreEffect::ExecutePluginAction {
+                            plugin_id: files_pid,
+                            stable_key: StableCommandKey::new("builtin.files", "search"),
+                            action_id: ActionId("open".into()),
+                            payload: BTreeMap::from([("path".into(), abs_path.to_string())]),
+                            fallback_text: None,
+                        });
+                    }
+                }
+            }
+            UiIntent::CycleListFilter {
+                session_id,
+                frame_id,
+            } => {
+                self.cycle_list_filter(session_id, frame_id);
+            }
+            UiIntent::SetListFilter {
+                session_id,
+                frame_id,
+                filter_id,
+            } => {
+                self.set_list_filter(session_id, frame_id, &filter_id);
+            }
             UiIntent::BlurHide => {
                 if self.config.general.dismiss_on_blur && self.is_visible() {
                     self.hide(true, now);
@@ -597,6 +966,7 @@ impl LauncherState {
             UiIntent::Escape { session_id } => {
                 let mut should_hide = false;
                 let mut need_recompute = false;
+                let mut popped_to_root = false;
                 if let OverlayState::Visible {
                     session_id: cur_sid,
                     stack,
@@ -616,26 +986,38 @@ impl LauncherState {
                     } else if let Some(ViewFrame {
                         kind: FrameKind::RootSearch { query, .. },
                         query_gen,
+                        completed_dir_path,
                         ..
                     }) = stack.last_mut()
                     {
+                        *completed_dir_path = None;
                         if !query.is_empty() {
                             query.clear();
                             *query_gen = allocate_query(&mut self.next_query_gen);
                             need_recompute = true;
                         } else if stack.len() > 1 {
                             stack.pop();
+                            if stack.len() == 1 {
+                                popped_to_root = true;
+                            }
                         } else {
                             should_hide = true;
                         }
                     } else if stack.len() > 1 {
                         stack.pop();
+                        if stack.len() == 1 {
+                            popped_to_root = true;
+                        }
                     } else {
                         should_hide = true;
                     }
                 }
+                if popped_to_root {
+                    self.clear_toast();
+                }
                 if need_recompute && !self.filter_private_list() {
                     self.inline_results.clear();
+                    self.purge_root_files();
                     self.recompute_root_items(wall_now);
                 }
                 if should_hide {
@@ -725,6 +1107,7 @@ impl LauncherState {
                     }
                     if let Some(frame) = stack.last_mut() {
                         if frame.frame_id == frame_id {
+                            frame.completed_dir_path = None;
                             if let FrameKind::RootSearch {
                                 query: ref mut q, ..
                             } = frame.kind
@@ -739,6 +1122,7 @@ impl LauncherState {
                 }
                 if changed && !self.filter_private_list() {
                     self.inline_results.clear();
+                    self.purge_root_files();
                     self.recompute_root_items(wall_now);
                 }
             }
@@ -761,6 +1145,7 @@ impl LauncherState {
                     }
                     if let Some(frame) = stack.last_mut() {
                         if frame.frame_id == frame_id && frame.view_gen == view_gen {
+                            frame.completed_dir_path = None;
                             if let FrameKind::RootSearch { rendered_items, .. } = &frame.kind {
                                 frame.selected_index =
                                     move_bounded_index(frame.selected_index, rendered_items.len(), delta);
@@ -788,6 +1173,7 @@ impl LauncherState {
                     }
                     if let Some(frame) = stack.last_mut() {
                         if frame.frame_id == frame_id && frame.view_gen == view_gen {
+                            frame.completed_dir_path = None;
                             if let FrameKind::RootSearch { rendered_items, .. } = &frame.kind {
                                 if index < rendered_items.len() {
                                     frame.selected_index = Some(index);
@@ -1066,6 +1452,21 @@ impl LauncherState {
                         effects.push(effect);
                         return effects;
                     }
+                    if let Some(row) = self
+                        .root_file_results
+                        .iter()
+                        .find(|r| r.item.id == target_item_id)
+                        .filter(|r| self.plugins.is_active(&r.plugin_id))
+                    {
+                        effects.push(CoreEffect::ExecutePluginAction {
+                            plugin_id: row.plugin_id.clone(),
+                            stable_key: row.item.stable_key.clone(),
+                            action_id: action_id.clone(),
+                            payload: row.payload.clone(),
+                            fallback_text: None,
+                        });
+                        return effects;
+                    }
                     if action_id.0 == "open" && !is_destructive {
                         if let Some(prefix) = self.catalog_prefix(&stable_key) {
                             return self.handle_intent(
@@ -1226,6 +1627,33 @@ impl LauncherState {
                         is_loading: f.search.as_ref().is_some_and(|s| s.loading),
                         sections: if rendered_items.is_empty() {
                             Vec::new()
+                        } else if f.private.is_none() && f.search.is_none() {
+                            let mut sections: Vec<ListSection> = Vec::new();
+                            let mut seen_files = false;
+                            for item in rendered_items {
+                                let is_file = item.id.0.starts_with("root_file:");
+                                if is_file {
+                                    seen_files = true;
+                                }
+                                let title = if is_file {
+                                    Some("Files".to_string())
+                                } else if seen_files {
+                                    Some("Commands".to_string())
+                                } else {
+                                    None
+                                };
+                                if let Some(last) =
+                                    sections.last_mut().filter(|s| s.title == title)
+                                {
+                                    last.items.push(item.clone());
+                                } else {
+                                    sections.push(ListSection {
+                                        title,
+                                        items: vec![item.clone()],
+                                    });
+                                }
+                            }
+                            sections
                         } else {
                             vec![ListSection {
                                 title: None,
@@ -1242,6 +1670,7 @@ impl LauncherState {
                                 description: if f.private.is_some() { "Copy an item or try another query.".into() } else { "Try a different query or add a Quicklink in ~/.aerocast.toml".into() },
                             }
                         }),
+                        filter: f.list_filter(),
                     },
                     FrameKind::Detail {
                         title,
@@ -1341,6 +1770,11 @@ impl LauncherState {
         }
         for entry in self.entries.values() {
             if !self.plugins.is_active(&entry.plugin_id) {
+                return Err(InvariantError::DisabledPluginEntry);
+            }
+        }
+        for row in &self.root_file_results {
+            if !self.plugins.is_active(&row.plugin_id) {
                 return Err(InvariantError::DisabledPluginEntry);
             }
         }
@@ -1715,6 +2149,960 @@ mod tests {
         state.on_session_locked();
         assert!(!state.is_visible());
         assert!(!state.show(None, SimInstant(2000), SimWallTime(1002)));
+        assert!(state.assert_invariants().is_ok());
+    }
+
+    #[test]
+    fn word_and_line_delete_and_root_file_tail_append_and_autocomplete() {
+        use cast_protocol::{IconSpec, QueryDeleteUnit};
+        let mut state = LauncherState::new(
+            AeroCastConfig::default_for_profile(OsProfile::Macos),
+            BackendCapabilities::GLOBAL_HOTKEYS,
+        );
+        let files_pid = PluginId::new("builtin.files");
+        state
+            .plugins
+            .register(test_manifest("builtin.files"), true, 10)
+            .unwrap();
+        let apps_pid = PluginId::new("builtin.apps");
+        state
+            .plugins
+            .register(test_manifest("builtin.apps"), true, 100)
+            .unwrap();
+        state
+            .set_plugin_entries(
+                &apps_pid,
+                vec![CatalogEntry {
+                    plugin_id: apps_pid.clone(),
+                    stable_key: StableCommandKey::new("builtin.apps", "safari"),
+                    title: "Safari".into(),
+                    subtitle: None,
+                    keywords: vec![],
+                    category: "Application".into(),
+                    priority: 100,
+                    icon: IconSpec::AppPath("/Applications/Safari.app".into()),
+                    actions: vec![ActionNode {
+                        id: ActionId("open".into()),
+                        title: "Open".into(),
+                        shortcut: Some("Enter".into()),
+                        destructive: false,
+                        section: None,
+                    }],
+                    payload: BTreeMap::new(),
+                }],
+                SimWallTime(1000),
+            )
+            .unwrap();
+        state
+            .set_plugin_entries(
+                &files_pid,
+                vec![CatalogEntry {
+                    plugin_id: files_pid.clone(),
+                    stable_key: StableCommandKey::new("builtin.files", "search"),
+                    title: "Search Files".into(),
+                    subtitle: None,
+                    keywords: vec![],
+                    category: "Command".into(),
+                    priority: 10,
+                    icon: IconSpec::Symbol("folder".into()),
+                    actions: vec![ActionNode {
+                        id: ActionId("search".into()),
+                        title: "Search Files".into(),
+                        shortcut: Some("Enter".into()),
+                        destructive: false,
+                        section: None,
+                    }],
+                    payload: BTreeMap::new(),
+                }],
+                SimWallTime(1000),
+            )
+            .unwrap();
+
+        assert!(state.show(None, SimInstant(1), SimWallTime(1000)));
+        let snap = state.snapshot();
+        let sid = snap.session_id.unwrap();
+        let fid = match snap.active_view.unwrap() {
+            ViewNode::List { frame_id, .. } => frame_id,
+            _ => panic!("expected list"),
+        };
+
+        // Word & line delete
+        state.handle_intent(
+            UiIntent::QueryChanged {
+                session_id: sid,
+                frame_id: fid,
+                query: "~/Downloads/report.pdf".into(),
+            },
+            SimInstant(2),
+            SimWallTime(1000),
+        );
+        state.handle_intent(
+            UiIntent::DeleteQuery {
+                session_id: sid,
+                frame_id: fid,
+                panel: false,
+                unit: QueryDeleteUnit::Word,
+            },
+            SimInstant(3),
+            SimWallTime(1000),
+        );
+        assert_eq!(state.active_root_query().unwrap().1, "~/Downloads/report.");
+        state.handle_intent(
+            UiIntent::DeleteQuery {
+                session_id: sid,
+                frame_id: fid,
+                panel: false,
+                unit: QueryDeleteUnit::Line,
+            },
+            SimInstant(4),
+            SimWallTime(1000),
+        );
+        assert_eq!(state.active_root_query().unwrap().1, "");
+
+        // Tail-appending root file results preserves view_gen for fast Enter on Safari
+        state.handle_intent(
+            UiIntent::QueryChanged {
+                session_id: sid,
+                frame_id: fid,
+                query: "sa".into(),
+            },
+            SimInstant(5),
+            SimWallTime(1000),
+        );
+        let before = state.snapshot();
+        let (old_vgen, safari_id) = match before.active_view.unwrap() {
+            ViewNode::List {
+                view_gen, sections, ..
+            } => (view_gen, sections[0].items[0].id.clone()),
+            _ => panic!("expected list"),
+        };
+        let (ticket, _) = state.active_root_query().unwrap();
+        assert!(state.set_root_file_results(
+            ticket,
+            vec![CatalogEntry {
+                plugin_id: files_pid.clone(),
+                stable_key: StableCommandKey::new("builtin.files", "search"),
+                title: "samples".into(),
+                subtitle: Some("~/samples".into()),
+                keywords: vec![],
+                category: "File".into(),
+                priority: 10,
+                icon: IconSpec::FilePath {
+                    path: "/tmp/samples".into(),
+                    is_dir: true,
+                },
+                actions: vec![ActionNode {
+                    id: ActionId("open".into()),
+                    title: "Open".into(),
+                    shortcut: Some("Enter".into()),
+                    destructive: false,
+                    section: None,
+                }],
+                payload: BTreeMap::from([("path".into(), "/tmp/samples".into())]),
+            }],
+        ));
+        let after = state.snapshot();
+        let (new_vgen, file_idx, file_item_id) = match after.active_view.unwrap() {
+            ViewNode::List {
+                view_gen, sections, ..
+            } => {
+                assert_eq!(sections.last().unwrap().title.as_deref(), Some("Files"));
+                let flat: Vec<_> = sections.iter().flat_map(|s| &s.items).collect();
+                (view_gen, flat.len() - 1, flat.last().unwrap().id.clone())
+            }
+            _ => panic!("expected list"),
+        };
+        assert_eq!(old_vgen, new_vgen, "tail append must preserve view_gen");
+
+        // Fast Enter with old_vgen still activates Safari
+        let fx = state.handle_intent(
+            UiIntent::ActivateSelection {
+                session_id: sid,
+                frame_id: fid,
+                view_gen: old_vgen,
+                target_item_id: safari_id,
+                action_id: ActionId("open".into()),
+            },
+            SimInstant(6),
+            SimWallTime(1000),
+        );
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            CoreEffect::ExecutePluginAction { stable_key, .. } if stable_key.as_str() == "builtin.apps:safari"
+        )));
+
+        // Activating the root file item resolves its payload (not colliding with builtin.files:search command)
+        let fx_file = state.handle_intent(
+            UiIntent::Activate {
+                session_id: sid,
+                frame_id: fid,
+                target_item_id: file_item_id.clone(),
+                action_id: ActionId("open".into()),
+            },
+            SimInstant(7),
+            SimWallTime(1000),
+        );
+        assert!(fx_file.iter().any(|e| matches!(
+            e,
+            CoreEffect::ExecutePluginAction { payload, .. } if payload.get("path").map(String::as_str) == Some("/tmp/samples")
+        )));
+
+        // AutocompleteSelection on directory completes query with trailing `/`
+        state.handle_intent(
+            UiIntent::SelectIndex {
+                session_id: sid,
+                frame_id: fid,
+                view_gen: new_vgen,
+                index: file_idx,
+            },
+            SimInstant(8),
+            SimWallTime(1000),
+        );
+        state.handle_intent(
+            UiIntent::AutocompleteSelection {
+                session_id: sid,
+                frame_id: fid,
+                view_gen: new_vgen,
+                target_item_id: file_item_id,
+            },
+            SimInstant(9),
+            SimWallTime(1000),
+        );
+        assert_eq!(state.active_root_query().unwrap().1, "~/samples/");
+
+        // QueryChanged must ALWAYS bump view_gen even when the rendered item prefix is unchanged
+        state.handle_intent(
+            UiIntent::QueryChanged {
+                session_id: sid,
+                frame_id: fid,
+                query: "saf".into(),
+            },
+            SimInstant(10),
+            SimWallTime(1000),
+        );
+        let vg_saf = match state.snapshot().active_view.unwrap() {
+            ViewNode::List { view_gen, .. } => view_gen,
+            _ => panic!("expected list"),
+        };
+        state.handle_intent(
+            UiIntent::QueryChanged {
+                session_id: sid,
+                frame_id: fid,
+                query: "safa".into(),
+            },
+            SimInstant(11),
+            SimWallTime(1000),
+        );
+        let vg_safa = match state.snapshot().active_view.unwrap() {
+            ViewNode::List { view_gen, .. } => view_gen,
+            _ => panic!("expected list"),
+        };
+        assert_ne!(vg_saf, vg_safa, "QueryChanged must always bump view_gen");
+        assert!(state.assert_invariants().is_ok());
+    }
+
+    #[test]
+    fn clipboard_filter_and_ocr_search_exclude_base64_false_positives() {
+        let mut state = LauncherState::new(
+            AeroCastConfig::default_for_profile(OsProfile::Macos),
+            BackendCapabilities::GLOBAL_HOTKEYS,
+        );
+        let clip_pid = PluginId::new("builtin.clipboard");
+        state
+            .plugins
+            .register(test_manifest("builtin.clipboard"), true, 5)
+            .unwrap();
+        assert!(state.show(None, SimInstant(1), SimWallTime(1000)));
+
+        let mk = |id: &str, title: &str, preview: &str, pinned: bool| PrivateRow {
+            characters: preview.len(),
+            words: 1,
+            pinned,
+            item: ListItem {
+                id: ItemId(id.into()),
+                stable_key: StableCommandKey::new("builtin.clipboard", id),
+                title: title.into(),
+                subtitle: Some("Figma".into()),
+                icon: IconSpec::Emoji("📋".into()),
+                accessories: vec![],
+                actions: vec![ActionNode {
+                    id: ActionId("paste".into()),
+                    title: "Paste".into(),
+                    shortcut: Some("Enter".into()),
+                    destructive: false,
+                    section: None,
+                }],
+            },
+            preview: Zeroizing::new(preview.into()),
+        };
+
+        state.show_private_list(
+            clip_pid,
+            vec![
+                mk(
+                    "img1",
+                    "PNG 842×420",
+                    "\0PNG 842×420\n24:12:AAAAZZZZQQQQ\nOCR:Magic at your fingertips",
+                    false,
+                ),
+                mk("txt1", "hello", "hello world", true),
+                mk("url1", "https://example.com", "https://example.com/docs", false),
+            ],
+        );
+
+        let snap = state.snapshot();
+        let sid = snap.session_id.unwrap();
+        let (fid, filter, count) = match snap.active_view.unwrap() {
+            ViewNode::List {
+                frame_id,
+                filter,
+                sections,
+                ..
+            } => (frame_id, filter, sections[0].items.len()),
+            _ => panic!("expected list"),
+        };
+        assert_eq!(filter.unwrap().selected, "all");
+        assert_eq!(count, 3);
+
+        // Cycle -> Images Only
+        state.handle_intent(
+            UiIntent::CycleListFilter {
+                session_id: sid,
+                frame_id: fid,
+            },
+            SimInstant(2),
+            SimWallTime(1000),
+        );
+        let ids = |s: &LauncherState| match s.snapshot().active_view.unwrap() {
+            ViewNode::List { sections, .. } => sections
+                .into_iter()
+                .flat_map(|sec| sec.items)
+                .map(|i| i.id.0)
+                .collect::<Vec<_>>(),
+            _ => vec![],
+        };
+        assert_eq!(ids(&state), vec!["img1"]);
+
+        // OCR text matches "magic", but NOT "ocr" prefix and NOT base64 thumbnail "zzzz"
+        for (q, expected) in [
+            ("magic", vec!["img1"]),
+            ("ocr", vec![]),
+            ("zzzz", vec![]),
+        ] {
+            state.handle_intent(
+                UiIntent::QueryChanged {
+                    session_id: sid,
+                    frame_id: fid,
+                    query: q.into(),
+                },
+                SimInstant(3),
+                SimWallTime(1000),
+            );
+            assert_eq!(ids(&state), expected, "query={q}");
+        }
+
+        // Clear query, test Links, Pinned, and unknown filter_id no-op
+        state.handle_intent(
+            UiIntent::QueryChanged {
+                session_id: sid,
+                frame_id: fid,
+                query: String::new(),
+            },
+            SimInstant(4),
+            SimWallTime(1000),
+        );
+        state.handle_intent(
+            UiIntent::SetListFilter {
+                session_id: sid,
+                frame_id: fid,
+                filter_id: "links".into(),
+            },
+            SimInstant(5),
+            SimWallTime(1000),
+        );
+        assert_eq!(ids(&state), vec!["url1"]);
+
+        state.handle_intent(
+            UiIntent::SetListFilter {
+                session_id: sid,
+                frame_id: fid,
+                filter_id: "pinned".into(),
+            },
+            SimInstant(6),
+            SimWallTime(1000),
+        );
+        assert_eq!(ids(&state), vec!["txt1"]);
+
+        // Unknown filter_id must be ignored as a no-op
+        state.handle_intent(
+            UiIntent::SetListFilter {
+                session_id: sid,
+                frame_id: fid,
+                filter_id: "bogus".into(),
+            },
+            SimInstant(7),
+            SimWallTime(1000),
+        );
+        assert_eq!(ids(&state), vec!["txt1"]);
+        assert!(state.assert_invariants().is_ok());
+    }
+
+    #[test]
+    fn empty_root_query_returns_all_items_while_non_empty_and_scoped_truncate() {
+        use cast_plugin_api::{CommandContribution, CommandMode};
+        let mut cfg = AeroCastConfig::default_for_profile(OsProfile::Macos);
+        cfg.search.max_results = 50;
+        let mut state = LauncherState::new(cfg, BackendCapabilities::GLOBAL_HOTKEYS);
+
+        let apps_pid = PluginId::new("builtin.apps");
+        state
+            .plugins
+            .register(test_manifest("builtin.apps"), true, 100)
+            .unwrap();
+        let app_entries: Vec<CatalogEntry> = (0..60)
+            .map(|i| CatalogEntry {
+                plugin_id: apps_pid.clone(),
+                stable_key: StableCommandKey::new("builtin.apps", &format!("app-{i:02}")),
+                title: format!("App {i:02}"),
+                subtitle: None,
+                keywords: vec![],
+                category: "Application".into(),
+                priority: 10,
+                icon: IconSpec::AppPath(format!("/Applications/App{i:02}.app")),
+                actions: vec![ActionNode {
+                    id: ActionId("open".into()),
+                    title: "Open".into(),
+                    shortcut: Some("Enter".into()),
+                    destructive: false,
+                    section: None,
+                }],
+                payload: BTreeMap::new(),
+            })
+            .collect();
+        state
+            .set_plugin_entries(&apps_pid, app_entries, SimWallTime(1000))
+            .unwrap();
+
+        // Register a scoped picker plugin with 60 child items
+        let emoji_pid = PluginId::new("builtin.emoji");
+        let mut emoji_manifest = test_manifest("builtin.emoji");
+        emoji_manifest.commands.push(CommandContribution {
+            id: "picker".into(),
+            title: "Emoji Picker".into(),
+            subtitle: None,
+            mode: CommandMode::RootItemProvider,
+            keywords: vec![],
+            prefix: Some("emoji".into()),
+            interval_secs: None,
+            arguments: vec![],
+            preferences: vec![],
+        });
+        state.plugins.register(emoji_manifest, true, 50).unwrap();
+        let mut emoji_entries = vec![CatalogEntry {
+            plugin_id: emoji_pid.clone(),
+            stable_key: StableCommandKey::new("builtin.emoji", "picker"),
+            title: "Emoji Picker".into(),
+            subtitle: None,
+            keywords: vec![],
+            category: "Utilities".into(),
+            priority: 10,
+            icon: IconSpec::Emoji("😀".into()),
+            actions: vec![ActionNode {
+                id: ActionId("open".into()),
+                title: "Open".into(),
+                shortcut: Some("Enter".into()),
+                destructive: false,
+                section: None,
+            }],
+            payload: BTreeMap::new(),
+        }];
+        for i in 0..60 {
+            emoji_entries.push(CatalogEntry {
+                plugin_id: emoji_pid.clone(),
+                stable_key: StableCommandKey::new("builtin.emoji", &format!("e-{i:02}")),
+                title: format!("Face {i:02}"),
+                subtitle: None,
+                keywords: vec!["face".into()],
+                category: "Emoji".into(),
+                priority: 0,
+                icon: IconSpec::Emoji("😀".into()),
+                actions: vec![ActionNode {
+                    id: ActionId("copy".into()),
+                    title: "Copy".into(),
+                    shortcut: Some("Enter".into()),
+                    destructive: false,
+                    section: None,
+                }],
+                payload: BTreeMap::new(),
+            });
+        }
+        state
+            .set_plugin_entries(&emoji_pid, emoji_entries, SimWallTime(1000))
+            .unwrap();
+
+        assert!(state.show(None, SimInstant(1), SimWallTime(1000)));
+        let snap = state.snapshot();
+        let sid = snap.session_id.unwrap();
+        let (fid, empty_count) = match snap.active_view.unwrap() {
+            ViewNode::List {
+                frame_id, sections, ..
+            } => (
+                frame_id,
+                sections.iter().map(|s| s.items.len()).sum::<usize>(),
+            ),
+            _ => panic!("expected list"),
+        };
+        assert_eq!(empty_count, 61, "empty root query must not truncate at 50");
+
+        // Non-empty root query respects max_results (50)
+        state.handle_intent(
+            UiIntent::QueryChanged {
+                session_id: sid,
+                frame_id: fid,
+                query: "app".into(),
+            },
+            SimInstant(2),
+            SimWallTime(1000),
+        );
+        let non_empty_count = match state.snapshot().active_view.unwrap() {
+            ViewNode::List { sections, .. } => sections.iter().map(|s| s.items.len()).sum::<usize>(),
+            _ => panic!("expected list"),
+        };
+        assert_eq!(non_empty_count, 50, "non-empty query must truncate to max_results");
+
+        // Scoped empty query ("emoji ") respects max_results (50)
+        state.handle_intent(
+            UiIntent::QueryChanged {
+                session_id: sid,
+                frame_id: fid,
+                query: "emoji ".into(),
+            },
+            SimInstant(3),
+            SimWallTime(1000),
+        );
+        let scoped_count = match state.snapshot().active_view.unwrap() {
+            ViewNode::List { sections, .. } => sections.iter().map(|s| s.items.len()).sum::<usize>(),
+            _ => panic!("expected list"),
+        };
+        assert_eq!(scoped_count, 50, "scoped query must truncate to max_results");
+        assert!(state.assert_invariants().is_ok());
+    }
+
+    #[test]
+    fn category_word_prefix_search_excludes_subsequence_false_positives() {
+        let mut state = LauncherState::new(
+            AeroCastConfig::default_for_profile(OsProfile::Macos),
+            BackendCapabilities::GLOBAL_HOTKEYS,
+        );
+        let apps_pid = PluginId::new("builtin.apps");
+        state
+            .plugins
+            .register(test_manifest("builtin.apps"), true, 100)
+            .unwrap();
+        state
+            .set_plugin_entries(
+                &apps_pid,
+                vec![
+                    CatalogEntry {
+                        plugin_id: apps_pid.clone(),
+                        stable_key: StableCommandKey::new("builtin.apps", "safari"),
+                        title: "Safari".into(),
+                        subtitle: None,
+                        keywords: vec![],
+                        category: "Application".into(),
+                        priority: 10,
+                        icon: IconSpec::AppPath("/Applications/Safari.app".into()),
+                        actions: vec![ActionNode {
+                            id: ActionId("open".into()),
+                            title: "Open".into(),
+                            shortcut: Some("Enter".into()),
+                            destructive: false,
+                            section: None,
+                        }],
+                        payload: BTreeMap::new(),
+                    },
+                    CatalogEntry {
+                        plugin_id: apps_pid.clone(),
+                        stable_key: StableCommandKey::new("builtin.apps", "clipboard"),
+                        title: "Clipboard History".into(),
+                        subtitle: None,
+                        keywords: vec![],
+                        category: "Utilities".into(),
+                        priority: 10,
+                        icon: IconSpec::Symbol("clipboard".into()),
+                        actions: vec![ActionNode {
+                            id: ActionId("open".into()),
+                            title: "Open".into(),
+                            shortcut: Some("Enter".into()),
+                            destructive: false,
+                            section: None,
+                        }],
+                        payload: BTreeMap::new(),
+                    },
+                ],
+                SimWallTime(1000),
+            )
+            .unwrap();
+
+        assert!(state.show(None, SimInstant(1), SimWallTime(1000)));
+        let snap = state.snapshot();
+        let sid = snap.session_id.unwrap();
+        let fid = match snap.active_view.unwrap() {
+            ViewNode::List { frame_id, .. } => frame_id,
+            _ => panic!("expected list"),
+        };
+        let titles = |s: &LauncherState| match s.snapshot().active_view.unwrap() {
+            ViewNode::List { sections, .. } => sections
+                .into_iter()
+                .flat_map(|sec| sec.items)
+                .map(|i| i.title)
+                .collect::<Vec<_>>(),
+            _ => vec![],
+        };
+
+        for q in ["util", "utilities"] {
+            state.handle_intent(
+                UiIntent::QueryChanged {
+                    session_id: sid,
+                    frame_id: fid,
+                    query: q.into(),
+                },
+                SimInstant(2),
+                SimWallTime(1000),
+            );
+            assert_eq!(titles(&state), vec!["Clipboard History"], "query={q}");
+        }
+
+        // "cat" is a subsequence of "Application" (appli-CAT-ion) and must NOT match
+        state.handle_intent(
+            UiIntent::QueryChanged {
+                session_id: sid,
+                frame_id: fid,
+                query: "cat".into(),
+            },
+            SimInstant(3),
+            SimWallTime(1000),
+        );
+        assert!(
+            !titles(&state).iter().any(|t| t == "Safari"),
+            "subsequence 'cat' must not match category 'Application'"
+        );
+        assert!(state.assert_invariants().is_ok());
+    }
+
+    #[test]
+    fn partial_path_enter_autocompletes_then_second_enter_opens_folder() {
+        let mut state = LauncherState::new(
+            AeroCastConfig::default_for_profile(OsProfile::Macos),
+            BackendCapabilities::GLOBAL_HOTKEYS,
+        );
+        let files_pid = PluginId::new("builtin.files");
+        state
+            .plugins
+            .register(test_manifest("builtin.files"), true, 10)
+            .unwrap();
+        assert!(state.show(None, SimInstant(1), SimWallTime(1000)));
+        let snap = state.snapshot();
+        let sid = snap.session_id.unwrap();
+        let fid = match snap.active_view.unwrap() {
+            ViewNode::List { frame_id, .. } => frame_id,
+            _ => panic!("expected list"),
+        };
+
+        let dir_row = |title: &str, sub: &str, path: &str| CatalogEntry {
+            plugin_id: files_pid.clone(),
+            stable_key: StableCommandKey::new("builtin.files", "search"),
+            title: title.into(),
+            subtitle: Some(sub.into()),
+            keywords: vec![],
+            category: "File".into(),
+            priority: 10,
+            icon: IconSpec::FilePath {
+                path: path.into(),
+                is_dir: true,
+            },
+            actions: vec![ActionNode {
+                id: ActionId("open".into()),
+                title: "Open".into(),
+                shortcut: Some("Enter".into()),
+                destructive: false,
+                section: None,
+            }],
+            payload: BTreeMap::from([("path".into(), path.into())]),
+        };
+        let file_row = |title: &str, sub: &str, path: &str| CatalogEntry {
+            plugin_id: files_pid.clone(),
+            stable_key: StableCommandKey::new("builtin.files", "search"),
+            title: title.into(),
+            subtitle: Some(sub.into()),
+            keywords: vec![],
+            category: "File".into(),
+            priority: 10,
+            icon: IconSpec::FilePath {
+                path: path.into(),
+                is_dir: false,
+            },
+            actions: vec![ActionNode {
+                id: ActionId("open".into()),
+                title: "Open".into(),
+                shortcut: Some("Enter".into()),
+                destructive: false,
+                section: None,
+            }],
+            payload: BTreeMap::from([("path".into(), path.into())]),
+        };
+
+        // 1. Type partial path "~/Downlo" and populate Downloads dir result
+        state.handle_intent(
+            UiIntent::QueryChanged {
+                session_id: sid,
+                frame_id: fid,
+                query: "~/Downlo".into(),
+            },
+            SimInstant(2),
+            SimWallTime(1000),
+        );
+        let (ticket, _) = state.active_root_query().unwrap();
+        assert!(state.set_root_file_results(
+            ticket,
+            vec![dir_row("Downloads", "~/Downloads", "/tmp/Downloads")],
+        ));
+        let (vgen, item_id) = match state.snapshot().active_view.unwrap() {
+            ViewNode::List {
+                view_gen, sections, ..
+            } => (view_gen, sections[0].items[0].id.clone()),
+            _ => panic!("expected list"),
+        };
+
+        // 2. First Enter autocompletes to "~/Downloads/" without opening Finder
+        let fx1 = state.handle_intent(
+            UiIntent::ActivateSelection {
+                session_id: sid,
+                frame_id: fid,
+                view_gen: vgen,
+                target_item_id: item_id,
+                action_id: ActionId("open".into()),
+            },
+            SimInstant(3),
+            SimWallTime(1000),
+        );
+        assert!(fx1.is_empty(), "first Enter on partial path must autocomplete, not open");
+        assert_eq!(state.active_root_query().unwrap().1, "~/Downloads/");
+
+        // 3a. Non-empty dir whose row 0 is a file: second Enter opens /tmp/Downloads
+        let (ticket2, _) = state.active_root_query().unwrap();
+        assert!(state.set_root_file_results(
+            ticket2,
+            vec![file_row(
+                "report.pdf",
+                "~/Downloads/report.pdf",
+                "/tmp/Downloads/report.pdf"
+            )],
+        ));
+        let (vgen2, child_id) = match state.snapshot().active_view.unwrap() {
+            ViewNode::List {
+                view_gen, sections, ..
+            } => (view_gen, sections[0].items[0].id.clone()),
+            _ => panic!("expected list"),
+        };
+        let fx2 = state.handle_intent(
+            UiIntent::ActivateSelection {
+                session_id: sid,
+                frame_id: fid,
+                view_gen: vgen2,
+                target_item_id: child_id,
+                action_id: ActionId("open".into()),
+            },
+            SimInstant(4),
+            SimWallTime(1000),
+        );
+        assert!(fx2.iter().any(|e| matches!(
+            e,
+            CoreEffect::ExecutePluginAction { plugin_id, action_id, payload, .. }
+                if plugin_id.as_str() == "builtin.files"
+                    && action_id.0 == "open"
+                    && payload.get("path").map(String::as_str) == Some("/tmp/Downloads")
+        )));
+
+        // 3b. Empty dir: SubmitCurrentPath opens /tmp/Downloads
+        state.handle_intent(
+            UiIntent::QueryChanged {
+                session_id: sid,
+                frame_id: fid,
+                query: "~/Downlo".into(),
+            },
+            SimInstant(5),
+            SimWallTime(1000),
+        );
+        let (ticket3, _) = state.active_root_query().unwrap();
+        assert!(state.set_root_file_results(
+            ticket3,
+            vec![dir_row("Downloads", "~/Downloads", "/tmp/Downloads")],
+        ));
+        let (vgen3, item_id3) = match state.snapshot().active_view.unwrap() {
+            ViewNode::List {
+                view_gen, sections, ..
+            } => (view_gen, sections[0].items[0].id.clone()),
+            _ => panic!("expected list"),
+        };
+        assert!(state
+            .handle_intent(
+                UiIntent::ActivateSelection {
+                    session_id: sid,
+                    frame_id: fid,
+                    view_gen: vgen3,
+                    target_item_id: item_id3,
+                    action_id: ActionId("open".into()),
+                },
+                SimInstant(6),
+                SimWallTime(1000),
+            )
+            .is_empty());
+        let vgen_empty = match state.snapshot().active_view.unwrap() {
+            ViewNode::List {
+                view_gen, sections, ..
+            } => {
+                assert!(sections.is_empty(), "path mode must suppress fallback commands");
+                view_gen
+            }
+            _ => panic!("expected list"),
+        };
+        let fx_empty = state.handle_intent(
+            UiIntent::SubmitCurrentPath {
+                session_id: sid,
+                frame_id: fid,
+                view_gen: vgen_empty,
+            },
+            SimInstant(7),
+            SimWallTime(1000),
+        );
+        assert!(fx_empty.iter().any(|e| matches!(
+            e,
+            CoreEffect::ExecutePluginAction { plugin_id, action_id, payload, .. }
+                if plugin_id.as_str() == "builtin.files"
+                    && action_id.0 == "open"
+                    && payload.get("path").map(String::as_str) == Some("/tmp/Downloads")
+        )));
+
+        // 4. Moving selection clears completed_dir_path so Enter opens the selected file instead
+        state.handle_intent(
+            UiIntent::QueryChanged {
+                session_id: sid,
+                frame_id: fid,
+                query: "~/Downlo".into(),
+            },
+            SimInstant(8),
+            SimWallTime(1000),
+        );
+        let (ticket4, _) = state.active_root_query().unwrap();
+        assert!(state.set_root_file_results(
+            ticket4,
+            vec![dir_row("Downloads", "~/Downloads", "/tmp/Downloads")],
+        ));
+        let (vgen4, item_id4) = match state.snapshot().active_view.unwrap() {
+            ViewNode::List {
+                view_gen, sections, ..
+            } => (view_gen, sections[0].items[0].id.clone()),
+            _ => panic!("expected list"),
+        };
+        state.handle_intent(
+            UiIntent::ActivateSelection {
+                session_id: sid,
+                frame_id: fid,
+                view_gen: vgen4,
+                target_item_id: item_id4,
+                action_id: ActionId("open".into()),
+            },
+            SimInstant(9),
+            SimWallTime(1000),
+        );
+        let (ticket5, _) = state.active_root_query().unwrap();
+        assert!(state.set_root_file_results(
+            ticket5,
+            vec![
+                file_row("a.txt", "~/Downloads/a.txt", "/tmp/Downloads/a.txt"),
+                file_row("b.txt", "~/Downloads/b.txt", "/tmp/Downloads/b.txt"),
+            ],
+        ));
+        let (vgen5, second_id) = match state.snapshot().active_view.unwrap() {
+            ViewNode::List {
+                view_gen, sections, ..
+            } => (view_gen, sections[0].items[1].id.clone()),
+            _ => panic!("expected list"),
+        };
+        state.handle_intent(
+            UiIntent::MoveSelection {
+                session_id: sid,
+                frame_id: fid,
+                view_gen: vgen5,
+                delta: 1,
+            },
+            SimInstant(10),
+            SimWallTime(1000),
+        );
+        let fx_moved = state.handle_intent(
+            UiIntent::ActivateSelection {
+                session_id: sid,
+                frame_id: fid,
+                view_gen: vgen5,
+                target_item_id: second_id,
+                action_id: ActionId("open".into()),
+            },
+            SimInstant(11),
+            SimWallTime(1000),
+        );
+        assert!(fx_moved.iter().any(|e| matches!(
+            e,
+            CoreEffect::ExecutePluginAction { payload, .. }
+                if payload.get("path").map(String::as_str) == Some("/tmp/Downloads/b.txt")
+        )));
+        assert!(state.assert_invariants().is_ok());
+    }
+
+    #[test]
+    fn escape_leaving_clipboard_history_clears_toast_while_detail_pop_preserves_it() {
+        let mut state = LauncherState::new(
+            AeroCastConfig::default_for_profile(OsProfile::Macos),
+            BackendCapabilities::GLOBAL_HOTKEYS,
+        );
+        let clip_pid = PluginId::new("builtin.clipboard");
+        state
+            .plugins
+            .register(test_manifest("builtin.clipboard"), true, 5)
+            .unwrap();
+        assert!(state.show(None, SimInstant(1), SimWallTime(1000)));
+        let sid = state.snapshot().session_id.unwrap();
+
+        state.show_private_list(clip_pid.clone(), vec![]);
+        state.show_toast(
+            ToastStyle::Info,
+            "Memory only · cleared on lock",
+            None,
+        );
+        assert!(state.snapshot().toast.is_some());
+
+        // Pushing View Full Text (Detail) and pressing Esc back to Clipboard History keeps toast
+        state.push_detail(clip_pid, "Full Text".into(), "secret".into(), vec![]);
+        state.handle_intent(
+            UiIntent::Escape { session_id: sid },
+            SimInstant(2),
+            SimWallTime(1000),
+        );
+        assert!(
+            state.snapshot().toast.is_some(),
+            "closing Detail back to Clipboard History must keep toast"
+        );
+
+        // Pressing Esc to pop Clipboard History back to root clears toast
+        state.handle_intent(
+            UiIntent::Escape { session_id: sid },
+            SimInstant(3),
+            SimWallTime(1000),
+        );
+        assert!(
+            state.snapshot().toast.is_none(),
+            "leaving Clipboard History to root must clear toast"
+        );
         assert!(state.assert_invariants().is_ok());
     }
 

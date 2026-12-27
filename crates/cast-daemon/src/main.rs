@@ -9,6 +9,7 @@
 //!   `.desktop` discovery, zero-shell launcher, `xdg-open`, `wl-copy`/GPUI UI-assisted clipboard)
 //!   and hosts the GPUI overlay (`LayerShell` with automatic `xdg_toplevel` fallback).
 
+#[allow(dead_code)] // Tier-2 stdio plugin host scaffold; wired when external stdio plugins are enabled.
 mod stdio_host;
 mod workers;
 #[cfg(test)]

@@ -11,5 +11,8 @@ thiserror.workspace = true
 zeroize.workspace = true
 url.workspace = true
 html2text = "0.16"
-image = { version = "0.25", default-features = false, features = ["png", "bmp", "tiff"] }
+image = { version = "0.25", default-features = false, features = ["png", "bmp", "tiff", "jpeg"] }
 base64 = "0.22"
+
+[lints]
+workspace = true

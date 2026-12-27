@@ -8,3 +8,6 @@ license.workspace = true
 cast-platform.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
+
+[lints]
+workspace = true

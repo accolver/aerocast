@@ -79,6 +79,95 @@ pub fn choose(types: &[String]) -> Option<&str> {
 }
 
 pub fn decode(mime: &str, data: &[u8], cap: usize) -> Option<String> {
+    decode_with_ocr(mime, data, cap, |_| None)
+}
+
+fn sanitize_ocr(raw: &str, max_bytes: usize) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::new());
+    let mut last_space = true;
+    for ch in raw.chars() {
+        let is_bidi = matches!(
+            ch,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+        );
+        if ch == '\0' || is_bidi {
+            continue;
+        }
+        let mapped = if ch == '\r' || ch == '\n' || ch == '\t' || ch.is_whitespace() {
+            ' '
+        } else if ch.is_control() {
+            continue;
+        } else {
+            ch
+        };
+        if mapped == ' ' {
+            if last_space {
+                continue;
+            }
+            last_space = true;
+        } else {
+            last_space = false;
+        }
+        if out.len() + mapped.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(mapped);
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn encode_preview_thumb(img: &image::DynamicImage) -> String {
+    const MAX_THUMB_BYTES: usize = 1800;
+    for (max_w, max_h, quality) in [
+        (360u32, 240u32, 72u8),
+        (280, 200, 62),
+        (220, 160, 52),
+        (160, 120, 45),
+    ] {
+        let resized = if img.width() <= max_w && img.height() <= max_h {
+            img.to_rgb8()
+        } else {
+            img.thumbnail(max_w, max_h).to_rgb8()
+        };
+        let mut buf = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
+        if enc
+            .encode(
+                resized.as_raw(),
+                resized.width(),
+                resized.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .is_ok()
+            && buf.len() <= MAX_THUMB_BYTES
+        {
+            let buf = Zeroizing::new(buf);
+            return format!(
+                "J:{}:{}:{}",
+                resized.width(),
+                resized.height(),
+                STANDARD.encode(&*buf)
+            );
+        }
+    }
+    let thumb = img.thumbnail(24, 24).into_rgb8();
+    format!(
+        "{}:{}:{}",
+        thumb.width(),
+        thumb.height(),
+        STANDARD.encode(thumb.as_raw())
+    )
+}
+
+pub fn decode_with_ocr(
+    mime: &str,
+    data: &[u8],
+    cap: usize,
+    ocr: impl FnOnce(&[u8]) -> Option<String>,
+) -> Option<String> {
     if data.is_empty() || data.len() > cap {
         return None;
     }
@@ -126,32 +215,83 @@ pub fn decode(mime: &str, data: &[u8], cap: usize) -> Option<String> {
             if png.len() > cap {
                 return None;
             }
-            let thumb = img.thumbnail(24, 24).into_rgb8();
-            return Some(format!(
-                "\0PNG {}×{}\n{}:{}:{}\n{}",
+            let thumb_line = encode_preview_thumb(&img);
+            let header_and_thumb = format!(
+                "\0PNG {}×{}\n{}",
                 img.width(),
                 img.height(),
-                thumb.width(),
-                thumb.height(),
-                STANDARD.encode(thumb.as_raw()),
-                STANDARD.encode(&*png)
-            ));
+                thumb_line,
+            );
+            // Keep preview(value) strictly <= 4096 bytes (PREVIEW_MAX_BYTES) with zero silent truncation.
+            let max_ocr = 4096usize
+                .saturating_sub(header_and_thumb.len() + 5)
+                .min(1536);
+            let ocr_clean = if max_ocr > 0 {
+                ocr(&png)
+                    .map(Zeroizing::new)
+                    .map(|raw| sanitize_ocr(&raw, max_ocr))
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            let png_b64 = STANDARD.encode(&*png);
+            return Some(match ocr_clean {
+                Some(ocr_line) => format!("{header_and_thumb}\nOCR:{}\n{png_b64}", &*ocr_line),
+                None => format!("{header_and_thumb}\n{png_b64}"),
+            });
         }
         _ => return None,
     };
     (!text.is_empty() && text.len() <= cap && !text.contains('\0')).then_some(text)
 }
 
+fn split_full_png_envelope(value: &str) -> Option<(&str, &str)> {
+    if !value.starts_with("\0PNG ") {
+        return None;
+    }
+    let lines: Vec<&str> = value.split('\n').collect();
+    let last = match lines.as_slice() {
+        [_, thumb, png_b64]
+            if thumb.contains(':')
+                && !png_b64.is_empty()
+                && !png_b64.starts_with("OCR:")
+                && !png_b64.contains(':') =>
+        {
+            *png_b64
+        }
+        [_, thumb, ocr, png_b64]
+            if thumb.contains(':')
+                && ocr.starts_with("OCR:")
+                && !png_b64.is_empty()
+                && !png_b64.starts_with("OCR:")
+                && !png_b64.contains(':') =>
+        {
+            *png_b64
+        }
+        _ => return None,
+    };
+    let split_idx = value.len() - last.len() - 1;
+    Some((&value[..split_idx], last))
+}
+
 pub fn png_bytes(value: &str) -> Option<Zeroizing<Vec<u8>>> {
-    let (_, data) = value.strip_prefix("\0PNG ")?.split_once('\n')?;
-    STANDARD
-        .decode(data.split_once('\n')?.1)
-        .ok()
-        .map(Zeroizing::new)
+    let (_, png_b64) = split_full_png_envelope(value)?;
+    let decoded = STANDARD.decode(png_b64).ok()?;
+    (!decoded.is_empty()).then(|| Zeroizing::new(decoded))
 }
 
 pub fn preview(value: &str) -> Option<&str> {
-    value.strip_prefix("\0PNG ")?;
-    let end = value.match_indices('\n').nth(1)?.0;
-    Some(&value[..end])
+    let (prefix, _) = split_full_png_envelope(value)?;
+    Some(prefix)
+}
+
+pub fn ocr_text(preview: &str) -> Option<&str> {
+    if !preview.starts_with("\0PNG ") {
+        return None;
+    }
+    preview
+        .split('\n')
+        .nth(2)
+        .and_then(|line| line.strip_prefix("OCR:"))
+        .filter(|s| !s.is_empty())
 }

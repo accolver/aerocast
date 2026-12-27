@@ -13,7 +13,9 @@ use std::time::Duration;
 use zeroize::Zeroize;
 mod pending;
 pub(super) use pending::Sensitive;
-use pending::{QUEUE_BYTES, Queue};
+use pending::Queue;
+#[cfg(test)]
+use pending::QUEUE_BYTES;
 
 struct Keychain(bool);
 impl KeychainBackend for Keychain {
@@ -308,6 +310,7 @@ fn action(
                     preview: std::mem::take(&mut r.preview),
                     characters: r.characters,
                     words: r.words,
+                    pinned: r.pinned,
                 })
             })
             .collect::<Result<Vec<_>, StorageError>>()?;

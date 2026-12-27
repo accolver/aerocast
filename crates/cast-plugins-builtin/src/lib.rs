@@ -161,6 +161,13 @@ impl BuiltinPlugin for AppsPlugin {
                             destructive: false,
                             section: Some("Details".into()),
                         },
+                        ActionNode {
+                            id: ActionId("copy_name".into()),
+                            title: "Copy App Name".into(),
+                            shortcut: None,
+                            destructive: false,
+                            section: Some("Details".into()),
+                        },
                     ],
                     payload,
                 }
@@ -186,6 +193,18 @@ impl BuiltinPlugin for AppsPlugin {
                 hud: Some("Copied App Path".into()),
                 hide_overlay: true,
             },
+            "copy_name" => {
+                if name.is_empty() {
+                    PluginActionOutcome::Error("Missing application name".into())
+                } else {
+                    PluginActionOutcome::CopyToClipboard {
+                        text: name,
+                        concealed: false,
+                        hud: Some("Copied App Name".into()),
+                        hide_overlay: true,
+                    }
+                }
+            }
             "reveal" => {
                 let parent = std::path::Path::new(&path)
                     .parent()
@@ -514,6 +533,148 @@ impl BuiltinPlugin for AeroGridPlugin {
 
 pub mod system;
 
+struct SettingsPane {
+    id: &'static str,
+    title: &'static str,
+    keywords: &'static [&'static str],
+    url: &'static str,
+}
+
+const MACOS_SETTINGS_PANES: &[SettingsPane] = &[
+    SettingsPane {
+        id: "settings-software-update",
+        title: "Software Update",
+        keywords: &["update", "upgrade", "macos", "os", "patch", "version", "system settings"],
+        url: "x-apple.systempreferences:com.apple.Software-Update-Settings.extension",
+    },
+    SettingsPane {
+        id: "settings-wifi",
+        title: "Wi-Fi",
+        keywords: &["wifi", "wireless", "internet", "network", "ssid"],
+        url: "x-apple.systempreferences:com.apple.wifi-settings-extension",
+    },
+    SettingsPane {
+        id: "settings-bluetooth",
+        title: "Bluetooth",
+        keywords: &["headphones", "airpods", "wireless", "devices"],
+        url: "x-apple.systempreferences:com.apple.BluetoothSettings",
+    },
+    SettingsPane {
+        id: "settings-network",
+        title: "Network",
+        keywords: &["vpn", "ethernet", "dns", "ip", "proxy", "firewall"],
+        url: "x-apple.systempreferences:com.apple.Network-Settings.extension",
+    },
+    SettingsPane {
+        id: "settings-sound",
+        title: "Sound",
+        keywords: &["audio", "volume", "microphone", "mic", "speakers", "output", "input"],
+        url: "x-apple.systempreferences:com.apple.Sound-Settings.extension",
+    },
+    SettingsPane {
+        id: "settings-displays",
+        title: "Displays",
+        keywords: &["monitor", "screen", "resolution", "brightness", "night shift", "refresh rate"],
+        url: "x-apple.systempreferences:com.apple.Displays-Settings.extension",
+    },
+    SettingsPane {
+        id: "settings-notifications",
+        title: "Notifications",
+        keywords: &["alerts", "banners", "dnd", "focus"],
+        url: "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
+    },
+    SettingsPane {
+        id: "settings-appearance",
+        title: "Appearance",
+        keywords: &["dark mode", "light mode", "theme", "accent color"],
+        url: "x-apple.systempreferences:com.apple.Appearance-Settings.extension",
+    },
+    SettingsPane {
+        id: "settings-keyboard",
+        title: "Keyboard",
+        keywords: &["shortcuts", "hotkeys", "keybindings", "input sources", "dictation"],
+        url: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension",
+    },
+    SettingsPane {
+        id: "settings-trackpad",
+        title: "Trackpad",
+        keywords: &["gestures", "scroll", "tap to click", "mouse"],
+        url: "x-apple.systempreferences:com.apple.Trackpad-Settings.extension",
+    },
+    SettingsPane {
+        id: "settings-mouse",
+        title: "Mouse",
+        keywords: &["pointer", "cursor", "scroll"],
+        url: "x-apple.systempreferences:com.apple.Mouse-Settings.extension",
+    },
+    SettingsPane {
+        id: "settings-battery",
+        title: "Battery",
+        keywords: &["power", "energy", "low power", "charging"],
+        url: "x-apple.systempreferences:com.apple.Battery-Settings.extension",
+    },
+    SettingsPane {
+        id: "settings-privacy",
+        title: "Privacy & Security",
+        keywords: &["permissions", "accessibility", "screen recording", "camera", "microphone", "filevault", "gatekeeper"],
+        url: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension",
+    },
+    SettingsPane {
+        id: "settings-lock-screen",
+        title: "Lock Screen",
+        keywords: &["screensaver", "sleep", "password", "timeout"],
+        url: "x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension",
+    },
+    SettingsPane {
+        id: "settings-users",
+        title: "Users & Groups",
+        keywords: &["accounts", "login", "password", "admin"],
+        url: "x-apple.systempreferences:com.apple.Users-Groups-Settings.extension",
+    },
+    SettingsPane {
+        id: "settings-general",
+        title: "General Settings",
+        keywords: &["about", "airdrop", "time machine", "system settings"],
+        url: "x-apple.systempreferences:com.apple.systempreferences.GeneralSettings",
+    },
+    SettingsPane {
+        id: "settings-storage",
+        title: "Storage",
+        keywords: &["disk", "space", "cleanup", "drive"],
+        url: "x-apple.systempreferences:com.apple.settings.Storage",
+    },
+    SettingsPane {
+        id: "settings-login-items",
+        title: "Login Items & Extensions",
+        keywords: &["startup", "autostart", "launch agents", "background"],
+        url: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension",
+    },
+    SettingsPane {
+        id: "settings-desktop-dock",
+        title: "Desktop & Dock",
+        keywords: &["dock", "stage manager", "hot corners", "mission control", "spaces", "menubar"],
+        url: "x-apple.systempreferences:com.apple.Desktop-Settings.extension",
+    },
+    SettingsPane {
+        id: "settings-printers",
+        title: "Printers & Scanners",
+        keywords: &["print", "printer", "scanner"],
+        url: "x-apple.systempreferences:com.apple.Print-Scan-Settings.extension",
+    },
+    SettingsPane {
+        id: "settings-date-time",
+        title: "Date & Time",
+        keywords: &["clock", "timezone", "24 hour"],
+        url: "x-apple.systempreferences:com.apple.Date-Time-Settings.extension",
+    },
+    SettingsPane {
+        id: "settings-accessibility",
+        title: "Accessibility",
+        keywords: &["zoom", "voiceover", "display", "motion", "contrast"],
+        url: "x-apple.systempreferences:com.apple.Accessibility-Settings.extension",
+    },
+];
+
 /// Tier-0 Plugin: `builtin.system`
 pub struct SystemPlugin {
     backend: Arc<dyn PlatformBackend>,
@@ -544,7 +705,7 @@ impl BuiltinPlugin for SystemPlugin {
             ("doctor", "AeroCast Doctor", "Inspect platform capabilities, plugins, and IPC health"),
             ("plugins", "Installed Plugins", "View loaded Tier 0–3 plugins and capabilities"),
         ];
-        items
+        let mut entries: Vec<CatalogEntry> = items
             .into_iter()
             .chain(system::COMMANDS.iter().map(|&(id, title, subtitle, _)| (id, title, subtitle)))
             .map(|(id, title, subtitle)| CatalogEntry {
@@ -568,16 +729,42 @@ impl BuiltinPlugin for SystemPlugin {
                 }],
                 payload: BTreeMap::new(),
             })
-            .collect()
+            .collect();
+
+        if self.backend.profile() == cast_platform::OsProfile::Macos {
+            entries.extend(MACOS_SETTINGS_PANES.iter().map(|pane| CatalogEntry {
+                stable_key: StableCommandKey::new("builtin.system", pane.id),
+                plugin_id: PluginId::new("builtin.system"),
+                title: pane.title.into(),
+                subtitle: Some("System Settings".into()),
+                keywords: pane.keywords.iter().map(|k| (*k).into()).collect(),
+                icon: IconSpec::AppPath("/System/Applications/System Settings.app".into()),
+                category: "System Settings".into(),
+                priority: 6,
+                actions: vec![ActionNode {
+                    id: ActionId("open".into()),
+                    title: "Open Settings Pane".into(),
+                    shortcut: Some("Enter".into()),
+                    destructive: false,
+                    section: None,
+                }],
+                payload: BTreeMap::new(),
+            }));
+        }
+
+        entries
     }
 
     fn execute(
         &self,
         stable_key: &StableCommandKey,
-        _action_id: &str,
+        action_id: &str,
         _payload: &BTreeMap<String, String>,
         _fallback_text: Option<&str>,
     ) -> PluginActionOutcome {
+        if stable_key.plugin_id() != Some("builtin.system") {
+            return PluginActionOutcome::Error("unknown system command".into());
+        }
         match stable_key.command_id() {
             Some("doctor") => PluginActionOutcome::PushDetail {
                 title: "AeroCast Doctor".into(),
@@ -600,6 +787,19 @@ impl BuiltinPlugin for SystemPlugin {
                     ("Zero-Boot".into(), "Active (I11)".into()),
                 ],
             },
+            Some(id)
+                if self.backend.profile() == cast_platform::OsProfile::Macos
+                    && action_id == "open" =>
+            {
+                if let Some(pane) = MACOS_SETTINGS_PANES.iter().find(|p| p.id == id) {
+                    PluginActionOutcome::OpenTarget {
+                        target: pane.url.into(),
+                        hide_overlay: true,
+                    }
+                } else {
+                    PluginActionOutcome::Error("unknown system command".into())
+                }
+            }
             _ => PluginActionOutcome::Error("unknown system command".into()),
         }
     }
@@ -699,6 +899,64 @@ mod tests {
         path_payload.insert("path".into(), "~/dev/{argument name=\"query\"}".into());
         assert!(matches!(
             ql.execute(&StableCommandKey::new("builtin.quicklinks", "p"), "open", &path_payload, Some("../../etc/passwd")),
+            PluginActionOutcome::Error(_)
+        ));
+    }
+
+    #[test]
+    fn system_plugin_macos_settings_panes_gated_by_profile_and_closed_table() {
+        let mac_backend: Arc<dyn PlatformBackend> = Arc::new(MockPlatformBackend {
+            profile: Some(OsProfile::Macos),
+            ..Default::default()
+        });
+        let mac_plugin = SystemPlugin {
+            backend: mac_backend,
+        };
+        let mac_items = mac_plugin.root_items();
+        let pane_item = mac_items
+            .iter()
+            .find(|item| item.stable_key.command_id() == Some("settings-software-update"))
+            .expect("settings-software-update should be exposed on macOS");
+        assert_eq!(pane_item.title, "Software Update");
+        assert_eq!(pane_item.subtitle.as_deref(), Some("System Settings"));
+        assert_eq!(pane_item.category, "System Settings");
+        assert_eq!(pane_item.priority, 6);
+        assert_eq!(
+            pane_item.icon,
+            IconSpec::AppPath("/System/Applications/System Settings.app".into())
+        );
+
+        let key = StableCommandKey::new("builtin.system", "settings-software-update");
+        let mut spoofed_payload = BTreeMap::new();
+        spoofed_payload.insert("url".into(), "file:///etc/passwd".into());
+        assert_eq!(
+            mac_plugin.execute(&key, "open", &spoofed_payload, None),
+            PluginActionOutcome::OpenTarget {
+                target: "x-apple.systempreferences:com.apple.Software-Update-Settings.extension"
+                    .into(),
+                hide_overlay: true,
+            }
+        );
+        assert!(matches!(
+            mac_plugin.execute(&key, "run", &BTreeMap::new(), None),
+            PluginActionOutcome::Error(_)
+        ));
+
+        let linux_backend: Arc<dyn PlatformBackend> = Arc::new(MockPlatformBackend {
+            profile: Some(OsProfile::LinuxWaylandLayerShell),
+            ..Default::default()
+        });
+        let linux_plugin = SystemPlugin {
+            backend: linux_backend,
+        };
+        assert!(
+            !linux_plugin
+                .root_items()
+                .iter()
+                .any(|item| item.stable_key.command_id().is_some_and(|id| id.starts_with("settings-")))
+        );
+        assert!(matches!(
+            linux_plugin.execute(&key, "open", &BTreeMap::new(), None),
             PluginActionOutcome::Error(_)
         ));
     }

@@ -97,9 +97,85 @@ impl LauncherState {
             }
         }
         if changed {
-            self.render_ranked();
+            self.render_ranked(false);
         }
         debug_assert!(self.assert_invariants().is_ok());
+    }
+
+    pub fn is_scoped_root_query(&self) -> bool {
+        self.active_root_query()
+            .is_some_and(|(_, q)| self.scope(q).is_some())
+    }
+
+    /// Merge bounded root-level file search or path browsing rows without polluting the catalog or frecency.
+    pub fn set_root_file_results(
+        &mut self,
+        ticket: QueryTicket,
+        rows: Vec<CatalogEntry>,
+    ) -> bool {
+        if !matches!(
+            &self.overlay,
+            OverlayState::Visible {
+                action_panel: None,
+                confirmation: None,
+                ..
+            }
+        ) {
+            return false;
+        }
+        let Some((active, query)) = self.active_root_query() else {
+            return false;
+        };
+        if active != ticket || self.scope(query).is_some() {
+            return false;
+        }
+        let files_plugin = PluginId::new("builtin.files");
+        if !self.plugins.is_active(&files_plugin) {
+            return false;
+        }
+        let mut next = Vec::new();
+        for row in rows.into_iter().take(50) {
+            if row.plugin_id != files_plugin
+                || row.stable_key.plugin_id() != Some(files_plugin.as_str())
+                || row.actions.is_empty()
+                || row.actions.iter().any(|a| a.destructive)
+                || row
+                    .payload
+                    .get("needs_confirmation")
+                    .is_some_and(|v| v == "true")
+            {
+                continue;
+            }
+            let tag_text = match &row.icon {
+                cast_protocol::IconSpec::FilePath { is_dir: true, .. } => "Folder",
+                _ => "File",
+            };
+            let item = ListItem {
+                id: ItemId(format!("root_file:{}:{}", ticket.generation.0, next.len())),
+                stable_key: row.stable_key,
+                title: row.title,
+                subtitle: row.subtitle,
+                icon: row.icon,
+                accessories: vec![cast_protocol::Accessory {
+                    text: tag_text.into(),
+                    tag: false,
+                }],
+                actions: row.actions,
+            };
+            next.push(RootFileRow {
+                item,
+                plugin_id: row.plugin_id,
+                payload: row.payload,
+            });
+        }
+        if next.is_empty() && self.root_file_results.is_empty() {
+            return false;
+        }
+        self.purge_root_files();
+        self.root_file_results = next;
+        self.render_ranked(true);
+        debug_assert!(self.assert_invariants().is_ok());
+        true
     }
 
     pub fn active_root_query(&self) -> Option<(QueryTicket, &str)> {
@@ -207,12 +283,22 @@ impl LauncherState {
                     .iter()
                     .filter_map(|k| fuzzy_score(&q_lower, k))
                     .max();
-                match (title_score, kw_score) {
+                let title_or_kw = match (title_score, kw_score) {
                     (Some(a), Some(b)) => Some(a.max(b - 5)),
                     (Some(a), None) => Some(a),
                     (None, Some(b)) => Some(b - 5),
                     (None, None) => None,
-                }
+                };
+                title_or_kw.or_else(|| {
+                    (q_lower.chars().count() >= 2)
+                        .then(|| {
+                            let cat = entry.category.to_ascii_lowercase();
+                            (cat.starts_with(&q_lower)
+                                || cat.split_whitespace().any(|w| w.starts_with(&q_lower)))
+                                .then_some(-100i64)
+                        })
+                        .flatten()
+                })
             };
 
             let Some(fuzzy_pts) = fuzzy else { continue };
@@ -239,7 +325,12 @@ impl LauncherState {
         }
 
         // Canonical total ordering (I3)
-        let limit = self.config.search.max_results;
+        const MAX_EMPTY_ROOT_ITEMS: usize = 500;
+        let limit = if scope.is_none() && q_lower.is_empty() {
+            MAX_EMPTY_ROOT_ITEMS
+        } else {
+            self.config.search.max_results
+        };
         if scored.len() > limit {
             scored.select_nth_unstable_by_key(limit, |row| row.0);
             scored.truncate(limit);
@@ -262,24 +353,41 @@ impl LauncherState {
         }
 
         self.ranked = items;
-        self.render_ranked();
+        self.render_ranked(false);
     }
 
-    fn render_ranked(&mut self) {
+    fn render_ranked(&mut self, preserve_view_gen_on_tail_append: bool) {
         let Some((ticket, query)) = self.root_query() else {
             return;
         };
         let q_trim = query.trim();
         let scoped = self.scope(query).is_some();
-        let mut items: Vec<_> = self
-            .inline_results
-            .values()
+        let path_mode = !scoped && is_path_query(q_trim);
+        let file_items = self
+            .root_file_results
+            .iter()
             .filter(|_| !scoped)
-            .map(|(_, r)| r.item.clone())
-            .chain(self.ranked.iter().cloned())
-            .collect();
+            .map(|r| r.item.clone());
+        let mut items: Vec<_> = if path_mode {
+            file_items
+                .chain(
+                    self.inline_results
+                        .values()
+                        .map(|(_, r)| r.item.clone()),
+                )
+                .chain(self.ranked.iter().cloned())
+                .collect()
+        } else {
+            self.inline_results
+                .values()
+                .filter(|_| !scoped)
+                .map(|(_, r)| r.item.clone())
+                .chain(self.ranked.iter().cloned())
+                .chain(file_items)
+                .collect()
+        };
         // 3. Fallback commands when query is non-empty and no local hits matched
-        if !scoped && !q_trim.is_empty() && items.is_empty() {
+        if !scoped && !path_mode && !q_trim.is_empty() && items.is_empty() {
             for fb_key in &self.config.search.fallback_commands {
                 if let Some(entry) = self
                     .by_key
@@ -308,17 +416,37 @@ impl LauncherState {
 
         if let OverlayState::Visible { stack, .. } = &mut self.overlay {
             if let Some(frame) = stack.first_mut() {
-                self.next_view_gen += 1;
-                frame.view_gen = ViewGen(self.next_view_gen);
                 let new_len = items.len();
-                if let FrameKind::RootSearch { rendered_items, .. } = &mut frame.kind {
-                    *rendered_items = items;
-                }
-                frame.selected_index = if new_len == 0 {
+                let new_sel = if new_len == 0 {
                     None
                 } else {
                     Some(frame.selected_index.unwrap_or(0).min(new_len - 1))
                 };
+                // Preserve view_gen on pure tail-append where the selected item and prefix are unchanged,
+                // so fast Enter activations are not dropped when async file results arrive at the tail.
+                let selected_stable = preserve_view_gen_on_tail_append
+                    && match (&frame.kind, frame.selected_index, new_sel) {
+                        (FrameKind::RootSearch { rendered_items, .. }, Some(old_i), Some(new_i))
+                            if old_i == new_i =>
+                        {
+                            rendered_items.get(old_i).map(|i| &i.id)
+                                == items.get(new_i).map(|i| &i.id)
+                                && rendered_items.len() <= items.len()
+                                && rendered_items
+                                    .iter()
+                                    .zip(&items)
+                                    .all(|(a, b)| a.id == b.id)
+                        }
+                        _ => false,
+                    };
+                if !selected_stable {
+                    self.next_view_gen += 1;
+                    frame.view_gen = ViewGen(self.next_view_gen);
+                }
+                if let FrameKind::RootSearch { rendered_items, .. } = &mut frame.kind {
+                    *rendered_items = items;
+                }
+                frame.selected_index = new_sel;
             }
         }
     }
