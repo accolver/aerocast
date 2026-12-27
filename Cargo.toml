@@ -1,0 +1,81 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cast-protocol",
+    "crates/cast-plugin-api",
+    "crates/cast-platform",
+    "crates/cast-cli-args",
+    "crates/cast-config",
+    "crates/cast-calc",
+    "crates/cast-script",
+    "crates/cast-core",
+    "crates/cast-plugins-builtin",
+    "crates/cast-storage",
+    "crates/cast-ipc",
+    "crates/cast-cli",
+    "crates/cast-backend-linux",
+    "crates/cast-backend-macos",
+    "crates/cast-ui",
+    "crates/cast-daemon",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.2.0-alpha.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Internal crates
+cast-protocol = { path = "crates/cast-protocol" }
+cast-plugin-api = { path = "crates/cast-plugin-api" }
+cast-platform = { path = "crates/cast-platform" }
+cast-cli-args = { path = "crates/cast-cli-args" }
+cast-config = { path = "crates/cast-config" }
+cast-calc = { path = "crates/cast-calc" }
+cast-script = { path = "crates/cast-script" }
+cast-core = { path = "crates/cast-core" }
+cast-plugins-builtin = { path = "crates/cast-plugins-builtin" }
+cast-storage = { path = "crates/cast-storage" }
+cast-ipc = { path = "crates/cast-ipc" }
+cast-backend-linux = { path = "crates/cast-backend-linux" }
+cast-backend-macos = { path = "crates/cast-backend-macos" }
+cast-ui = { path = "crates/cast-ui" }
+
+# Core / serialization / utilities
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+slotmap = "1.1"
+bitflags = { version = "2.9", features = ["serde"] }
+blake3 = { version = "1.8", features = ["pure"] }
+chacha20poly1305 = "0.10"
+getrandom = "0.3"
+zeroize = { version = "1.9", features = ["derive"] }
+toml = "0.8"
+toml_edit = "0.22"
+clap = { version = "4.6", features = ["derive"] }
+rust_decimal = "1.43"
+url = "2.5"
+rusqlite = { version = "0.37", features = ["bundled"] }
+tokio = { version = "1.45", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+dirs = "6.0"
+plist = "1.11"
+
+# GPUI
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+
+# macOS FFI
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", features = ["NSString", "NSArray", "NSURL", "NSDictionary", "NSBundle", "NSProcessInfo"] }
+objc2-app-kit = { version = "0.3.2", features = ["NSApplication", "NSRunningApplication", "NSWorkspace", "NSPasteboard", "NSWindow", "NSPanel", "NSScreen"] }
+
+# Testing
+proptest = "1.12"
+tempfile = "3.20"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

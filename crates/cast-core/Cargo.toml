@@ -1,0 +1,22 @@
+[package]
+name = "cast-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+cast-config.workspace = true
+cast-platform.workspace = true
+cast-plugin-api.workspace = true
+cast-protocol.workspace = true
+slotmap.workspace = true
+thiserror.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

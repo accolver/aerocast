@@ -1,0 +1,16 @@
+[package]
+name = "cast-plugins-builtin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cast-calc.workspace = true
+cast-config.workspace = true
+cast-core.workspace = true
+cast-ipc.workspace = true
+cast-platform.workspace = true
+cast-plugin-api.workspace = true
+cast-protocol.workspace = true
+cast-script.workspace = true
+cast-storage.workspace = true

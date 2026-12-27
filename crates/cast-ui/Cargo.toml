@@ -1,0 +1,19 @@
+[package]
+name = "cast-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["linux-wayland", "linux-x11"]
+linux-wayland = ["gpui/wayland", "gpui_platform/wayland"]
+linux-x11 = ["gpui_platform/x11"]
+
+[dependencies]
+cast-protocol.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

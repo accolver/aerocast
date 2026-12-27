@@ -1,0 +1,973 @@
+#![forbid(unsafe_code)]
+
+//! Serialized SQLite persistence (`store.db`) with:
+//! - WAL + `secure_delete = ON` + `foreign_keys = ON` + `wal_checkpoint(TRUNCATE)` (`busy == 0`)
+//! - Domain-separated BLAKE3-KDF 4-subkey hierarchy (`Zeroizing<[u8; 32]>`)
+//! - Padded XChaCha20-Poly1305 AEAD (256 B buckets up to 4 KiB, 4 KiB buckets above)
+//! - Length-prefixed AAD tuples preventing variable-length boundary collisions
+//! - Complete `KeyState` startup/lock matrix + `key_meta` canary + `SessionLocked` zeroization
+//! - `frecency`, encrypted `clipboard_items`, `ext_grants`, and encrypted `ext_local_storage`.
+
+use cast_platform::{KeychainBackend, KeychainError};
+use cast_protocol::StableCommandKey;
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::Path;
+use thiserror::Error;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+const SCHEMA_VERSION: u32 = 1;
+const CANARY_PLAINTEXT: &[u8] = b"aerocast-key-canary-v1";
+const PREVIEW_MAX_BYTES: usize = 4096;
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("serialization error: {0}")]
+    Serde(#[from] serde_json::Error),
+    #[error("rng error: {0}")]
+    Rng(String),
+    #[error("aead encryption/decryption failed")]
+    Crypto,
+    #[error("storage is locked or unavailable: {0:?}")]
+    NotUnlocked(KeyStateKind),
+    #[error("keychain error: {0}")]
+    Keychain(#[from] KeychainError),
+    #[error("wal_checkpoint(TRUNCATE) reported busy={0}")]
+    CheckpointBusy(i64),
+    #[error("invalid padded payload")]
+    InvalidPadding,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyStateKind {
+    Unlocked,
+    Locked,
+    Ephemeral,
+    KeyMissing,
+    KeyMismatch,
+    AccessDenied,
+    IoError,
+}
+
+struct DerivedKeys {
+    master: Zeroizing<[u8; 32]>,
+    canary_key: Zeroizing<[u8; 32]>,
+    clip_aead_key: Zeroizing<[u8; 32]>,
+    clip_dedup_key: Zeroizing<[u8; 32]>,
+    ext_secret_key: Zeroizing<[u8; 32]>,
+}
+
+impl DerivedKeys {
+    fn from_master(master: Zeroizing<[u8; 32]>) -> Self {
+        let canary_key = Zeroizing::new(blake3::derive_key("aerocast/v1/key-canary-aead", &*master));
+        let clip_aead_key = Zeroizing::new(blake3::derive_key("aerocast/v1/clipboard-aead", &*master));
+        let clip_dedup_key = Zeroizing::new(blake3::derive_key("aerocast/v1/clipboard-dedup", &*master));
+        let ext_secret_key = Zeroizing::new(blake3::derive_key("aerocast/v1/ext-secret-aead", &*master));
+        Self {
+            master,
+            canary_key,
+            clip_aead_key,
+            clip_dedup_key,
+            ext_secret_key,
+        }
+    }
+}
+
+impl Drop for DerivedKeys {
+    fn drop(&mut self) {
+        self.master.zeroize();
+        self.canary_key.zeroize();
+        self.clip_aead_key.zeroize();
+        self.clip_dedup_key.zeroize();
+        self.ext_secret_key.zeroize();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct ClipboardPayloadRecord {
+    pub payload: String,
+    pub preview_4kb: String,
+    pub source_app_id: Option<String>,
+    pub exact_byte_len: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredClipboardPreview {
+    pub item_uid: [u8; 16],
+    pub preview: Zeroizing<String>,
+    pub source_app_id: Option<String>,
+    pub created_epoch_secs: i64,
+    pub last_used_epoch_secs: i64,
+    pub pinned: bool,
+}
+
+pub struct Store {
+    conn: Connection,
+    key_state: KeyStateKind,
+    keys: Option<DerivedKeys>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self, StorageError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        let conn = Connection::open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA secure_delete = ON;
+
+            CREATE TABLE IF NOT EXISTS key_meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                nonce BLOB NOT NULL,
+                ciphertext BLOB NOT NULL,
+                created_epoch_secs INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS frecency (
+                stable_key TEXT PRIMARY KEY,
+                score REAL NOT NULL,
+                last_used_epoch_secs INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS clipboard_items (
+                item_uid BLOB PRIMARY KEY,
+                kind INTEGER NOT NULL,
+                keyed_dedup_hash BLOB UNIQUE NOT NULL,
+                padded_blob_len INTEGER NOT NULL,
+                created_epoch_secs INTEGER NOT NULL,
+                last_used_epoch_secs INTEGER NOT NULL,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                nonce BLOB NOT NULL,
+                ciphertext BLOB NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS ext_grants (
+                ext_id TEXT PRIMARY KEY,
+                manifest_cap_hash BLOB NOT NULL,
+                approved_epoch_secs INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS ext_local_storage (
+                ext_id TEXT NOT NULL,
+                storage_key TEXT NOT NULL,
+                is_secret INTEGER NOT NULL DEFAULT 0,
+                nonce BLOB,
+                value BLOB NOT NULL,
+                updated_epoch_secs INTEGER NOT NULL,
+                PRIMARY KEY (ext_id, storage_key)
+            );
+            ",
+        )?;
+        Ok(Self {
+            conn,
+            key_state: KeyStateKind::Locked,
+            keys: None,
+        })
+    }
+
+    pub fn key_state(&self) -> KeyStateKind {
+        self.key_state
+    }
+
+    /// Executes the full TDD Rev 6 `KeyState` startup matrix against `KeychainBackend`.
+    pub fn unlock_with_keychain(
+        &mut self,
+        keychain: &dyn KeychainBackend,
+        wall_now_secs: i64,
+    ) -> KeyStateKind {
+        let canary_row: Option<(Vec<u8>, Vec<u8>)> = match self
+            .conn
+            .query_row(
+                "SELECT nonce, ciphertext FROM key_meta WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+        {
+            Ok(row) => row,
+            Err(_) => {
+                self.lock_and_zeroize(KeyStateKind::IoError);
+                return self.key_state;
+            }
+        };
+
+        let clip_count: i64 = match self
+            .conn
+            .query_row("SELECT COUNT(*) FROM clipboard_items", [], |r| r.get(0))
+        {
+            Ok(n) => n,
+            Err(_) => {
+                self.lock_and_zeroize(KeyStateKind::IoError);
+                return self.key_state;
+            }
+        };
+
+        let secret_count: i64 = match self.conn.query_row(
+            "SELECT COUNT(*) FROM ext_local_storage WHERE is_secret = 1",
+            [],
+            |r| r.get(0),
+        ) {
+            Ok(n) => n,
+            Err(_) => {
+                self.lock_and_zeroize(KeyStateKind::IoError);
+                return self.key_state;
+            }
+        };
+        let total_encrypted_rows = clip_count + secret_count;
+
+        match (canary_row, keychain.get_master_key()) {
+            // First-Time Init: no canary, no encrypted rows (clipboard OR ext secrets), no keychain key
+            (None, Ok(None)) if total_encrypted_rows == 0 => {
+                let Ok(m) = random_bytes_32() else {
+                    self.lock_and_zeroize(KeyStateKind::IoError);
+                    return self.key_state;
+                };
+                if keychain.store_master_key(&m).is_err() {
+                    self.lock_and_zeroize(KeyStateKind::Ephemeral);
+                    return self.key_state;
+                }
+                let derived = DerivedKeys::from_master(m);
+                if self.write_canary(&derived, wall_now_secs).is_ok() {
+                    self.keys = Some(derived);
+                    self.key_state = KeyStateKind::Unlocked;
+                } else {
+                    self.lock_and_zeroize(KeyStateKind::IoError);
+                }
+            }
+            // Orphaned encrypted rows without canary or key -> refuse overwrite!
+            (None, Ok(None)) => {
+                self.lock_and_zeroize(KeyStateKind::KeyMissing);
+            }
+            // Crash-recovered / recreated DB with existing keychain key
+            (None, Ok(Some(m))) => {
+                let derived = DerivedKeys::from_master(m);
+                if total_encrypted_rows > 0 && !self.verify_sample_encrypted_row(&derived) {
+                    self.lock_and_zeroize(KeyStateKind::KeyMismatch);
+                    return self.key_state;
+                }
+                if self.write_canary(&derived, wall_now_secs).is_ok() {
+                    self.keys = Some(derived);
+                    self.key_state = KeyStateKind::Unlocked;
+                } else {
+                    self.lock_and_zeroize(KeyStateKind::IoError);
+                }
+            }
+            // Canary present & keychain returned a key -> verify canary
+            (Some((nonce, ct)), Ok(Some(m))) => {
+                let derived = DerivedKeys::from_master(m);
+                let aad = len_prefixed_aad(&[b"key_meta", &SCHEMA_VERSION.to_le_bytes()]);
+                if decrypt_raw(&derived.canary_key, &nonce, &ct, &aad)
+                    .map(|pt| pt.as_slice() == CANARY_PLAINTEXT)
+                    .unwrap_or(false)
+                {
+                    self.keys = Some(derived);
+                    self.key_state = KeyStateKind::Unlocked;
+                } else {
+                    // Immediately zeroize mismatched M; never overwrite DB!
+                    self.lock_and_zeroize(KeyStateKind::KeyMismatch);
+                }
+            }
+            // Canary present but keychain missing key -> KeyMissing
+            (Some(_), Ok(None)) => {
+                self.lock_and_zeroize(KeyStateKind::KeyMissing);
+            }
+            (_, Err(KeychainError::Locked | KeychainError::Unavailable)) => {
+                self.lock_and_zeroize(KeyStateKind::Ephemeral);
+            }
+            (_, Err(KeychainError::AccessDenied)) => {
+                self.lock_and_zeroize(KeyStateKind::AccessDenied);
+            }
+            (_, Err(KeychainError::Io(_))) => {
+                self.lock_and_zeroize(KeyStateKind::IoError);
+            }
+        }
+        self.key_state
+    }
+
+    /// Immediately zeroizes master key & all 4 derived subkeys on `SessionLocked` (`I4`).
+    pub fn lock_and_zeroize(&mut self, next_state: KeyStateKind) {
+        self.keys = None; // Drop invokes Zeroize on all 5 keys
+        self.key_state = next_state;
+    }
+
+    /// Atomic `security reset-key` transaction: store new key FIRST, then wipe & rewrite canary.
+    pub fn reset_key(
+        &mut self,
+        keychain: &dyn KeychainBackend,
+        wall_now_secs: i64,
+    ) -> Result<(), StorageError> {
+        let new_master = random_bytes_32()?;
+        // Step 1: persist new key FIRST — if keychain fails, store.db is untouched!
+        keychain.store_master_key(&new_master)?;
+
+        let derived = DerivedKeys::from_master(new_master);
+        let nonce = random_nonce()?;
+        let aad = len_prefixed_aad(&[b"key_meta", &SCHEMA_VERSION.to_le_bytes()]);
+        let ct = encrypt_raw(&derived.canary_key, &nonce, CANARY_PLAINTEXT, &aad)?;
+
+        let db_res = (|| -> Result<(), StorageError> {
+            let tx = self.conn.transaction()?;
+            tx.execute("DELETE FROM clipboard_items", [])?;
+            tx.execute("DELETE FROM ext_local_storage WHERE is_secret = 1", [])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO key_meta (id, nonce, ciphertext, created_epoch_secs)
+                 VALUES (1, ?1, ?2, ?3)",
+                params![&nonce[..], &ct[..], wall_now_secs],
+            )?;
+            tx.commit()?;
+            self.checkpoint_truncate()?;
+            Ok(())
+        })();
+
+        if let Err(e) = db_res {
+            self.lock_and_zeroize(KeyStateKind::IoError);
+            return Err(e);
+        }
+
+        self.keys = Some(derived);
+        self.key_state = KeyStateKind::Unlocked;
+        Ok(())
+    }
+
+    fn write_canary(&self, keys: &DerivedKeys, wall_now_secs: i64) -> Result<(), StorageError> {
+        let nonce = random_nonce()?;
+        let aad = len_prefixed_aad(&[b"key_meta", &SCHEMA_VERSION.to_le_bytes()]);
+        let ct = encrypt_raw(&keys.canary_key, &nonce, CANARY_PLAINTEXT, &aad)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO key_meta (id, nonce, ciphertext, created_epoch_secs)
+             VALUES (1, ?1, ?2, ?3)",
+            params![&nonce[..], &ct[..], wall_now_secs],
+        )?;
+        Ok(())
+    }
+
+    fn verify_sample_encrypted_row(&self, keys: &DerivedKeys) -> bool {
+        let clip_sample: Option<(Vec<u8>, i32, Vec<u8>, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT item_uid, kind, nonce, ciphertext FROM clipboard_items LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+        if let Some((uid, kind, nonce, ct)) = clip_sample {
+            let aad = len_prefixed_aad(&[
+                b"clipboard",
+                &uid,
+                &kind.to_le_bytes(),
+                &SCHEMA_VERSION.to_le_bytes(),
+            ]);
+            return decrypt_padded(&keys.clip_aead_key, &nonce, &ct, &aad).is_ok();
+        }
+        let ext_sample: Option<(String, String, Vec<u8>, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT ext_id, storage_key, nonce, value FROM ext_local_storage WHERE is_secret = 1 LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+        if let Some((ext_id, storage_key, nonce, ct)) = ext_sample {
+            let aad = len_prefixed_aad(&[
+                b"ext_secret",
+                ext_id.as_bytes(),
+                storage_key.as_bytes(),
+                &SCHEMA_VERSION.to_le_bytes(),
+            ]);
+            return decrypt_padded(&keys.ext_secret_key, &nonce, &ct, &aad).is_ok();
+        }
+        true
+    }
+
+    fn require_keys(&self) -> Result<&DerivedKeys, StorageError> {
+        self.keys
+            .as_ref()
+            .ok_or(StorageError::NotUnlocked(self.key_state))
+    }
+
+    /// Inserts or deduplicates (via keyed BLAKE3) a padded, AEAD-encrypted clipboard item.
+    pub fn upsert_clipboard_text(
+        &self,
+        text: &str,
+        source_app_id: Option<&str>,
+        wall_now_secs: i64,
+        max_items: usize,
+    ) -> Result<[u8; 16], StorageError> {
+        let keys = self.require_keys()?;
+        let dedup_hash = blake3::keyed_hash(&keys.clip_dedup_key, text.as_bytes());
+        let dedup_bytes = dedup_hash.as_bytes();
+
+        // Check if identical item already exists; bump recency while preserving pinned status
+        let existing: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT item_uid FROM clipboard_items WHERE keyed_dedup_hash = ?1",
+                params![&dedup_bytes[..]],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        if let Some(uid_vec) = existing {
+            if uid_vec.len() == 16 {
+                self.conn.execute(
+                    "UPDATE clipboard_items SET last_used_epoch_secs = ?1 WHERE item_uid = ?2",
+                    params![wall_now_secs, &uid_vec[..]],
+                )?;
+                let mut uid = [0u8; 16];
+                uid.copy_from_slice(&uid_vec);
+                return Ok(uid);
+            }
+        }
+
+        let item_uid = random_bytes_16()?;
+        let kind: i32 = 1; // text
+        let preview = truncate_utf8(text, PREVIEW_MAX_BYTES);
+        let record = ClipboardPayloadRecord {
+            payload: text.to_string(),
+            preview_4kb: preview,
+            source_app_id: source_app_id.map(String::from),
+            exact_byte_len: text.len(),
+        };
+        let json = Zeroizing::new(serde_json::to_vec(&record)?);
+        let nonce = random_nonce()?;
+        let aad = len_prefixed_aad(&[
+            b"clipboard",
+            &item_uid,
+            &kind.to_le_bytes(),
+            &SCHEMA_VERSION.to_le_bytes(),
+        ]);
+        let ct = encrypt_padded(&keys.clip_aead_key, &nonce, &json, &aad)?;
+
+        self.conn.execute(
+            "INSERT INTO clipboard_items
+             (item_uid, kind, keyed_dedup_hash, padded_blob_len, created_epoch_secs, last_used_epoch_secs, pinned, nonce, ciphertext)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8)",
+            params![
+                &item_uid[..],
+                kind,
+                &dedup_bytes[..],
+                ct.len() as i64,
+                wall_now_secs,
+                wall_now_secs,
+                &nonce[..],
+                &ct[..]
+            ],
+        )?;
+
+        // Enforce unpinned max_items bound
+        self.conn.execute(
+            "DELETE FROM clipboard_items
+             WHERE pinned = 0 AND item_uid NOT IN (
+                 SELECT item_uid FROM clipboard_items
+                 ORDER BY pinned DESC, last_used_epoch_secs DESC
+                 LIMIT ?1
+             )",
+            params![max_items as i64],
+        )?;
+
+        Ok(item_uid)
+    }
+
+    pub fn list_clipboard_previews(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<StoredClipboardPreview>, StorageError> {
+        let keys = self.require_keys()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT item_uid, kind, created_epoch_secs, last_used_epoch_secs, pinned, nonce, ciphertext
+             FROM clipboard_items
+             ORDER BY pinned DESC, last_used_epoch_secs DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, i32>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i32>(4)? != 0,
+                r.get::<_, Vec<u8>>(5)?,
+                r.get::<_, Vec<u8>>(6)?,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (uid_vec, kind, created, last_used, pinned, nonce, ct) = row?;
+            if uid_vec.len() != 16 {
+                continue;
+            }
+            let aad = len_prefixed_aad(&[
+                b"clipboard",
+                &uid_vec,
+                &kind.to_le_bytes(),
+                &SCHEMA_VERSION.to_le_bytes(),
+            ]);
+            let pt = decrypt_padded(&keys.clip_aead_key, &nonce, &ct, &aad)?;
+            let mut rec: ClipboardPayloadRecord = serde_json::from_slice(&pt)?;
+            let mut item_uid = [0u8; 16];
+            item_uid.copy_from_slice(&uid_vec);
+            out.push(StoredClipboardPreview {
+                item_uid,
+                preview: Zeroizing::new(std::mem::take(&mut rec.preview_4kb)),
+                source_app_id: rec.source_app_id.take(),
+                created_epoch_secs: created,
+                last_used_epoch_secs: last_used,
+                pinned,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn decrypt_clipboard_item(&self, item_uid: &[u8; 16]) -> Result<Option<Zeroizing<String>>, StorageError> {
+        let keys = self.require_keys()?;
+        let row: Option<(i32, Vec<u8>, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT kind, nonce, ciphertext FROM clipboard_items WHERE item_uid = ?1",
+                params![&item_uid[..]],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((kind, nonce, ct)) = row else {
+            return Ok(None);
+        };
+        let aad = len_prefixed_aad(&[
+            b"clipboard",
+            item_uid,
+            &kind.to_le_bytes(),
+            &SCHEMA_VERSION.to_le_bytes(),
+        ]);
+        let pt = decrypt_padded(&keys.clip_aead_key, &nonce, &ct, &aad)?;
+        let mut rec: ClipboardPayloadRecord = serde_json::from_slice(&pt)?;
+        Ok(Some(Zeroizing::new(std::mem::take(&mut rec.payload))))
+    }
+
+    pub fn set_clipboard_pinned(&self, item_uid: &[u8; 16], pinned: bool) -> Result<(), StorageError> {
+        let _ = self.require_keys()?;
+        self.conn.execute(
+            "UPDATE clipboard_items SET pinned = ?1 WHERE item_uid = ?2",
+            params![if pinned { 1 } else { 0 }, &item_uid[..]],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_clipboard_item(&self, item_uid: &[u8; 16]) -> Result<(), StorageError> {
+        let _ = self.require_keys()?;
+        self.conn.execute(
+            "DELETE FROM clipboard_items WHERE item_uid = ?1",
+            params![&item_uid[..]],
+        )?;
+        self.checkpoint_truncate()
+    }
+
+    pub fn clear_clipboard(&self, include_pinned: bool) -> Result<(), StorageError> {
+        let _ = self.require_keys()?;
+        if include_pinned {
+            self.conn.execute("DELETE FROM clipboard_items", [])?;
+        } else {
+            self.conn
+                .execute("DELETE FROM clipboard_items WHERE pinned = 0", [])?;
+        }
+        self.checkpoint_truncate()
+    }
+
+    /// Stores a plugin secret (e.g. `password` preference or OAuth token) under `ext-secret-aead`.
+    pub fn put_ext_secret(
+        &self,
+        ext_id: &str,
+        storage_key: &str,
+        plaintext: &[u8],
+        wall_now_secs: i64,
+    ) -> Result<(), StorageError> {
+        let keys = self.require_keys()?;
+        let nonce = random_nonce()?;
+        let aad = len_prefixed_aad(&[
+            b"ext_secret",
+            ext_id.as_bytes(),
+            storage_key.as_bytes(),
+            &SCHEMA_VERSION.to_le_bytes(),
+        ]);
+        let ct = encrypt_padded(&keys.ext_secret_key, &nonce, plaintext, &aad)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO ext_local_storage
+             (ext_id, storage_key, is_secret, nonce, value, updated_epoch_secs)
+             VALUES (?1, ?2, 1, ?3, ?4, ?5)",
+            params![ext_id, storage_key, &nonce[..], &ct[..], wall_now_secs],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_ext_secret(
+        &self,
+        ext_id: &str,
+        storage_key: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
+        let keys = self.require_keys()?;
+        let row: Option<(Vec<u8>, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT nonce, value FROM ext_local_storage
+                 WHERE ext_id = ?1 AND storage_key = ?2 AND is_secret = 1",
+                params![ext_id, storage_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((nonce, ct)) = row else {
+            return Ok(None);
+        };
+        let aad = len_prefixed_aad(&[
+            b"ext_secret",
+            ext_id.as_bytes(),
+            storage_key.as_bytes(),
+            &SCHEMA_VERSION.to_le_bytes(),
+        ]);
+        Ok(Some(decrypt_padded(&keys.ext_secret_key, &nonce, &ct, &aad)?))
+    }
+
+    pub fn load_frecency(&self) -> Result<HashMap<StableCommandKey, (f64, i64)>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT stable_key, score, last_used_epoch_secs FROM frecency")?;
+        let rows = stmt.query_map([], |row| {
+            let key: String = row.get(0)?;
+            let score: f64 = row.get(1)?;
+            let ts: i64 = row.get(2)?;
+            Ok((StableCommandKey(key), (score, ts)))
+        })?;
+        let mut map = HashMap::new();
+        for r in rows {
+            let (k, v) = r?;
+            map.insert(k, v);
+        }
+        Ok(map)
+    }
+
+    pub fn upsert_frecency(
+        &self,
+        key: &StableCommandKey,
+        score: f64,
+        last_used_epoch_secs: i64,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO frecency (stable_key, score, last_used_epoch_secs)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(stable_key) DO UPDATE SET
+               score = excluded.score,
+               last_used_epoch_secs = excluded.last_used_epoch_secs",
+            params![key.as_str(), score, last_used_epoch_secs],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_ext_grants(&self) -> Result<HashMap<String, [u8; 32]>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT ext_id, manifest_cap_hash FROM ext_grants")?;
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let blob: Vec<u8> = row.get(1)?;
+            Ok((id, blob))
+        })?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let (id, blob) = r?;
+            if blob.len() == 32 {
+                let mut hash = [0u8; 32];
+                hash.copy_from_slice(&blob);
+                out.insert(id, hash);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_ext_grant(
+        &self,
+        ext_id: &str,
+        cap_hash: &[u8; 32],
+        approved_epoch_secs: i64,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO ext_grants (ext_id, manifest_cap_hash, approved_epoch_secs)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(ext_id) DO UPDATE SET
+               manifest_cap_hash = excluded.manifest_cap_hash,
+               approved_epoch_secs = excluded.approved_epoch_secs",
+            params![ext_id, &cap_hash[..], approved_epoch_secs],
+        )?;
+        Ok(())
+    }
+
+    /// Truncates WAL and asserts `busy == 0` so deleted secrets do not linger in WAL frames.
+    pub fn checkpoint_truncate(&self) -> Result<(), StorageError> {
+        let busy: i64 = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        if busy != 0 {
+            return Err(StorageError::CheckpointBusy(busy));
+        }
+        Ok(())
+    }
+}
+
+/// Builds a collision-free length-prefixed AAD tuple `[len: u32 LE][bytes]...`.
+pub fn len_prefixed_aad(parts: &[&[u8]]) -> Vec<u8> {
+    let cap: usize = parts.iter().map(|p| 4 + p.len()).sum();
+    let mut out = Vec::with_capacity(cap);
+    for p in parts {
+        out.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        out.extend_from_slice(p);
+    }
+    out
+}
+
+/// Fixed-bucket padding (256 B buckets up to 4 KiB, 4 KiB buckets above) hiding exact secret lengths.
+fn pad_plaintext(pt: &[u8]) -> Zeroizing<Vec<u8>> {
+    let raw_len = 4 + pt.len();
+    let bucket = if raw_len <= 4096 { 256 } else { 4096 };
+    let target_len = raw_len.div_ceil(bucket) * bucket;
+    let mut buf = Zeroizing::new(vec![0u8; target_len]);
+    buf[..4].copy_from_slice(&(pt.len() as u32).to_le_bytes());
+    buf[4..4 + pt.len()].copy_from_slice(pt);
+    buf
+}
+
+fn unpad_plaintext(padded: &[u8]) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+    if padded.len() < 4 {
+        return Err(StorageError::InvalidPadding);
+    }
+    let len = u32::from_le_bytes([padded[0], padded[1], padded[2], padded[3]]) as usize;
+    if 4 + len > padded.len() {
+        return Err(StorageError::InvalidPadding);
+    }
+    Ok(Zeroizing::new(padded[4..4 + len].to_vec()))
+}
+
+fn encrypt_raw(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    pt: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, StorageError> {
+    let cipher = XChaCha20Poly1305::new(key.into());
+    cipher
+        .encrypt(XNonce::from_slice(nonce), Payload { msg: pt, aad })
+        .map_err(|_| StorageError::Crypto)
+}
+
+fn decrypt_raw(
+    key: &[u8; 32],
+    nonce: &[u8],
+    ct: &[u8],
+    aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+    if nonce.len() != 24 {
+        return Err(StorageError::Crypto);
+    }
+    let cipher = XChaCha20Poly1305::new(key.into());
+    cipher
+        .decrypt(XNonce::from_slice(nonce), Payload { msg: ct, aad })
+        .map(Zeroizing::new)
+        .map_err(|_| StorageError::Crypto)
+}
+
+fn encrypt_padded(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    pt: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, StorageError> {
+    let padded = pad_plaintext(pt);
+    encrypt_raw(key, nonce, &padded, aad)
+}
+
+fn decrypt_padded(
+    key: &[u8; 32],
+    nonce: &[u8],
+    ct: &[u8],
+    aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+    let padded = decrypt_raw(key, nonce, ct, aad)?;
+    unpad_plaintext(&padded)
+}
+
+fn random_bytes_32() -> Result<Zeroizing<[u8; 32]>, StorageError> {
+    let mut buf = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *buf).map_err(|e| StorageError::Rng(e.to_string()))?;
+    Ok(buf)
+}
+
+fn random_bytes_16() -> Result<[u8; 16], StorageError> {
+    let mut buf = [0u8; 16];
+    getrandom::fill(&mut buf).map_err(|e| StorageError::Rng(e.to_string()))?;
+    Ok(buf)
+}
+
+fn random_nonce() -> Result<[u8; 24], StorageError> {
+    let mut buf = [0u8; 24];
+    getrandom::fill(&mut buf).map_err(|e| StorageError::Rng(e.to_string()))?;
+    Ok(buf)
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct MemKeychain {
+        key: Mutex<Result<Option<Zeroizing<[u8; 32]>>, KeychainError>>,
+        fail_store: bool,
+    }
+
+    impl MemKeychain {
+        fn empty() -> Self {
+            Self {
+                key: Mutex::new(Ok(None)),
+                fail_store: false,
+            }
+        }
+        fn with_error(err: KeychainError) -> Self {
+            Self {
+                key: Mutex::new(Err(err)),
+                fail_store: false,
+            }
+        }
+    }
+
+    impl KeychainBackend for MemKeychain {
+        fn get_master_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, KeychainError> {
+            match &*self.key.lock().unwrap() {
+                Ok(v) => Ok(v.clone()),
+                Err(KeychainError::Locked) => Err(KeychainError::Locked),
+                Err(KeychainError::Unavailable) => Err(KeychainError::Unavailable),
+                Err(KeychainError::AccessDenied) => Err(KeychainError::AccessDenied),
+                Err(KeychainError::Io(s)) => Err(KeychainError::Io(s.clone())),
+            }
+        }
+
+        fn store_master_key(&self, key: &Zeroizing<[u8; 32]>) -> Result<(), KeychainError> {
+            if self.fail_store {
+                return Err(KeychainError::AccessDenied);
+            }
+            *self.key.lock().unwrap() = Ok(Some(key.clone()));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn encrypted_clipboard_padding_dedup_and_lock_zeroization() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.db");
+        let kc = MemKeychain::empty();
+
+        let mut store = Store::open(&db).unwrap();
+        assert_eq!(store.unlock_with_keychain(&kc, 1000), KeyStateKind::Unlocked);
+
+        // Short OTP and longer secret pad to the exact same 256-byte bucket!
+        let uid1 = store.upsert_clipboard_text("123456", Some("com.apple.Safari"), 1001, 100).unwrap();
+        let uid2 = store.upsert_clipboard_text("correct-horse-battery-staple", Some("com.apple.Safari"), 1002, 100).unwrap();
+        assert_ne!(uid1, uid2);
+
+        let lens: Vec<i64> = {
+            let mut stmt = store.conn.prepare("SELECT padded_blob_len FROM clipboard_items").unwrap();
+            stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(lens[0], lens[1], "bucket padding must hide exact secret length");
+
+        // Deduplication bumps recency while preserving pinned status
+        store.set_clipboard_pinned(&uid1, true).unwrap();
+        let uid1_dup = store.upsert_clipboard_text("123456", Some("com.apple.Safari"), 1050, 100).unwrap();
+        assert_eq!(uid1_dup, uid1);
+        let previews = store.list_clipboard_previews(10).unwrap();
+        assert_eq!(previews.len(), 2);
+        assert!(previews[0].pinned);
+        assert_eq!(&*store.decrypt_clipboard_item(&uid1).unwrap().unwrap(), "123456");
+
+        // SessionLocked immediately zeroizes keys and rejects reads/writes
+        store.lock_and_zeroize(KeyStateKind::Locked);
+        assert!(store.list_clipboard_previews(10).is_err());
+
+        // Re-unlock with wrong key -> KeyMismatch (never overwrites DB!)
+        let wrong_kc = MemKeychain {
+            key: Mutex::new(Ok(Some(Zeroizing::new([99u8; 32])))),
+            fail_store: false,
+        };
+        assert_eq!(store.unlock_with_keychain(&wrong_kc, 1100), KeyStateKind::KeyMismatch);
+
+        // Re-unlock with AccessDenied -> AccessDenied
+        let denied_kc = MemKeychain::with_error(KeychainError::AccessDenied);
+        assert_eq!(store.unlock_with_keychain(&denied_kc, 1101), KeyStateKind::AccessDenied);
+
+        // Re-unlock with original key succeeds & data is intact!
+        assert_eq!(store.unlock_with_keychain(&kc, 1102), KeyStateKind::Unlocked);
+        assert_eq!(store.list_clipboard_previews(10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn ext_secret_aad_prevents_variable_length_boundary_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let kc = MemKeychain::empty();
+        let mut store = Store::open(&dir.path().join("store.db")).unwrap();
+        assert_eq!(store.unlock_with_keychain(&kc, 1000), KeyStateKind::Unlocked);
+
+        store.put_ext_secret("ab", "cd", b"secret1", 1000).unwrap();
+        store.put_ext_secret("a", "bcd", b"secret2", 1000).unwrap();
+        assert_eq!(store.get_ext_secret("ab", "cd").unwrap().unwrap().as_slice(), b"secret1");
+        assert_eq!(store.get_ext_secret("a", "bcd").unwrap().unwrap().as_slice(), b"secret2");
+
+        // Tampering ciphertext is rejected by XChaCha20-Poly1305 AEAD
+        store.conn.execute("UPDATE ext_local_storage SET value = zeroblob(64) WHERE ext_id = 'ab'", []).unwrap();
+        assert!(store.get_ext_secret("ab", "cd").is_err());
+    }
+
+    #[test]
+    fn reset_key_aborts_cleanly_if_keychain_store_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let kc = MemKeychain::empty();
+        let mut store = Store::open(&dir.path().join("store.db")).unwrap();
+        assert_eq!(store.unlock_with_keychain(&kc, 1000), KeyStateKind::Unlocked);
+        store.upsert_clipboard_text("important", None, 1001, 100).unwrap();
+
+        let failing_kc = MemKeychain {
+            key: Mutex::new(Ok(None)),
+            fail_store: true,
+        };
+        assert!(store.reset_key(&failing_kc, 2000).is_err());
+        // Original clipboard data MUST still be intact!
+        assert_eq!(store.list_clipboard_previews(10).unwrap().len(), 1);
+    }
+}

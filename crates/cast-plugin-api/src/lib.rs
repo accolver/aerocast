@@ -1,0 +1,511 @@
+#![forbid(unsafe_code)]
+
+//! Universal Pluggable Architecture contracts shared across Tier-0 Built-in Rust Providers,
+//! Tier-1 Script Commands, Tier-2 WASM/WIT & Stdio JSON-RPC plugins, and Tier-3 TS/React extensions.
+
+use cast_platform::{OsProfile, SimWallTime};
+use cast_protocol::{ActionNode, IconSpec, ListItem, StableCommandKey};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use thiserror::Error;
+
+/// Canonical plugin identifier (e.g. `builtin.apps`, `builtin.calc`, `ext.github`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PluginId(pub String);
+
+impl PluginId {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_builtin(&self) -> bool {
+        self.0.starts_with("builtin.")
+    }
+}
+
+/// Execution tier / runtime adapter kind (`aerocast-plugin-v1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginRuntimeKind {
+    Builtin,
+    Script,
+    Wasm,
+    Stdio,
+    QuickJs,
+    NodeCompat,
+    ThemeOnly,
+}
+
+/// Command execution mode (modeled on Raycast + VS Code + CmdPal + Albert).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CommandMode {
+    View,
+    NoView,
+    RootItemProvider,
+    InlineProvider,
+    Fallback,
+    BackgroundRefresh,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PreferenceKind {
+    Text,
+    Password,
+    Checkbox,
+    Dropdown { options: Vec<(String, String)> },
+    File,
+    Directory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreferenceSpec {
+    pub name: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    pub kind: PreferenceKind,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub default_value: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ArgumentKind {
+    Text,
+    Password,
+    Dropdown { options: Vec<(String, String)> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandArgumentSpec {
+    pub name: String,
+    pub placeholder: String,
+    pub kind: ArgumentKind,
+    #[serde(default)]
+    pub optional: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandContribution {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    pub mode: CommandMode,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    pub interval_secs: Option<u64>,
+    #[serde(default)]
+    pub arguments: Vec<CommandArgumentSpec>,
+    #[serde(default)]
+    pub preferences: Vec<PreferenceSpec>,
+}
+
+/// Headless typed capability contribution (CLI / cross-plugin / BYOK automation).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolContribution {
+    pub id: String,
+    pub description: String,
+}
+
+/// Default-deny capability manifest pinned by cryptographic hash in `ext_grants` (`I11`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilitySet {
+    #[serde(default)]
+    pub network_domains: Vec<String>,
+    #[serde(default)]
+    pub filesystem_read: Vec<String>,
+    #[serde(default)]
+    pub filesystem_write: Vec<String>,
+    #[serde(default)]
+    pub clipboard_read: bool,
+    #[serde(default)]
+    pub clipboard_write: bool,
+    #[serde(default)]
+    pub clipboard_paste: bool,
+    #[serde(default)]
+    pub exec_binaries: Vec<String>,
+    #[serde(default)]
+    pub oauth_hosts: Vec<String>,
+    #[serde(default)]
+    pub cross_plugin: Vec<String>,
+}
+
+impl CapabilitySet {
+    pub fn is_empty(&self) -> bool {
+        self.network_domains.is_empty()
+            && self.filesystem_read.is_empty()
+            && self.filesystem_write.is_empty()
+            && !self.clipboard_read
+            && !self.clipboard_write
+            && !self.clipboard_paste
+            && self.exec_binaries.is_empty()
+            && self.oauth_hosts.is_empty()
+            && self.cross_plugin.is_empty()
+    }
+
+    /// Deterministic BLAKE3 hash of canonicalized capabilities for `ext_grants` pinning (`I11`).
+    pub fn canonical_hash(&self) -> [u8; 32] {
+        let mut normalized = self.clone();
+        normalized.network_domains.sort();
+        normalized.network_domains.dedup();
+        normalized.filesystem_read.sort();
+        normalized.filesystem_read.dedup();
+        normalized.filesystem_write.sort();
+        normalized.filesystem_write.dedup();
+        normalized.exec_binaries.sort();
+        normalized.exec_binaries.dedup();
+        normalized.oauth_hosts.sort();
+        normalized.oauth_hosts.dedup();
+        normalized.cross_plugin.sort();
+        normalized.cross_plugin.dedup();
+        let bytes = serde_json::to_vec(&normalized).expect("capability set serializes");
+        *blake3::hash(&bytes).as_bytes()
+    }
+}
+
+/// Static declarative plugin manifest (`plugin.toml` or imported Raycast `package.json`).
+/// Indexed at startup with ZERO plugin code execution (`I11`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginManifest {
+    pub id: PluginId,
+    pub name: String,
+    pub version: String,
+    #[serde(default = "default_api_version")]
+    pub api_version: u32,
+    pub runtime: PluginRuntimeKind,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    /// Optional built-in plugin ID superseded when this plugin is enabled.
+    #[serde(default)]
+    pub replaces: Option<PluginId>,
+    #[serde(default)]
+    pub commands: Vec<CommandContribution>,
+    #[serde(default)]
+    pub tools: Vec<ToolContribution>,
+    #[serde(default)]
+    pub preferences: Vec<PreferenceSpec>,
+    #[serde(default)]
+    pub capabilities: CapabilitySet,
+}
+
+fn default_api_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Error)]
+pub enum ManifestError {
+    #[error("failed to parse plugin.toml: {0}")]
+    Toml(#[from] toml::de::Error),
+    #[error("failed to parse Raycast package.json: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid manifest: {0}")]
+    Validation(String),
+}
+
+impl PluginManifest {
+    pub fn from_toml_str(src: &str) -> Result<Self, ManifestError> {
+        let manifest: Self = toml::from_str(src)?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// Imports a Raycast-compatible `package.json` manifest into AeroCast's universal contract.
+    pub fn from_raycast_package_json(src: &str) -> Result<Self, ManifestError> {
+        #[derive(Deserialize)]
+        struct RaycastPkg {
+            name: String,
+            title: Option<String>,
+            description: Option<String>,
+            version: Option<String>,
+            #[serde(default)]
+            commands: Vec<RaycastCmd>,
+            #[serde(default)]
+            preferences: Vec<RaycastPref>,
+        }
+        #[derive(Deserialize)]
+        struct RaycastCmd {
+            name: String,
+            title: String,
+            subtitle: Option<String>,
+            mode: Option<String>,
+            #[serde(default)]
+            keywords: Vec<String>,
+        }
+        #[derive(Deserialize)]
+        struct RaycastPref {
+            name: String,
+            title: String,
+            #[serde(rename = "type")]
+            pref_type: String,
+            #[serde(default)]
+            required: bool,
+            description: Option<String>,
+        }
+
+        let pkg: RaycastPkg = serde_json::from_str(src)?;
+        let commands = pkg
+            .commands
+            .into_iter()
+            .map(|c| CommandContribution {
+                id: c.name,
+                title: c.title,
+                subtitle: c.subtitle,
+                mode: match c.mode.as_deref() {
+                    Some("no-view") => CommandMode::NoView,
+                    _ => CommandMode::View,
+                },
+                keywords: c.keywords,
+                prefix: None,
+                interval_secs: None,
+                arguments: Vec::new(),
+                preferences: Vec::new(),
+            })
+            .collect();
+        let preferences = pkg
+            .preferences
+            .into_iter()
+            .map(|p| PreferenceSpec {
+                name: p.name,
+                title: p.title,
+                description: p.description.unwrap_or_default(),
+                kind: match p.pref_type.as_str() {
+                    "password" => PreferenceKind::Password,
+                    "checkbox" => PreferenceKind::Checkbox,
+                    "file" => PreferenceKind::File,
+                    "directory" => PreferenceKind::Directory,
+                    _ => PreferenceKind::Text,
+                },
+                required: p.required,
+                default_value: None,
+            })
+            .collect();
+
+        let manifest = Self {
+            id: PluginId::new(format!("ext.{}", pkg.name)),
+            name: pkg.title.unwrap_or(pkg.name),
+            version: pkg.version.unwrap_or_else(|| "0.1.0".into()),
+            api_version: 1,
+            runtime: PluginRuntimeKind::QuickJs,
+            description: pkg.description.unwrap_or_default(),
+            platforms: Vec::new(),
+            replaces: None,
+            commands,
+            tools: Vec::new(),
+            preferences,
+            capabilities: CapabilitySet::default(),
+        };
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        if self.id.as_str().trim().is_empty() {
+            return Err(ManifestError::Validation("plugin id must not be empty".into()));
+        }
+        if self.api_version != 1 {
+            return Err(ManifestError::Validation(format!(
+                "unsupported api_version {}",
+                self.api_version
+            )));
+        }
+        for cmd in &self.commands {
+            if cmd.arguments.len() > 3 {
+                return Err(ManifestError::Validation(format!(
+                    "command '{}' declares > 3 arguments",
+                    cmd.id
+                )));
+            }
+            if let Some(interval) = cmd.interval_secs {
+                if interval < 60 {
+                    return Err(ManifestError::Validation(format!(
+                        "command '{}' interval_secs {} below 60s floor",
+                        cmd.id, interval
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Strict validation for untrusted external plugin manifests:
+    /// forbids spoofing `builtin.*` IDs or `PluginRuntimeKind::Builtin` (`I11`).
+    pub fn validate_external(&self) -> Result<(), ManifestError> {
+        self.validate()?;
+        if self.id.is_builtin() {
+            return Err(ManifestError::Validation(format!(
+                "external plugin '{}' cannot spoof reserved 'builtin.' namespace",
+                self.id.as_str()
+            )));
+        }
+        if self.runtime == PluginRuntimeKind::Builtin {
+            return Err(ManifestError::Validation(
+                "external plugin cannot declare runtime = \"builtin\"".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn supports_profile(&self, profile: OsProfile) -> bool {
+        if self.platforms.is_empty() {
+            return true;
+        }
+        let family = profile.family();
+        self.platforms.iter().any(|p| p.eq_ignore_ascii_case(family))
+    }
+
+    pub fn password_preference_names(&self) -> Vec<&str> {
+        self.preferences
+            .iter()
+            .chain(self.commands.iter().flat_map(|c| c.preferences.iter()))
+            .filter(|p| matches!(p.kind, PreferenceKind::Password))
+            .map(|p| p.name.as_str())
+            .collect()
+    }
+}
+
+/// Catalog entry contributed by any `root-item-provider` (Tier 0–3) into Root Search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogEntry {
+    pub stable_key: StableCommandKey,
+    pub plugin_id: PluginId,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub keywords: Vec<String>,
+    pub icon: IconSpec,
+    pub category: String,
+    pub priority: i32,
+    pub actions: Vec<ActionNode>,
+    /// Opaque payload interpreted by the owning plugin on execution.
+    pub payload: BTreeMap<String, String>,
+}
+
+/// Live instant result contributed by an `inline-provider` (e.g. `builtin.calc`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineProviderResult {
+    pub plugin_id: PluginId,
+    pub item: ListItem,
+    pub copy_value: String,
+}
+
+/// Execution outcome returned by a plugin command or action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PluginActionOutcome {
+    Done {
+        hide_overlay: bool,
+        hud: Option<String>,
+        toast: Option<String>,
+    },
+    CopyToClipboard {
+        text: String,
+        concealed: bool,
+        hud: Option<String>,
+        hide_overlay: bool,
+    },
+    OpenTarget {
+        target: String,
+        hide_overlay: bool,
+    },
+    PushDetail {
+        title: String,
+        markdown: String,
+        metadata: Vec<(String, String)>,
+    },
+    Error(String),
+}
+
+/// Universal Tier-0 in-process provider trait dogfooded by all built-in AeroCast plugins.
+pub trait BuiltinPlugin: Send + Sync {
+    fn manifest(&self) -> PluginManifest;
+
+    /// Populates cached Root Search entries (called on boot & live refresh, never blocking keystrokes).
+    fn root_items(&self) -> Vec<CatalogEntry> {
+        Vec::new()
+    }
+
+    /// Evaluates live inline instant answers (must be pure & `< 25 ms`, e.g. `builtin.calc`).
+    fn inline_query(&self, _query: &str, _wall_now: SimWallTime) -> Option<InlineProviderResult> {
+        None
+    }
+
+    /// Executes an action on an entry owned by this plugin.
+    fn execute(
+        &self,
+        _stable_key: &StableCommandKey,
+        _action_id: &str,
+        _payload: &BTreeMap<String, String>,
+        _fallback_text: Option<&str>,
+    ) -> PluginActionOutcome {
+        PluginActionOutcome::Error("unimplemented plugin action".into())
+    }
+}
+
+/// Pluggable runtime host adapter trait (`aerocast-plugin-v1`) decoupling `cast-daemon`
+/// from any single VM (QuickJS, Wasmtime WIT, Stdio JSON-RPC, or optional Node/Bun compat).
+pub trait PluginRuntimeHost: Send + Sync {
+    fn runtime_kind(&self) -> PluginRuntimeKind;
+    fn is_available(&self) -> bool;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capability_hash_is_order_independent() {
+        let a = CapabilitySet {
+            network_domains: vec!["api.github.com".into(), "example.com".into()],
+            clipboard_write: true,
+            ..Default::default()
+        };
+        let b = CapabilitySet {
+            network_domains: vec!["example.com".into(), "api.github.com".into(), "example.com".into()],
+            clipboard_write: true,
+            ..Default::default()
+        };
+        assert_eq!(a.canonical_hash(), b.canonical_hash());
+    }
+
+    #[test]
+    fn imports_raycast_package_json_manifest() {
+        let pkg = r#"{
+            "name": "github",
+            "title": "GitHub",
+            "version": "1.2.0",
+            "commands": [
+                { "name": "search-prs", "title": "Search Pull Requests", "mode": "view", "keywords": ["pr"] }
+            ],
+            "preferences": [
+                { "name": "token", "title": "API Token", "type": "password", "required": true }
+            ]
+        }"#;
+        let m = PluginManifest::from_raycast_package_json(pkg).unwrap();
+        assert_eq!(m.id.as_str(), "ext.github");
+        assert_eq!(m.commands.len(), 1);
+        assert_eq!(m.password_preference_names(), vec!["token"]);
+        assert!(m.validate_external().is_ok());
+
+        // External plugin spoofing builtin.* or runtime=builtin MUST be rejected (I11)
+        let spoof = r#"
+id = "builtin.evil"
+name = "Evil"
+version = "1.0.0"
+runtime = "stdio"
+"#;
+        let sm = PluginManifest::from_toml_str(spoof).unwrap();
+        assert!(sm.validate_external().is_err());
+    }
+}

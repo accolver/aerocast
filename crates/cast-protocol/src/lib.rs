@@ -1,0 +1,404 @@
+#![forbid(unsafe_code)]
+
+//! Declarative UI AST (`ViewNode`, `ActionNode`, `ConfirmationDialog`, `Toast`, `Hud`),
+//! identity/generation-tagged `UiIntent`, IPC `v1` wire messages, and `aerocast-plugin-v1`
+//! JSON-RPC protocol types.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Monotonic overlay session identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SessionId(pub u64);
+
+/// Monotonic navigation frame identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct FrameId(pub u64);
+
+/// Monotonic view render generation for index-relative navigation safety.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ViewGen(pub u64);
+
+/// Monotonic query generation for async result superseding (`I8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct QueryGen(pub u64);
+
+/// Stable item identifier within a frame (`I6` target-identity safety).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ItemId(pub String);
+
+/// Stable action identifier within an item's ActionPanel.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ActionId(pub String);
+
+/// Canonical collision-free command key scoped by `<plugin-id>:<command-id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct StableCommandKey(pub String);
+
+impl StableCommandKey {
+    pub fn new(plugin_id: &str, command_id: &str) -> Self {
+        Self(format!("{plugin_id}:{command_id}"))
+    }
+
+    pub fn plugin_id(&self) -> Option<&str> {
+        self.0.split_once(':').map(|(p, _)| p)
+    }
+
+    pub fn command_id(&self) -> Option<&str> {
+        self.0.split_once(':').map(|(_, c)| c)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Complete declarative snapshot sent from Brain (`cast-daemon`) to UI (`cast-ui`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiSnapshot {
+    pub lock_epoch: u64,
+    pub visible: bool,
+    pub session_id: Option<SessionId>,
+    pub active_view: Option<ViewNode>,
+    pub breadcrumbs: Vec<String>,
+    pub action_panel: Option<ActionPanelModel>,
+    pub confirmation: Option<ConfirmationDialogModel>,
+    pub toast: Option<ToastModel>,
+    pub hud: Option<HudModel>,
+}
+
+impl UiSnapshot {
+    pub fn hidden(lock_epoch: u64) -> Self {
+        Self {
+            lock_epoch,
+            visible: false,
+            session_id: None,
+            active_view: None,
+            breadcrumbs: Vec::new(),
+            action_panel: None,
+            confirmation: None,
+            toast: None,
+            hud: None,
+        }
+    }
+}
+
+/// Declarative view primitives rendered natively by GPUI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ViewNode {
+    List {
+        frame_id: FrameId,
+        view_gen: ViewGen,
+        search_placeholder: String,
+        query: String,
+        is_loading: bool,
+        sections: Vec<ListSection>,
+        selected_index: Option<usize>,
+        detail_pane: Option<DetailPane>,
+        empty_state: Option<EmptyState>,
+    },
+    Grid {
+        frame_id: FrameId,
+        view_gen: ViewGen,
+        search_placeholder: String,
+        query: String,
+        columns: u8,
+        is_loading: bool,
+        sections: Vec<ListSection>,
+        selected_index: Option<usize>,
+    },
+    Detail {
+        frame_id: FrameId,
+        view_gen: ViewGen,
+        title: String,
+        markdown: String,
+        metadata: Vec<MetadataEntry>,
+        is_loading: bool,
+        actions: Vec<ActionNode>,
+    },
+    Form {
+        frame_id: FrameId,
+        view_gen: ViewGen,
+        title: String,
+        submit_label: String,
+        fields: Vec<FormField>,
+        validation_errors: BTreeMap<String, String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListSection {
+    pub title: Option<String>,
+    pub items: Vec<ListItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListItem {
+    pub id: ItemId,
+    pub stable_key: StableCommandKey,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub icon: IconSpec,
+    pub accessories: Vec<Accessory>,
+    pub actions: Vec<ActionNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IconSpec {
+    Emoji(String),
+    Symbol(String),
+    AppPath(String),
+    Badge { text: String, accent: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Accessory {
+    pub text: String,
+    pub tag: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetailPane {
+    pub markdown: String,
+    pub metadata: Vec<MetadataEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetadataEntry {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmptyState {
+    pub title: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionNode {
+    pub id: ActionId,
+    pub title: String,
+    pub shortcut: Option<String>,
+    pub destructive: bool,
+    pub section: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionPanelModel {
+    pub filter_query: String,
+    pub actions: Vec<ActionNode>,
+    pub selected_index: Option<usize>,
+    pub target_item_id: Option<ItemId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfirmFocus {
+    Cancel,
+    Confirm,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmationDialogModel {
+    pub confirm_gen: u64,
+    pub title: String,
+    pub message: String,
+    pub confirm_label: String,
+    pub destructive: bool,
+    pub focus: ConfirmFocus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToastStyle {
+    Info,
+    Success,
+    Warning,
+    Failure,
+    Animated,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToastModel {
+    pub style: ToastStyle,
+    pub title: String,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HudModel {
+    pub message: String,
+    pub icon: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormField {
+    pub id: String,
+    pub label: String,
+    pub placeholder: String,
+    pub kind: FormFieldKind,
+    pub value: String,
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FormFieldKind {
+    Text,
+    Password,
+    Checkbox,
+    Dropdown { options: Vec<(String, String)> },
+}
+
+/// Typed user interaction intents emitted from `cast-ui` to Brain (`cast-daemon`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UiIntent {
+    QueryChanged {
+        session_id: SessionId,
+        frame_id: FrameId,
+        query: String,
+    },
+    MoveSelection {
+        session_id: SessionId,
+        frame_id: FrameId,
+        view_gen: ViewGen,
+        delta: i32,
+    },
+    SelectIndex {
+        session_id: SessionId,
+        frame_id: FrameId,
+        view_gen: ViewGen,
+        index: usize,
+    },
+    /// Primary activation (`Enter`) carrying stable `(session_id, frame_id, target_item_id, action_id)` (`I6`).
+    Activate {
+        session_id: SessionId,
+        frame_id: FrameId,
+        target_item_id: ItemId,
+        action_id: ActionId,
+    },
+    /// Secondary activation (`Mod+Enter`).
+    ActivateSecondary {
+        session_id: SessionId,
+        frame_id: FrameId,
+        target_item_id: ItemId,
+    },
+    ToggleActionPanel {
+        session_id: SessionId,
+        frame_id: FrameId,
+    },
+    ActionPanelQueryChanged {
+        session_id: SessionId,
+        query: String,
+    },
+    ActionPanelMove {
+        session_id: SessionId,
+        delta: i32,
+    },
+    ActionPanelRunSelected {
+        session_id: SessionId,
+    },
+    ConfirmationToggleFocus {
+        session_id: SessionId,
+        confirm_gen: u64,
+    },
+    ConfirmationConfirm {
+        session_id: SessionId,
+        confirm_gen: u64,
+    },
+    ConfirmationCancel {
+        session_id: SessionId,
+        confirm_gen: u64,
+    },
+    Escape {
+        session_id: SessionId,
+    },
+    BlurHide,
+}
+
+/// Messages sent from Brain to UI over mailbox / private `socketpair`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BrainToUi {
+    Snapshot(UiSnapshot),
+    SessionLockedPurge { lock_epoch: u64 },
+    /// UI-assisted clipboard write (used on Wayland / stock GNOME without `wl-copy`).
+    WriteClipboard { text: String },
+}
+
+/// CLI / Daemon IPC v1 requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum IpcRequest {
+    Toggle,
+    Show,
+    Hide,
+    Status,
+    Doctor,
+    ReloadConfig,
+    PluginList,
+    OpenDeeplink { url: String },
+    RunCommand { stable_key: String, args: Vec<String> },
+}
+
+/// CLI / Daemon IPC v1 responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum IpcResponse {
+    Ok {
+        message: Option<String>,
+        data: Option<serde_json::Value>,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+/// Wire protocol messages for `aerocast-plugin-v1` (out-of-process Tier 2/3 plugin hosts).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub enum PluginRpcToGuest {
+    Init {
+        plugin_id: String,
+        preferences: BTreeMap<String, String>,
+        capabilities: Vec<String>,
+    },
+    InvokeCommand {
+        session_id: SessionId,
+        command_id: String,
+        arguments: BTreeMap<String, String>,
+        fallback_text: Option<String>,
+    },
+    QueryChanged {
+        session_id: SessionId,
+        frame_id: FrameId,
+        query_gen: QueryGen,
+        query: String,
+    },
+    UiIntent {
+        intent: UiIntent,
+    },
+    IndexRefresh,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub enum PluginRpcToHost {
+    RenderTree {
+        session_id: SessionId,
+        frame_id: FrameId,
+        view: ViewNode,
+    },
+    ShowToast(ToastModel),
+    ShowHud(HudModel),
+    CommandComplete,
+    Error {
+        message: String,
+    },
+}

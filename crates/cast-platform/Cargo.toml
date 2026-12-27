@@ -1,0 +1,11 @@
+[package]
+name = "cast-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bitflags.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true

@@ -1,0 +1,5 @@
+# Enforces deterministic clock injection in pure core crates
+disallowed-types = [
+    { path = "std::time::Instant", reason = "Use cast_platform::SimInstant in pure core crates" },
+    { path = "std::time::SystemTime", reason = "Use cast_platform::SimWallTime in pure core crates" },
+]

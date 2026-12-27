@@ -1,0 +1,322 @@
+#![forbid(unsafe_code)]
+
+//! Pure platform abstraction traits, capability bitflags, and deterministic injected clocks
+//! (`SimInstant`, `SimWallTime`) so `cast-core` has zero direct OS clock or syscall reads (`I9`).
+
+use bitflags::bitflags;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+/// Deterministic monotonic timestamp in milliseconds (replaces `std::time::Instant` in core).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+pub struct SimInstant(pub u64);
+
+impl SimInstant {
+    pub const fn from_millis(ms: u64) -> Self {
+        Self(ms)
+    }
+
+    pub const fn as_millis(self) -> u64 {
+        self.0
+    }
+
+    pub const fn saturating_add_ms(self, delta_ms: u64) -> Self {
+        Self(self.0.saturating_add(delta_ms))
+    }
+
+    pub const fn saturating_duration_since(self, earlier: Self) -> u64 {
+        self.0.saturating_sub(earlier.0)
+    }
+}
+
+/// Deterministic wall-clock Unix epoch timestamp in seconds (replaces `std::time::SystemTime` in core).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+pub struct SimWallTime(pub i64);
+
+impl SimWallTime {
+    pub const fn from_epoch_secs(secs: i64) -> Self {
+        Self(secs)
+    }
+
+    pub const fn epoch_secs(self) -> i64 {
+        self.0
+    }
+}
+
+/// Deterministic clock trait injected into core & tests.
+pub trait Clock: Send + Sync {
+    fn monotonic_now(&self) -> SimInstant;
+    fn wall_now(&self) -> SimWallTime;
+}
+
+/// Controllable in-memory clock for L1/L4 deterministic testing.
+#[derive(Debug, Clone, Default)]
+pub struct SimClock {
+    inner: Arc<Mutex<(SimInstant, SimWallTime)>>,
+}
+
+impl SimClock {
+    pub fn new(monotonic_ms: u64, wall_secs: i64) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new((
+                SimInstant::from_millis(monotonic_ms),
+                SimWallTime::from_epoch_secs(wall_secs),
+            ))),
+        }
+    }
+
+    pub fn advance_ms(&self, delta_ms: u64) {
+        let mut guard = self.inner.lock().expect("sim clock poisoned");
+        guard.0 = guard.0.saturating_add_ms(delta_ms);
+        guard.1 = SimWallTime(guard.1.0.saturating_add((delta_ms / 1000) as i64));
+    }
+
+    pub fn set_wall(&self, wall: SimWallTime) {
+        let mut guard = self.inner.lock().expect("sim clock poisoned");
+        guard.1 = wall;
+    }
+}
+
+impl Clock for SimClock {
+    fn monotonic_now(&self) -> SimInstant {
+        self.inner.lock().expect("sim clock poisoned").0
+    }
+
+    fn wall_now(&self) -> SimWallTime {
+        self.inner.lock().expect("sim clock poisoned").1
+    }
+}
+
+/// Operating system profile for 5-profile config layering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OsProfile {
+    Macos,
+    LinuxWaylandLayerShell,
+    LinuxWaylandGnome,
+    LinuxX11,
+    Windows,
+}
+
+impl OsProfile {
+    pub const ALL: [OsProfile; 5] = [
+        OsProfile::Macos,
+        OsProfile::LinuxWaylandLayerShell,
+        OsProfile::LinuxWaylandGnome,
+        OsProfile::LinuxX11,
+        OsProfile::Windows,
+    ];
+
+    pub fn current_default() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::Macos
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        {
+            Self::LinuxWaylandLayerShell
+        }
+    }
+
+    pub fn family(self) -> &'static str {
+        match self {
+            Self::Macos => "macos",
+            Self::LinuxWaylandLayerShell | Self::LinuxWaylandGnome | Self::LinuxX11 => "linux",
+            Self::Windows => "windows",
+        }
+    }
+}
+
+bitflags! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub struct BackendCapabilities: u32 {
+        const GLOBAL_HOTKEYS        = 1 << 0;
+        const CLIPBOARD_WATCH       = 1 << 1;
+        const CLIPBOARD_SOURCE_APP  = 1 << 2;
+        const SYNTHETIC_PASTE       = 1 << 3;
+        const LAYER_SHELL           = 1 << 4;
+        const DARK_MODE_TOGGLE      = 1 << 5;
+        const AUDIO_SWITCH          = 1 << 6;
+        const FILE_SEARCH           = 1 << 7;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrontmostApp {
+    pub pid: u32,
+    pub process_start_time: u64,
+    pub app_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledApp {
+    pub app_id: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub keywords: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardSensitivity {
+    Normal,
+    Concealed,
+    Transient,
+    AutoGenerated,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardCapture {
+    pub text: String,
+    pub sensitivity: ClipboardSensitivity,
+    pub source_app_id: Option<String>,
+    pub echo_nonce: Option<[u8; 16]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PasteOutcome {
+    Pasted,
+    FallbackCopiedOnly { reason: String },
+}
+
+#[derive(Debug, Error)]
+pub enum PlatformError {
+    #[error("unsupported on this platform: {0}")]
+    Unsupported(String),
+    #[error("operation failed: {0}")]
+    Failed(String),
+}
+
+#[derive(Debug, Error)]
+pub enum KeychainError {
+    #[error("keychain is locked")]
+    Locked,
+    #[error("keychain unavailable")]
+    Unavailable,
+    #[error("keychain access denied")]
+    AccessDenied,
+    #[error("keychain io error: {0}")]
+    Io(String),
+}
+
+/// Core platform backend trait implemented per OS (`cast-backend-macos`, etc.) and mocked in tests.
+pub trait PlatformBackend: Send + Sync {
+    fn profile(&self) -> OsProfile;
+    fn capabilities(&self) -> BackendCapabilities;
+    fn discover_apps(&self) -> Result<Vec<InstalledApp>, PlatformError>;
+    fn launch_app(&self, app: &InstalledApp) -> Result<(), PlatformError>;
+    fn open_url_or_path(&self, target: &str) -> Result<(), PlatformError>;
+    fn frontmost_app(&self) -> Option<FrontmostApp>;
+    fn write_clipboard(
+        &self,
+        text: &str,
+        concealed: bool,
+        echo_nonce: [u8; 16],
+    ) -> Result<(), PlatformError>;
+    fn paste_to_origin_app(
+        &self,
+        expected: &FrontmostApp,
+        text: &str,
+        echo_nonce: [u8; 16],
+    ) -> Result<PasteOutcome, PlatformError>;
+    fn is_session_locked(&self) -> bool;
+}
+
+pub trait KeychainBackend: Send + Sync {
+    fn get_master_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, KeychainError>;
+    fn store_master_key(&self, key: &Zeroizing<[u8; 32]>) -> Result<(), KeychainError>;
+}
+
+/// Deterministic mock platform backend for L1/L4 tests and headless Linux development.
+#[derive(Debug, Default)]
+pub struct MockPlatformBackend {
+    pub profile: Option<OsProfile>,
+    pub caps: Option<BackendCapabilities>,
+    pub apps: Mutex<Vec<InstalledApp>>,
+    pub frontmost: Mutex<Option<FrontmostApp>>,
+    pub launched: Mutex<Vec<String>>,
+    pub opened: Mutex<Vec<String>>,
+    pub clipboard: Mutex<Option<String>>,
+    pub locked: Mutex<bool>,
+}
+
+impl MockPlatformBackend {
+    pub fn with_apps(apps: Vec<InstalledApp>) -> Self {
+        Self {
+            apps: Mutex::new(apps),
+            ..Default::default()
+        }
+    }
+}
+
+impl PlatformBackend for MockPlatformBackend {
+    fn profile(&self) -> OsProfile {
+        self.profile.unwrap_or_else(OsProfile::current_default)
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        self.caps.unwrap_or(
+            BackendCapabilities::GLOBAL_HOTKEYS
+                | BackendCapabilities::CLIPBOARD_WATCH
+                | BackendCapabilities::CLIPBOARD_SOURCE_APP
+                | BackendCapabilities::SYNTHETIC_PASTE,
+        )
+    }
+
+    fn discover_apps(&self) -> Result<Vec<InstalledApp>, PlatformError> {
+        Ok(self.apps.lock().expect("mock apps").clone())
+    }
+
+    fn launch_app(&self, app: &InstalledApp) -> Result<(), PlatformError> {
+        self.launched.lock().expect("mock launched").push(app.app_id.clone());
+        Ok(())
+    }
+
+    fn open_url_or_path(&self, target: &str) -> Result<(), PlatformError> {
+        self.opened.lock().expect("mock opened").push(target.to_string());
+        Ok(())
+    }
+
+    fn frontmost_app(&self) -> Option<FrontmostApp> {
+        self.frontmost.lock().expect("mock frontmost").clone()
+    }
+
+    fn write_clipboard(
+        &self,
+        text: &str,
+        _concealed: bool,
+        _echo_nonce: [u8; 16],
+    ) -> Result<(), PlatformError> {
+        *self.clipboard.lock().expect("mock clipboard") = Some(text.to_string());
+        Ok(())
+    }
+
+    fn paste_to_origin_app(
+        &self,
+        _expected: &FrontmostApp,
+        text: &str,
+        _echo_nonce: [u8; 16],
+    ) -> Result<PasteOutcome, PlatformError> {
+        *self.clipboard.lock().expect("mock clipboard") = Some(text.to_string());
+        if self.capabilities().contains(BackendCapabilities::SYNTHETIC_PASTE) {
+            Ok(PasteOutcome::Pasted)
+        } else {
+            Ok(PasteOutcome::FallbackCopiedOnly {
+                reason: "synthetic paste unavailable".into(),
+            })
+        }
+    }
+
+    fn is_session_locked(&self) -> bool {
+        *self.locked.lock().expect("mock locked")
+    }
+}
