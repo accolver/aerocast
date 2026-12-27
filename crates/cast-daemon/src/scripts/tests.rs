@@ -195,6 +195,50 @@ mod integration {
     }
 
     #[test]
+    fn compact_reload_waits_for_old_worker_but_not_its_hourly_deadline() {
+        let mut l = Launcher::new("inline\n# @raycast.refreshTime 1h\nsleep 10");
+        l.brain.script_tick();
+        let path = l.dir.path().join("example.sh");
+        fs::write(&path, "#!/bin/sh\n# @raycast.schemaVersion 1\n# @raycast.title TestExample\n# @raycast.mode compact\necho updated\n").unwrap();
+        let (staged, plugins) = index_catalog(
+            l.brain.state.config().clone(),
+            &l.brain.backend,
+            vec![],
+            &HashMap::new(),
+        )
+        .unwrap();
+        l.brain.workers.invalidate();
+        l.brain.reset_scripts();
+        l.brain
+            .state
+            .install_catalog(staged, l.brain.now_monotonic(), l.brain.now_wall());
+        l.brain.plugins = plugins;
+        l.brain.handle_ipc(IpcRequest::Show, None, OsProfile::Macos);
+        l.brain.script_tick();
+        l.activate();
+        assert!(!l.brain.script_modal(), "old worker still owns the path");
+        l.update();
+        l.activate();
+        assert!(
+            l.brain.script_modal(),
+            "compact command inherited hourly deadline"
+        );
+        l.update();
+        assert_eq!(l.snap().toast.unwrap().title, "updated");
+    }
+
+    #[test]
+    fn successful_compact_exit_kills_redirected_background_child() {
+        let mut l =
+            Launcher::new("compact\n(sleep 0.4; touch leaked) >/dev/null 2>&1 &\necho finished");
+        l.activate();
+        l.update();
+        assert_eq!(l.snap().toast.unwrap().title, "finished");
+        std::thread::sleep(Duration::from_millis(650));
+        assert!(!l.dir.path().join("leaked").exists());
+    }
+
+    #[test]
     fn password_descendants_do_not_outlive_supervision() {
         let mut l = Launcher::new(
             "silent\n# @raycast.argument1 {\"type\":\"password\"}\n(sleep 0.5; touch leaked) &\necho \"$1\"",

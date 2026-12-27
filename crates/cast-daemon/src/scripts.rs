@@ -6,7 +6,7 @@ use cast_protocol::{
     FormField, FormFieldKind, FrameId, SessionId, StableCommandKey, UiSnapshot, ViewGen, ViewNode,
 };
 use cast_script::{Edit, ScriptMetadata, ScriptMode, SecretString};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::time::Duration;
 
@@ -159,7 +159,7 @@ struct Refresh {
     intervals: BTreeMap<String, u64>,
     // Only a worker acknowledgement can release a lease. Survives hide,
     // reload and lock even when the old output is no longer eligible.
-    running: BTreeMap<String, u64>,
+    running: BTreeSet<String>,
     deadlines: BTreeMap<String, u64>,
 }
 impl Refresh {
@@ -171,14 +171,16 @@ impl Refresh {
         true
     }
     fn claim(&mut self, id: &str, now: u64) -> bool {
-        if self.running.contains_key(id) || self.deadlines.get(id).is_some_and(|&t| t > now) {
+        // Leases follow the path across reloads; deadlines only apply to
+        // commands in the current auto-refresh schedule.
+        if self.running.contains(id) {
             return false;
         }
-        if let Some(&interval) = self.intervals.get(id) {
-            if self.running.len() >= 10 {
+        if self.intervals.contains_key(id) {
+            if self.running.len() >= 10 || self.deadlines.get(id).is_some_and(|&t| t > now) {
                 return false;
             }
-            self.running.insert(id.into(), interval);
+            self.running.insert(id.into());
         }
         true
     }
@@ -195,15 +197,19 @@ impl Refresh {
         }
         self.intervals
             .keys()
-            .filter(|id| !self.running.contains_key(*id))
+            .filter(|id| !self.running.contains(*id))
             .filter_map(|id| self.deadlines.get(id).copied())
             .min()
     }
     fn finished(&mut self, id: &str, now: u64) {
-        if let Some(interval) = self.running.remove(id) {
-            let interval = interval.max(self.intervals.get(id).copied().unwrap_or_default());
+        if !self.running.remove(id) {
+            return;
+        }
+        if let Some(&interval) = self.intervals.get(id) {
             self.deadlines
                 .insert(id.into(), now.saturating_add(interval));
+        } else {
+            self.deadlines.remove(id);
         }
     }
 }
@@ -417,7 +423,7 @@ impl BrainHost {
             m.progress.clone(),
         );
         let tx = self.sender.tx.clone();
-        let leased = self.workers.scripts.refresh.running.contains_key(&key.0);
+        let leased = self.workers.scripts.refresh.running.contains(&key.0);
         let failed_key = key.clone();
         let job = move || {
             let cancel = || cancelled() || stop.load(Ordering::Acquire) != 0;

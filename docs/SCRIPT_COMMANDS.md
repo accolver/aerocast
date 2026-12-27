@@ -68,7 +68,9 @@ session- and form-specific signal independent of that queue.
   `AEROCAST_VERSION`. The executable, configured root, header and content hash
   are rechecked before dispatch. This is not a sandbox or an atomic binding
   between the last file check and OS execution. Use directories only trusted
-  users can change. Cancellation kills the Unix process group; descendants
+  users can change. The supervisor kills remaining Unix process-group members
+  on cancellation, timeout and normal completion, even if they redirect both
+  streams. Descendants
   that deliberately leave it are outside that guarantee.
 - `fullOutput` shows live stdout/stderr then a detail with exit code and
   grouped streams. `compact` shows the last nonblank retained stdout line;
@@ -80,7 +82,8 @@ session- and form-specific signal independent of that queue.
   from completion. Hidden overlays stop the timers and cancel in-flight work.
   Cancellation keeps the slot occupied until the supervisor acknowledges
   termination, then starts the full interval. Manual activation of a scheduled
-  script respects the same deadline. Reloading retains outstanding slots.
+  script respects the same deadline. Reloading retains outstanding slots
+  until termination, but only currently scheduled commands receive deadlines.
   Others run manually. Auto-refresh scripts run **without prompting**.
 
 Windows has no native daemon/Job Object supervisor in this checkout. Only
@@ -121,3 +124,9 @@ the fixes the previous password test timed out because its extra Tab now
 moved away from the automatically focused password. Updated it to assert
 the new focus and added a cross-reindex ten-slot and deadline test. The
 five-package command above then passed **44 tests, 1 ignored** on Linux.
+
+Re-review: the same focused daemon command failed two additional tests.
+An hourly inline script reloaded as compact stayed blocked after cancellation
+acknowledgement; a redirected child wrote a marker after successful compact
+exit. Both regressions passed after the fixes, with **46 passed, 1 ignored**
+in the five-package Linux suite.

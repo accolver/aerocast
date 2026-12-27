@@ -353,13 +353,11 @@ fn supervise(
             _ = async { while !cancelled() { sleep(Duration::from_millis(20)).await; } } =>
                 Err(Error::other("cancelled")),
         };
-        // Private runs use null streams: a background descendant can outlive
-        // its parent without holding a pipe. End its group even on success.
+        // EOF doesn't prove the group is empty: descendants can redirect
+        // both streams. End the group even when the leader succeeded.
         #[cfg(unix)]
-        if private || result.is_err() {
-            if let Some(group) = group {
-                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-            }
+        if let Some(group) = group {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
         }
         if result.is_err() {
             let _ = tokio::time::timeout(Duration::from_secs(1), child.kill()).await;
