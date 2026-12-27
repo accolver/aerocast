@@ -510,6 +510,8 @@ impl BuiltinPlugin for AeroGridPlugin {
     }
 }
 
+pub mod system;
+
 /// Tier-0 Plugin: `builtin.system`
 pub struct SystemPlugin {
     backend: Arc<dyn PlatformBackend>,
@@ -520,7 +522,7 @@ impl BuiltinPlugin for SystemPlugin {
         builtin_manifest(
             "builtin.system",
             "AeroCast & System Commands",
-            "Diagnostics, config reload, and plugin inspection",
+            "System controls, audio, processes, config and diagnostics",
             vec![CommandContribution {
                 id: "commands".into(),
                 title: "System Commands".into(),
@@ -538,17 +540,17 @@ impl BuiltinPlugin for SystemPlugin {
     fn root_items(&self) -> Vec<CatalogEntry> {
         let items = [
             ("doctor", "AeroCast Doctor", "Inspect platform capabilities, plugins, and IPC health"),
-            ("open-config", "Open ~/.aerocast.toml", "Edit your declarative AeroCast config"),
             ("plugins", "Installed Plugins", "View loaded Tier 0–3 plugins and capabilities"),
         ];
         items
             .into_iter()
+            .chain(system::COMMANDS.iter().map(|&(id, title, subtitle, _)| (id, title, subtitle)))
             .map(|(id, title, subtitle)| CatalogEntry {
                 stable_key: StableCommandKey::new("builtin.system", id),
                 plugin_id: PluginId::new("builtin.system"),
                 title: title.into(),
                 subtitle: Some(subtitle.into()),
-                keywords: vec!["aerocast".into(), "settings".into(), id.into()],
+                keywords: vec!["aerocast".into(), "settings".into(), id.into(), subtitle.into()],
                 icon: IconSpec::Badge {
                     text: "AC".into(),
                     accent: "#F59E0B".into(),
@@ -559,7 +561,7 @@ impl BuiltinPlugin for SystemPlugin {
                     id: ActionId("run".into()),
                     title: "Run".into(),
                     shortcut: Some("Enter".into()),
-                    destructive: false,
+                    destructive: system::command(id).is_some_and(|cmd| cmd.destructive()),
                     section: None,
                 }],
                 payload: BTreeMap::new(),
@@ -588,13 +590,6 @@ impl BuiltinPlugin for SystemPlugin {
                     ("Version".into(), env!("CARGO_PKG_VERSION").into()),
                 ],
             },
-            Some("open-config") => {
-                let path = dirs_config_path();
-                PluginActionOutcome::OpenTarget {
-                    target: path,
-                    hide_overlay: true,
-                }
-            }
             Some("plugins") => PluginActionOutcome::PushDetail {
                 title: "Loaded Plugins".into(),
                 markdown: "# Registered Plugins\n\n- `builtin.apps` (Tier 0 — Applications)\n- `builtin.calc` (Tier 0 — Calculator & Units)\n- `builtin.quicklinks` (Tier 0 — Quicklinks)\n- `builtin.aerogrid` (Tier 0 — AeroGrid IPC)\n- `builtin.system` (Tier 0 — System & Diagnostics)\n\nExternal plugins in `~/.config/aerocast/plugins/` are indexed statically at boot and activated lazily on demand.\n".into(),
@@ -608,13 +603,6 @@ impl BuiltinPlugin for SystemPlugin {
     }
 }
 
-fn dirs_config_path() -> String {
-    std::env::var("AEROCAST_CONFIG").unwrap_or_else(|_| {
-        std::env::var("HOME")
-            .map(|h| format!("{h}/.aerocast.toml"))
-            .unwrap_or_else(|_| "~/.aerocast.toml".into())
-    })
-}
 
 #[cfg(test)]
 mod tests {

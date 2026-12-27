@@ -13,6 +13,12 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(target_os = "macos")]
+mod system;
+#[cfg(target_os = "macos")]
+#[path = "../../system_runner.rs"]
+mod system_runner;
+
 pub struct MacOsBackend;
 
 impl MacOsBackend {
@@ -40,6 +46,11 @@ impl cast_platform::FileSearchBackend for MacOsBackend {
 
 impl PlatformBackend for MacOsBackend {
     fn file_search(&self) -> Option<&dyn cast_platform::FileSearchBackend> {
+        Some(self)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn system(&self) -> Option<&dyn cast_platform::system::SystemActionsBackend> {
         Some(self)
     }
 
@@ -144,9 +155,17 @@ impl PlatformBackend for MacOsBackend {
 
     fn is_session_locked(&self) -> bool {
         #[cfg(target_os = "macos")]
-        return macos_native::session_locked();
+        return macos_native::session_locked().unwrap_or(true);
         #[cfg(not(target_os = "macos"))]
         true
+    }
+
+    #[cfg(target_os = "macos")]
+    fn watch_session_observations(&self, notify: &mut dyn FnMut(Option<bool>)) {
+        loop {
+            notify(macos_native::session_locked());
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
     }
 }
 
@@ -257,7 +276,7 @@ mod macos_native {
 
     static HOTKEY_CALLBACK: OnceLock<Box<dyn Fn() + Send + Sync + 'static>> = OnceLock::new();
 
-    pub fn session_locked() -> bool {
+    pub fn session_locked() -> Option<bool> {
         use core_foundation::{
             base::{CFType, TCFType},
             boolean::CFBoolean,
@@ -271,7 +290,7 @@ mod macos_native {
         // SAFETY: Copy returns a retained dictionary, or null outside a GUI session.
         let raw = unsafe { CGSessionCopyCurrentDictionary() };
         if raw.is_null() {
-            return true;
+            return None;
         }
         let session: CFDictionary<CFString, CFType> =
             unsafe { CFDictionary::wrap_under_create_rule(raw) };
@@ -281,8 +300,13 @@ mod macos_native {
                 .and_then(|v| v.downcast::<CFBoolean>())
                 .map(bool::from)
         };
-        flag("CGSSessionScreenIsLocked").unwrap_or(false)
-            || flag("kCGSessionOnConsoleKey") == Some(false)
+        if flag("CGSSessionScreenIsLocked") == Some(true) {
+            Some(true)
+        } else if flag("kCGSessionOnConsoleKey") == Some(false) {
+            None
+        } else {
+            Some(false)
+        }
     }
 
     pub fn configure_accessory_app() {

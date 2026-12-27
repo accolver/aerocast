@@ -7,6 +7,11 @@ mod search;
 use cast_platform::FrontmostApp;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
+#[path = "system.rs"]
+mod system;
+#[cfg(all(test, unix))]
+#[path = "system_tests.rs"]
+mod system_tests;
 
 #[path = "scripts.rs"]
 mod scripts;
@@ -18,6 +23,8 @@ type Update = Box<dyn FnOnce(&mut BrainHost) + Send>;
 pub(super) struct BrainSender {
     script_signal: scripts::Signal,
     tx: SyncSender<Update>,
+    revision: Arc<AtomicU64>,
+    observed_lock: Arc<AtomicU64>,
     // Odd epochs are locked. The watcher invalidates work immediately, even
     // when the state owner has a backlog.
     epoch: Arc<AtomicU64>,
@@ -30,6 +37,8 @@ impl BrainSender {
             Self {
                 tx,
                 script_signal:Default::default(),
+                revision: Arc::default(),
+                observed_lock: Arc::default(),
                 epoch: Arc::new(AtomicU64::new(epoch)),
             },
             rx,
@@ -60,9 +69,22 @@ impl BrainSender {
         &self,
         f: impl FnOnce(&mut BrainHost) -> IpcResponse + Send + 'static,
     ) -> IpcResponse {
+        self.request_with_timeout(std::time::Duration::from_secs(4), f)
+    }
+
+    fn request_with_timeout(
+        &self,
+        timeout: std::time::Duration,
+        f: impl FnOnce(&mut BrainHost) -> IpcResponse + Send + 'static,
+    ) -> IpcResponse {
         let (tx, rx) = sync_channel(1);
         let epoch = self.epoch();
+        let deadline = Instant::now() + timeout;
         let queued = self.tx.try_send(Box::new(move |brain| {
+            // A queued request must not mutate state after the client timed out.
+            if Instant::now() >= deadline {
+                return;
+            }
             let response = if brain.sender.epoch() != epoch || brain.state.lock_epoch() != epoch {
                 error("session_changed", "Session changed")
             } else {
@@ -71,7 +93,7 @@ impl BrainSender {
             let _ = tx.send(response);
         }));
         if queued.is_ok() {
-            if let Ok(reply) = rx.recv_timeout(std::time::Duration::from_secs(4)) {
+            if let Ok(reply) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 return reply;
             }
         }
@@ -81,13 +103,24 @@ impl BrainSender {
     pub fn watch(&self, backend: Arc<dyn PlatformBackend>, mailbox: UiMailbox) {
         let sender = self.clone();
         std::thread::spawn(move || {
-            backend.watch_session(&mut |locked| sender.session_event(locked, &mailbox))
+            backend.watch_session_observations(&mut |locked| sender.session_observation(locked, &mailbox))
         });
     }
 
+    #[cfg(test)]
     fn session_event(&self, locked: bool, mailbox: &UiMailbox) {
+        self.session_observation(Some(locked), mailbox);
+    }
+
+    fn session_observation(&self, observation: Option<bool>, mailbox: &UiMailbox) {
+        let locked = observation.unwrap_or(true);
         if locked == (self.epoch() % 2 == 1) {
             return;
+        }
+        // Publish positive evidence before the epoch invalidates the worker.
+        // The single watcher is the only writer. Unknown must purge, not attest.
+        if observation == Some(true) {
+            self.observed_lock.store(self.epoch() + 1, Ordering::Release);
         }
         let epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
         if locked {
@@ -144,7 +177,7 @@ impl Workers {
             actions: lane(),
             clipboard: lane(),
             storage,
-            revision: Arc::default(),
+            revision: sender.revision.clone(),
             activation: Arc::default(),
             active_ticket: None,
         }
@@ -237,6 +270,9 @@ impl BrainHost {
     pub(super) fn apply_effects(&mut self, effects: Vec<CoreEffect>) {
         for effect in effects {
             match effect {
+                CoreEffect::System(action) => {
+                    self.system_command(cast_plugins_builtin::system::Command::Perform(action))
+                }
                 CoreEffect::TerminateAllExternalPlugins => {
                     self.workers.invalidate();
                     self.reset_scripts();
@@ -258,6 +294,14 @@ impl BrainHost {
                         continue;
                     };
                     if !self.state.plugins().is_active(&plugin_id) {
+                        continue;
+                    }
+                    if plugin_id.as_str() == "builtin.system"
+                        && stable_key.plugin_id() == Some("builtin.system")
+                        && action_id.0 == "run"
+                        && let Some(command) = stable_key.command_id().and_then(cast_plugins_builtin::system::command)
+                    {
+                        self.system_command(command);
                         continue;
                     }
                     let Some(ticket) = self.state.active_list_ticket() else {

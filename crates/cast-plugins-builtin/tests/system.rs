@@ -1,0 +1,109 @@
+use cast_config::AeroCastConfig;
+use cast_platform::{MockPlatformBackend, OsProfile};
+use cast_plugins_builtin::default_builtin_plugins;
+use std::sync::Arc;
+
+#[test]
+fn system_catalog_is_complete_and_dangerous_commands_fail_closed() {
+    let provider = default_builtin_plugins(
+        Arc::new(MockPlatformBackend::default()),
+        AeroCastConfig::default_for_profile(OsProfile::Macos),
+    )
+    .into_iter()
+    .find(|p| p.manifest().id.as_str() == "builtin.system")
+    .unwrap();
+    let entries = provider.root_items();
+    for id in [
+        "lock",
+        "sleep",
+        "empty-trash",
+        "dark-mode",
+        "audio-input",
+        "audio-output",
+        "volume",
+        "processes",
+        "reload-config",
+        "open-config",
+        "restart",
+        "export-diagnostics",
+        "doctor",
+    ] {
+        let row = entries
+            .iter()
+            .find(|e| e.stable_key.command_id() == Some(id))
+            .unwrap_or_else(|| panic!("missing {id}"));
+        assert_eq!(row.actions.len(), 1);
+        assert_eq!(
+            row.actions[0].destructive,
+            matches!(id, "sleep" | "empty-trash" | "restart"),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn trash_does_not_run_via_secondary_activation_or_cancel() {
+    use cast_platform::{BackendCapabilities, SimInstant, SimWallTime};
+    use cast_protocol::{ConfirmFocus, UiIntent, ViewNode};
+    let config = AeroCastConfig::default_for_profile(OsProfile::Macos);
+    let p = default_builtin_plugins(Arc::new(MockPlatformBackend::default()), config.clone())
+        .into_iter()
+        .find(|p| p.manifest().id.as_str() == "builtin.system")
+        .unwrap();
+    let mut s = cast_core::LauncherState::new(config, BackendCapabilities::empty());
+    s.configure_plugins(vec![p.manifest()], &Default::default())
+        .unwrap();
+    s.set_plugin_entries(&p.manifest().id, p.root_items(), SimWallTime(0))
+        .unwrap();
+    s.show(None, SimInstant(0), SimWallTime(0));
+    let session_id = s.snapshot().session_id.unwrap();
+    let Some(ViewNode::List {
+        frame_id, sections, ..
+    }) = s.snapshot().active_view
+    else {
+        panic!()
+    };
+    let row = sections
+        .iter()
+        .flat_map(|s| &s.items)
+        .find(|i| i.title == "Empty Trash")
+        .expect("missing trash");
+    let activate = UiIntent::ActivateSecondary {
+        session_id,
+        frame_id,
+        target_item_id: row.id.clone(),
+    };
+    assert!(
+        s.handle_intent(activate.clone(), SimInstant(1), SimWallTime(0))
+            .is_empty()
+    );
+    let c = s.snapshot().confirmation.unwrap();
+    assert!(c.destructive);
+    assert_eq!(c.focus, ConfirmFocus::Cancel);
+    assert!(
+        s.handle_intent(activate, SimInstant(20), SimWallTime(0))
+            .is_empty()
+    );
+    assert!(
+        s.handle_intent(
+            UiIntent::ConfirmationCancel {
+                session_id,
+                confirm_gen: c.confirm_gen
+            },
+            SimInstant(40),
+            SimWallTime(0)
+        )
+        .is_empty()
+    );
+    assert!(
+        s.handle_intent(
+            UiIntent::ConfirmationConfirm {
+                session_id,
+                confirm_gen: c.confirm_gen
+            },
+            SimInstant(800),
+            SimWallTime(0)
+        )
+        .is_empty()
+    );
+}

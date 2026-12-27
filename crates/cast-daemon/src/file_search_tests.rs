@@ -183,7 +183,7 @@ fn files_select_duplicate_basename_and_copy_exact_path_via_action_panel() {
         session_id,
         delta: 1,
     });
-    b.handle_intent(UiIntent::ActionPanelRunSelected { session_id });
+    b.handle_intent(b.state.snapshot().action_panel.unwrap().run_selected(session_id).unwrap());
     updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut b);
     assert!(!b.state.is_visible());
     assert!(mock.opened.lock().unwrap().is_empty());

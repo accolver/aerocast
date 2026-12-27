@@ -26,6 +26,7 @@ mod clipboard;
 mod registry;
 mod search_view;
 mod scope;
+mod system;
 
 pub use catalog::{decay_frecency, fuzzy_score};
 pub use registry::{PluginRegistry, RegisteredPlugin};
@@ -48,6 +49,7 @@ pub struct FrecencyRecord {
 
 #[derive(Debug, Clone)]
 pub enum CoreEffect {
+    System(cast_platform::system::SystemAction),
     ExecutePluginAction {
         plugin_id: PluginId,
         stable_key: StableCommandKey,
@@ -119,6 +121,8 @@ struct ViewFrame {
 
 #[derive(Debug, Clone)]
 struct ActionPanelState {
+    revision: u64,
+    system: HashMap<ActionId, cast_platform::system::SystemAction>,
     filter_query: String,
     all_actions: Vec<ActionNode>,
     filtered_actions: Vec<ActionNode>,
@@ -365,6 +369,14 @@ impl LauncherState {
             }
             if let Some(panel) = action_panel {
                 panel.filter_query.zeroize();
+                for action in panel.all_actions.iter_mut().chain(&mut panel.filtered_actions) {
+                    action.title.zeroize();
+                }
+                for op in panel.system.values_mut() {
+                    if let cast_platform::system::SystemAction::Device(_, name) = op {
+                        name.zeroize();
+                    }
+                }
             }
             if let Some(confirm) = confirmation {
                 confirm.title.zeroize();
@@ -781,7 +793,10 @@ impl LauncherState {
                                 }
                             };
                             if !actions.is_empty() {
+                                self.next_view_gen += 1;
                                 *action_panel = Some(ActionPanelState {
+                                    revision: self.next_view_gen,
+                                    system: HashMap::new(),
                                     filter_query: String::new(),
                                     filtered_actions: actions.clone(),
                                     all_actions: actions,
@@ -835,7 +850,22 @@ impl LauncherState {
                     }
                 }
             }
-            UiIntent::ActionPanelRunSelected { session_id } => {
+            UiIntent::ActionPanelRunSelected { session_id, revision, action_id } => {
+                let OverlayState::Visible {
+                    session_id: active,
+                    action_panel: Some(panel),
+                    confirmation: None,
+                    ..
+                } = &self.overlay else { return effects };
+                if *active != session_id || panel.revision != revision
+                    || panel.selected_index.and_then(|i| panel.filtered_actions.get(i))
+                        .is_none_or(|row| row.id != action_id)
+                {
+                    return effects;
+                }
+                if let Some(effects) = self.run_system_choice(session_id, now) {
+                    return effects;
+                }
                 let target = if let OverlayState::Visible {
                     session_id: cur_sid,
                     stack,
@@ -1173,6 +1203,7 @@ impl LauncherState {
                     active_view: active,
                     breadcrumbs: stack.iter().map(|f| f.owner_plugin.0.clone()).collect(),
                     action_panel: action_panel.as_ref().map(|ap| ActionPanelModel {
+                        revision: ap.revision,
                         filter_query: ap.filter_query.clone(),
                         actions: ap.filtered_actions.clone(),
                         selected_index: ap.selected_index,

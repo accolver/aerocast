@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+pub mod system;
+
 /// Deterministic monotonic timestamp in milliseconds (replaces `std::time::Instant` in core).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
 pub struct SimInstant(pub u64);
@@ -260,6 +262,9 @@ pub trait PlatformBackend: Send + Sync {
     fn file_search(&self) -> Option<&dyn FileSearchBackend> {
         None
     }
+    fn system(&self) -> Option<&dyn system::SystemActionsBackend> {
+        None
+    }
     fn profile(&self) -> OsProfile;
     fn capabilities(&self) -> BackendCapabilities;
     fn discover_apps(&self) -> Result<Vec<InstalledApp>, PlatformError>;
@@ -283,6 +288,11 @@ pub trait PlatformBackend: Send + Sync {
         echo_nonce: [u8; 16],
     ) -> Result<PasteOutcome, PlatformError>;
     fn is_session_locked(&self) -> bool;
+
+    /// None means unavailable: purge the session, but never claim a verified lock.
+    fn watch_session_observations(&self, notify: &mut dyn FnMut(Option<bool>)) {
+        self.watch_session(&mut |locked| notify(Some(locked)));
+    }
 
     /// Runs on a dedicated watcher thread, never the UI or state owner.
     fn watch_session(&self, notify: &mut dyn FnMut(bool)) {
