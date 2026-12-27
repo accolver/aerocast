@@ -23,6 +23,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod catalog;
 mod clipboard;
+mod private_list;
+pub use private_list::PrivateRow;
 mod registry;
 
 pub use catalog::{decay_frecency, fuzzy_score};
@@ -106,6 +108,7 @@ enum FrameKind {
 
 #[derive(Debug, Clone)]
 struct ViewFrame {
+    private: Option<Vec<PrivateRow>>,
     frame_id: FrameId,
     view_gen: ViewGen,
     query_gen: QueryGen,
@@ -162,6 +165,7 @@ pub struct LauncherState {
     frecency: HashMap<StableCommandKey, FrecencyRecord>,
     clipboard_index: VecDeque<ClipboardSearchEntry>,
     paste_echo: VecDeque<PasteEchoGuard>,
+    echo_key: Zeroizing<[u8; 32]>,
     overlay: OverlayState,
     toast: Option<ToastModel>,
     hud: Option<HudModel>,
@@ -216,6 +220,7 @@ impl LauncherState {
             frecency: HashMap::new(),
             clipboard_index: VecDeque::new(),
             paste_echo: VecDeque::new(),
+            echo_key: Zeroizing::default(),
             overlay: OverlayState::Hidden {
                 last_blur_hide_at: None,
             },
@@ -280,6 +285,7 @@ impl LauncherState {
             session_id,
             origin_app,
             stack: vec![ViewFrame {
+                private: None,
                 frame_id,
                 view_gen,
                 query_gen,
@@ -399,6 +405,7 @@ impl LauncherState {
         self.inline_results.clear();
         self.clipboard_index.clear();
         self.paste_echo.clear();
+        self.echo_key.zeroize();
         self.toast = None;
         self.hud = None;
         debug_assert!(self.assert_invariants().is_ok());
@@ -441,6 +448,7 @@ impl LauncherState {
             self.next_view_gen += 1;
             let query_gen = allocate_query(&mut self.next_query_gen);
             stack.push(ViewFrame {
+                private: None,
                 frame_id,
                 view_gen,
                 query_gen,
@@ -539,6 +547,8 @@ impl LauncherState {
                             query.clear();
                             *query_gen = allocate_query(&mut self.next_query_gen);
                             need_recompute = true;
+                        } else if stack.len() > 1 {
+                            stack.pop();
                         } else {
                             should_hide = true;
                         }
@@ -548,7 +558,7 @@ impl LauncherState {
                         should_hide = true;
                     }
                 }
-                if need_recompute {
+                if need_recompute && !self.filter_private_list() {
                     self.inline_results.clear();
                     self.recompute_root_items(wall_now);
                 }
@@ -643,6 +653,7 @@ impl LauncherState {
                                 query: ref mut q, ..
                             } = frame.kind
                             {
+                                q.zeroize();
                                 *q = query;
                                 frame.query_gen = allocate_query(&mut self.next_query_gen);
                                 changed = true;
@@ -650,7 +661,7 @@ impl LauncherState {
                         }
                     }
                 }
-                if changed {
+                if changed && !self.filter_private_list() {
                     self.inline_results.clear();
                     self.recompute_root_items(wall_now);
                 }
@@ -955,6 +966,33 @@ impl LauncherState {
                 };
 
                 if let Some((stable_key, item_title, is_destructive, query)) = resolved {
+                    if let Some(owner) = self.private_owner() {
+                        let effect = CoreEffect::ExecutePluginAction {
+                            plugin_id: owner,
+                            stable_key,
+                            action_id: action_id.clone(),
+                            payload: BTreeMap::new(),
+                            fallback_text: None,
+                        };
+                        if is_destructive {
+                            let title = if action_id.0 == "clear" {
+                                "Clear all unpinned items?"
+                            } else {
+                                "Delete this item?"
+                            };
+                            self.request_confirmation(
+                                title.into(),
+                                "This cannot be undone.".into(),
+                                "Delete".into(),
+                                true,
+                                effect,
+                                now,
+                            );
+                        } else {
+                            effects.push(effect);
+                        }
+                        return effects;
+                    }
                     // Check inline results first (e.g. builtin.calc)
                     if let Some((_, inline)) = self
                         .inline_results
@@ -1069,7 +1107,12 @@ impl LauncherState {
                     } => ViewNode::List {
                         frame_id: f.frame_id,
                         view_gen: f.view_gen,
-                        search_placeholder: "Search apps, commands, calculations...".into(),
+                        search_placeholder: if f.private.is_some() {
+                            "Search clipboard history…"
+                        } else {
+                            "Search apps, commands, calculations..."
+                        }
+                        .into(),
                         query: query.clone(),
                         is_loading: false,
                         sections: if rendered_items.is_empty() {
@@ -1081,10 +1124,15 @@ impl LauncherState {
                             }]
                         },
                         selected_index: f.selected_index,
-                        detail_pane: None,
+                        detail_pane: f.detail_pane(),
                         empty_state: Some(EmptyState {
                             title: "No Results".into(),
-                            description: "Try a different query or add a Quicklink in ~/.aerocast.toml".into(),
+                            description: if f.private.is_some() {
+                                "Copy an item or try another query."
+                            } else {
+                                "Try a different query or add a Quicklink in ~/.aerocast.toml"
+                            }
+                            .into(),
                         }),
                     },
                     FrameKind::Detail {

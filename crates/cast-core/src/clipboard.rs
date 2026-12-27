@@ -2,13 +2,34 @@
 use super::*;
 
 impl LauncherState {
+    pub fn reset_clipboard_session(&mut self, key: Zeroizing<[u8; 32]>) {
+        self.echo_key = key;
+        self.paste_echo.clear();
+        self.clipboard_index.clear();
+    }
+
+    pub fn paste_origin(&self) -> Option<FrontmostApp> {
+        let OverlayState::Visible {
+            origin_app: Some(app),
+            ..
+        } = &self.overlay
+        else {
+            return None;
+        };
+        (self
+            .capabilities
+            .contains(BackendCapabilities::SYNTHETIC_PASTE)
+            && !app.app_id.to_ascii_lowercase().contains("aerocast")
+            && !app.name.to_ascii_lowercase().contains("aerocast"))
+        .then(|| app.clone())
+    }
     /// Arms a 128-bit nonce + normalized-content hash echo guard before AeroCast writes the clipboard.
     pub fn arm_paste_echo(&mut self, echo_nonce: [u8; 16], text: &str, now: SimInstant) {
         self.paste_echo.retain(|g| g.expires_at > now);
         while self.paste_echo.len() >= PASTE_ECHO_MAX_SLOTS {
             self.paste_echo.pop_front();
         }
-        let normalized_hash = normalized_clipboard_hash(text);
+        let normalized_hash = normalized_clipboard_hash(&self.echo_key, text);
         self.paste_echo.push_back(PasteEchoGuard {
             echo_nonce,
             normalized_hash,
@@ -25,6 +46,16 @@ impl LauncherState {
         now: SimInstant,
         wall_now: SimWallTime,
     ) -> Option<CoreEffect> {
+        let norm_hash = self.accept_capture(&capture, now)?;
+        self.index_capture(capture, norm_hash, wall_now)
+    }
+
+    /// The daemon uses the encrypted store as its sole index, including in memory-only mode.
+    pub fn accept_capture(
+        &mut self,
+        capture: &ClipboardCapture,
+        now: SimInstant,
+    ) -> Option<[u8; 32]> {
         if !self.config.clipboard.enabled || self.session_locked {
             return None; // I4: never capture while locked
         }
@@ -55,9 +86,16 @@ impl LauncherState {
             None => {}
         }
 
-        // Gate 2: Multi-slot echo guard (survives OS \n -> \r\n normalization)
+        let max_bytes = self.config.clipboard.max_item_mb * 1024 * 1024;
+        if capture.text.is_empty()
+            || (capture.text.len() > max_bytes
+                && cast_platform::clipboard::png_bytes(&capture.text)
+                    .is_none_or(|png| png.len() > max_bytes))
+        {
+            return None;
+        }
         self.paste_echo.retain(|g| g.expires_at > now);
-        let norm_hash = normalized_clipboard_hash(&capture.text);
+        let norm_hash = normalized_clipboard_hash(&self.echo_key, &capture.text);
         if let Some(pos) = self.paste_echo.iter().position(|g| {
             capture.echo_nonce == Some(g.echo_nonce) || g.normalized_hash == norm_hash
         }) {
@@ -65,12 +103,15 @@ impl LauncherState {
             return None;
         }
 
-        // Gate 3: Per-item size cap
-        let max_bytes = self.config.clipboard.max_item_mb * 1024 * 1024;
-        if capture.text.is_empty() || capture.text.len() > max_bytes {
-            return None;
-        }
+        Some(norm_hash)
+    }
 
+    fn index_capture(
+        &mut self,
+        capture: ClipboardCapture,
+        norm_hash: [u8; 32],
+        wall_now: SimWallTime,
+    ) -> Option<CoreEffect> {
         // Deduplicate & preserve pinned status
         if let Some(pos) = self
             .clipboard_index
@@ -91,7 +132,7 @@ impl LauncherState {
                 pinned: false,
             });
             // Evict oldest unpinned beyond max_items (I7)
-            while self.clipboard_index.len() > self.config.clipboard.max_items {
+            while self.clipboard_index.len() > self.config.clipboard.max_items.min(1024) {
                 if let Some(idx) = self.clipboard_index.iter().rposition(|e| !e.pinned) {
                     self.clipboard_index.remove(idx);
                 } else {
@@ -137,9 +178,12 @@ impl LauncherState {
     }
 }
 
-fn normalized_clipboard_hash(text: &str) -> [u8; 32] {
-    let norm = text.replace("\r\n", "\n");
-    *blake3::hash(norm.as_bytes()).as_bytes()
+fn normalized_clipboard_hash(key: &[u8; 32], text: &str) -> [u8; 32] {
+    if !text.contains("\r\n") {
+        return *blake3::keyed_hash(key, text.as_bytes()).as_bytes();
+    }
+    let norm = Zeroizing::new(text.replace("\r\n", "\n"));
+    *blake3::keyed_hash(key, norm.as_bytes()).as_bytes()
 }
 
 fn truncate_utf8_core(s: &str, max_bytes: usize) -> String {

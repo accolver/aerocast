@@ -372,6 +372,7 @@ fn dispatch(
                     .state
                     .install_catalog(staged, brain.now_monotonic(), brain.now_wall());
                 brain.plugins = plugins;
+                brain.init_history();
                 brain
                     .state
                     .show_toast(ToastStyle::Success, "Config reloaded", None);
@@ -396,6 +397,7 @@ fn dispatch(
                     "capabilities": format!("{capabilities:?}"), "hotkey": brain.state.config().general.hotkey,
                     "apps_discovered": app_count, "socket": default_socket_path().display().to_string(),
                     "zero_boot_lazy_plugins": true, "linux": linux,
+                    "clipboard":brain.history_status(),
                 })),
             })
         }
@@ -444,7 +446,9 @@ fn main() {
 
     let config = load_config(backend.profile()).unwrap_or_else(|e| {
         tracing::warn!("config error, using defaults: {e}");
-        AeroCastConfig::default_for_profile(backend.profile())
+        let mut fallback = AeroCastConfig::default_for_profile(backend.profile());
+        fallback.clipboard.enabled = false;
+        fallback
     });
 
     let store = Arc::new(Mutex::new(Store::open(&store_path()).ok()));
@@ -519,6 +523,7 @@ fn main() {
         sender: sender.clone(),
         mailbox: mailbox.clone(),
     };
+    brain.start_history();
     std::thread::spawn(move || {
         for update in updates {
             update(&mut brain);

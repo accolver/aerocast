@@ -374,6 +374,12 @@ fn apply_layer(cfg: &mut AeroCastConfig, table: &toml::map::Map<String, toml::Va
     }
 
     if let Some(clip) = table.get("clipboard").and_then(|v| v.as_table()) {
+        if let Some(days) = clip.get("retention-days") {
+            match days.as_integer().and_then(|n| u32::try_from(n).ok()) {
+                Some(n) if n > 0 => cfg.clipboard.retention_days = n,
+                _ => errors.push("clipboard.retention-days must be a positive integer".into()),
+            }
+        }
         if let Some(b) = clip.get("enabled").and_then(|v| v.as_bool()) {
             cfg.clipboard.enabled = b;
         }
@@ -513,22 +519,30 @@ pub fn default_excluded_apps(profile: OsProfile) -> Vec<String> {
             "me.proton.pass.electron",
             "com.dashlane.dashlane",
         ],
-        OsProfile::LinuxWaylandLayerShell | OsProfile::LinuxWaylandGnome | OsProfile::LinuxX11 => vec![
-            "1password",
-            "com.onepassword.onepassword",
-            "bitwarden",
-            "com.bitwarden.desktop",
-            "org.keepassxc.keepassxc",
-            "keepassxc",
-            "proton-pass",
-            "me.proton.pass",
-            "dashlane",
-        ],
+        OsProfile::LinuxWaylandLayerShell | OsProfile::LinuxWaylandGnome | OsProfile::LinuxX11 => {
+            vec![
+                "1password",
+                "com.onepassword.onepassword",
+                "bitwarden",
+                "com.bitwarden.desktop",
+                "org.keepassxc.keepassxc",
+                "keepassxc",
+                "proton-pass",
+                "me.proton.pass",
+                "me.proton.pass.electron",
+                "com.apple.passwords",
+                "com.dashlane.dashlane",
+                "com.1password.1password",
+                "dashlane",
+            ]
+        }
         OsProfile::Windows => vec![
             "1password.exe",
             "bitwarden.exe",
             "keepassxc.exe",
             "proton pass.exe",
+            "passwords.exe",
+            "icloudpasswords.exe",
             "dashlane.exe",
         ],
     }

@@ -12,5 +12,7 @@ plist.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
 objc2-app-kit.workspace = true
-objc2-foundation.workspace = true
+objc2-foundation = { workspace = true, features = ["block2", "NSNotification","NSOperation"] }
+block2 = "0.6"
 core-foundation = "0.10"
+zeroize.workspace = true

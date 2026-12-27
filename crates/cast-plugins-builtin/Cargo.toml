@@ -13,6 +13,7 @@ cast-platform.workspace = true
 cast-plugin-api.workspace = true
 cast-protocol.workspace = true
 cast-script.workspace = true
+time = "0.3"
 tokio.workspace = true
 
 [target.'cfg(unix)'.dependencies]

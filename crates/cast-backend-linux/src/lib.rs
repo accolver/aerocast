@@ -17,6 +17,8 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
+mod clipboard;
 
 /// Runtime diagnostics reported by `aerocast doctor` on Linux / Bazzite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +160,10 @@ impl Default for LinuxBackend {
 }
 
 impl PlatformBackend for LinuxBackend {
+    #[cfg(target_os = "linux")]
+    fn watch_clipboard(&self, watch: &dyn cast_platform::clipboard::Watch) {
+        clipboard::watch(self.profile, watch)
+    }
     fn profile(&self) -> OsProfile {
         self.profile
     }
@@ -276,9 +282,21 @@ impl PlatformBackend for LinuxBackend {
     fn write_clipboard(
         &self,
         text: &str,
-        _concealed: bool,
+        concealed: bool,
         _echo_nonce: [u8; 16],
     ) -> Result<(), PlatformError> {
+        if concealed {
+            return Err(PlatformError::Unsupported(
+                "concealed clipboard unavailable".into(),
+            ));
+        }
+        let png = cast_platform::clipboard::png_bytes(text);
+        let mime = if png.is_some() {
+            "image/png"
+        } else {
+            "text/plain;charset=utf-8"
+        };
+        let bytes = png.as_ref().map_or(text.as_bytes(), |p| p.as_slice());
         let is_wayland = matches!(
             self.profile,
             OsProfile::LinuxWaylandLayerShell | OsProfile::LinuxWaylandGnome
@@ -286,15 +304,26 @@ impl PlatformBackend for LinuxBackend {
 
         if is_wayland {
             if let Some(wl_copy) = find_in_path("wl-copy") {
-                return pipe_to_clipboard_helper(&wl_copy, &["--type", "text/plain;charset=utf-8"], text);
+                return pipe_to_clipboard_helper(&wl_copy, &["--type", mime], bytes);
             }
         }
 
         if let Some(xclip) = find_in_path("xclip") {
-            return pipe_to_clipboard_helper(&xclip, &["-selection", "clipboard", "-in"], text);
+            let target = if png.is_some() {
+                "image/png"
+            } else {
+                "UTF8_STRING"
+            };
+            return pipe_to_clipboard_helper(
+                &xclip,
+                &["-selection", "clipboard", "-in", "-target", target],
+                bytes,
+            );
         }
-        if let Some(xsel) = find_in_path("xsel") {
-            return pipe_to_clipboard_helper(&xsel, &["--clipboard", "--input"], text);
+        if png.is_none()
+            && let Some(xsel) = find_in_path("xsel")
+        {
+            return pipe_to_clipboard_helper(&xsel, &["--clipboard", "--input"], bytes);
         }
 
         Err(PlatformError::Unsupported(
@@ -321,6 +350,34 @@ impl PlatformBackend for LinuxBackend {
             .unwrap_or(true);
         #[cfg(not(target_os = "linux"))]
         true
+    }
+
+    #[cfg(target_os = "linux")]
+    fn watch_sleep(&self, notify: &mut dyn FnMut(bool)) {
+        use zbus::blocking::{Connection, Proxy};
+        const LOGIN: &str = "org.freedesktop.login1";
+        loop {
+            if let Ok(bus) = Connection::system()
+                && let Ok(manager) = Proxy::new(
+                    &bus,
+                    LOGIN,
+                    "/org/freedesktop/login1",
+                    "org.freedesktop.login1.Manager",
+                )
+                && let Ok(changes) = manager.receive_signal("PrepareForSleep")
+                && let Ok(initial) = manager.get_property::<bool>("PreparingForSleep")
+            {
+                notify(initial);
+                for signal in changes {
+                    let Ok(sleeping) = signal.body().deserialize::<bool>() else {
+                        break;
+                    };
+                    notify(sleeping);
+                }
+                notify(true);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -359,7 +416,7 @@ fn login_session() -> zbus::Result<zbus::blocking::Proxy<'static>> {
     Proxy::new_owned(bus, LOGIN, path, "org.freedesktop.login1.Session")
 }
 
-fn pipe_to_clipboard_helper(bin: &Path, args: &[&str], text: &str) -> Result<(), PlatformError> {
+fn pipe_to_clipboard_helper(bin: &Path, args: &[&str], text: &[u8]) -> Result<(), PlatformError> {
     let mut child = Command::new(bin)
         .args(args)
         .stdin(Stdio::piped())
@@ -370,7 +427,7 @@ fn pipe_to_clipboard_helper(bin: &Path, args: &[&str], text: &str) -> Result<(),
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
-            .write_all(text.as_bytes())
+            .write_all(text)
             .map_err(|e| PlatformError::Failed(format!("clipboard write failed: {e}")))?;
     }
     let status = child

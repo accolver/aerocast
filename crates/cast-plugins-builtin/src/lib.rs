@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
+pub mod clipboard;
 
 /// Returns all default Tier-0 built-in plugins conforming to `BuiltinPlugin`.
 pub fn default_builtin_plugins(
@@ -34,6 +35,7 @@ pub fn default_builtin_plugins(
             backend: Arc::clone(&backend),
         }),
         Box::new(CalcPlugin),
+        Box::new(clipboard::Clipboard(config.clipboard.enabled)),
         Box::new(QuicklinksPlugin {
             config: config.clone(),
         }),

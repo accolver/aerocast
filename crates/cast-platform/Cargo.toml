@@ -9,3 +9,7 @@ bitflags.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
+url.workspace = true
+html2text = "0.16"
+image = { version = "0.25", default-features = false, features = ["png", "bmp", "tiff"] }
+base64 = "0.22"

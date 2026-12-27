@@ -25,6 +25,8 @@ const PREVIEW_MAX_BYTES: usize = 4096;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
+    #[error("clipboard quota exceeded")]
+    Quota,
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("io error: {0}")]
@@ -98,8 +100,10 @@ pub struct ClipboardPayloadRecord {
     pub exact_byte_len: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, ZeroizeOnDrop)]
 pub struct StoredClipboardPreview {
+    pub characters: usize,
+    pub words: usize,
     pub item_uid: [u8; 16],
     pub preview: Zeroizing<String>,
     pub source_app_id: Option<String>,
@@ -107,6 +111,9 @@ pub struct StoredClipboardPreview {
     pub last_used_epoch_secs: i64,
     pub pinned: bool,
 }
+
+mod clipboard;
+pub use clipboard::ClipboardLimits;
 
 pub struct Store {
     conn: Connection,
@@ -130,6 +137,14 @@ impl Store {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         }
+        Self::initialize(conn)
+    }
+
+    pub fn memory() -> Result<Self, StorageError> {
+        Self::initialize(Connection::open_in_memory()?)
+    }
+
+    fn initialize(conn: Connection) -> Result<Self, StorageError> {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -416,6 +431,24 @@ impl Store {
         wall_now_secs: i64,
         max_items: usize,
     ) -> Result<[u8; 16], StorageError> {
+        self.capture(
+            text,
+            source_app_id,
+            wall_now_secs,
+            ClipboardLimits {
+                items: max_items,
+                bytes: usize::MAX,
+                ttl: i64::MAX,
+            },
+        )
+    }
+
+    fn insert_text(
+        &self,
+        text: &str,
+        source_app_id: Option<&str>,
+        wall_now_secs: i64,
+    ) -> Result<[u8; 16], StorageError> {
         let keys = self.require_keys()?;
         let dedup_hash = blake3::keyed_hash(&keys.clip_dedup_key, text.as_bytes());
         let dedup_bytes = dedup_hash.as_bytes();
@@ -433,7 +466,8 @@ impl Store {
         if let Some(uid_vec) = existing {
             if uid_vec.len() == 16 {
                 self.conn.execute(
-                    "UPDATE clipboard_items SET last_used_epoch_secs = ?1 WHERE item_uid = ?2",
+                    "UPDATE clipboard_items SET last_used_epoch_secs = ?1,
+                     rowid=(SELECT max(rowid)+1 FROM clipboard_items) WHERE item_uid = ?2",
                     params![wall_now_secs, &uid_vec[..]],
                 )?;
                 let mut uid = [0u8; 16];
@@ -444,7 +478,10 @@ impl Store {
 
         let item_uid = random_bytes_16()?;
         let kind: i32 = 1; // text
-        let preview = truncate_utf8(text, PREVIEW_MAX_BYTES);
+        let preview = truncate_utf8(
+            cast_platform::clipboard::preview(text).unwrap_or(text),
+            PREVIEW_MAX_BYTES,
+        );
         let record = ClipboardPayloadRecord {
             payload: text.to_string(),
             preview_4kb: preview,
@@ -477,17 +514,6 @@ impl Store {
             ],
         )?;
 
-        // Enforce unpinned max_items bound
-        self.conn.execute(
-            "DELETE FROM clipboard_items
-             WHERE pinned = 0 AND item_uid NOT IN (
-                 SELECT item_uid FROM clipboard_items
-                 ORDER BY pinned DESC, last_used_epoch_secs DESC
-                 LIMIT ?1
-             )",
-            params![max_items as i64],
-        )?;
-
         Ok(item_uid)
     }
 
@@ -499,7 +525,7 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT item_uid, kind, created_epoch_secs, last_used_epoch_secs, pinned, nonce, ciphertext
              FROM clipboard_items
-             ORDER BY pinned DESC, last_used_epoch_secs DESC
+             ORDER BY pinned DESC, last_used_epoch_secs DESC, rowid DESC
              LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], |r| {
@@ -515,6 +541,7 @@ impl Store {
         })?;
 
         let mut out = Vec::new();
+        let mut remaining = 4 * 1024 * 1024;
         for row in rows {
             let (uid_vec, kind, created, last_used, pinned, nonce, ct) = row?;
             if uid_vec.len() != 16 {
@@ -528,9 +555,15 @@ impl Store {
             ]);
             let pt = decrypt_padded(&keys.clip_aead_key, &nonce, &ct, &aad)?;
             let mut rec: ClipboardPayloadRecord = serde_json::from_slice(&pt)?;
+            if rec.preview_4kb.len() > PREVIEW_MAX_BYTES || rec.preview_4kb.len() > remaining {
+                break;
+            }
+            remaining -= rec.preview_4kb.len();
             let mut item_uid = [0u8; 16];
             item_uid.copy_from_slice(&uid_vec);
             out.push(StoredClipboardPreview {
+                characters: rec.payload.chars().count(),
+                words: rec.payload.split_whitespace().count(),
                 item_uid,
                 preview: Zeroizing::new(std::mem::take(&mut rec.preview_4kb)),
                 source_app_id: rec.source_app_id.take(),
@@ -847,6 +880,7 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    include!("clipboard_tests.rs");
 
     struct MemKeychain {
         key: Mutex<Result<Option<Zeroizing<[u8; 32]>>, KeychainError>>,
@@ -886,6 +920,21 @@ mod tests {
             *self.key.lock().unwrap() = Ok(Some(key.clone()));
             Ok(())
         }
+    }
+
+    #[test]
+    fn clipboard_same_second_eviction_never_discards_the_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("db")).unwrap();
+        store.unlock_with_keychain(&MemKeychain::empty(), 0);
+        for text in ["first", "second", "third"] {
+            store.upsert_clipboard_text(text, None, 1, 2).unwrap();
+        }
+        let rows = store.list_clipboard_previews(10).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.preview.as_str()).collect::<Vec<_>>(),
+            ["third", "second"]
+        );
     }
 
     #[test]
