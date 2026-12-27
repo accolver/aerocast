@@ -8,10 +8,12 @@ AeroCast is a native Rust + [GPUI](https://github.com/zed-industries/gpui) launc
 
 ## What AeroCast Does
 
-- **Instant Launcher & Fuzzy Search** — Open a GPU-accelerated overlay in under 16 ms to launch apps, run built-in commands, and search files ranked by fuzzy match and persisted frecency.
+- **Launcher & Fuzzy Search** — Launch apps and commands with persisted frecency. Choose [Search Files](docs/FILE_SEARCH.md) for a separate native search. File results stay out of usage history.
 - **Encrypted Clipboard History** — Search text and image history, pin items, paste directly into the previous app (or copy with an instant HUD notice where Wayland restricts synthetic input), and automatically ignore password managers and concealed clipboard entries.
 - **Inline Calculator, Units & Quicklinks** — Evaluate decimal math, unit conversions, base conversions, and timezones live in the search bar, or launch parameterized quicklinks and [text snippets](docs/snippets.md).
-- **Raycast-Compatible Script Commands** — Drop existing `@raycast.schemaVersion 1` Bash, Python, PowerShell, or Bun scripts into your scripts directory and run them with typed arguments, masked password prompts, and structured output views.
+- **[Raycast Script Commands](docs/SCRIPT_COMMANDS.md)** — Run trusted executable `@raycast.schemaVersion 1` scripts on Linux and macOS with typed arguments, masked password prompts, and inline refresh.
+- **[Emoji and symbols](docs/emoji.md)** — Type `emoji ` followed by a keyword, glyph, or Unicode code point. Enter copies the complete sequence.
+- **[System commands](docs/system-commands.md)** — Search for Volume Control, Switch Audio Output, Process Killer, Lock Screen, or Export Diagnostics. Available actions depend on desktop services.
 - **First-Class AeroGrid Integration** — Switch workspaces, focus or move windows, and run AeroGrid commands directly over local IPC when AeroGrid is running.
 - **Pluggable Microkernel Architecture** — Built-in features (apps, calculator, clipboard, quicklinks, snippets, scripts, AeroGrid, file search, emoji, system commands) dogfood the exact same provider/command/view contract as third-party plugins and can be disabled or swapped in `~/.aerocast.toml`.
 - **Polyglot Sandboxed Plugins (`aerocast-plugin-v1`)** — Extend AeroCast in TypeScript/React (`@aerocast/api` + `@raycast/api` shim), WebAssembly/WIT (Rust, Go, Zig, C, Python via Wasmtime), Stdio JSON-RPC executables, or Raycast Script Commands—rendering native GPUI `List`, `Grid`, `Detail`, `Form`, and `ActionPanel` views inside zero-direct-I/O OS sandboxes with zero-boot lazy activation and host-managed `OAuth` PKCE, `Cache`, and encrypted `LocalStorage`.

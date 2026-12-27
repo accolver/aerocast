@@ -296,6 +296,12 @@ impl BrainHost {
                     if !self.state.plugins().is_active(&plugin_id) {
                         continue;
                     }
+                    if payload.is_empty()
+                        && let Some(placeholder) = plugin.search_placeholder(&stable_key, &action_id.0)
+                    {
+                        self.state.push_search(plugin_id, placeholder.into());
+                        continue;
+                    }
                     if plugin_id.as_str() == "builtin.system"
                         && stable_key.plugin_id() == Some("builtin.system")
                         && action_id.0 == "run"
@@ -314,7 +320,7 @@ impl BrainHost {
                         continue;
                     }
                     self.workers.sync_ticket(Some(ticket));
-                    let cancelled = self.action_cancellation(plugin_id.as_str() == "builtin.snippets");
+                    let cancelled = self.action_cancellation(true);
                     let stale = self.workers.search.cancellation();
                     let cancelled = move || cancelled() || stale();
                     let sender = self.sender.clone();

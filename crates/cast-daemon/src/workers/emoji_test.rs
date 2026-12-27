@@ -53,13 +53,18 @@ fn emoji_through_default_catalog_worker_clipboard_and_sqlite() {
     assert_eq!(item.stable_key.plugin_id(), Some(id.as_str()));
     assert_eq!(item.actions[0].id.0, "copy");
     assert!(item.title.contains("👩🏽‍💻"));
-    sender.ui(UiIntent::Activate {
+    let activate = UiIntent::Activate {
         session_id,
         frame_id,
         target_item_id: item.id.clone(),
         action_id: item.actions[0].id.clone(),
-    });
+    };
+    sender.ui(activate.clone());
     updates.recv_timeout(timeout).unwrap()(&mut brain);
+    let late = updates.recv_timeout(timeout).unwrap();
+    brain.handle_intent(activate);
+    late(&mut brain);
+    assert!(brain.state.is_visible(), "superseded copy hid the newer activation");
     updates.recv_timeout(timeout).unwrap()(&mut brain);
     assert!(!brain.state.is_visible());
     // FIFO barriers ensure writes completed without time-based guesses.
@@ -70,5 +75,5 @@ fn emoji_through_default_catalog_worker_clipboard_and_sqlite() {
     }
     assert_eq!(mock.clipboard.lock().unwrap().as_deref(), Some("👩🏽‍💻"));
     let records = Store::open(&path).unwrap().load_frecency().unwrap();
-    assert_eq!(records[&item.stable_key].0, 1.);
+    assert_eq!(records[&item.stable_key].0, 2.);
 }

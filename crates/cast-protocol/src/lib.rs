@@ -293,7 +293,15 @@ pub enum UiIntent {
         view_gen: ViewGen,
         index: usize,
     },
-    /// Primary activation (`Enter`) carrying stable `(session_id, frame_id, target_item_id, action_id)` (`I6`).
+    /// Keyboard and double-click activations must still match the painted selection.
+    ActivateSelection {
+        session_id: SessionId,
+        frame_id: FrameId,
+        view_gen: ViewGen,
+        target_item_id: ItemId,
+        action_id: ActionId,
+    },
+    /// Resolved action, including calls from the action panel.
     Activate {
         session_id: SessionId,
         frame_id: FrameId,

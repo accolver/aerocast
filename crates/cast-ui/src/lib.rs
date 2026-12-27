@@ -706,18 +706,13 @@ impl LauncherView {
                 }),
                 "enter" => {
                     if let Some(item) = selected_index.and_then(|i| flat_items.get(i)) {
-                        if mod_pressed {
-                            self.mailbox.emit(UiIntent::ActivateSecondary {
+                        if let Some(action) = item.actions.get(usize::from(mod_pressed)).or_else(|| item.actions.first()) {
+                            self.mailbox.emit(UiIntent::ActivateSelection {
                                 session_id,
                                 frame_id: *frame_id,
+                                view_gen: *view_gen,
                                 target_item_id: item.id.clone(),
-                            });
-                        } else if let Some(primary) = item.actions.first() {
-                            self.mailbox.emit(UiIntent::Activate {
-                                session_id,
-                                frame_id: *frame_id,
-                                target_item_id: item.id.clone(),
-                                action_id: primary.id.clone(),
+                                action_id: action.id.clone(),
                             });
                         }
                     }
@@ -868,9 +863,10 @@ impl Render for LauncherView {
                                         });
                                         if ev.click_count >= 2 {
                                             if let Some(aid) = &click_action_id {
-                                                mb_click.emit(UiIntent::Activate {
+                                                mb_click.emit(UiIntent::ActivateSelection {
                                                     session_id: sid,
                                                     frame_id: click_frame,
+                                                    view_gen: click_vgen,
                                                     target_item_id: click_item_id.clone(),
                                                     action_id: aid.clone(),
                                                 });

@@ -65,17 +65,45 @@ fn activate(b: &mut BrainHost, item: &ListItem, action: ActionId) {
     });
 }
 
-fn enter(b: &mut BrainHost, updates: &Updates) {
+fn enter(b: &mut BrainHost, _updates: &Updates) {
     let (root, items, _) = list(b);
     let command = items
         .iter()
         .find(|i| i.stable_key.as_str() == "builtin.files:search")
         .expect("Search Files root command");
     activate(b, command, command.actions[0].id.clone());
-    updates.recv_timeout(Duration::from_secs(2)).unwrap()(b);
     assert_ne!(root, list(b).0);
     assert!(list(b).1.is_empty());
     assert!(b.state.active_root_query().is_none());
+}
+
+#[test]
+fn file_frame_opens_before_the_next_keystroke() {
+    let (mut brain, _updates, _) = setup(true);
+    let (root, items, _) = list(&brain);
+    let command = items.iter().find(|i| i.stable_key.as_str() == "builtin.files:search").unwrap();
+    activate(&mut brain, command, command.actions[0].id.clone());
+    brain.handle_intent(UiIntent::EditQuery {
+        session_id: brain.state.snapshot().session_id.unwrap(),
+        frame_id: root,
+        panel: false,
+        insert: Some("doc".into()),
+    });
+    assert_eq!(brain.state.active_search().map(|s| s.2), Some("doc"));
+}
+
+#[test]
+fn panel_opened_search_accepts_edits_from_the_last_painted_panel() {
+    let (mut brain, _, _) = setup(true);
+    let session_id = brain.state.snapshot().session_id.unwrap();
+    let frame_id = list(&brain).0;
+    brain.handle_intent(UiIntent::ToggleActionPanel { session_id, frame_id });
+    let panel = brain.state.snapshot().action_panel.unwrap();
+    brain.handle_intent(panel.run_selected(session_id).unwrap());
+    brain.handle_intent(UiIntent::EditQuery {
+        session_id, frame_id, panel: true, insert: Some("doc".into()),
+    });
+    assert_eq!(brain.state.active_search().map(|s| s.2), Some("doc"));
 }
 
 #[test]

@@ -312,7 +312,7 @@ impl BrainHost {
         if !self.state.plugins().is_active(&plugin) {
             return;
         }
-        let cancelled = self.cancellation();
+        let cancelled = self.action_cancellation(true);
         let reload_ticket = self.sender.reload_ticket();
         let backend = self.backend.clone();
         let store = self.store.clone();

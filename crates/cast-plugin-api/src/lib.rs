@@ -436,6 +436,11 @@ pub enum PluginActionOutcome {
 pub trait BuiltinPlugin: Send + Sync {
     fn manifest(&self) -> PluginManifest;
 
+    /// Pure navigation metadata. Only the subsequent search may perform I/O.
+    fn search_placeholder(&self, _key: &StableCommandKey, _action: &str) -> Option<&'static str> {
+        None
+    }
+
     /// Dedicated list results are ephemeral and run on a cancellable worker.
     fn search(
         &self,

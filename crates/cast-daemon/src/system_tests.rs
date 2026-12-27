@@ -133,12 +133,17 @@ fn root_activation_reaches_worker_picker_and_unsupported_backend_fails_closed() 
         .flat_map(|s| &s.items)
         .find(|r| r.title == "Volume Control")
         .unwrap();
-    brain.handle_intent(UiIntent::Activate {
+    let activate = UiIntent::Activate {
         session_id,
         frame_id,
         target_item_id: row.id.clone(),
         action_id: ActionId("run".into()),
-    });
+    };
+    brain.handle_intent(activate.clone());
+    let late = updates.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    brain.handle_intent(activate);
+    late(&mut brain);
+    assert!(brain.state.snapshot().action_panel.is_none());
     updates
         .recv_timeout(std::time::Duration::from_secs(2))
         .unwrap()(&mut brain);

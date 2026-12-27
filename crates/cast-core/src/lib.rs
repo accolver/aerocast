@@ -532,14 +532,37 @@ impl LauncherState {
         }
 
         match intent {
+            UiIntent::ActivateSelection { session_id, frame_id, view_gen, target_item_id, action_id } => {
+                let OverlayState::Visible { stack, .. } = &self.overlay else { return effects };
+                let Some(frame) = stack.last() else { return effects };
+                let FrameKind::RootSearch { rendered_items, .. } = &frame.kind else { return effects };
+                if frame.view_gen != view_gen
+                    || frame.selected_index.and_then(|i| rendered_items.get(i))
+                        .is_none_or(|item| item.id != target_item_id)
+                {
+                    return effects;
+                }
+                return self.handle_intent(
+                    UiIntent::Activate { session_id, frame_id, target_item_id, action_id },
+                    now,
+                    wall_now,
+                );
+            }
             UiIntent::EditQuery { session_id, frame_id, panel, insert } => {
                 let OverlayState::Visible {
                     session_id: active, stack, action_panel, confirmation: None, ..
                 } = &self.overlay else { return effects };
                 let Some(frame) = stack.last() else { return effects };
-                if session_id != *active || frame_id != frame.frame_id || panel != action_panel.is_some() {
+                // Edits already queued behind a search command belong to the
+                // new search, even before the UI has painted its first frame.
+                let from_parent = frame.search.is_some() && action_panel.is_none()
+                    && stack.first().is_some_and(|parent| parent.frame_id == frame_id);
+                if session_id != *active || (!from_parent
+                    && (frame_id != frame.frame_id || panel != action_panel.is_some())) {
                     return effects;
                 }
+                let panel = action_panel.is_some();
+                let frame_id = frame.frame_id;
                 let mut query = match action_panel {
                     Some(ap) => ap.filter_query.clone(),
                     None => match &frame.kind {

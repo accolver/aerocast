@@ -88,6 +88,21 @@ fn edit(state: &mut LauncherState, query: &str) {
 }
 
 #[test]
+fn stale_keyboard_target_cannot_run_after_selection_or_reranking() {
+    let mut s = launcher();
+    s.set_plugin_entries(&PluginId::new("builtin.scripts"), vec![entry("aa"), entry("ab")], WALL).unwrap();
+    let Some(ViewNode::List { frame_id, view_gen, .. }) = s.snapshot().active_view else { panic!() };
+    let session_id = s.snapshot().session_id.unwrap();
+    let enter = UiIntent::ActivateSelection {
+        session_id, frame_id, view_gen, target_item_id: first(&s).id, action_id: ActionId("run".into()),
+    };
+    s.handle_intent(UiIntent::MoveSelection {session_id, frame_id, view_gen, delta: 1}, NOW, WALL);
+    assert!(s.handle_intent(enter.clone(), NOW, WALL).is_empty());
+    edit(&mut s, "aa");
+    assert!(s.handle_intent(enter, NOW, WALL).is_empty());
+}
+
+#[test]
 fn dispatch_is_bound_to_the_displayed_revision() {
     for reverse in [true, false] {
         let mut s = launcher();

@@ -33,6 +33,11 @@ fn command() -> CatalogEntry {
 }
 
 impl BuiltinPlugin for FilesPlugin {
+    fn search_placeholder(&self, key: &StableCommandKey, action: &str) -> Option<&'static str> {
+        (key.as_str() == "builtin.files:search" && action == "search")
+            .then_some("Search files by name or path…")
+    }
+
     fn manifest(&self) -> PluginManifest {
         builtin_manifest(
             ID,
@@ -100,9 +105,9 @@ impl BuiltinPlugin for FilesPlugin {
         if key.as_str() != "builtin.files:search" {
             return PluginActionOutcome::Error("Unknown command".into());
         }
-        if action == "search" && payload.is_empty() {
+        if payload.is_empty() && let Some(placeholder) = self.search_placeholder(key, action) {
             return PluginActionOutcome::PushSearch {
-                placeholder: "Search files by name or path…".into(),
+                placeholder: placeholder.into(),
             };
         }
         let Some(path) = payload.get("path").filter(|p| valid(p)) else {
