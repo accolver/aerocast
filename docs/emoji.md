@@ -6,6 +6,11 @@ the arrow keys. Type to narrow the list, then press **Enter** or double-click
 to copy the complete sequence and close the launcher. Backspace through the
 prefix to return to ordinary search.
 
+There is no native paste shortcut in the launcher's search field. The
+glyph examples below describe query matching if the text reaches the field;
+type the name or code point when direct input is unavailable. Enter copies
+the result, without automatically pasting it into the previous app.
+
 Examples:
 
 - `emoji cancer` finds 🦀 via an English CLDR annotation.
@@ -16,7 +21,12 @@ Examples:
   selector and joiner. Copy preserves all scalars.
 
 Exact names, keywords, glyphs and code points also work directly in root
-search. The empty root shows the picker command instead of thousands of rows.
+search. A whole glyph or complete code sequence outranks a keyword or an
+embedded component, even one used more often. `U+1F469` prioritizes 👩 and
+`U+2764` prioritizes ❤️. The fully qualified spelling and the spelling with
+VS16 omitted both match; copying always uses the qualified data. `emoji +`
+and `emoji !` select the literal punctuation ahead of annotated emoji.
+The empty root shows the picker command instead of thousands of rows.
 Scoped search uses ASCII-insensitive terms (up to 32 terms / 1,024 UTF-8
 bytes), suppresses unrelated inline and fallback commands, and observes
 `search.max-results`. It is a filtered top-results list, not a paged grid.
@@ -86,3 +96,33 @@ The daemon test exercises default plugin indexing, UI intents, worker queues,
 clipboard delivery to `MockPlatformBackend` and a second connection to a
 temporary SQLite database. It does not exercise a native window or desktop
 clipboard.
+
+### Review regression and latency checks
+
+At `3ad73c3`, `cargo test --offline -j 3 -p cast-plugins-builtin --test emoji`
+failed two tests: `emoji +` selected ➕ and root `U+1F469` selected the
+previously activated 👩🏽‍💻. After the fix the three-package command above
+passed 25 tests, with both manual benchmarks ignored. Coverage includes
+replacing, removing and reinstalling the provider and deduplicating alias hits.
+
+Root queries now look up exact picker terms in a per-provider index rebuilt
+when its entries change. Scoped substring queries still scan the picker.
+To measure the default providers rather than synthetic application rows:
+
+```sh
+cargo test --offline --release -j 3 -p cast-plugins-builtin --test emoji_latency -- --ignored --nocapture
+```
+
+Linux release run, median / p99 in microseconds, before → after:
+
+| Query mix | Before | After |
+| --- | ---: | ---: |
+| Ordinary misses | 217.637 / 270.766 | 1.551 / 2.885 |
+| Ordinary edits | 182.713 / 292.143 | 17.712 / 27.411 |
+| Direct hits | 293.312 / 510.403 | 25.167 / 84.110 |
+| Scoped picker | 1,012.738 / 1,574.499 | 995.031 / 1,458.856 |
+
+Both runs used 4,189 entries and 50,245 keywords from the default plugins
+with a mock platform and empty script directories. Each mix measured 1,000
+query changes plus snapshots after 40 warm-ups. These are local observations,
+excluding startup/index creation, daemon inline evaluation and native rendering.

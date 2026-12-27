@@ -1,14 +1,34 @@
-//! A prefixed root provider can expose an `open` command to focus its catalog.
-//! Keep the existing query ticket, selection, action and frecency machinery.
+//! Prefixed root providers expose an `open` command to focus their catalog.
+//! Only scoped searches scan child rows. Ordinary queries use exact postings.
 use super::*;
 use cast_plugin_api::CommandMode;
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct SearchIndex {
+    root: Vec<EntryId>,
+    pickers: BTreeMap<PluginId, Picker>,
+}
+
+#[derive(Debug, Clone)]
+struct Picker {
+    command: StableCommandKey,
+    prefix: String,
+    rows: Vec<EntryId>,
+    exact: HashMap<String, Vec<EntryId>>,
+}
+
 impl LauncherState {
-    fn catalog_scopes(&self) -> impl Iterator<Item = (StableCommandKey, &str)> {
-        self.plugins.iter().flat_map(move |plugin| {
-            let id = &plugin.manifest.id;
-            plugin.manifest.commands.iter().filter_map(move |cmd| {
-                if cmd.mode != CommandMode::RootItemProvider || !id.is_builtin() {
+    fn picker_command(&self, id: &PluginId) -> Option<(StableCommandKey, String)> {
+        if !id.is_builtin() {
+            return None;
+        }
+        self.plugins
+            .get(id)?
+            .manifest
+            .commands
+            .iter()
+            .find_map(|cmd| {
+                if cmd.mode != CommandMode::RootItemProvider {
                     return None;
                 }
                 let default = cmd.prefix.as_deref()?;
@@ -25,98 +45,125 @@ impl LauncherState {
                     .actions
                     .iter()
                     .any(|a| a.id.0 == "open" && !a.destructive)
-                    .then_some((key, prefix))
+                    .then(|| (key, prefix.into()))
             })
-        })
+    }
+
+    pub(super) fn index_provider(&mut self, id: &PluginId, ids: Vec<EntryId>) {
+        // Entries belonging to the previous revision have already been removed.
+        self.search_index
+            .root
+            .retain(|key| self.entries.contains_key(*key));
+        self.search_index.pickers.remove(id);
+        let Some((command, prefix)) = self.picker_command(id) else {
+            self.search_index.root.extend(ids);
+            return;
+        };
+        let mut picker = Picker {
+            command,
+            prefix,
+            rows: Vec::new(),
+            exact: HashMap::new(),
+        };
+        for key in ids {
+            let entry = &self.entries[key];
+            if entry.stable_key == picker.command {
+                self.search_index.root.push(key);
+                continue;
+            }
+            picker.rows.push(key);
+            let alias = self.config.aliases.get(entry.stable_key.as_str());
+            for term in entry
+                .keywords
+                .iter()
+                .chain(alias)
+                .map(String::as_str)
+                .chain(literals(entry))
+            {
+                if !term.is_empty() {
+                    let list = picker.exact.entry(term.to_ascii_lowercase()).or_default();
+                    // All occurrences for this row are adjacent in each posting.
+                    if list.last() != Some(&key) {
+                        list.push(key);
+                    }
+                }
+            }
+        }
+        self.search_index.pickers.insert(id.clone(), picker);
     }
 
     pub(super) fn catalog_prefix(&self, key: &StableCommandKey) -> Option<&str> {
-        self.catalog_scopes()
-            .find_map(|(k, p)| (&k == key).then_some(p))
+        self.search_index
+            .pickers
+            .values()
+            .find(|p| &p.command == key)
+            .map(|p| p.prefix.as_str())
     }
 
-    pub(super) fn scope<'a>(&self, query: &'a str) -> Option<(StableCommandKey, &'a str)> {
+    pub(super) fn scope<'a>(&self, query: &'a str) -> Option<(&PluginId, &'a str)> {
         let (head, rest) = query.trim_start().split_once(char::is_whitespace)?;
-        self.catalog_scopes()
-            .find_map(|(k, p)| head.eq_ignore_ascii_case(p).then_some((k, rest.trim())))
-    }
-}
-
-pub(super) struct PickerFilter<'a> {
-    query: &'a str,
-    terms: Vec<&'a str>,
-    active: Option<StableCommandKey>,
-    pickers: Vec<StableCommandKey>,
-}
-
-impl<'a> PickerFilter<'a> {
-    pub(super) fn new(
-        state: &LauncherState,
-        query: &'a str,
-        active: Option<StableCommandKey>,
-    ) -> Self {
-        let mut terms = Vec::new();
-        let mut pickers = Vec::new();
-        if active.is_some() {
-            terms.extend(query.split_whitespace().take(33));
-        } else {
-            pickers.extend(state.catalog_scopes().map(|(key, _)| key));
-        }
-        Self {
-            query,
-            terms,
-            active,
-            pickers,
-        }
-    }
-
-    fn child(key: &StableCommandKey, entry: &CatalogEntry) -> bool {
-        key.plugin_id() == Some(entry.plugin_id.as_str()) && *key != entry.stable_key
-    }
-
-    pub(super) fn includes(&self, entry: &CatalogEntry) -> bool {
-        self.active.as_ref().is_none_or(|k| Self::child(k, entry))
-    }
-
-    pub(super) fn handles(&self, entry: &CatalogEntry) -> bool {
-        self.active.is_some() || self.pickers.iter().any(|k| Self::child(k, entry))
-    }
-
-    /// Outside a picker, allow direct hits without flooding the empty root
-    /// or fuzzy-scoring thousands of annotations on every keystroke.
-    pub(super) fn score(&self, title: &str, entry: &CatalogEntry) -> Option<i64> {
-        if self.active.is_none() {
-            return (!self.query.is_empty()
-                && entry
-                    .keywords
-                    .iter()
-                    .any(|kw| kw.eq_ignore_ascii_case(self.query)))
-            .then_some(1);
-        }
-        if self.terms.len() > 32 || self.query.len() > 1024 {
-            return None;
-        }
-        if entry
-            .subtitle
-            .as_ref()
-            .is_some_and(|s| s.eq_ignore_ascii_case(self.query))
-        {
-            return Some(100);
-        }
-        // AND terms across fields. Exact annotations beat substrings;
-        // ties use the ordinary decayed usage score.
-        self.terms.iter().try_fold(0, |score, &term| {
-            if entry
-                .keywords
-                .iter()
-                .any(|kw| kw.eq_ignore_ascii_case(term))
-            {
-                Some(score + 2)
-            } else if title.contains(term) || entry.keywords.iter().any(|kw| kw.contains(term)) {
-                Some(score + 1)
-            } else {
-                None
-            }
+        self.search_index.pickers.iter().find_map(|(id, picker)| {
+            head.eq_ignore_ascii_case(&picker.prefix)
+                .then_some((id, rest.trim()))
         })
     }
+}
+
+impl SearchIndex {
+    pub(super) fn candidates<'a>(
+        &'a self,
+        active: Option<&'a PluginId>,
+        query: &'a str,
+    ) -> impl Iterator<Item = (EntryId, bool)> + 'a {
+        let root = if active.is_none() {
+            self.root.as_slice()
+        } else {
+            &[]
+        };
+        let children = self
+            .pickers
+            .iter()
+            .flat_map(move |(id, picker)| match active {
+                Some(selected) if id == selected => picker.rows.as_slice(),
+                Some(_) => &[],
+                None => picker.exact.get(query).map_or(&[][..], Vec::as_slice),
+            });
+        root.iter()
+            .map(|&id| (id, false))
+            .chain(children.map(|&id| (id, true)))
+    }
+}
+
+// Providers supply newline-separated literal spellings distinct from keywords.
+fn literals(entry: &CatalogEntry) -> impl Iterator<Item = &str> {
+    entry
+        .payload
+        .get("picker_exact")
+        .into_iter()
+        .flat_map(|s| s.lines())
+}
+
+pub(super) fn literal(entry: &CatalogEntry, query: &str) -> bool {
+    !query.is_empty() && literals(entry).any(|s| s.eq_ignore_ascii_case(query))
+}
+
+pub(super) fn score(query: &str, terms: &[&str], title: &str, entry: &CatalogEntry) -> Option<i64> {
+    if terms.len() > 32 || query.len() > 1024 {
+        return None;
+    }
+    // AND terms across fields. Exact annotations beat substrings;
+    // ties use the ordinary decayed usage score.
+    terms.iter().try_fold(0, |score, &term| {
+        if entry
+            .keywords
+            .iter()
+            .any(|kw| kw.eq_ignore_ascii_case(term))
+        {
+            Some(score + 2)
+        } else if title.contains(term) || entry.keywords.iter().any(|kw| kw.contains(term)) {
+            Some(score + 1)
+        } else {
+            None
+        }
+    })
 }

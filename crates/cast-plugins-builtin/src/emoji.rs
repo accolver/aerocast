@@ -59,17 +59,30 @@ fn entry(row: &str) -> CatalogEntry {
     keywords.push(glyph.into());
     keywords.push(name.to_lowercase());
     keywords.extend(codes.iter().map(|c| c.to_ascii_lowercase()));
+    // CLDR omits VS16. Accept either spelling but always copy the qualified
+    // sequence. Component codes stay ordinary keywords in longer sequences.
+    let sequence = codes.join(" ");
+    let mut literals = format!("{glyph}\n{sequence}");
+    if glyph.contains('\u{fe0f}') {
+        let plain = glyph.replace('\u{fe0f}', "");
+        let plain_codes = sequence.replace(" U+FE0F", "");
+        literals.push_str(&format!("\n{plain}\n{plain_codes}"));
+    }
     CatalogEntry {
         stable_key: StableCommandKey::new(ID, &id),
         plugin_id: PluginId::new(ID),
         title: format!("{name}  {glyph}"),
-        subtitle: Some(codes.join(" ")),
+        subtitle: Some(sequence),
         keywords,
         icon: IconSpec::Emoji(glyph.into()),
         category: "Symbol".into(),
         priority: -5,
         actions: vec![action("copy", "Copy Symbol")],
-        payload: [("glyph".into(), glyph.into())].into(),
+        payload: [
+            ("glyph".into(), glyph.into()),
+            ("picker_exact".into(), literals),
+        ]
+        .into(),
     }
 }
 

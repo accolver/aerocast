@@ -38,13 +38,16 @@ impl LauncherState {
         });
         self.by_key
             .retain(|key, _| key.plugin_id() != Some(plugin_id.as_str()));
+        let mut ids = Vec::with_capacity(new_entries.len());
         for entry in new_entries {
             let key = entry.stable_key.clone();
             let title = entry.title.to_ascii_lowercase();
             let id = self.entries.insert(entry);
+            ids.push(id);
             self.titles.insert(id, title);
             self.by_key.insert(key, id);
         }
+        self.index_provider(plugin_id, ids);
         if let OverlayState::Visible {
             confirmation,
             action_panel,
@@ -166,24 +169,31 @@ impl LauncherState {
             .as_ref()
             .map_or(query.trim(), |(_, rest)| *rest)
             .to_ascii_lowercase();
-        let picker = scope::PickerFilter::new(self, &q_lower, scope.map(|(key, _)| key));
+        let terms: Vec<_> = scope
+            .into_iter()
+            .flat_map(|_| q_lower.split_whitespace())
+            .take(33)
+            .collect();
+        let mut scored = Vec::new();
 
-        let mut scored = Vec::with_capacity(self.entries.len());
-
-        for (id, entry) in &self.entries {
-            if !picker.includes(entry) {
-                continue;
-            }
+        for (id, picker) in self
+            .search_index
+            .candidates(scope.map(|(id, _)| id), &q_lower)
+        {
+            let entry = &self.entries[id];
             let alias_match = self
                 .config
                 .aliases
                 .get(entry.stable_key.as_str())
                 .is_some_and(|a| !q_lower.is_empty() && a.eq_ignore_ascii_case(&q_lower));
 
+            let literal = picker && scope::literal(entry, &q_lower);
             let fuzzy = if alias_match {
                 Some(10_000)
-            } else if picker.handles(entry) {
-                picker.score(&self.titles[id], entry)
+            } else if literal || (picker && scope.is_none()) {
+                Some(1)
+            } else if picker {
+                scope::score(&q_lower, &terms, &self.titles[id], entry)
             } else if q_lower.is_empty() {
                 Some(0)
             } else {
@@ -213,8 +223,14 @@ impl LauncherState {
                 .priority
                 .saturating_add(self.plugins.priority_of(&entry.plugin_id));
 
-            let descending =
-                std::cmp::Reverse((alias_match, prefix_match, fuzzy_pts, frecency_pts, priority));
+            let descending = std::cmp::Reverse((
+                alias_match,
+                literal,
+                prefix_match,
+                fuzzy_pts,
+                frecency_pts,
+                priority,
+            ));
             scored.push(((descending, title_lower, &entry.stable_key), id));
         }
 
