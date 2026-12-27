@@ -82,6 +82,9 @@ fn clear_private_text(snapshot: &mut UiSnapshot) {
     }
     if let Some(panel) = &mut snapshot.action_panel {
         panel.filter_query.zeroize();
+        for action in &mut panel.actions {
+            action.title.zeroize();
+        }
     }
     if let Some(confirm) = &mut snapshot.confirmation {
         confirm.title.zeroize();
@@ -1085,7 +1088,7 @@ fn render_action_panel(ap: &ActionPanelModel) -> impl IntoElement {
         .absolute()
         .bottom(px(38.0))
         .right(px(14.0))
-        .w(px(280.0))
+        .w(px(if ap.target_item_id.is_none() { 540.0 } else { 280.0 }))
         .p(px(8.0))
         .rounded(px(10.0))
         .bg(rgb(0x1b1e28))
@@ -1107,7 +1110,9 @@ fn render_action_panel(ap: &ActionPanelModel) -> impl IntoElement {
                 })),
         );
 
-    for (i, act) in ap.actions.iter().enumerate() {
+    // Keep selection visible even for large, filtered system pickers.
+    let start = ap.selected_index.unwrap_or(0).saturating_sub(4);
+    for (i, act) in ap.actions.iter().enumerate().skip(start).take(8) {
         let selected = ap.selected_index == Some(i);
         col = col.child(
             div()
@@ -1119,7 +1124,7 @@ fn render_action_panel(ap: &ActionPanelModel) -> impl IntoElement {
                 .justify_between()
                 .text_sm()
                 .text_color(rgb(0xf8fafc))
-                .child(SharedString::from(act.title.clone()))
+                .child(div().truncate().child(SharedString::from(act.title.clone())))
                 .when_some(act.shortcut.clone(), |d, sc| {
                     d.child(
                         div()

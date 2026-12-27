@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+pub mod system;
+
 /// Deterministic monotonic timestamp in milliseconds (replaces `std::time::Instant` in core).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
 pub struct SimInstant(pub u64);
@@ -210,6 +212,9 @@ pub enum KeychainError {
 
 /// Core platform backend trait implemented per OS (`cast-backend-macos`, etc.) and mocked in tests.
 pub trait PlatformBackend: Send + Sync {
+    fn system(&self) -> Option<&dyn system::SystemActionsBackend> {
+        None
+    }
     fn profile(&self) -> OsProfile;
     fn capabilities(&self) -> BackendCapabilities;
     fn discover_apps(&self) -> Result<Vec<InstalledApp>, PlatformError>;

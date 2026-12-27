@@ -3,6 +3,11 @@ use super::*;
 use cast_platform::FrontmostApp;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
+#[path = "system.rs"]
+mod system;
+#[cfg(all(test, unix))]
+#[path = "system_tests.rs"]
+mod system_tests;
 
 type Job = Box<dyn FnOnce() + Send>;
 type Update = Box<dyn FnOnce(&mut BrainHost) + Send>;
@@ -208,6 +213,9 @@ impl BrainHost {
     pub(super) fn apply_effects(&mut self, effects: Vec<CoreEffect>) {
         for effect in effects {
             match effect {
+                CoreEffect::System(action) => {
+                    self.system_command(cast_plugins_builtin::system::Command::Perform(action))
+                }
                 CoreEffect::TerminateAllExternalPlugins => self.workers.invalidate(),
                 CoreEffect::CopyToClipboard { text, concealed } => {
                     self.clipboard(text, concealed, None)
@@ -226,6 +234,14 @@ impl BrainHost {
                         continue;
                     };
                     if !self.state.plugins().is_active(&plugin_id) {
+                        continue;
+                    }
+                    if plugin_id.as_str() == "builtin.system"
+                        && stable_key.plugin_id() == Some("builtin.system")
+                        && action_id.0 == "run"
+                        && let Some(command) = stable_key.command_id().and_then(cast_plugins_builtin::system::command)
+                    {
+                        self.system_command(command);
                         continue;
                     }
                     let Some(ticket) = self.state.active_root_query().map(|(t, _)| t) else {

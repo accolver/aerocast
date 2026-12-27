@@ -10,6 +10,7 @@ dirs.workspace = true
 plist.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 objc2.workspace = true
 objc2-app-kit.workspace = true
 objc2-foundation.workspace = true

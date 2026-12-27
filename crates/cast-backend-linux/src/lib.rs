@@ -18,6 +18,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+#[cfg(target_os = "linux")]
+mod system;
+#[cfg(target_os = "linux")]
+#[path = "../../system_runner.rs"]
+mod system_runner;
+#[cfg(all(test, target_os = "linux"))]
+mod system_tests;
+
 /// Runtime diagnostics reported by `aerocast doctor` on Linux / Bazzite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinuxDiagnostics {
@@ -158,6 +166,11 @@ impl Default for LinuxBackend {
 }
 
 impl PlatformBackend for LinuxBackend {
+    #[cfg(target_os = "linux")]
+    fn system(&self) -> Option<&dyn cast_platform::system::SystemActionsBackend> {
+        Some(self)
+    }
+
     fn profile(&self) -> OsProfile {
         self.profile
     }

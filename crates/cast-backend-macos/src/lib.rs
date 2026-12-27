@@ -13,6 +13,12 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(target_os = "macos")]
+mod system;
+#[cfg(target_os = "macos")]
+#[path = "../../system_runner.rs"]
+mod system_runner;
+
 pub struct MacOsBackend;
 
 impl MacOsBackend {
@@ -28,6 +34,11 @@ impl Default for MacOsBackend {
 }
 
 impl PlatformBackend for MacOsBackend {
+    #[cfg(target_os = "macos")]
+    fn system(&self) -> Option<&dyn cast_platform::system::SystemActionsBackend> {
+        Some(self)
+    }
+
     fn profile(&self) -> OsProfile {
         OsProfile::Macos
     }

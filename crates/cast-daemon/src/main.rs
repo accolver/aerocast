@@ -200,14 +200,18 @@ impl BrainHost {
     }
 }
 
-fn load_config(profile: OsProfile) -> Result<AeroCastConfig, String> {
-    let path = std::env::var("AEROCAST_CONFIG")
+fn config_path() -> PathBuf {
+    std::env::var("AEROCAST_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
             dirs::home_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join(".aerocast.toml")
-        });
+        })
+}
+
+fn load_config(profile: OsProfile) -> Result<AeroCastConfig, String> {
+    let path = config_path();
     if !path.exists() {
         return Ok(AeroCastConfig::default_for_profile(profile));
     }
