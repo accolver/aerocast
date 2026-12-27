@@ -257,6 +257,14 @@ pub enum FormFieldKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum UiIntent {
+    /// Apply against the state owner's current text, not the last painted frame.
+    /// None is backspace.
+    EditQuery {
+        session_id: SessionId,
+        frame_id: FrameId,
+        panel: bool,
+        insert: Option<String>,
+    },
     QueryChanged {
         session_id: SessionId,
         frame_id: FrameId,

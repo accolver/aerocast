@@ -63,11 +63,9 @@ impl PlatformBackend for MacOsBackend {
     }
 
     fn launch_app(&self, app: &InstalledApp) -> Result<(), PlatformError> {
-        Command::new("/usr/bin/open")
-            .arg(&app.path)
-            .spawn()
-            .map_err(|e| PlatformError::Failed(format!("failed to launch {}: {e}", app.name)))?;
-        Ok(())
+        self.open_url_or_path(app.path.to_str().ok_or_else(|| {
+            PlatformError::Failed("invalid application path".into())
+        })?)
     }
 
     fn open_url_or_path(&self, target: &str) -> Result<(), PlatformError> {
@@ -83,12 +81,10 @@ impl PlatformBackend for MacOsBackend {
                 "refusing to pass leading '-' target to /usr/bin/open".into(),
             ));
         }
-        Command::new("/usr/bin/open")
+        cast_launch::launch(Command::new("/usr/bin/open")
             .arg("--")
             .arg(&expanded)
-            .spawn()
-            .map_err(|e| PlatformError::Failed(format!("failed to open {expanded}: {e}")))?;
-        Ok(())
+            .stderr(std::process::Stdio::null()))
     }
 
     fn frontmost_app(&self) -> Option<FrontmostApp> {

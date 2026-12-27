@@ -526,7 +526,17 @@ impl LauncherView {
         }
 
         // 2. ActionPanel modal takes exclusive keyboard ownership (I6)
-        if let Some(ap) = &self.snapshot.action_panel {
+        let edit = |panel, insert| {
+            if let Some(frame_id) = self.active_frame_id() {
+                self.mailbox.emit(UiIntent::EditQuery {
+                    session_id,
+                    frame_id,
+                    panel,
+                    insert,
+                });
+            }
+        };
+        if self.snapshot.action_panel.is_some() {
             match key {
                 "escape" => self.mailbox.emit(UiIntent::Escape { session_id }),
                 "up" => self.mailbox.emit(UiIntent::ActionPanelMove {
@@ -548,12 +558,7 @@ impl LauncherView {
                 "enter" => self
                     .mailbox
                     .emit(UiIntent::ActionPanelRunSelected { session_id }),
-                "backspace" => {
-                    let mut q = ap.filter_query.clone();
-                    q.pop();
-                    self.mailbox
-                        .emit(UiIntent::ActionPanelQueryChanged { session_id, query: q });
-                }
+                "backspace" => edit(true, None),
                 "k" if mod_pressed => {
                     if let Some(frame_id) = self.active_frame_id() {
                         self.mailbox.emit(UiIntent::ToggleActionPanel {
@@ -566,12 +571,7 @@ impl LauncherView {
                     if !mod_pressed && !mods.alt {
                         if let Some(ch) = &event.keystroke.key_char {
                             if !ch.chars().any(|c| c.is_control()) {
-                                let mut q = ap.filter_query.clone();
-                                q.push_str(ch);
-                                self.mailbox.emit(UiIntent::ActionPanelQueryChanged {
-                                    session_id,
-                                    query: q,
-                                });
+                                edit(true, Some(ch.to_string()));
                             }
                         }
                     }
@@ -611,7 +611,6 @@ impl LauncherView {
         if let Some(ViewNode::List {
             frame_id,
             view_gen,
-            query,
             sections,
             selected_index,
             ..
@@ -661,26 +660,12 @@ impl LauncherView {
                         }
                     }
                 }
-                "backspace" => {
-                    let mut next = query.clone();
-                    next.pop();
-                    self.mailbox.emit(UiIntent::QueryChanged {
-                        session_id,
-                        frame_id: *frame_id,
-                        query: next,
-                    });
-                }
+                "backspace" => edit(false, None),
                 _ => {
                     if !mod_pressed && !mods.alt {
                         if let Some(ch) = &event.keystroke.key_char {
                             if !ch.chars().any(|c| c.is_control()) {
-                                let mut next = query.clone();
-                                next.push_str(ch);
-                                self.mailbox.emit(UiIntent::QueryChanged {
-                                    session_id,
-                                    frame_id: *frame_id,
-                                    query: next,
-                                });
+                                edit(false, Some(ch.to_string()));
                             }
                         }
                     }

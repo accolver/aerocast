@@ -505,6 +505,32 @@ impl LauncherState {
         }
 
         match intent {
+            UiIntent::EditQuery { session_id, frame_id, panel, insert } => {
+                let OverlayState::Visible {
+                    session_id: active, stack, action_panel, confirmation: None, ..
+                } = &self.overlay else { return effects };
+                let Some(frame) = stack.last() else { return effects };
+                if session_id != *active || frame_id != frame.frame_id || panel != action_panel.is_some() {
+                    return effects;
+                }
+                let mut query = match action_panel {
+                    Some(ap) => ap.filter_query.clone(),
+                    None => match &frame.kind {
+                        FrameKind::RootSearch { query, .. } => query.clone(),
+                        _ => return effects,
+                    },
+                };
+                match insert {
+                    Some(text) => query.push_str(&text),
+                    None => { query.pop(); }
+                }
+                let change = if panel {
+                    UiIntent::ActionPanelQueryChanged { session_id, query }
+                } else {
+                    UiIntent::QueryChanged { session_id, frame_id, query }
+                };
+                return self.handle_intent(change, now, wall_now);
+            }
             UiIntent::BlurHide => {
                 if self.config.general.dismiss_on_blur && self.is_visible() {
                     self.hide(true, now);

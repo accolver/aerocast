@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+cast-launch.workspace = true
 cast-platform.workspace = true
 dirs.workspace = true
 plist.workspace = true

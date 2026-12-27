@@ -18,6 +18,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use cast_launch::launch;
+
 /// Runtime diagnostics reported by `aerocast doctor` on Linux / Bazzite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinuxDiagnostics {
@@ -219,9 +221,7 @@ impl PlatformBackend for LinuxBackend {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
-        cmd.spawn()
-            .map_err(|e| PlatformError::Failed(format!("failed to launch {}: {e}", app.name)))?;
-        Ok(())
+        launch(&mut cmd)
     }
 
     fn open_url_or_path(&self, target: &str) -> Result<(), PlatformError> {
@@ -243,24 +243,18 @@ impl PlatformBackend for LinuxBackend {
         }
 
         if let Some(xdg_open) = find_in_path("xdg-open") {
-            Command::new(xdg_open)
+            return launch(Command::new(xdg_open)
                 .arg(&expanded)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| PlatformError::Failed(format!("xdg-open failed for {expanded}: {e}")))?;
-            return Ok(());
+                .stderr(Stdio::null()));
         }
         if let Some(gio) = find_in_path("gio") {
-            Command::new(gio)
+            return launch(Command::new(gio)
                 .args(["open", &expanded])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| PlatformError::Failed(format!("gio open failed for {expanded}: {e}")))?;
-            return Ok(());
+                .stderr(Stdio::null()));
         }
         Err(PlatformError::Unsupported(
             "neither xdg-open nor gio was found in PATH".into(),

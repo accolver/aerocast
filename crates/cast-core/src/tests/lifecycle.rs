@@ -42,6 +42,31 @@ fn entry(path: &str) -> CatalogEntry {
     }
 }
 
+#[test]
+fn queued_key_edits_compose_without_intervening_snapshots() {
+    let mut state = launcher();
+    let (ticket, _) = state.active_root_query().unwrap();
+    let edit = |insert: Option<&str>| UiIntent::EditQuery {
+        session_id: ticket.session,
+        frame_id: ticket.frame,
+        panel: false,
+        insert: insert.map(str::to_owned),
+    };
+    for intent in [
+        edit(Some("ab")),
+        edit(Some("文")),
+        edit(None),
+        edit(Some("c")),
+    ] {
+        state.handle_intent(intent, NOW, WALL);
+    }
+    assert_eq!(state.active_root_query().unwrap().1, "abc");
+    state.hide(false, NOW);
+    state.show(None, NOW, WALL);
+    state.handle_intent(edit(Some("stale")), NOW, WALL);
+    assert_eq!(state.active_root_query().unwrap().1, "");
+}
+
 fn first(state: &LauncherState) -> ListItem {
     let Some(ViewNode::List { sections, .. }) = state.snapshot().active_view else {
         panic!()
@@ -242,6 +267,19 @@ fn detail_panel_and_enter_copy_once_and_reject_stale_frames() {
         NOW,
         WALL,
     );
+    for ch in ["c", "o"] {
+        s.handle_intent(
+            UiIntent::EditQuery {
+                session_id,
+                frame_id,
+                panel: true,
+                insert: Some(ch.into()),
+            },
+            NOW,
+            WALL,
+        );
+    }
+    assert_eq!(s.snapshot().action_panel.unwrap().filter_query, "co");
     let panel = s.handle_intent(UiIntent::ActionPanelRunSelected { session_id }, NOW, WALL);
     for effects in [direct, panel] {
         assert!(
