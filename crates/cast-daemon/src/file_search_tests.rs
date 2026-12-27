@@ -79,6 +79,56 @@ fn enter(b: &mut BrainHost, updates: &Updates) {
 }
 
 #[test]
+fn files_oversized_edit_never_enters_snapshot_or_pending_work() {
+    let (mut b, updates, _) = setup(true);
+    enter(&mut b, &updates);
+    query(&mut b, &"é".repeat(512));
+    assert_eq!(b.state.active_search().unwrap().2.len(), 1024);
+    query(&mut b, &"é".repeat(513));
+    assert!(b.state.active_search().unwrap().2.len() <= 1024);
+    assert!(!list(&b).2);
+    let Some(ViewNode::List {
+        query,
+        empty_state: Some(empty),
+        ..
+    }) = b.state.snapshot().active_view
+    else {
+        panic!()
+    };
+    assert!(query.len() <= 1024);
+    assert_eq!(empty.title, "Search failed");
+}
+
+#[test]
+fn files_queued_open_is_cancelled_on_lock_and_reload() {
+    for lock in [true, false] {
+        let (mut b, updates, mock) = setup(true);
+        *mock.files.lock().unwrap() = vec!["/tmp/secret".into()];
+        enter(&mut b, &updates);
+        query(&mut b, "secret");
+        updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut b);
+        let item = list(&b).1.remove(0);
+        let (release, wait) = std::sync::mpsc::channel();
+        b.workers
+            .enqueue_for_test(move || wait.recv_timeout(Duration::from_secs(2)).unwrap());
+        activate(&mut b, &item, item.actions[0].id.clone());
+        if lock {
+            b.lock_for_test();
+        } else {
+            b.workers.invalidate();
+            let (new, _, _) = setup(false);
+            b.state
+                .install_catalog(new.state, SimInstant(1), SimWallTime(1));
+        }
+        let (done, finished) = std::sync::mpsc::channel();
+        b.workers.enqueue_for_test(move || done.send(()).unwrap());
+        release.send(()).unwrap();
+        finished.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(mock.opened.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn files_disabled_removes_command() {
     let (b, _, _) = setup(false);
     assert!(!b.plugins.contains_key(&PluginId::new("builtin.files")));

@@ -2,6 +2,20 @@
 use super::*;
 use cast_core::QueryTicket;
 
+#[cfg(test)]
+impl Workers {
+    pub(crate) fn enqueue_for_test(&self, job: impl FnOnce() + Send + 'static) {
+        self.actions.send(Box::new(job)).unwrap();
+    }
+}
+
+#[cfg(test)]
+impl BrainHost {
+    pub(crate) fn lock_for_test(&mut self) {
+        self.change_lock(true);
+    }
+}
+
 pub(super) struct Lane {
     active: Option<QueryTicket>,
     version: Arc<AtomicU64>,

@@ -208,6 +208,21 @@ pub enum KeychainError {
     Io(String),
 }
 
+pub const MAX_SEARCH_QUERY_BYTES: usize = 1024;
+
+/// Native collectors and command actions must agree on which paths can be
+/// displayed and dispatched unchanged, before charging the result quota.
+pub fn valid_file_search_path(path: &str) -> bool {
+    std::path::Path::new(path).is_absolute()
+        && path.len() <= 4096
+        && path.trim() == path
+        && !path.chars().any(|c| {
+            c.is_control()
+                || matches!(c as u32, 0x061c | 0x200b..=0x200f | 0x2028..=0x202e
+                    | 0x2066..=0x2069 | 0xfeff)
+        })
+}
+
 pub trait FileSearchBackend: Send + Sync {
     fn search_files(
         &self,

@@ -1,17 +1,11 @@
 use super::*;
+use cast_platform::{MAX_SEARCH_QUERY_BYTES, valid_file_search_path as valid};
 use std::path::Path;
 
 const ID: &str = "builtin.files";
 const TITLE: &str = "Search Files";
 
 pub(super) struct FilesPlugin(pub Arc<dyn PlatformBackend>);
-
-fn valid(path: &str) -> bool {
-    Path::new(path).is_absolute()
-        && path.trim() == path
-        && !path.chars().any(char::is_control)
-        && cast_core::sanitize_bidi_and_controls(path) == path
-}
 
 fn action(id: &str, title: &str, shortcut: &str) -> ActionNode {
     ActionNode {
@@ -68,7 +62,7 @@ impl BuiltinPlugin for FilesPlugin {
         limit: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<CatalogEntry>, String> {
-        if query.len() > 1024 || query.chars().any(char::is_control) {
+        if query.len() > MAX_SEARCH_QUERY_BYTES || query.chars().any(char::is_control) {
             return Err("Enter a shorter name or path without control characters".into());
         }
         let backend = self.0.file_search().ok_or("Native search unavailable")?;

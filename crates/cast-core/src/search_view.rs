@@ -124,12 +124,20 @@ impl LauncherState {
         else {
             return false;
         };
+        let mut error = None;
         match intent {
             UiIntent::QueryChanged {
                 session_id,
                 frame_id,
                 query: next,
-            } if current == session_id && *frame_id == f.frame_id => query.clone_from(next),
+            } if current == session_id && *frame_id == f.frame_id => {
+                if next.len() > cast_platform::MAX_SEARCH_QUERY_BYTES {
+                    query.clear();
+                    error = Some("Search text exceeds 1,024 bytes".into());
+                } else {
+                    query.clone_from(next);
+                }
+            }
             UiIntent::Escape { session_id } if session_id == current => {
                 if query.is_empty() {
                     stack.pop();
@@ -144,7 +152,7 @@ impl LauncherState {
         self.next_view_gen += 1;
         search.purge();
         search.loading = !query.trim().is_empty();
-        search.error = None;
+        search.error = error;
         rendered_items.clear();
         f.selected_index = None;
         true

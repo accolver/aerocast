@@ -16,7 +16,8 @@ enabled = false
 - Linux searches the home directory via `/usr/bin/fd` or `/usr/bin/fdfind`
   (literal, case-insensitive full-path matching; normal ignore rules apply).
   Without either, `/usr/bin/find` uses an escaped `-ipath` pattern, prunes
-  hidden entries and does not apply Git ignore files. No Baloo or Tracker
+  hidden entries and does not apply Git ignore files. `find -H` follows a
+  symlinked home directory but not nested symlinks. No Baloo or Tracker
   installation is required. Directories can also appear.
 - macOS uses `/usr/bin/mdfind -0` and the Spotlight filename index. For queries
   containing `/`, it searches the final component and checks the returned
@@ -27,7 +28,8 @@ enabled = false
 - Results are in native order, up to 50 rows. Blank input starts no process.
   The worker allows 1,024 query bytes, 4,096 bytes per record, 4 MiB of stdout
   and five seconds per process. Invalid UTF-8, nonabsolute, control, ambiguous
-  trailing whitespace and bidi-spoofed paths are omitted. A missing executable,
+  trailing whitespace and bidi-spoofed paths are omitted before counting rows.
+  Oversized edits clear the list before being copied into state. A missing executable,
   nonzero exit before the row limit, timeout or malformed framing produces a
   search error. Native tools receive arguments directly; search text can be
   visible in the local process list.
@@ -36,7 +38,9 @@ enabled = false
 
 `PushSearch` opens a provider-owned list. A dedicated thread coalesces edits
 for 60 ms with at most one pending job. The platform adapter checks cancellation
-while reading stdout and kills/reaps the child on cancellation or early return.
+while reading stdout and stops the child on cancellation or early return.
+The search thread waits up to 100 ms for cleanup; a longer wait continues on
+the process runtime so the next query can run.
 Only a matching session, frame, query generation and lock epoch may finish a
 loading list, once. Edits immediately invalidate the old selection. Item IDs
 include the query generation; the Brain resolves actions against its current
@@ -66,3 +70,24 @@ worktree's ignored `target/red` directory. `cargo test --offline -j 3 -p PACKAGE
 - `cast-plugins-builtin`: both new tests failed at `expect("files provider")`;
   the four existing tests passed.
 - `cast-daemon`: E0609 on both accesses to the absent mock `files` field.
+
+Review regressions initially failed for 50 rejected bidi paths exhausting the
+row budget, a symlinked home returning no results, and a 1,026-byte edit entering
+state. `cargo test --offline -j 3 -p cast-file-search stalled_reap` also failed
+with `cleanup blocked the search worker: Timeout` using a deferred wait.
+The queued Open regression passed immediately: holding the action lane until
+lock or reload invalidation prevented dispatch in both cases.
+
+Linux green run (45 passed, one ignored latency benchmark), using the worktree
+target, `CARGO_PROFILE_TEST_DEBUG=0`, `RUST_FONTCONFIG_DLOPEN=1` and the local
+XKB/XCB library directory in `LIBRARY_PATH` and `LD_LIBRARY_PATH`:
+
+```sh
+cargo test --offline -j 3 --no-fail-fast -p cast-file-search -p cast-core \
+  -p cast-platform -p cast-plugin-api -p cast-plugins-builtin -p cast-daemon \
+  -p cast-backend-linux -p cast-backend-macos
+```
+
+This exercised GNU `find` on disk, command construction for `fd` and `mdfind`,
+and launcher intents, effects and workers with a mock desktop. No GPUI desktop,
+live `fd` or macOS Spotlight session was exercised.

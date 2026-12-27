@@ -2,6 +2,57 @@ use super::*;
 use std::time::{Duration, Instant};
 
 #[test]
+fn stalled_reap_does_not_block_search_and_finishes_after_return() {
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let (done, reaped) = std::sync::mpsc::channel();
+    let (returned, ready) = std::sync::mpsc::channel();
+    let job = std::thread::spawn(move || {
+        runtime().unwrap().block_on(async {
+            reap(async move {
+                let _ = wait.await;
+                done.send(()).unwrap();
+            })
+            .await;
+        });
+        returned.send(()).unwrap();
+    });
+    let result = ready.recv_timeout(Duration::from_secs(1));
+    release.send(()).unwrap();
+    job.join().unwrap();
+    result.expect("cleanup blocked the search worker");
+    reaped.recv_timeout(Duration::from_secs(1)).unwrap();
+}
+
+#[test]
+fn rejected_paths_do_not_consume_the_row_budget() {
+    let mut cmd = Command::new("/usr/bin/printf");
+    let mut output: String = (0..50).map(|i| format!("/tmp/\u{202e}{i}\\0")).collect();
+    output.push_str("/tmp/real\\0");
+    cmd.arg(output);
+    assert_eq!(run(cmd, 50, &|| false).unwrap(), ["/tmp/real"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn follow_home_link_but_not_descendant_links() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let actual = root.path().join("actual");
+    let external = root.path().join("external");
+    std::fs::create_dir(&actual).unwrap();
+    std::fs::create_dir(&external).unwrap();
+    symlink(&actual, &home).unwrap();
+    symlink(&external, actual.join("outside")).unwrap();
+    std::fs::write(actual.join("needle"), "").unwrap();
+    std::fs::write(external.join("needle"), "").unwrap();
+    assert_eq!(
+        run(find("needle", &home), 10, &|| false).unwrap(),
+        [home.join("needle").to_str().unwrap()]
+    );
+}
+
+#[test]
 fn fd_uses_literal_full_paths_after_option_terminator() {
     let q = "-e $(touch pwn) ' []*.pdf";
     let cmd = fd("fdfind", q, "/home/a user".as_ref());

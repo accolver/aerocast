@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Bounded native adapters. Called only on the daemon's search thread.
-use cast_platform::PlatformError;
+use cast_platform::{MAX_SEARCH_QUERY_BYTES, PlatformError, valid_file_search_path};
 use std::{collections::HashSet, path::Path, process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command};
 
@@ -13,7 +13,7 @@ fn failed() -> PlatformError {
 
 fn validate(query: &str, limit: usize, cancelled: &dyn Fn() -> bool) -> Result<(), PlatformError> {
     if query.trim().is_empty()
-        || query.len() > 1024
+        || query.len() > MAX_SEARCH_QUERY_BYTES
         || query.chars().any(char::is_control)
         || limit == 0
         || cancelled()
@@ -62,12 +62,17 @@ pub fn linux(query: &str, home: &Path, limit: usize, cancelled: &dyn Fn() -> boo
             return run(fd(binary, query, home), limit, cancelled);
         }
     }
+    run(find(query, home), limit, cancelled)
+}
+
+fn find(query: &str, home: &Path) -> Command {
     let mut cmd = Command::new("/usr/bin/find");
-    cmd.arg(home)
+    cmd.arg("-H")
+        .arg(home)
         .args(["-mindepth", "1", "-name", ".*", "-prune", "-o", "-ipath"])
         .arg(format!("*{}*", escaped(query, r"\*?[]")))
         .arg("-print0");
-    run(cmd, limit, cancelled)
+    cmd
 }
 
 fn spotlight(name: &str) -> Command {
@@ -92,16 +97,33 @@ fn run(cmd: Command, limit: usize, cancelled: &dyn Fn() -> bool) -> Results {
     collect(cmd, limit, cancelled, None)
 }
 
+fn runtime() -> Result<&'static tokio::runtime::Runtime, PlatformError> {
+    // Keep the process driver alive for detached waits even between searches.
+    static RUNTIME: std::sync::OnceLock<std::io::Result<tokio::runtime::Runtime>> =
+        std::sync::OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+        })
+        .as_ref()
+        .map_err(|_| failed())
+}
+
+async fn reap(wait: impl Future<Output = ()> + Send + 'static) {
+    // Dropping a timed-out JoinHandle detaches the wait, not the process.
+    let _ = tokio::time::timeout(Duration::from_millis(100), tokio::spawn(wait)).await;
+}
+
 fn collect(
     mut cmd: Command,
     limit: usize,
     cancelled: &dyn Fn() -> bool,
     filter: Option<&str>,
 ) -> Results {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| failed())?;
+    let rt = runtime()?;
     rt.block_on(async {
         if cancelled() { return Err(failed()); }
         let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
@@ -130,8 +152,7 @@ fn collect(
                         continue;
                     }
                     if let Ok(path) = std::str::from_utf8(&record)
-                        && Path::new(path).is_absolute() && path.trim() == path
-                        && !path.chars().any(char::is_control)
+                        && valid_file_search_path(path)
                         && filter.is_none_or(|q| path.to_lowercase().contains(q))
                         && seen.insert(path.to_owned()) {
                         paths.push(path.to_owned());
@@ -147,7 +168,10 @@ fn collect(
             _ = async { while !cancelled() { tokio::time::sleep(Duration::from_millis(15)).await; } } => Err(failed()),
         };
         // Also stop and reap on early success (row limit).
-        let _ = child.kill().await;
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = child.start_kill();
+            reap(async move { let _ = child.wait().await; }).await;
+        }
         result
     })
 }
