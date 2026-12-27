@@ -1,6 +1,7 @@
 //! Bounded queues. Only the Brain thread owns and mutates LauncherState.
 #[cfg(test)]
 mod emoji_test;
+mod snippets;
 use super::*;
 mod search;
 use cast_platform::FrontmostApp;
@@ -109,6 +110,8 @@ pub(super) struct Workers {
     clipboard: SyncSender<Job>,
     storage: SyncSender<Job>,
     revision: Arc<AtomicU64>,
+    activation: Arc<AtomicU64>,
+    active_ticket: Option<cast_core::QueryTicket>,
 }
 
 impl Workers {
@@ -135,11 +138,24 @@ impl Workers {
             clipboard: lane(),
             storage,
             revision: Arc::default(),
+            activation: Arc::default(),
+            active_ticket: None,
         }
     }
 
     pub fn invalidate(&self) {
         self.revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn revoke_activation(&self) {
+        self.activation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn sync_ticket(&mut self, ticket: Option<cast_core::QueryTicket>) {
+        if self.active_ticket != ticket {
+            self.revoke_activation();
+            self.active_ticket = ticket;
+        }
     }
 }
 
@@ -237,7 +253,8 @@ impl BrainHost {
                     let Some(ticket) = self.state.active_list_ticket() else {
                         continue;
                     };
-                    let cancelled = self.cancellation();
+                    self.workers.sync_ticket(Some(ticket));
+                    let cancelled = self.action_cancellation(plugin_id.as_str() == "builtin.snippets");
                     let stale = self.workers.search.cancellation();
                     let cancelled = move || cancelled() || stale();
                     let sender = self.sender.clone();
@@ -278,7 +295,6 @@ impl BrainHost {
                                 return;
                             }
                             brain.complete(plugin_id, outcome);
-                            brain.publish_snapshot();
                         }));
                     });
                 }
@@ -327,6 +343,12 @@ impl BrainHost {
                 self.state.push_search(plugin_id, placeholder);
                 false
             }
+            PluginActionOutcome::InsertTemplate { template } => {
+                if plugin_id.as_str() == "builtin.snippets" {
+                    self.expand_template(template);
+                }
+                return;
+            }
             PluginActionOutcome::Done {
                 hide_overlay,
                 hud,
@@ -369,8 +391,12 @@ impl BrainHost {
         if hide {
             self.state.hide(false, self.now_monotonic());
         }
+        self.publish_snapshot();
     }
 }
+
+#[cfg(test)]
+mod snippet_tests;
 
 #[cfg(test)]
 mod tests {

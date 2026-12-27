@@ -20,7 +20,7 @@ use cast_core::{CoreEffect, FrecencyRecord, LauncherState};
 use cast_ipc::{default_socket_path, server::serve_unix};
 use cast_platform::{OsProfile, PlatformBackend, SimInstant, SimWallTime};
 use cast_plugin_api::{BuiltinPlugin, PluginActionOutcome, PluginId, PluginManifest};
-use cast_plugins_builtin::default_builtin_plugins;
+use cast_plugins_builtin::{SnippetsPlugin, builtins_with_snippets, default_builtin_plugins};
 use cast_protocol::{BrainToUi, IpcRequest, IpcResponse, ToastStyle, UiIntent};
 use cast_storage::Store;
 use cast_ui::{OverlayOptions, UiMailbox, run_overlay_app_with_options};
@@ -65,6 +65,7 @@ impl BrainHost {
 
     fn publish_snapshot(&mut self) {
         self.sync_search();
+        self.workers.sync_ticket(self.state.active_list_ticket());
         self.mailbox
             .publish(BrainToUi::Snapshot(self.state.snapshot()));
     }
@@ -92,6 +93,7 @@ impl BrainHost {
     }
 
     fn handle_intent(&mut self, intent: UiIntent) {
+        self.workers.revoke_activation();
         let now = self.now_monotonic();
         let wall = self.now_wall();
         let previous = self.state.active_root_query().map(|(t, _)| t);
@@ -114,6 +116,12 @@ impl BrainHost {
         }
         let now = self.now_monotonic();
         let wall = self.now_wall();
+        if matches!(
+            req,
+            IpcRequest::Hide | IpcRequest::Toggle | IpcRequest::OpenDeeplink { .. }
+        ) {
+            self.workers.revoke_activation();
+        }
         match req {
             IpcRequest::Toggle => {
                 let visible = self.state.toggle(origin, now, wall);
@@ -269,10 +277,17 @@ fn index_external_manifests(manifests: &mut Vec<PluginManifest>, profile: OsProf
     }
 }
 
+#[derive(Clone, Copy)]
+enum CatalogLoad {
+    Startup,
+    Reload,
+}
+
 fn stage(
     config: AeroCastConfig,
     backend: &Arc<dyn PlatformBackend>,
     store: &Database,
+    mode: CatalogLoad,
 ) -> Result<(LauncherState, Providers), String> {
     let mut manifests = Vec::new();
     index_external_manifests(&mut manifests, backend.profile());
@@ -284,7 +299,7 @@ fn stage(
         .transpose()
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
-    index_catalog(config, backend, manifests, &grants)
+    index_catalog(config, backend, manifests, &grants, mode)
 }
 
 fn index_catalog(
@@ -292,10 +307,18 @@ fn index_catalog(
     backend: &Arc<dyn PlatformBackend>,
     mut manifests: Vec<PluginManifest>,
     grants: &HashMap<String, [u8; 32]>,
+    mode: CatalogLoad,
 ) -> Result<(LauncherState, Providers), String> {
     let mut state = LauncherState::new(config.clone(), backend.capabilities());
     let mut plugins = Providers::new();
-    for plugin in default_builtin_plugins(backend.clone(), config) {
+    let builtins = match mode {
+        CatalogLoad::Startup => default_builtin_plugins(backend.clone(), config),
+        CatalogLoad::Reload => {
+            let snippets = SnippetsPlugin::load(&config)?;
+            builtins_with_snippets(backend.clone(), config, snippets)
+        }
+    };
+    for plugin in builtins {
         let manifest = plugin.manifest();
         plugins.insert(manifest.id.clone(), plugin.into());
         manifests.push(manifest);
@@ -328,7 +351,7 @@ fn staged_catalog_updates_quicklinks_and_removes_disabled_providers() {
             OsProfile::Macos,
         )
         .unwrap();
-        index_catalog(config, &backend, vec![], &HashMap::new()).unwrap()
+        index_catalog(config, &backend, vec![], &HashMap::new(), CatalogLoad::Reload).unwrap()
     };
     let (mut state, first) = make("https://old.example", true);
     let calc = PluginId::new("builtin.calc");
@@ -358,7 +381,8 @@ fn dispatch(
     let profile = backend.profile();
     match req {
         IpcRequest::ReloadConfig => {
-            let result = load_config(profile).and_then(|cfg| stage(cfg, backend, store));
+            let result = load_config(profile)
+                .and_then(|cfg| stage(cfg, backend, store, CatalogLoad::Reload));
             let (staged, plugins) = match result {
                 Ok(pair) => pair,
                 Err(e) => return error("config_invalid", &e),
@@ -451,7 +475,7 @@ fn main() {
     });
 
     let store = Arc::new(Mutex::new(Store::open(&store_path()).ok()));
-    let (mut state, plugins) = match stage(config.clone(), &backend, &store) {
+    let (mut state, plugins) = match stage(config.clone(), &backend, &store, CatalogLoad::Startup) {
         Ok(pair) => pair,
         Err(err) => {
             tracing::error!("Cannot initialize plugin catalog: {err}");

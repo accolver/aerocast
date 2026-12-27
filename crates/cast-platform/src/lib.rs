@@ -181,6 +181,29 @@ pub struct ClipboardCapture {
     pub echo_nonce: Option<[u8; 16]>,
 }
 
+/// Contract for foreground plain-text clipboard access. Providers must enforce
+/// the deadline, source/format checks and size limit *before* reading payloads.
+/// File lists, URI offers, concealed/transient data and unattributed offers
+/// are not eligible even when the OS can coerce them into strings.
+pub struct ClipboardTextPolicy {
+    pub excluded_apps: Vec<String>,
+    pub max_bytes: usize,
+    pub deadline: std::time::Instant,
+}
+
+impl ClipboardTextPolicy {
+    pub fn permits(&self, capture: &ClipboardCapture) -> bool {
+        std::time::Instant::now() < self.deadline
+            && capture.sensitivity == ClipboardSensitivity::Normal
+            && !capture.text.is_empty()
+            && capture.text.len() <= self.max_bytes
+            && capture.source_app_id.as_deref().map(str::trim).is_some_and(|app| {
+                !app.is_empty()
+                    && !self.excluded_apps.iter().any(|s| s.trim().eq_ignore_ascii_case(app))
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PasteOutcome {
@@ -243,6 +266,10 @@ pub trait PlatformBackend: Send + Sync {
     fn launch_app(&self, app: &InstalledApp) -> Result<(), PlatformError>;
     fn open_url_or_path(&self, target: &str) -> Result<(), PlatformError>;
     fn frontmost_app(&self) -> Option<FrontmostApp>;
+    /// Return only verified, bounded plain text. No raw UI clipboard fallback.
+    fn read_filtered_text(&self, _policy: &ClipboardTextPolicy) -> Option<ClipboardCapture> {
+        None
+    }
     fn write_clipboard(
         &self,
         text: &str,
@@ -282,6 +309,8 @@ pub struct MockPlatformBackend {
     pub launched: Mutex<Vec<String>>,
     pub opened: Mutex<Vec<String>>,
     pub clipboard: Mutex<Option<String>>,
+    pub clipboard_capture: Mutex<Option<ClipboardCapture>>,
+    pub clipboard_write_unavailable: bool,
     pub locked: Mutex<bool>,
 }
 
@@ -344,12 +373,20 @@ impl PlatformBackend for MockPlatformBackend {
         self.frontmost.lock().expect("mock frontmost").clone()
     }
 
+    fn read_filtered_text(&self, policy: &ClipboardTextPolicy) -> Option<ClipboardCapture> {
+        self.clipboard_capture.lock().unwrap().as_ref()
+            .filter(|capture| policy.permits(capture)).cloned()
+    }
+
     fn write_clipboard(
         &self,
         text: &str,
         _concealed: bool,
         _echo_nonce: [u8; 16],
     ) -> Result<(), PlatformError> {
+        if self.clipboard_write_unavailable {
+            return Err(PlatformError::Unsupported("clipboard unavailable".into()));
+        }
         *self.clipboard.lock().expect("mock clipboard") = Some(text.to_string());
         Ok(())
     }

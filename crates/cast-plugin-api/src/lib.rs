@@ -407,6 +407,8 @@ pub enum PluginActionOutcome {
     PushSearch {
         placeholder: String,
     },
+    /// Resolve placeholders only after validating a live launcher activation.
+    InsertTemplate { template: String },
     Done {
         hide_overlay: bool,
         hud: Option<String>,

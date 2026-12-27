@@ -2,6 +2,24 @@
 use super::*;
 
 impl LauncherState {
+    /// Only the pre-open target can receive an activated paste (I10).
+    pub fn paste_origin(&self) -> Option<FrontmostApp> {
+        let OverlayState::Visible { origin_app: Some(app), .. } = &self.overlay else {
+            return None;
+        };
+        if self.session_locked
+            || !self.capabilities.contains(BackendCapabilities::SYNTHETIC_PASTE)
+            || app.pid == 0
+            || app.process_start_time == 0
+            || app.app_id.trim().is_empty()
+            || app.app_id.eq_ignore_ascii_case("io.aerocast.AeroCast")
+            || app.app_id.eq_ignore_ascii_case("aerocast-daemon")
+        {
+            return None;
+        }
+        Some(app.clone())
+    }
+
     /// Arms a 128-bit nonce + normalized-content hash echo guard before AeroCast writes the clipboard.
     pub fn arm_paste_echo(&mut self, echo_nonce: [u8; 16], text: &str, now: SimInstant) {
         self.paste_echo.retain(|g| g.expires_at > now);

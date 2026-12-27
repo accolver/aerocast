@@ -10,7 +10,7 @@ AeroCast is a native Rust + [GPUI](https://github.com/zed-industries/gpui) launc
 
 - **Instant Launcher & Fuzzy Search** — Open a GPU-accelerated overlay in under 16 ms to launch apps, run built-in commands, and search files ranked by fuzzy match and persisted frecency.
 - **Encrypted Clipboard History** — Search text and image history, pin items, paste directly into the previous app (or copy with an instant HUD notice where Wayland restricts synthetic input), and automatically ignore password managers and concealed clipboard entries.
-- **Inline Calculator, Units & Quicklinks** — Evaluate decimal math, unit conversions, base conversions, and timezones live in the search bar, or launch parameterized quicklinks and text snippets.
+- **Inline Calculator, Units & Quicklinks** — Evaluate decimal math, unit conversions, base conversions, and timezones live in the search bar, or launch parameterized quicklinks and [text snippets](docs/snippets.md).
 - **Raycast-Compatible Script Commands** — Drop existing `@raycast.schemaVersion 1` Bash, Python, PowerShell, or Bun scripts into your scripts directory and run them with typed arguments, masked password prompts, and structured output views.
 - **First-Class AeroGrid Integration** — Switch workspaces, focus or move windows, and run AeroGrid commands directly over local IPC when AeroGrid is running.
 - **Pluggable Microkernel Architecture** — Built-in features (apps, calculator, clipboard, quicklinks, snippets, scripts, AeroGrid, file search, emoji, system commands) dogfood the exact same provider/command/view contract as third-party plugins and can be disabled or swapped in `~/.aerocast.toml`.

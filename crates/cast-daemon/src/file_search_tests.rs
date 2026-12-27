@@ -13,7 +13,7 @@ fn setup(enabled: bool) -> (BrainHost, Updates, Arc<MockPlatformBackend>) {
         OsProfile::Macos,
     )
     .unwrap();
-    let (mut state, plugins) = index_catalog(cfg, &backend, vec![], &HashMap::new()).unwrap();
+    let (mut state, plugins) = index_catalog(cfg, &backend, vec![], &HashMap::new(), CatalogLoad::Startup).unwrap();
     state.show(None, SimInstant(0), SimWallTime(0));
     let (sender, updates) = BrainSender::channel(0);
     let store = Arc::new(Mutex::new(None));

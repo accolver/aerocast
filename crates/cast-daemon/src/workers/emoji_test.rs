@@ -13,7 +13,7 @@ fn emoji_through_default_catalog_worker_clipboard_and_sqlite() {
             OsProfile::Macos,
         )
         .unwrap();
-        index_catalog(cfg, &backend, vec![], &HashMap::new()).unwrap()
+        index_catalog(cfg, &backend, vec![], &HashMap::new(), CatalogLoad::Startup).unwrap()
     };
     let id = PluginId::new("builtin.emoji");
     assert!(!catalog(false).1.contains_key(&id));

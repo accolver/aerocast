@@ -47,6 +47,13 @@ struct MailboxState {
     snapshot: UiSnapshot,
     purged: bool,
     clipboard: VecDeque<String>,
+    activated_copy: Option<ActivatedCopy>,
+}
+
+struct ActivatedCopy {
+    text: zeroize::Zeroizing<String>,
+    cancelled: Box<dyn Fn() -> bool + Send>,
+    submitted: Box<dyn FnOnce() + Send>,
 }
 
 fn clear_private_text(snapshot: &mut UiSnapshot) {
@@ -104,6 +111,9 @@ pub struct UiMailbox {
     on_ready: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
 }
 
+#[cfg(test)]
+mod snippet_tests;
+
 impl UiMailbox {
     pub fn new<F>(initial: UiSnapshot, intent_tx: F) -> Self
     where
@@ -115,6 +125,7 @@ impl UiMailbox {
                 snapshot: initial,
                 purged: false,
                 clipboard: VecDeque::new(),
+                activated_copy: None,
             })),
             intent_tx: Arc::new(intent_tx),
             on_ready: Arc::new(Mutex::new(None)),
@@ -150,10 +161,8 @@ impl UiMailbox {
                 state.snapshot = UiSnapshot::hidden(lock_epoch);
                 state.clipboard.drain(..).for_each(|mut s| s.zeroize());
             }
-            BrainToUi::WriteClipboard {
-                mut text,
-                lock_epoch,
-            } => {
+            BrainToUi::WriteClipboard { text, lock_epoch } => {
+                let mut text = text;
                 if state.purged || lock_epoch != epoch || state.clipboard.len() >= 8 {
                     text.zeroize();
                 } else {
@@ -162,7 +171,32 @@ impl UiMailbox {
                 return;
             }
         }
+        state.activated_copy = None;
         state.revision = state.revision.wrapping_add(1);
+    }
+
+    /// A focused write is revoked by any snapshot change. The callback reports
+    /// submission to GPUI, which provides no OS-level success indication.
+    pub fn queue_activated_copy(
+        &self,
+        text: String,
+        epoch: u64,
+        cancelled: impl Fn() -> bool + Send + 'static,
+        submitted: impl FnOnce() + Send + 'static,
+    ) -> bool {
+        let text = zeroize::Zeroizing::new(text);
+        let mut state = self.latest.lock().expect("mailbox lock");
+        if !state.snapshot.visible
+            || state.purged
+            || state.snapshot.lock_epoch != epoch
+            || state.activated_copy.is_some()
+        {
+            return false;
+        }
+        state.activated_copy = Some(ActivatedCopy {
+            text, cancelled: Box::new(cancelled), submitted: Box::new(submitted),
+        });
+        true
     }
 
     pub fn read_latest(&self) -> (u64, UiSnapshot) {
@@ -175,9 +209,16 @@ impl UiMailbox {
         (state.revision != revision).then(|| (state.revision, state.snapshot.clone()))
     }
 
-    fn consume_clipboard(&self, write: impl FnMut(String)) {
+    fn consume_clipboard(&self, mut write: impl FnMut(String)) {
         let mut state = self.latest.lock().expect("mailbox lock");
-        state.clipboard.drain(..).for_each(write);
+        state.clipboard.drain(..).for_each(&mut write);
+        if let Some(mut copy) = state.activated_copy.take()
+            && !(copy.cancelled)()
+        {
+            write(std::mem::take(&mut *copy.text));
+            drop(state);
+            (copy.submitted)();
+        }
     }
 
     pub fn emit(&self, intent: UiIntent) {
