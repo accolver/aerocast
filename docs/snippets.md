@@ -25,14 +25,17 @@ are labeled. The template body does not appear in the search catalog.
 
 * `{date}` and `{time}` use one local timestamp at expansion, in `YYYY-MM-DD`
   and 24-hour `HH:MM:SS` format.
-* `{clipboard}` reads current text once, on activation, via the visible GPUI
-  launcher. The result is literal, even when it contains placeholders.
-  Unavailable/non-text clipboard data aborts the action. This is an explicit
-  read independent of clipboard history; GPUI does not supply source-app or
-  concealed-format filtering. The expanded text replaces the system clipboard.
+* `{clipboard}` requests current plain text once on activation. **The current
+  Linux and macOS backends do not yet provide verified reads**, so templates
+  using this token fail with “Clipboard text unavailable” and leave the
+  clipboard unchanged. Other templates work without a clipboard read.
+  With a provider, substitutions are literal, even if they contain braces.
+  Disabled clipboard access, missing attribution, excluded apps, sensitive
+  formats, file offers, timeout or oversize data abort the action.
 * `{cursor}` marks the desired insertion point. Use it at most once. Copy
   omits the marker and shows how many left-arrow presses follow paste,
-  counting Unicode grapheme clusters. Editors may navigate differently.
+  counting Unicode grapheme clusters. A marker inside a cluster after
+  substitution aborts the action. Editors may navigate differently.
 * Other braces and unknown placeholders are literal. No background keyword
   listener is installed.
 
@@ -43,6 +46,12 @@ identity and no required caret movement. Native paste injection and automated
 caret navigation are unavailable on the current backends. There is no native
 Windows daemon backend in this workspace.
 
+“Copied” means the native backend reported success. If the backend cannot
+write, the launcher tries a focused GPUI write. “Copy requested” appears only
+after submission; GPUI cannot confirm OS acceptance. A subsequent interaction,
+hide, lock or reload can cancel queued work. An OS call already in progress
+cannot be recalled.
+
 To change location, set this in `~/.aerocast.toml` (OS overrides also work):
 
 ```toml
@@ -52,11 +61,24 @@ file = "~/dotfiles/snippets.toml"
 
 Disable indexing with `[plugins."builtin.snippets"]` and `enabled = false`.
 Missing files yield an empty catalog. Invalid files yield a generic daemon
-warning and no snippets, including on reload. Use a regular file up to 1 MiB
+warning and no snippets at startup. On reload they reject the entire staged
+configuration, keeping the previous live catalog. Use a regular file up to 1 MiB
 and 1,024 entries. IDs are 1–128 ASCII letters, digits, `.`, `_` or `-`;
 names are nonblank, with no controls, up to 256 UTF-8 bytes. Unknown fields,
 duplicate IDs, NULs, and empty or marker-only bodies are invalid. Expansion
 is capped at 1 MiB. Files are plaintext.
+
+### Clipboard provider integration
+
+Implement `PlatformBackend::read_filtered_text(&ClipboardTextPolicy)` through
+the clipboard provider's source and format gates. Check the offer before
+fetching bytes, read only plain text, enforce the policy byte cap (at most
+1 MiB) and absolute two-second deadline while reading, and return `None` if
+source or sensitivity cannot be verified. Snippets always require attribution
+even if history allows unknown sources. The daemon rechecks the returned
+capture and bounds the wait independently. An uncooperative provider can
+still occupy the single clipboard worker until it returns; no UI thread waits
+for the read. There is no raw GPUI read or path-to-string conversion.
 
 ## Verification record
 
@@ -75,3 +97,18 @@ paths and `RUST_FONTCONFIG_DLOPEN=1`, via `heavy.cjs wait` / `claim`:
   The launcher tests exercise catalog search, activation, worker callbacks,
   the UI mailbox and mock backend. No desktop session or native paste was
   exercised.
+
+### Adversarial review follow-up
+
+* Red: `cargo test -j 3 -p cast-plugins-builtin -p cast-ui -p cast-daemon --no-fail-fast snippets`
+  failed six tests: unfiltered UI input, stale queued writes/pastes after hide,
+  query change and reactivation, a queued UI copy surviving hide, conflicting
+  feedback, invalid reload acceptance, and cursor splitting a grapheme.
+* Red: `cargo test -j 3 -p cast-daemon snippets_revalidate` also reproduced
+  stale copy and paste when another worker hid the launcher. After revocation
+  was added, an older test timed out waiting for a cancelled callback; it now
+  synchronizes on worker completion instead.
+* Green: `cargo test -j 3 -p cast-platform -p cast-core -p cast-plugins-builtin -p cast-ui -p cast-daemon --no-fail-fast`
+  passed 39 tests (23 snippet tests), one latency test ignored. The mock
+  provider covers verified input and rejected captures. A deliberately busy
+  clipboard lane verifies timeout and rejection of late reads.

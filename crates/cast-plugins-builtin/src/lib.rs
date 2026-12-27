@@ -32,6 +32,19 @@ pub fn default_builtin_plugins(
     backend: Arc<dyn PlatformBackend>,
     config: AeroCastConfig,
 ) -> Vec<Box<dyn BuiltinPlugin>> {
+    let snippets = SnippetsPlugin::load(&config).unwrap_or_else(|error| {
+        tracing::warn!("{error}");
+        SnippetsPlugin::default()
+    });
+    builtins_with_snippets(backend, config, snippets)
+}
+
+/// Use precisely the catalog validated during staging, without a second file read.
+pub fn builtins_with_snippets(
+    backend: Arc<dyn PlatformBackend>,
+    config: AeroCastConfig,
+    snippets: SnippetsPlugin,
+) -> Vec<Box<dyn BuiltinPlugin>> {
     vec![
         Box::new(AppsPlugin {
             backend: Arc::clone(&backend),
@@ -43,7 +56,7 @@ pub fn default_builtin_plugins(
         Box::new(ScriptsPlugin {
             config: config.clone(),
         }),
-        Box::new(SnippetsPlugin::load(&config)),
+        Box::new(snippets),
         Box::new(EmojiPlugin),
         Box::new(AeroGridPlugin { config }),
         Box::new(SystemPlugin { backend }),

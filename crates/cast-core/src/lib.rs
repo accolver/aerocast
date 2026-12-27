@@ -419,6 +419,7 @@ impl LauncherState {
         title: impl Into<String>,
         message: Option<String>,
     ) {
+        self.hud = None;
         self.toast = Some(ToastModel {
             style,
             title: title.into(),
@@ -427,6 +428,7 @@ impl LauncherState {
     }
 
     pub fn show_hud(&mut self, message: impl Into<String>) {
+        self.toast = None;
         self.hud = Some(HudModel {
             message: message.into(),
             icon: None,

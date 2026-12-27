@@ -24,17 +24,13 @@ struct Snippet {
 }
 
 impl SnippetsPlugin {
-    pub(super) fn load(config: &AeroCastConfig) -> Self {
+    pub fn load(config: &AeroCastConfig) -> Result<Self, &'static str> {
         if !config.is_plugin_enabled(ID) {
-            return Self::default();
+            return Ok(Self::default());
         }
-        Self::read(&config.snippets.file).unwrap_or_else(|| {
-            // TOML diagnostics contain source lines, which may be private.
-            tracing::warn!(
-                "Cannot load snippets; check snippets.file, permissions and TOML format"
-            );
-            Self::default()
-        })
+        // TOML diagnostics contain source lines, which may be private.
+        Self::read(&config.snippets.file)
+            .ok_or("Cannot load snippets; check snippets.file, permissions and TOML format")
     }
 
     fn read(path: &str) -> Option<Self> {
@@ -214,6 +210,17 @@ pub fn expand(
     if text.is_empty() || text.contains('\0') {
         return Err("Invalid snippet text");
     }
-    let cursor_left = cursor.map_or(0, |offset| text[offset..].graphemes(true).count());
+    // A substitution can complete a grapheme on either side of the marker.
+    // Never prescribe an impossible caret position.
+    let cursor_left = match cursor {
+        Some(offset) if offset < text.len() => {
+            let mut indices = text.grapheme_indices(true).skip_while(|(i, _)| *i < offset);
+            if indices.next().map(|(i, _)| i) != Some(offset) {
+                return Err("Cursor splits a character");
+            }
+            1 + indices.count()
+        }
+        _ => 0,
+    };
     Ok(Expansion { text, cursor_left })
 }

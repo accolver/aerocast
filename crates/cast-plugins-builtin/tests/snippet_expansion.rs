@@ -1,6 +1,25 @@
 use cast_plugins_builtin::snippets::expand;
 
 #[test]
+fn snippets_reject_cursor_splitting_a_grapheme_after_substitution() {
+    let now = "2025-01-01T00:00:00".parse().unwrap();
+    for (body, clip) in [
+        ("e{cursor}{clipboard}", "\u{301}x"),
+        ("{clipboard}{cursor}🚀!", "👩\u{200d}"),
+        ("{clipboard}{cursor}\n", "\r"),
+        ("🇱{cursor}{clipboard}", "🇹"),
+    ] {
+        assert!(expand(body, Some(clip), now).is_err(), "{body}");
+    }
+    assert_eq!(
+        expand("e{clipboard}{cursor}x", Some("\u{301}"), now)
+            .unwrap()
+            .cursor_left,
+        1
+    );
+}
+
+#[test]
 fn snippets_expand_once_with_one_local_timestamp_and_literal_clipboard() {
     let now = "2024-02-29T03:04:05".parse().unwrap();
     let result = expand(

@@ -106,6 +106,8 @@ pub(super) struct Workers {
     clipboard: SyncSender<Job>,
     storage: SyncSender<Job>,
     revision: Arc<AtomicU64>,
+    activation: Arc<AtomicU64>,
+    active_ticket: Option<cast_core::QueryTicket>,
 }
 
 impl Workers {
@@ -131,11 +133,24 @@ impl Workers {
             clipboard: lane(),
             storage,
             revision: Arc::default(),
+            activation: Arc::default(),
+            active_ticket: None,
         }
     }
 
     pub fn invalidate(&self) {
         self.revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn revoke_activation(&self) {
+        self.activation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn sync_ticket(&mut self, ticket: Option<cast_core::QueryTicket>) {
+        if self.active_ticket != ticket {
+            self.revoke_activation();
+            self.active_ticket = ticket;
+        }
     }
 }
 
@@ -232,7 +247,9 @@ impl BrainHost {
                     let Some(ticket) = self.state.active_root_query().map(|(t, _)| t) else {
                         continue;
                     };
-                    let cancelled = self.cancellation();
+                    self.workers.sync_ticket(Some(ticket));
+                    let cancelled =
+                        self.action_cancellation(plugin_id.as_str() == "builtin.snippets");
                     let sender = self.sender.clone();
                     let backend = self.backend.clone();
                     Self::schedule(&mut self.state, &self.workers.actions, move || {
