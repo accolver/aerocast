@@ -1,7 +1,7 @@
 //! Bounded queues. Only the Brain thread owns and mutates LauncherState.
 use super::*;
 use cast_platform::FrontmostApp;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 mod history;
 use zeroize::Zeroizing;
@@ -15,6 +15,8 @@ pub(super) struct BrainSender {
     // Odd epochs are locked. The watcher invalidates work immediately, even
     // when the state owner has a backlog.
     epoch: Arc<AtomicU64>,
+    sensitive: history::Sensitive,
+    monitored: Arc<AtomicBool>,
 }
 
 impl BrainSender {
@@ -24,6 +26,8 @@ impl BrainSender {
             Self {
                 tx,
                 epoch: Arc::new(AtomicU64::new(epoch)),
+                sensitive: history::Sensitive::default(),
+                monitored: Arc::default(),
             },
             rx,
         )
@@ -72,36 +76,89 @@ impl BrainSender {
     }
 
     pub fn watch(&self, backend: Arc<dyn PlatformBackend>, mailbox: UiMailbox) {
+        use cast_platform::SleepEvent;
+        enum Event {
+            Session(bool),
+            Power(SleepEvent, SyncSender<()>),
+        }
         let sender = self.clone();
         let power = backend.clone();
-        let (tx, rx) = sync_channel(16);
+        let (tx, rx) = std::sync::mpsc::channel();
         let suspend = tx.clone();
         std::thread::spawn(move || {
-            power.watch_sleep(&mut |asleep| {
-                let _ = suspend.send((true, asleep));
-            })
+            let mut notify = |event| {
+                let (done, wait) = sync_channel(1);
+                if suspend.send(Event::Power(event, done)).is_ok()
+                    && event == SleepEvent::Preparing
+                    && wait
+                        .recv_timeout(std::time::Duration::from_millis(1500))
+                        .is_err()
+                {
+                    tracing::warn!("Sleep purge acknowledgement timed out");
+                }
+            };
+            power.watch_sleep(&mut notify);
+            notify(SleepEvent::Unavailable);
         });
         let session = backend.clone();
         std::thread::spawn(move || {
             session.watch_session(&mut |locked| {
-                let _ = tx.send((false, locked));
+                let _ = tx.send(Event::Session(locked));
             })
         });
         std::thread::spawn(move || {
             let mut locked = sender.epoch() % 2 == 1;
             let mut asleep = false;
-            for (power, value) in rx {
-                if power {
-                    if asleep && !value {
-                        locked = backend.is_session_locked();
+            for event in rx {
+                match event {
+                    Event::Session(value) => {
+                        locked = value;
+                        sender.session_event(locked || asleep, &mailbox);
                     }
-                    asleep = value;
-                } else {
-                    locked = value;
+                    Event::Power(event, done) => {
+                        if asleep && event != SleepEvent::Preparing {
+                            locked = backend.is_session_locked();
+                        }
+                        asleep = event == SleepEvent::Preparing;
+                        sender.power_event(event, locked, &mailbox, done);
+                    }
                 }
-                sender.session_event(locked || asleep, &mailbox);
             }
         });
+    }
+
+    fn power_event(
+        &self,
+        event: cast_platform::SleepEvent,
+        locked: bool,
+        mailbox: &UiMailbox,
+        done: SyncSender<()>,
+    ) {
+        use cast_platform::SleepEvent::*;
+        let was_ready = self.monitored.swap(event == Awake, Ordering::AcqRel);
+        match event {
+            Preparing => {
+                self.session_event(true, mailbox);
+                // FIFO behind change_lock: state and mailbox are purged before
+                // the worker acknowledges dropping its key and ephemeral store.
+                let _ = self.tx.send(Box::new(move |brain| {
+                    brain.workers.history.purge_barrier(done)
+                }));
+            }
+            Unavailable => {
+                if was_ready {
+                    self.session_event(true, mailbox);
+                }
+                self.session_event(locked, mailbox);
+            }
+            Awake => {
+                let already_unlocked = self.epoch() % 2 == 0;
+                self.session_event(locked, mailbox);
+                if !locked && already_unlocked && !was_ready {
+                    let _ = self.tx.send(Box::new(|brain| brain.init_history()));
+                }
+            }
+        }
     }
 
     fn session_event(&self, locked: bool, mailbox: &UiMailbox) {
@@ -110,6 +167,7 @@ impl BrainSender {
         }
         let epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
         if locked {
+            self.sensitive.reset(None);
             mailbox.publish(BrainToUi::SessionLockedPurge { lock_epoch: epoch });
         }
         let _ = self
@@ -248,7 +306,14 @@ impl BrainHost {
             match effect {
                 CoreEffect::TerminateAllExternalPlugins => self.workers.invalidate(),
                 CoreEffect::CopyToClipboard { text, concealed } => {
-                    self.clipboard(text, concealed, None)
+                    if !concealed
+                        && self.state.private_detail()
+                        && let Some(ticket) = self.state.current_ticket()
+                    {
+                        self.write_history(Zeroizing::new(text), false, ticket);
+                    } else {
+                        self.clipboard(text, concealed, None)
+                    }
                 }
                 CoreEffect::PasteToOriginApp { origin_app, text } => {
                     self.clipboard(text, false, Some(origin_app))

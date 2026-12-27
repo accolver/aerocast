@@ -11,6 +11,9 @@ use cast_protocol::StableCommandKey;
 use cast_storage::{ClipboardLimits, KeyStateKind, StorageError};
 use std::time::Duration;
 use zeroize::Zeroize;
+mod pending;
+pub(super) use pending::Sensitive;
+use pending::{QUEUE_BYTES, Queue};
 
 struct Keychain(bool);
 impl KeychainBackend for Keychain {
@@ -79,12 +82,16 @@ impl Session {
         mut limits: ClipboardLimits,
         disk: bool,
         mode: &Mutex<String>,
+        cancelled: &dyn Fn() -> bool,
     ) -> Option<Self> {
         let now = wall();
         let mut persistent = disk.then(|| Store::open(&store_path()).ok()).flatten();
         let state = persistent
             .as_mut()
             .map(|db| db.unlock_with_keychain(&Keychain(true), now));
+        if cancelled() {
+            return None;
+        }
         let db = if state == Some(KeyStateKind::Unlocked) {
             *mode.lock().unwrap() = "encrypted".into();
             persistent?
@@ -99,6 +106,9 @@ impl Session {
                 format!("memory only ({:?})", state.unwrap_or(KeyStateKind::IoError));
             ram
         };
+        if cancelled() {
+            return None;
+        }
         db.prune(now, limits).ok()?;
         Some(Self {
             epoch: p.epoch,
@@ -119,7 +129,7 @@ impl Drop for Session {
 type Task = Box<dyn FnOnce(&mut Option<Session>) + Send>;
 #[derive(Clone)]
 pub(super) struct History {
-    tx: SyncSender<Task>,
+    queue: Arc<Queue>,
     sender: BrainSender,
     policy: Arc<Mutex<Option<Policy>>>,
     mode: Arc<Mutex<String>>,
@@ -129,18 +139,26 @@ pub(super) struct History {
 impl History {
     pub(super) fn lock(&self) {
         *self.policy.lock().unwrap() = None;
-        let _ = self.tx.try_send(Box::new(|s| *s = None));
+        self.sender.sensitive.reset(None);
+        self.queue.replace(Box::new(|s| *s = None));
+    }
+    pub(super) fn purge_barrier(&self, done: SyncSender<()>) {
+        self.queue.replace(Box::new(move |s| {
+            *s = None;
+            let _ = done.try_send(());
+        }));
     }
     pub(super) fn new(sender: BrainSender) -> Self {
-        let (tx, rx) = sync_channel::<Task>(4);
+        let queue = Arc::new(Queue::default());
+        let rx = Arc::downgrade(&queue);
         let epoch = sender.epoch.clone();
         let policy = Arc::new(Mutex::new(None::<Policy>));
         let latest = policy.clone();
         std::thread::spawn(move || {
             let mut session = None::<Session>;
             let mut last = Instant::now();
-            loop {
-                let task = rx.recv_timeout(Duration::from_millis(50));
+            while let Some(queue) = rx.upgrade() {
+                let task = queue.next();
                 if session.as_ref().is_some_and(|s| {
                     s.epoch != epoch.load(Ordering::Acquire)
                         || latest
@@ -151,13 +169,18 @@ impl History {
                 }) {
                     session = None;
                 }
-                match task {
-                    Ok(run) => run(&mut session),
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    _ => {}
+                if let Some(run) = task {
+                    run(&mut session);
                 }
                 if last.elapsed() > Duration::from_secs(60) {
-                    if let Some(s) = &session {
+                    if let Some(s) = &session
+                        && s.epoch == epoch.load(Ordering::Acquire)
+                        && latest
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|p| p.revision == s.revision)
+                    {
                         let _ = s.db.prune(wall(), s.limits);
                     }
                     last = Instant::now();
@@ -165,7 +188,7 @@ impl History {
             }
         });
         Self {
-            tx,
+            queue,
             sender,
             policy,
             mode: Arc::default(),
@@ -179,22 +202,31 @@ impl Watch for History {
         *self.backend.lock().unwrap() = status;
     }
     fn policy(&self) -> Option<Policy> {
-        self.policy
-            .lock()
-            .unwrap()
-            .clone()
-            .filter(|p| p.epoch == self.sender.epoch())
+        self.policy.lock().unwrap().clone().filter(|p| {
+            p.epoch == self.sender.epoch() && self.sender.monitored.load(Ordering::Acquire)
+        })
     }
-    fn submit(&self, p: &Policy, source: Option<String>, mut text: Zeroizing<String>) {
+    fn submit(&self, p: &Policy, source: Option<String>, text: Zeroizing<String>) {
         let (epoch, revision) = (p.epoch, p.revision);
+        let bytes = text.capacity() + source.as_ref().map_or(0, String::capacity);
+        let Some(data) =
+            self.sender
+                .sensitive
+                .keep(epoch, revision, (text, Zeroizing::new(source)), bytes)
+        else {
+            return;
+        };
         let _ = self.sender.tx.try_send(Box::new(move |brain| {
             if brain.sender.epoch() == epoch
                 && brain.state.lock_epoch() == epoch
                 && brain.workers.revision.load(Ordering::Acquire) == revision
             {
+                let Some((mut text, mut source)) = data.take() else {
+                    return;
+                };
                 brain.capture_history(ClipboardCapture {
                     text: std::mem::take(&mut *text),
-                    source_app_id: source,
+                    source_app_id: source.take(),
                     sensitivity: ClipboardSensitivity::Normal,
                     echo_nonce: None,
                 });
@@ -207,12 +239,23 @@ enum Reply {
     List(Vec<PrivateRow>),
     Copy(Zeroizing<String>),
 }
-fn action(s: &Session, key: &StableCommandKey, action: &str) -> Result<Reply, StorageError> {
+fn action(
+    s: &Session,
+    key: &StableCommandKey,
+    action: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Reply, StorageError> {
+    if cancelled() {
+        return Err(StorageError::Cancelled);
+    }
     s.db.prune(wall(), s.limits)?;
     if action != "open" {
         let id = u128::from_str_radix(key.command_id().unwrap_or(""), 16)
             .map_err(|_| StorageError::Crypto)?
             .to_be_bytes();
+        if cancelled() {
+            return Err(StorageError::Cancelled);
+        }
         match action {
             "paste" | "plain" | "copy" | "preview" => {
                 return Ok(Reply::Copy(
@@ -231,9 +274,12 @@ fn action(s: &Session, key: &StableCommandKey, action: &str) -> Result<Reply, St
         }
     }
     let rows =
-        s.db.list_clipboard_previews(s.limits.items)?
+        s.db.list_previews_until(s.limits.items, cancelled)?
             .into_iter()
             .map(|mut r| {
+                if cancelled() {
+                    return Err(StorageError::Cancelled);
+                }
                 let item = row(
                     r.item_uid,
                     &r.preview,
@@ -241,21 +287,112 @@ fn action(s: &Session, key: &StableCommandKey, action: &str) -> Result<Reply, St
                     r.last_used_epoch_secs,
                     r.pinned,
                 );
-                PrivateRow {
+                Ok(PrivateRow {
                     item,
                     preview: std::mem::take(&mut r.preview),
                     characters: r.characters,
                     words: r.words,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, StorageError>>()?;
     Ok(Reply::List(rows))
 }
 
 impl BrainHost {
+    /// History never hands plaintext to the unacknowledged GPUI fallback.
+    pub(super) fn write_history(
+        &mut self,
+        text: Zeroizing<String>,
+        paste: bool,
+        ticket: cast_core::QueryTicket,
+    ) {
+        let mut nonce = [0; 16];
+        if getrandom::fill(&mut nonce).is_err() {
+            self.state
+                .show_toast(ToastStyle::Failure, "Clipboard unavailable", None);
+            return;
+        }
+        let Some(p) = self.workers.history.policy() else {
+            return;
+        };
+        self.state
+            .arm_paste_echo(nonce, &text, self.now_monotonic());
+        let bytes = text.capacity();
+        let Some(held) = self.sender.sensitive.keep(p.epoch, p.revision, text, bytes) else {
+            self.state
+                .show_toast(ToastStyle::Warning, "Clipboard buffer full", None);
+            return;
+        };
+        let backend = self.backend.clone();
+        let sender = self.sender.clone();
+        let origin = paste.then(|| self.state.paste_origin()).flatten();
+        let cancelled = self.cancellation();
+        let job = Box::new(move || {
+            if cancelled() {
+                return;
+            }
+            let Some(text) = held.take() else { return };
+            if cancelled() {
+                return;
+            }
+            let result = match origin {
+                Some(app) => backend
+                    .paste_to_origin_app(&app, &text, nonce)
+                    .map(|outcome| matches!(outcome, cast_platform::PasteOutcome::Pasted)),
+                None => backend.write_clipboard(&text, false, nonce).map(|_| false),
+            };
+            drop(text);
+            if cancelled() {
+                return;
+            }
+            let _ = sender.tx.send(Box::new(move |brain| {
+                if cancelled() || !brain.state.same_frame(ticket) {
+                    return;
+                }
+                match result {
+                    Ok(pasted) => {
+                        brain.state.show_hud(if pasted {
+                            "Pasted"
+                        } else if paste {
+                            "Copied — press Cmd+V / Ctrl+V"
+                        } else {
+                            "Copied"
+                        });
+                        if brain.state.current_ticket() == Some(ticket) {
+                            brain.state.hide(false, brain.now_monotonic());
+                        }
+                    }
+                    Err(_) => {
+                        brain
+                            .state
+                            .show_toast(ToastStyle::Failure, "Clipboard write failed", None)
+                    }
+                }
+                brain.publish_snapshot();
+            }));
+        });
+        if self.workers.clipboard.try_send(job).is_err() {
+            self.state
+                .show_toast(ToastStyle::Warning, "Clipboard busy", None);
+        }
+    }
     pub(crate) fn history_status(&self) -> serde_json::Value {
         let h = &self.workers.history;
-        serde_json::json!({"capture":*h.backend.lock().unwrap(),"storage":if h.policy().is_none(){"disabled or locked".into()}else{h.mode.lock().unwrap().clone()},"allow_unknown_source":self.state.config().clipboard.allow_unknown_source})
+        let capture = if !self.state.config().clipboard.enabled {
+            "disabled; set clipboard.enabled = true to opt in"
+        } else if !self.sender.monitored.load(Ordering::Acquire) {
+            "disabled: sleep monitoring unavailable or suspended"
+        } else if h.policy().is_none() {
+            "disabled or locked"
+        } else {
+            *h.backend.lock().unwrap()
+        };
+        serde_json::json!({
+            "capture":capture,
+            "storage":if h.policy().is_none(){"disabled or locked".into()}else{h.mode.lock().unwrap().clone()},
+            "allow_unknown_source":self.state.config().clipboard.allow_unknown_source,
+            "sleep_monitor_ready":self.sender.monitored.load(Ordering::Acquire)
+        })
     }
     pub(crate) fn start_history(&mut self) {
         let backend = self.backend.clone();
@@ -265,9 +402,13 @@ impl BrainHost {
     }
     pub(crate) fn init_history(&mut self) {
         let h = &self.workers.history;
-        *h.policy.lock().unwrap() = None;
+        h.lock();
         let cfg = &self.state.config().clipboard;
-        if !cfg.enabled || self.state.is_locked() || !self.plugins.contains_key(&PluginId::new(ID))
+        if !cfg.enabled
+            || self.state.is_locked()
+            || self.sender.epoch() != self.state.lock_epoch()
+            || !self.plugins.contains_key(&PluginId::new(ID))
+            || !self.sender.monitored.load(Ordering::Acquire)
         {
             return;
         }
@@ -293,25 +434,22 @@ impl BrainHost {
         let store = self.store.clone();
         let cancelled = self.cancellation();
         let policy = p.clone();
-        if h.tx
-            .try_send(Box::new(move |s| {
-                if cancelled() {
-                    return;
-                }
-                *s = None;
-                let disk = store.lock().unwrap().is_some();
-                if cancelled() {
-                    return;
-                }
-                let db = Session::open(&policy, limits, disk, &mode);
-                if !cancelled() {
-                    *s = db;
-                }
-            }))
-            .is_ok()
-        {
-            *h.policy.lock().unwrap() = Some(p);
-        }
+        self.sender.sensitive.reset(Some((p.epoch, p.revision)));
+        *h.policy.lock().unwrap() = Some(p);
+        h.queue.replace(Box::new(move |s| {
+            if cancelled() {
+                return;
+            }
+            *s = None;
+            let disk = store.lock().unwrap().is_some();
+            if cancelled() {
+                return;
+            }
+            let db = Session::open(&policy, limits, disk, &mode, &cancelled);
+            if !cancelled() {
+                *s = db;
+            }
+        }));
     }
     pub(super) fn capture_history(&mut self, mut capture: ClipboardCapture) {
         if self.workers.history.policy().is_none()
@@ -327,11 +465,22 @@ impl BrainHost {
         let text = Zeroizing::new(capture.text);
         let source = Zeroizing::new(capture.source_app_id);
         let cancelled = self.cancellation();
-        let _ = self.workers.history.tx.try_send(Box::new(move |session| {
+        let bytes = text.capacity() + source.as_ref().map_or(0, String::capacity);
+        let Some(data) = self.sender.sensitive.keep(
+            self.state.lock_epoch(),
+            self.workers.revision.load(Ordering::Acquire),
+            (text, source),
+            bytes,
+        ) else {
+            return;
+        };
+        self.workers.history.queue.push(Box::new(move |session| {
             if !cancelled()
                 && let Some(s) = session
+                && let Some((text, source)) = data.take()
             {
-                let _ = s.db.capture(&text, source.as_deref(), wall(), s.limits);
+                let _ =
+                    s.db.capture_until(&text, source.as_deref(), wall(), s.limits, &cancelled);
             }
         }));
     }
@@ -339,85 +488,208 @@ impl BrainHost {
         let Some(ticket) = self.state.current_ticket() else {
             return;
         };
-        if self.workers.history.policy().is_none()
-            || (op != "open" && self.state.private_owner() != Some(PluginId::new(ID)))
-        {
+        let Some(policy) = self.workers.history.policy() else {
+            self.state.show_toast(
+                ToastStyle::Warning,
+                "Clipboard unavailable: check sleep monitoring",
+                None,
+            );
+            return;
+        };
+        if op != "open" && self.state.private_owner() != Some(PluginId::new(ID)) {
             return;
         }
         let sender = self.sender.clone();
         let cancelled = self.cancellation();
         let mode = self.workers.history.mode.clone();
-        if self
-            .workers
-            .history
-            .tx
-            .try_send(Box::new(move |session| {
-                if cancelled() {
+        if !self.workers.history.queue.push(Box::new(move |session| {
+            if cancelled() {
+                return;
+            }
+            let reply = session
+                .as_ref()
+                .ok_or(StorageError::NotUnlocked(KeyStateKind::Locked))
+                .and_then(|s| action(s, &key, &op, &cancelled));
+            if cancelled() {
+                return;
+            }
+            let bytes = match &reply {
+                Ok(Reply::List(rows)) => rows
+                    .iter()
+                    .map(|r| {
+                        r.preview.capacity()
+                            + r.item.title.capacity()
+                            + r.item.subtitle.as_ref().map_or(0, String::capacity)
+                    })
+                    .sum(),
+                Ok(Reply::Copy(text)) => text.capacity(),
+                Err(_) => 0,
+            };
+            let result = sender
+                .sensitive
+                .keep(policy.epoch, policy.revision, reply, bytes);
+            let _ = sender.tx.try_send(Box::new(move |brain| {
+                let mutation = matches!(op.as_str(), "delete" | "clear" | "pin" | "unpin");
+                if cancelled()
+                    || !brain.state.same_frame(ticket)
+                    || (!mutation && brain.state.current_ticket() != Some(ticket))
+                {
                     return;
                 }
-                let reply = session
-                    .as_ref()
-                    .ok_or(StorageError::NotUnlocked(KeyStateKind::Locked))
-                    .and_then(|s| action(s, &key, &op));
-                if cancelled() {
-                    return;
-                }
-                let _ = sender.tx.try_send(Box::new(move |brain| {
-                    if cancelled() || brain.state.current_ticket() != Some(ticket) {
-                        return;
-                    }
-                    match reply {
-                        Ok(Reply::List(rows)) => {
-                            brain.state.show_private_list(PluginId::new(ID), rows);
-                            if mode.lock().unwrap().starts_with("memory") {
-                                brain.state.show_toast(
-                                    ToastStyle::Warning,
-                                    "Memory only · cleared on lock",
-                                    None,
-                                );
-                            }
-                        }
-                        Ok(Reply::Copy(mut text)) if op == "preview" => {
-                            brain.state.push_detail(
-                                PluginId::new(ID),
-                                "Clipboard Text".into(),
-                                std::mem::take(&mut *text),
-                                vec![],
+                let reply = result
+                    .and_then(|held| held.take())
+                    .unwrap_or(Err(StorageError::Cancelled));
+                match reply {
+                    Ok(Reply::List(rows)) => {
+                        brain.state.show_private_list(PluginId::new(ID), rows);
+                        if mode.lock().unwrap().starts_with("memory") {
+                            brain.state.show_toast(
+                                ToastStyle::Warning,
+                                "Memory only · cleared on lock",
+                                None,
                             );
                         }
-                        Ok(Reply::Copy(mut text)) => {
-                            let origin = if op == "copy" {
-                                None
-                            } else {
-                                brain.state.paste_origin()
-                            };
-                            let fallback = origin.is_none() && op != "copy";
-                            brain.clipboard(std::mem::take(&mut *text), false, origin);
-                            brain.state.show_hud(if fallback {
-                                "Copied — press Cmd+V / Ctrl+V"
-                            } else {
-                                "Copied"
-                            });
-                            brain.state.hide(false, brain.now_monotonic());
-                        }
-                        Err(StorageError::Quota) => brain.state.show_toast(
-                            ToastStyle::Warning,
-                            "Pinned clipboard quota reached",
-                            None,
-                        ),
-                        Err(_) => brain.state.show_toast(
-                            ToastStyle::Failure,
-                            "Clipboard item unavailable",
-                            None,
-                        ),
                     }
-                    brain.publish_snapshot();
-                }));
-            }))
-            .is_err()
-        {
+                    Ok(Reply::Copy(mut text)) if op == "preview" => {
+                        brain.state.push_detail(
+                            PluginId::new(ID),
+                            "Clipboard Text".into(),
+                            std::mem::take(&mut *text),
+                            vec![],
+                        );
+                    }
+                    Ok(Reply::Copy(text)) => brain.write_history(text, op != "copy", ticket),
+                    Err(StorageError::Quota) => brain.state.show_toast(
+                        ToastStyle::Warning,
+                        "Pinned clipboard quota reached",
+                        None,
+                    ),
+                    Err(_) => brain.state.show_toast(
+                        ToastStyle::Failure,
+                        "Clipboard item unavailable",
+                        None,
+                    ),
+                }
+                brain.publish_snapshot();
+            }));
+        })) {
             self.state
                 .show_toast(ToastStyle::Warning, "Clipboard busy", None);
         }
     }
+}
+#[test]
+fn saturation_purges_without_waiting_and_only_latest_init_runs() {
+    let (sender, _) = BrainSender::channel(0);
+    let history = History::new(sender.clone());
+    let (entered, ready) = sync_channel(1);
+    let (release, blocked) = sync_channel(1);
+    assert!(history.queue.push(Box::new(move |_| {
+        entered.send(()).unwrap();
+        blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+    })));
+    ready.recv_timeout(Duration::from_secs(1)).unwrap();
+    let pool = &sender.sensitive;
+    pool.reset(Some((0, 0)));
+    let held = pool
+        .keep(0, 0, Zeroizing::new("secret".to_owned()), QUEUE_BYTES)
+        .unwrap();
+    assert!(pool.keep(0, 0, (), 1).is_none());
+    for _ in 0..4 {
+        assert!(
+            history
+                .queue
+                .push(Box::new(|_| panic!("obsolete capture executed")))
+        );
+    }
+    assert!(!history.queue.push(Box::new(|_| {})));
+    history.lock();
+    assert!(held.take().is_none());
+    let (sent, got) = sync_channel(1);
+    history
+        .queue
+        .replace(Box::new(|_| panic!("superseded unlock executed")));
+    history
+        .queue
+        .replace(Box::new(move |_| sent.send("reload").unwrap()));
+    release.send(()).unwrap();
+    assert_eq!(got.recv_timeout(Duration::from_secs(1)).unwrap(), "reload");
+}
+
+#[test]
+fn blocked_worker_recovers_after_lock_unlock_and_reload_with_a_full_queue() {
+    let (sender, updates) = BrainSender::channel(0);
+    sender.monitored.store(true, Ordering::Release);
+    let backend: Arc<dyn PlatformBackend> = Arc::new(cast_platform::MockPlatformBackend::default());
+    let (state, plugins) = index_catalog(
+        AeroCastConfig::parse_for_profile("[clipboard]\nenabled=true", OsProfile::LinuxX11)
+            .unwrap(),
+        &backend,
+        vec![],
+        &HashMap::new(),
+    )
+    .unwrap();
+    let mailbox = UiMailbox::new(state.snapshot(), |_| {});
+    let store = Arc::new(Mutex::new(None));
+    let mut brain = BrainHost {
+        state,
+        plugins,
+        mailbox: mailbox.clone(),
+        backend,
+        boot_instant: Instant::now(),
+        workers: Workers::new(&sender, store.clone()),
+        store,
+        sender: sender.clone(),
+    };
+    brain.init_history();
+    let history = brain.workers.history.clone();
+    let (entered, ready) = sync_channel(1);
+    let (release, blocked) = sync_channel(1);
+    assert!(history.queue.push(Box::new(move |session| {
+        assert!(session.is_some());
+        entered.send(()).unwrap();
+        blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+    })));
+    ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    let capture = |text: &str| ClipboardCapture {
+        text: text.into(),
+        source_app_id: None,
+        sensitivity: ClipboardSensitivity::Normal,
+        echo_nonce: None,
+    };
+    for i in 0..4 {
+        brain.capture_history(capture(&format!("stale-{i}")));
+    }
+    assert!(!history.queue.push(Box::new(|_| {})));
+    let old = sender
+        .sensitive
+        .keep(0, 0, Zeroizing::new("queued".to_owned()), 6)
+        .unwrap();
+    let next = |brain: &mut BrainHost| updates.recv_timeout(Duration::from_secs(1)).unwrap()(brain);
+    sender.session_event(true, &mailbox);
+    assert!(
+        old.take().is_none(),
+        "purge must not wait on the brain or worker"
+    );
+    next(&mut brain);
+    sender.session_event(false, &mailbox);
+    next(&mut brain);
+    brain.workers.invalidate();
+    brain.init_history();
+    let expected = history.policy().unwrap();
+    assert_eq!(expected.epoch, 2);
+    brain.capture_history(capture("after"));
+    let (sent, got) = sync_channel(1);
+    assert!(history.queue.push(Box::new(move |session| {
+        let s = session.as_ref().unwrap();
+        let rows = s.db.list_clipboard_previews(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].preview.as_str(), "after");
+        sent.send((s.epoch, s.revision)).unwrap();
+    })));
+    release.send(()).unwrap();
+    assert_eq!(
+        got.recv_timeout(Duration::from_secs(2)).unwrap(),
+        (expected.epoch, expected.revision)
+    );
 }

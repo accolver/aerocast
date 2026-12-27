@@ -208,11 +208,21 @@ fn load_config(profile: OsProfile) -> Result<AeroCastConfig, String> {
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join(".aerocast.toml")
         });
-    if !path.exists() {
+    load_config_path(profile, &path)
+}
+
+fn load_config_path(profile: OsProfile, path: &std::path::Path) -> Result<AeroCastConfig, String> {
+    if !path.try_exists().map_err(|e| e.to_string())? {
         return Ok(AeroCastConfig::default_for_profile(profile));
     }
-    let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     AeroCastConfig::parse_for_profile(&raw, profile).map_err(|e| e.to_string())
+}
+
+#[test]
+fn config_probe_errors_are_not_missing_config() {
+    let impossible = PathBuf::from("x".repeat(8192));
+    assert!(load_config_path(OsProfile::LinuxX11, &impossible).is_err());
 }
 
 fn store_path() -> PathBuf {

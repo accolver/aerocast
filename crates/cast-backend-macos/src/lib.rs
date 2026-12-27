@@ -29,7 +29,7 @@ impl Default for MacOsBackend {
 
 impl PlatformBackend for MacOsBackend {
     #[cfg(target_os = "macos")]
-    fn watch_sleep(&self, notify: &mut dyn FnMut(bool)) {
+    fn watch_sleep(&self, notify: &mut dyn FnMut(cast_platform::SleepEvent)) {
         macos_native::watch_sleep(notify);
     }
     #[cfg(target_os = "macos")]
@@ -43,7 +43,6 @@ impl PlatformBackend for MacOsBackend {
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities::GLOBAL_HOTKEYS
             | BackendCapabilities::CLIPBOARD_WATCH
-            | BackendCapabilities::CLIPBOARD_SOURCE_APP
             | BackendCapabilities::DARK_MODE_TOGGLE
             | BackendCapabilities::FILE_SEARCH
     }
@@ -309,7 +308,8 @@ mod macos_native {
         })
     }
 
-    pub fn watch_sleep(notify: &mut dyn FnMut(bool)) {
+    pub fn watch_sleep(notify: &mut dyn FnMut(cast_platform::SleepEvent)) {
+        use cast_platform::SleepEvent::*;
         use objc2_app_kit::{NSWorkspaceDidWakeNotification, NSWorkspaceWillSleepNotification};
         let center = NSWorkspace::sharedWorkspace().notificationCenter();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -317,7 +317,12 @@ mod macos_native {
             let tx = tx.clone();
             let callback = block2::RcBlock::new(
                 move |_: std::ptr::NonNull<objc2_foundation::NSNotification>| {
-                    let _ = tx.send(sleeping);
+                    let (done, wait) = std::sync::mpsc::sync_channel(1);
+                    if tx.send((sleeping, done)).is_ok() && sleeping {
+                        // Hold the synchronous will-sleep notification until the purge
+                        // completes or our deadline expires. Never wait indefinitely on AppKit.
+                        let _ = wait.recv_timeout(std::time::Duration::from_millis(1800));
+                    }
                 },
             );
             // SAFETY: no object or queue constraint; the block captures only a
@@ -329,32 +334,50 @@ mod macos_native {
         // SAFETY: AppKit provides both immutable notification constants.
         let _sleep = observe(unsafe { NSWorkspaceWillSleepNotification }, true);
         let _wake = observe(unsafe { NSWorkspaceDidWakeNotification }, false);
-        for sleeping in rx {
-            notify(sleeping);
+        notify(Awake);
+        for (sleeping, done) in rx {
+            notify(if sleeping { Preparing } else { Awake });
+            let _ = done.try_send(());
         }
+        notify(Unavailable);
     }
 
     pub fn watch(watch: &dyn cast_platform::clipboard::Watch) {
         use cast_platform::clipboard::{choose, decode};
         use zeroize::Zeroizing;
         let mut last = None;
-        watch.status("NSPasteboard; source inferred from foreground application");
+        watch.status("NSPasteboard: owner unknown; foreground can only veto a capture");
         loop {
             std::thread::sleep(std::time::Duration::from_millis(200));
             let Some(policy) = watch.policy() else {
                 last = None;
                 continue;
             };
+            if !policy.unknown {
+                watch
+                    .status("NSPasteboard owner unverified; strict source policy disables capture");
+                last = None;
+                continue;
+            }
+            watch.status("NSPasteboard owner unknown; foreground veto only, background copies cannot be attributed");
             objc2::rc::autoreleasepool(|_| {
                 let pb = NSPasteboard::generalPasteboard();
                 let count = pb.changeCount();
-                let previous = last.replace((policy.epoch, policy.revision, count));
-                if !matches!(previous,Some((e,r,n)) if e==policy.epoch && r==policy.revision && n!=count)
-                {
+                let source = frontmost_app().map(|a| (a.pid, a.app_id));
+                let Some((e, r, n, before)) =
+                    last.replace((policy.epoch, policy.revision, count, source.clone()))
+                else {
                     return;
-                }
-                let source = frontmost_app().map(|a| a.app_id);
-                if !policy.allows(source.as_deref()) {
+                };
+                if e != policy.epoch
+                    || r != policy.revision
+                    || n == count
+                    || before != source
+                    || !policy.allows_foreground(
+                        before.as_ref().map(|a| a.1.as_str()),
+                        source.as_ref().map(|a| a.1.as_str()),
+                    )
+                {
                     return;
                 }
                 let Some(types) = pb.types() else { return };
@@ -363,12 +386,15 @@ mod macos_native {
                 let Some(data) = pb.dataForType(&NSString::from_str(mime)) else {
                     return;
                 };
-                if data.length() > policy.cap || pb.changeCount() != count {
+                if data.length() > policy.cap
+                    || pb.changeCount() != count
+                    || frontmost_app().map(|a| (a.pid, a.app_id)) != source
+                {
                     return;
                 }
                 let bytes = Zeroizing::new(data.to_vec());
                 if let Some(text) = decode(mime, &bytes, policy.cap) {
-                    watch.submit(&policy, source, Zeroizing::new(text));
+                    watch.submit(&policy, None, Zeroizing::new(text));
                 }
             });
         }

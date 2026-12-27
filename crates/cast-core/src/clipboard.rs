@@ -123,7 +123,9 @@ impl LauncherState {
                 self.clipboard_index.push_front(existing);
             }
         } else {
-            let preview = truncate_utf8_core(&capture.text, CLIPBOARD_PREVIEW_MAX_BYTES);
+            let per_item = CLIPBOARD_PREVIEW_MAX_BYTES
+                .min(4 * 1024 * 1024 / self.config.clipboard.max_items.max(1));
+            let preview = truncate_utf8_core(&capture.text, per_item);
             self.clipboard_index.push_front(ClipboardSearchEntry {
                 dedup_hash: norm_hash,
                 preview: Zeroizing::new(preview),
@@ -132,7 +134,7 @@ impl LauncherState {
                 pinned: false,
             });
             // Evict oldest unpinned beyond max_items (I7)
-            while self.clipboard_index.len() > self.config.clipboard.max_items.min(1024) {
+            while self.clipboard_index.len() > self.config.clipboard.max_items {
                 if let Some(idx) = self.clipboard_index.iter().rposition(|e| !e.pinned) {
                     self.clipboard_index.remove(idx);
                 } else {

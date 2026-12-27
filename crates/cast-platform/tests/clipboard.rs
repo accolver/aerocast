@@ -75,3 +75,19 @@ fn source_policy_trims_case_and_fails_closed_on_blank_identifiers() {
     }
     assert!(policy.allows(Some("editor")));
 }
+#[test]
+fn foreground_is_not_ownership_and_transitions_are_ambiguous() {
+    let mut p = Policy {
+        epoch: 0,
+        revision: 0,
+        cap: 16,
+        unknown: false,
+        excluded: vec!["secret".into()],
+    };
+    assert!(!p.allows_foreground(Some("editor"), Some("editor")));
+    p.unknown = true;
+    assert!(!p.allows_foreground(Some("secret"), Some("editor")));
+    assert!(!p.allows_foreground(Some("editor"), Some("other")));
+    assert!(!p.allows_foreground(Some("Secret"), Some("secret")));
+    assert!(p.allows_foreground(Some("editor"), Some("editor")));
+}

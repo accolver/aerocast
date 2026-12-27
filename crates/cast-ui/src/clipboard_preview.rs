@@ -61,6 +61,15 @@ pub(super) fn pane(pane: &cast_protocol::DetailPane) -> gpui::Div {
                     .to_owned(),
             )
             .child(thumb);
+    } else if value.starts_with("\0PNG ") {
+        col = col.child(
+            value
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim_start_matches('\0')
+                .to_owned(),
+        );
     } else {
         col = col.child(div().font_family("monospace").child(value.clone()));
     }

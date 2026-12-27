@@ -209,9 +209,18 @@ pub enum KeychainError {
     Io(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SleepEvent {
+    Unavailable,
+    Awake,
+    Preparing,
+}
+
 /// Core platform backend trait implemented per OS (`cast-backend-macos`, etc.) and mocked in tests.
 pub trait PlatformBackend: Send + Sync {
-    fn watch_sleep(&self, _notify: &mut dyn FnMut(bool)) {}
+    fn watch_sleep(&self, notify: &mut dyn FnMut(SleepEvent)) {
+        notify(SleepEvent::Unavailable);
+    }
     fn watch_clipboard(&self, _watch: &dyn clipboard::Watch) {}
     fn profile(&self) -> OsProfile;
     fn capabilities(&self) -> BackendCapabilities;
@@ -257,6 +266,7 @@ pub struct MockPlatformBackend {
     pub launched: Mutex<Vec<String>>,
     pub opened: Mutex<Vec<String>>,
     pub clipboard: Mutex<Option<String>>,
+    pub fail_clipboard_write: Mutex<bool>,
     pub locked: Mutex<bool>,
 }
 
@@ -307,6 +317,9 @@ impl PlatformBackend for MockPlatformBackend {
         _concealed: bool,
         _echo_nonce: [u8; 16],
     ) -> Result<(), PlatformError> {
+        if *self.fail_clipboard_write.lock().unwrap() {
+            return Err(PlatformError::Failed("mock write rejected".into()));
+        }
         *self.clipboard.lock().expect("mock clipboard") = Some(text.to_string());
         Ok(())
     }

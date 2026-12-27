@@ -4,7 +4,8 @@ use cast_plugins_builtin::default_builtin_plugins;
 
 #[test]
 fn clipboard_is_a_real_searchable_command_without_preview_payloads() {
-    let cfg = AeroCastConfig::default_for_profile(OsProfile::LinuxX11);
+    let mut cfg = AeroCastConfig::default_for_profile(OsProfile::LinuxX11);
+    cfg.clipboard.enabled = true;
     let plugins = default_builtin_plugins(std::sync::Arc::new(MockPlatformBackend::default()), cfg);
     let plugin = plugins
         .iter()

@@ -928,7 +928,9 @@ impl LauncherState {
                         text: md,
                         concealed: false,
                     });
-                    self.show_hud("Copied Detail Content");
+                    if !self.private_detail() {
+                        self.show_hud("Copied Detail Content");
+                    }
                     debug_assert!(self.assert_invariants().is_ok());
                     return effects;
                 }
@@ -1469,6 +1471,7 @@ mod tests {
     fn clipboard_privacy_echo_normalization_and_pinned_subquota() {
         let mut cfg = AeroCastConfig::default_for_profile(OsProfile::Macos);
         cfg.clipboard.max_items = 4; // max_pinned = 2
+        cfg.clipboard.enabled = true;
         let mut state = LauncherState::new(cfg, BackendCapabilities::all());
 
         // 1Password capture MUST be dropped (I4)

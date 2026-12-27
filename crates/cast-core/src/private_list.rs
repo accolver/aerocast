@@ -74,6 +74,17 @@ impl ViewFrame {
 }
 
 impl LauncherState {
+    pub fn private_detail(&self) -> bool {
+        let OverlayState::Visible { stack, .. } = &self.overlay else {
+            return false;
+        };
+        matches!(stack.as_slice(),[..,parent,top] if parent.private.is_some() && parent.owner_plugin==top.owner_plugin && matches!(top.kind,FrameKind::Detail{..}))
+    }
+    pub fn same_frame(&self, ticket: QueryTicket) -> bool {
+        self.current_ticket().is_some_and(|now| {
+            now.session == ticket.session && now.frame == ticket.frame && now.epoch == ticket.epoch
+        })
+    }
     pub fn private_owner(&self) -> Option<PluginId> {
         let OverlayState::Visible { stack, .. } = &self.overlay else {
             return None;
@@ -153,6 +164,10 @@ impl LauncherState {
         else {
             return false;
         };
+        let selected = f
+            .selected_index
+            .and_then(|i| rendered_items.get(i))
+            .map(|row| row.id.clone());
         for item in rendered_items.iter_mut() {
             item.title.zeroize();
             item.subtitle.zeroize();
@@ -170,7 +185,9 @@ impl LauncherState {
             })
             .map(|r| r.item.clone())
             .collect();
-        f.selected_index = (!rendered_items.is_empty()).then_some(0);
+        f.selected_index = selected
+            .and_then(|id| rendered_items.iter().position(|r| r.id == id))
+            .or_else(|| (!rendered_items.is_empty()).then_some(0));
         f.view_gen = ViewGen(self.next_view_gen);
         self.next_view_gen += 1;
         true

@@ -25,6 +25,8 @@ const PREVIEW_MAX_BYTES: usize = 4096;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
+    #[error("clipboard session invalidated")]
+    Cancelled,
     #[error("clipboard quota exceeded")]
     Quota,
     #[error("sqlite error: {0}")]
@@ -448,6 +450,7 @@ impl Store {
         text: &str,
         source_app_id: Option<&str>,
         wall_now_secs: i64,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<[u8; 16], StorageError> {
         let keys = self.require_keys()?;
         let dedup_hash = blake3::keyed_hash(&keys.clip_dedup_key, text.as_bytes());
@@ -465,6 +468,9 @@ impl Store {
 
         if let Some(uid_vec) = existing {
             if uid_vec.len() == 16 {
+                if cancelled() {
+                    return Err(StorageError::Cancelled);
+                }
                 self.conn.execute(
                     "UPDATE clipboard_items SET last_used_epoch_secs = ?1,
                      rowid=(SELECT max(rowid)+1 FROM clipboard_items) WHERE item_uid = ?2",
@@ -498,6 +504,9 @@ impl Store {
         ]);
         let ct = encrypt_padded(&keys.clip_aead_key, &nonce, &json, &aad)?;
 
+        if cancelled() {
+            return Err(StorageError::Cancelled);
+        }
         self.conn.execute(
             "INSERT INTO clipboard_items
              (item_uid, kind, keyed_dedup_hash, padded_blob_len, created_epoch_secs, last_used_epoch_secs, pinned, nonce, ciphertext)
@@ -521,7 +530,19 @@ impl Store {
         &self,
         limit: usize,
     ) -> Result<Vec<StoredClipboardPreview>, StorageError> {
+        self.list_previews_until(limit, &|| false)
+    }
+
+    pub fn list_previews_until(
+        &self,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<StoredClipboardPreview>, StorageError> {
         let keys = self.require_keys()?;
+        let count: usize =
+            self.conn
+                .query_row("SELECT count(*) FROM clipboard_items", [], |r| r.get(0))?;
+        let per_item = PREVIEW_MAX_BYTES.min(4 * 1024 * 1024 / count.min(limit).max(1));
         let mut stmt = self.conn.prepare(
             "SELECT item_uid, kind, created_epoch_secs, last_used_epoch_secs, pinned, nonce, ciphertext
              FROM clipboard_items
@@ -541,8 +562,10 @@ impl Store {
         })?;
 
         let mut out = Vec::new();
-        let mut remaining = 4 * 1024 * 1024;
         for row in rows {
+            if cancelled() {
+                return Err(StorageError::Cancelled);
+            }
             let (uid_vec, kind, created, last_used, pinned, nonce, ct) = row?;
             if uid_vec.len() != 16 {
                 continue;
@@ -555,17 +578,14 @@ impl Store {
             ]);
             let pt = decrypt_padded(&keys.clip_aead_key, &nonce, &ct, &aad)?;
             let mut rec: ClipboardPayloadRecord = serde_json::from_slice(&pt)?;
-            if rec.preview_4kb.len() > PREVIEW_MAX_BYTES || rec.preview_4kb.len() > remaining {
-                break;
-            }
-            remaining -= rec.preview_4kb.len();
+            let preview = Zeroizing::new(truncate_utf8(&rec.preview_4kb, per_item));
             let mut item_uid = [0u8; 16];
             item_uid.copy_from_slice(&uid_vec);
             out.push(StoredClipboardPreview {
                 characters: rec.payload.chars().count(),
                 words: rec.payload.split_whitespace().count(),
                 item_uid,
-                preview: Zeroizing::new(std::mem::take(&mut rec.preview_4kb)),
+                preview,
                 source_app_id: rec.source_app_id.take(),
                 created_epoch_secs: created,
                 last_used_epoch_secs: last_used,

@@ -306,6 +306,9 @@ impl PlatformBackend for LinuxBackend {
             if let Some(wl_copy) = find_in_path("wl-copy") {
                 return pipe_to_clipboard_helper(&wl_copy, &["--type", mime], bytes);
             }
+            return Err(PlatformError::Unsupported(
+                "Wayland requires wl-copy".into(),
+            ));
         }
 
         if let Some(xclip) = find_in_path("xclip") {
@@ -353,8 +356,10 @@ impl PlatformBackend for LinuxBackend {
     }
 
     #[cfg(target_os = "linux")]
-    fn watch_sleep(&self, notify: &mut dyn FnMut(bool)) {
+    fn watch_sleep(&self, notify: &mut dyn FnMut(cast_platform::SleepEvent)) {
+        use cast_platform::SleepEvent::*;
         use zbus::blocking::{Connection, Proxy};
+        use zbus::zvariant::OwnedFd;
         const LOGIN: &str = "org.freedesktop.login1";
         loop {
             if let Ok(bus) = Connection::system()
@@ -367,15 +372,42 @@ impl PlatformBackend for LinuxBackend {
                 && let Ok(changes) = manager.receive_signal("PrepareForSleep")
                 && let Ok(initial) = manager.get_property::<bool>("PreparingForSleep")
             {
-                notify(initial);
-                for signal in changes {
-                    let Ok(sleeping) = signal.body().deserialize::<bool>() else {
-                        break;
-                    };
-                    notify(sleeping);
+                let inhibit = || -> zbus::Result<OwnedFd> {
+                    manager.call(
+                        "Inhibit",
+                        &(
+                            "sleep",
+                            "AeroCast",
+                            "Purge private clipboard session",
+                            "delay",
+                        ),
+                    )
+                };
+                if let Ok(fd) = inhibit() {
+                    let mut guard = Some(fd);
+                    if initial {
+                        notify(Preparing);
+                        drop(guard.take());
+                    } else {
+                        notify(Awake);
+                    }
+                    for signal in changes {
+                        let Ok(sleeping) = signal.body().deserialize::<bool>() else {
+                            break;
+                        };
+                        if sleeping {
+                            // The callback waits for Brain and storage, bounded by the daemon.
+                            notify(Preparing);
+                            drop(guard.take());
+                        } else {
+                            let Ok(fd) = inhibit() else { break };
+                            guard = Some(fd);
+                            notify(Awake);
+                        }
+                    }
                 }
-                notify(true);
             }
+            notify(Unavailable);
             std::thread::sleep(std::time::Duration::from_secs(2));
         }
     }

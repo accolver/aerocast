@@ -16,9 +16,50 @@ impl Store {
         now: i64,
         limits: ClipboardLimits,
     ) -> Result<[u8; 16], StorageError> {
+        self.capture_until(text, source, now, limits, &|| false)
+    }
+
+    pub fn capture_until(
+        &self,
+        text: &str,
+        source: Option<&str>,
+        now: i64,
+        limits: ClipboardLimits,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<[u8; 16], StorageError> {
         self.require_keys()?;
+        // Reject oversized fallback items before cloning, serializing or allocating
+        // padded buffers. JSON escapes can make a short control-heavy string large.
+        if text.len().saturating_add(source.unwrap_or_default().len()) > limits.bytes {
+            return Err(StorageError::Quota);
+        }
+        let escaped = |s: &str| {
+            s.bytes()
+                .map(|b| match b {
+                    b'"' | b'\\' | 8 | 9 | 10 | 12 | 13 => 2usize,
+                    0..=31 => 6,
+                    _ => 1,
+                })
+                .sum::<usize>()
+        };
+        let projected = escaped(text)
+            + escaped(source.unwrap_or_default())
+            + escaped(&Zeroizing::new(truncate_utf8(
+                cast_platform::clipboard::preview(text).unwrap_or(text),
+                PREVIEW_MAX_BYTES,
+            )))
+            + 96;
+        if projected > limits.bytes {
+            return Err(StorageError::Quota);
+        }
+        if cancelled() {
+            return Err(StorageError::Cancelled);
+        }
         let tx = self.conn.unchecked_transaction()?;
-        let id = self.insert_text(text, source, now)?;
+        let id = self.insert_text(text, source, now, cancelled)?;
+        if cancelled() {
+            return Err(StorageError::Cancelled);
+        }
         let removed = self.evict(now, limits)?;
         if !tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM clipboard_items WHERE item_uid=?1)",
@@ -26,6 +67,9 @@ impl Store {
             |r| r.get::<_, bool>(0),
         )? {
             return Err(StorageError::Quota);
+        }
+        if cancelled() {
+            return Err(StorageError::Cancelled);
         }
         tx.commit()?;
         if removed {

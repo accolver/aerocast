@@ -84,3 +84,47 @@ fn clipboard_no_payload_or_source_on_disk_and_aead_rejects_swapped_uid() {
     assert!(db.decrypt_clipboard_item(&[0; 16]).is_err());
     assert!(db.list_clipboard_previews(10).is_err());
 }
+#[test]
+fn all_rows_remain_reachable_when_preview_budget_is_exhausted() {
+    let mut db = Store::memory().unwrap();
+    db.unlock_with_keychain(&MemKeychain::empty(), 0);
+    let base = "✨".repeat(1366);
+    for n in 0..1027 {
+        db.insert_text(&format!("{n:04}{base}"), None, n, &|| false)
+            .unwrap();
+    }
+    let rows = db.list_clipboard_previews(10000).unwrap();
+    assert_eq!(rows.len(), 1027);
+    assert!(rows.last().unwrap().preview.starts_with("0000"));
+    assert!(rows.iter().map(|r| r.preview.capacity()).sum::<usize>() <= 4 * 1024 * 1024);
+}
+
+#[test]
+fn cancel_between_decryptions_and_before_commit() {
+    let mut db = Store::memory().unwrap();
+    db.unlock_with_keychain(&MemKeychain::empty(), 0);
+    let limits = ClipboardLimits {
+        items: 4,
+        bytes: 2048,
+        ttl: 10,
+    };
+    for text in ["one", "two", "three"] {
+        db.capture(text, None, 1, limits).unwrap();
+    }
+    let calls = std::cell::Cell::new(0);
+    let cancel = || {
+        calls.set(calls.get() + 1);
+        calls.get() >= 2
+    };
+    assert!(db.list_previews_until(4, &cancel).is_err());
+    assert_eq!(calls.get(), 2);
+    calls.set(0);
+    assert!(db.capture_until("four", None, 2, limits, &cancel).is_err());
+    assert_eq!(db.list_clipboard_previews(4).unwrap().len(), 3);
+    calls.set(0);
+    assert!(matches!(
+        db.capture_until(&"x".repeat(4096), None, 2, limits, &cancel),
+        Err(StorageError::Quota)
+    ));
+    assert_eq!(calls.get(), 0);
+}

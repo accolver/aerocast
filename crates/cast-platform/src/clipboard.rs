@@ -14,6 +14,12 @@ pub struct Policy {
 }
 
 impl Policy {
+    /// macOS exposes a foreground application, not a verified pasteboard owner.
+    /// Use the samples only to veto, never to authorize a strict-source read.
+    pub fn allows_foreground(&self, before: Option<&str>, after: Option<&str>) -> bool {
+        self.unknown && before == after && self.allows(before) && self.allows(after)
+    }
+
     pub fn allows(&self, source: Option<&str>) -> bool {
         match source.map(str::trim).filter(|s| !s.is_empty()) {
             Some(s) => !self.excluded.iter().any(|id| id.eq_ignore_ascii_case(s)),

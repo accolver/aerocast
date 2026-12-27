@@ -40,6 +40,32 @@ fn current(watch: &dyn Watch, p: &Policy) -> bool {
         .is_some_and(|c| c.epoch == p.epoch && c.revision == p.revision)
 }
 
+#[test]
+fn interrupted_transfer_retains_replacement_owner() {
+    use x11rb::protocol::{Event, xfixes::SelectionNotifyEvent};
+    let mut pending = None;
+    for owner in [7, 12] {
+        let event = Event::XfixesSelectionNotify(SelectionNotifyEvent {
+            owner,
+            ..Default::default()
+        });
+        assert!(interrupted(event, &mut pending).is_none());
+    }
+    assert!(matches!(pending,Some(Event::XfixesSelectionNotify(e)) if e.owner==12));
+}
+
+fn interrupted(
+    event: x11rb::protocol::Event,
+    pending: &mut Option<x11rb::protocol::Event>,
+) -> Option<x11rb::protocol::Event> {
+    if matches!(event, x11rb::protocol::Event::XfixesSelectionNotify(_)) {
+        *pending = Some(event);
+        None
+    } else {
+        Some(event)
+    }
+}
+
 fn x11(watch: &dyn Watch, p: &Policy) -> Result<()> {
     use x11rb::{
         connection::Connection,
@@ -73,8 +99,13 @@ fn x11(watch: &dyn Watch, p: &Policy) -> Result<()> {
     c.xfixes_select_selection_input(win, clip, SelectionEventMask::SET_SELECTION_OWNER)?
         .check()?;
     watch.status("X11 XFixes; source via owner WM_CLASS when available");
+    let mut pending = None;
     while current(watch, p) {
-        let Some(event) = c.poll_for_event()? else {
+        let event = match pending.take() {
+            Some(event) => Some(event),
+            None => c.poll_for_event()?,
+        };
+        let Some(event) = event else {
             std::thread::sleep(Duration::from_millis(80));
             continue;
         };
@@ -84,7 +115,7 @@ fn x11(watch: &dyn Watch, p: &Policy) -> Result<()> {
         if change.owner == 0 {
             continue;
         }
-        let class = c
+        let Ok(class) = c
             .get_property(
                 false,
                 change.owner,
@@ -93,11 +124,17 @@ fn x11(watch: &dyn Watch, p: &Policy) -> Result<()> {
                 0,
                 256,
             )?
-            .reply()?;
+            .reply()
+        else {
+            continue;
+        };
         if class.bytes_after != 0 {
             continue;
         }
-        let ids = std::str::from_utf8(&class.value)?
+        let Ok(class) = std::str::from_utf8(&class.value) else {
+            continue;
+        };
+        let ids = class
             .split('\0')
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>();
@@ -105,7 +142,7 @@ fn x11(watch: &dyn Watch, p: &Policy) -> Result<()> {
         if !p.allows(source) || ids.iter().any(|id| !p.allows(Some(id))) {
             continue;
         }
-        let read = |target, cap: usize| -> Result<GetPropertyReply> {
+        let mut read = |target, cap: usize| -> Result<GetPropertyReply> {
             if c.get_selection_owner(clip)?.reply()?.owner != change.owner {
                 return Err("owner changed".into());
             }
@@ -113,10 +150,17 @@ fn x11(watch: &dyn Watch, p: &Policy) -> Result<()> {
             c.flush()?;
             let start = Instant::now();
             while start.elapsed() < Duration::from_secs(1) && current(watch, p) {
-                match c.poll_for_event()? {
-                    Some(Event::XfixesSelectionNotify(_)) => return Err("selection changed".into()),
-                    Some(Event::SelectionNotify(e))
+                let event = match c.poll_for_event()? {
+                    Some(e) => interrupted(e, &mut pending).ok_or("selection changed")?,
+                    None => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                };
+                match event {
+                    Event::SelectionNotify(e)
                         if e.requestor == win
+                            && e.time == change.selection_timestamp
                             && e.target == target
                             && e.selection == clip
                             && e.property == prop =>
@@ -144,20 +188,28 @@ fn x11(watch: &dyn Watch, p: &Policy) -> Result<()> {
             }
             Err("selection timeout".into())
         };
-        let offered = read(targets, 4096)?;
+        let Ok(offered) = read(targets, 4096) else {
+            continue;
+        };
         if offered.type_ != u32::from(AtomEnum::ATOM) {
             continue;
         }
         let Some(atoms) = offered.value32() else {
             continue;
         };
-        let mut types = Vec::new();
-        for id in atoms {
-            types.push(String::from_utf8(c.get_atom_name(id)?.reply()?.name)?);
-        }
+        let Ok(types) = atoms
+            .map(|id| -> Result<String> {
+                Ok(String::from_utf8(c.get_atom_name(id)?.reply()?.name)?)
+            })
+            .collect::<Result<Vec<_>>>()
+        else {
+            continue;
+        };
         let Some(mime) = choose(&types) else { continue };
         let target = atom(mime.as_bytes())?;
-        let data = read(target, p.cap)?;
+        let Ok(data) = read(target, p.cap) else {
+            continue;
+        };
         let raw = Zeroizing::new(data.value);
         if data.type_ == target
             && data.format == 8
