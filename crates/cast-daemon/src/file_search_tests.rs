@@ -1,0 +1,177 @@
+use super::*;
+use cast_platform::MockPlatformBackend;
+use cast_protocol::{ActionId, FrameId, ListItem, ViewNode};
+use std::time::Duration;
+
+type Updates = std::sync::mpsc::Receiver<Box<dyn FnOnce(&mut BrainHost) + Send>>;
+
+fn setup(enabled: bool) -> (BrainHost, Updates, Arc<MockPlatformBackend>) {
+    let mock = Arc::new(MockPlatformBackend::default());
+    let backend: Arc<dyn PlatformBackend> = mock.clone();
+    let cfg = AeroCastConfig::parse_for_profile(
+        &format!("[scripts]\ndirectories=[]\n[plugins.\"builtin.files\"]\nenabled={enabled}"),
+        OsProfile::Macos,
+    )
+    .unwrap();
+    let (mut state, plugins) = index_catalog(cfg, &backend, vec![], &HashMap::new()).unwrap();
+    state.show(None, SimInstant(0), SimWallTime(0));
+    let (sender, updates) = BrainSender::channel(0);
+    let store = Arc::new(Mutex::new(None));
+    let mut brain = BrainHost {
+        mailbox: UiMailbox::new(state.snapshot(), |_| {}),
+        workers: Workers::new(&sender, store.clone()),
+        sender,
+        state,
+        backend,
+        plugins,
+        store,
+        boot_instant: Instant::now(),
+    };
+    query(&mut brain, "Search Files");
+    (brain, updates, mock)
+}
+
+fn list(b: &BrainHost) -> (FrameId, Vec<ListItem>, bool) {
+    let Some(ViewNode::List {
+        frame_id,
+        sections,
+        is_loading,
+        ..
+    }) = b.state.snapshot().active_view
+    else {
+        panic!("expected list")
+    };
+    (
+        frame_id,
+        sections.into_iter().flat_map(|s| s.items).collect(),
+        is_loading,
+    )
+}
+
+fn query(b: &mut BrainHost, text: &str) {
+    b.handle_intent(UiIntent::QueryChanged {
+        session_id: b.state.snapshot().session_id.unwrap(),
+        frame_id: list(b).0,
+        query: text.into(),
+    });
+}
+
+fn activate(b: &mut BrainHost, item: &ListItem, action: ActionId) {
+    b.handle_intent(UiIntent::Activate {
+        session_id: b.state.snapshot().session_id.unwrap(),
+        frame_id: list(b).0,
+        target_item_id: item.id.clone(),
+        action_id: action,
+    });
+}
+
+fn enter(b: &mut BrainHost, updates: &Updates) {
+    let (root, items, _) = list(b);
+    let command = items
+        .iter()
+        .find(|i| i.stable_key.as_str() == "builtin.files:search")
+        .expect("Search Files root command");
+    activate(b, command, command.actions[0].id.clone());
+    updates.recv_timeout(Duration::from_secs(2)).unwrap()(b);
+    assert_ne!(root, list(b).0);
+    assert!(list(b).1.is_empty());
+    assert!(b.state.active_root_query().is_none());
+}
+
+#[test]
+fn files_disabled_removes_command() {
+    let (b, _, _) = setup(false);
+    assert!(!b.plugins.contains_key(&PluginId::new("builtin.files")));
+    assert!(!list(&b).1.iter().any(|i| i.title == "Search Files"));
+}
+
+#[test]
+fn files_pending_result_dropped_on_catalog_reload() {
+    let (mut b, updates, mock) = setup(true);
+    *mock.files.lock().unwrap() = vec!["/private/secret".into()];
+    enter(&mut b, &updates);
+    query(&mut b, "secret");
+    let late = updates.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (disabled, _, _) = setup(false);
+    b.state
+        .install_catalog(disabled.state, SimInstant(1), SimWallTime(1));
+    let before = b.state.snapshot();
+    late(&mut b);
+    assert_eq!(b.state.snapshot(), before);
+}
+
+#[test]
+fn files_blank_and_invalid_query_leave_no_actionable_rows() {
+    let (mut b, updates, _) = setup(true);
+    enter(&mut b, &updates);
+    query(&mut b, "   ");
+    assert!(!list(&b).2);
+    assert!(updates.try_recv().is_err());
+    query(&mut b, "bad\0query");
+    updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut b);
+    assert!(!list(&b).2);
+    assert!(list(&b).1.is_empty());
+    let Some(ViewNode::List {
+        empty_state: Some(empty),
+        ..
+    }) = b.state.snapshot().active_view
+    else {
+        panic!()
+    };
+    assert_eq!(empty.title, "Search failed");
+}
+
+#[test]
+fn files_latest_only_stale_activation_rejected_and_opens_exact_path() {
+    let (mut b, updates, mock) = setup(true);
+    *mock.files.lock().unwrap() = vec!["/tmp/old".into(), "/tmp/new file".into()];
+    enter(&mut b, &updates);
+    query(&mut b, "old");
+    assert!(list(&b).2);
+    let stale = updates.recv_timeout(Duration::from_secs(2)).unwrap();
+    for n in 0..150 {
+        query(&mut b, &format!("unused{n}"));
+    }
+    query(&mut b, "new");
+    stale(&mut b);
+    assert!(list(&b).1.is_empty());
+    while list(&b).2 {
+        updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut b);
+    }
+    let old_item = list(&b).1.remove(0);
+    assert_eq!(old_item.title, "new file");
+    query(&mut b, "old");
+    assert!(list(&b).1.is_empty());
+    updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut b);
+    let item = list(&b).1.remove(0);
+    activate(&mut b, &old_item, old_item.actions[0].id.clone());
+    activate(&mut b, &item, ActionId("forged".into()));
+    activate(&mut b, &item, item.actions[0].id.clone());
+    updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut b);
+    assert_eq!(*mock.opened.lock().unwrap(), ["/tmp/old"]);
+    assert!(!b.state.is_visible());
+}
+
+#[test]
+fn files_escape_clears_then_pops_and_late_results_cannot_cross_frames_or_lock() {
+    let (mut b, updates, _) = setup(true);
+    let root = list(&b).0;
+    let session_id = b.state.snapshot().session_id.unwrap();
+    enter(&mut b, &updates);
+    query(&mut b, "a");
+    let stale = updates.recv_timeout(Duration::from_secs(2)).unwrap();
+    b.handle_intent(UiIntent::Escape { session_id });
+    assert!(list(&b).1.is_empty() && !list(&b).2);
+    b.handle_intent(UiIntent::Escape { session_id });
+    assert_eq!(list(&b).0, root);
+    assert_eq!(b.state.active_root_query().unwrap().1, "Search Files");
+    enter(&mut b, &updates);
+    query(&mut b, "a");
+    stale(&mut b);
+    assert!(list(&b).2);
+    let late = updates.recv_timeout(Duration::from_secs(2)).unwrap();
+    b.state.on_session_locked();
+    late(&mut b);
+    assert!(!b.state.is_visible());
+    assert!(b.state.assert_invariants().is_ok());
+}

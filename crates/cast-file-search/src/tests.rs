@@ -1,0 +1,85 @@
+use super::*;
+use std::time::{Duration, Instant};
+
+#[test]
+fn fd_uses_literal_full_paths_after_option_terminator() {
+    let q = "-e $(touch pwn) ' []*.pdf";
+    let cmd = fd("fdfind", q, "/home/a user".as_ref());
+    let args: Vec<_> = cmd
+        .as_std()
+        .get_args()
+        .map(|a| a.to_str().unwrap())
+        .collect();
+    assert!(args.contains(&"--fixed-strings"));
+    assert!(args.contains(&"--full-path"));
+    assert!(args.contains(&"--print0"));
+    assert!(args.ends_with(&["--", q, "/home/a user"]));
+}
+
+#[test]
+fn spotlight_predicate_cannot_be_terminated_by_user_text() {
+    let cmd = spotlight(r#"a" || * = ? \test"#);
+    let args: Vec<_> = cmd
+        .as_std()
+        .get_args()
+        .map(|a| a.to_str().unwrap())
+        .collect();
+    assert_eq!(
+        args,
+        ["-0", r#"kMDItemFSName == "*a\" || \* = \? \\test*"cd"#]
+    );
+}
+
+#[test]
+fn bounded_exact_paths_only() {
+    let mut cmd = Command::new("/usr/bin/printf");
+    cmd.arg(r"relative\0https://a\0/tmp/bad\nfile\0/tmp/bad \0/tmp/\377\0/tmp/one\0/tmp/one\0/tmp/二\0/tmp/three\0");
+    assert_eq!(run(cmd, 2, &|| false).unwrap(), ["/tmp/one", "/tmp/二"]);
+}
+
+#[test]
+fn truncated_output_nonzero_exit_and_oversize_are_errors() {
+    for (program, args) in [
+        ("/usr/bin/printf", vec!["/tmp/truncated"]),
+        ("/usr/bin/false", vec![]),
+        ("/usr/bin/printf", vec!["%1000000s", "x"]),
+    ] {
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        assert!(run(cmd, 5, &|| false).is_err());
+    }
+}
+
+#[test]
+fn cancellation_interrupts_silent_child() {
+    let start = Instant::now();
+    let mut cmd = Command::new("/bin/sleep");
+    cmd.arg("20");
+    assert!(run(cmd, 5, &|| start.elapsed() > Duration::from_millis(50)).is_err());
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn blank_invalid_or_cancelled_queries_never_spawn() {
+    for q in ["", "   ", "\0", "line\nbreak", &"x".repeat(1025)] {
+        assert!(linux(q, "/missing".as_ref(), 5, &|| false).is_err());
+    }
+    assert!(linux("name", "/missing".as_ref(), 0, &|| false).is_err());
+    assert!(linux("name", "/missing".as_ref(), 5, &|| true).is_err());
+}
+
+#[test]
+fn real_linux_search_matches_directory_and_literal_filename() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("A folder");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("-[a]*.pdf");
+    std::fs::write(&file, "").unwrap();
+    std::fs::write(dir.join("ab.pdf"), "").unwrap();
+    for query in ["-[a]*", "folder/-[a]"] {
+        assert_eq!(
+            linux(query, home.path(), 5, &|| false).unwrap(),
+            [file.to_str().unwrap()]
+        );
+    }
+}

@@ -11,6 +11,8 @@
 
 mod stdio_host;
 mod workers;
+#[cfg(test)]
+mod file_search_tests;
 use workers::{BrainSender, Workers};
 
 use cast_config::AeroCastConfig;

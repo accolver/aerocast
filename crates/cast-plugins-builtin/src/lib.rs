@@ -24,6 +24,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
+#[cfg(test)]
+mod file_tests;
+
 /// Returns all default Tier-0 built-in plugins conforming to `BuiltinPlugin`.
 pub fn default_builtin_plugins(
     backend: Arc<dyn PlatformBackend>,
