@@ -47,6 +47,7 @@ struct MailboxState {
     snapshot: UiSnapshot,
     purged: bool,
     clipboard: VecDeque<String>,
+    clipboard_read: Option<std::sync::mpsc::SyncSender<Option<String>>>,
 }
 
 fn clear_private_text(snapshot: &mut UiSnapshot) {
@@ -104,6 +105,9 @@ pub struct UiMailbox {
     on_ready: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
 }
 
+#[cfg(test)]
+mod snippet_tests;
+
 impl UiMailbox {
     pub fn new<F>(initial: UiSnapshot, intent_tx: F) -> Self
     where
@@ -115,6 +119,7 @@ impl UiMailbox {
                 snapshot: initial,
                 purged: false,
                 clipboard: VecDeque::new(),
+                clipboard_read: None,
             })),
             intent_tx: Arc::new(intent_tx),
             on_ready: Arc::new(Mutex::new(None)),
@@ -150,19 +155,62 @@ impl UiMailbox {
                 state.snapshot = UiSnapshot::hidden(lock_epoch);
                 state.clipboard.drain(..).for_each(|mut s| s.zeroize());
             }
-            BrainToUi::WriteClipboard {
-                mut text,
-                lock_epoch,
-            } => {
-                if state.purged || lock_epoch != epoch || state.clipboard.len() >= 8 {
-                    text.zeroize();
-                } else {
-                    state.clipboard.push_back(text);
-                }
+            BrainToUi::WriteClipboard { text, lock_epoch } => {
+                Self::enqueue(&mut state, text, lock_epoch);
                 return;
             }
         }
+        state.clipboard_read = None;
         state.revision = state.revision.wrapping_add(1);
+    }
+
+    /// One focused, user-initiated read. Any new snapshot or purge cancels it.
+    pub fn request_clipboard(
+        &self,
+        epoch: u64,
+    ) -> Option<std::sync::mpsc::Receiver<Option<String>>> {
+        let mut state = self.latest.lock().expect("mailbox lock");
+        if !state.snapshot.visible
+            || state.purged
+            || state.snapshot.lock_epoch != epoch
+            || state.clipboard_read.is_some()
+        {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        state.clipboard_read = Some(tx);
+        Some(rx)
+    }
+
+    /// Service at most one pending request on the platform UI thread.
+    pub fn service_read(&self, read: impl FnOnce() -> Option<String>) {
+        // Never hold the mailbox mutex across a platform clipboard read.
+        let (revision, tx) = {
+            let mut state = self.latest.lock().expect("mailbox lock");
+            let Some(tx) = state.clipboard_read.take() else {
+                return;
+            };
+            (state.revision, tx)
+        };
+        let mut value = read();
+        if self.latest.lock().expect("mailbox lock").revision == revision {
+            let _ = tx.try_send(value);
+        } else {
+            value.zeroize();
+        }
+    }
+
+    pub fn queue_clipboard(&self, text: String, epoch: u64) -> bool {
+        Self::enqueue(&mut self.latest.lock().expect("mailbox lock"), text, epoch)
+    }
+
+    fn enqueue(state: &mut MailboxState, mut text: String, epoch: u64) -> bool {
+        if state.purged || state.snapshot.lock_epoch != epoch || state.clipboard.len() >= 8 {
+            text.zeroize();
+            return false;
+        }
+        state.clipboard.push_back(text);
+        true
     }
 
     pub fn read_latest(&self) -> (u64, UiSnapshot) {
@@ -259,6 +307,7 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                 // Drain UI-assisted clipboard writes BEFORE closing any Wayland surface so the
                 // active focus serial is still valid for `wl_data_device.set_selection`.
                 cx.update(|cx| {
+                    mb_poll.service_read(|| cx.read_from_clipboard().and_then(|item| item.text()));
                     mb_poll.consume_clipboard(|text| {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
                     })

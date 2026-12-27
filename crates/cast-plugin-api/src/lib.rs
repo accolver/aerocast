@@ -404,6 +404,8 @@ pub struct InlineProviderResult {
 /// Execution outcome returned by a plugin command or action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PluginActionOutcome {
+    /// Resolve placeholders only after validating a live launcher activation.
+    InsertTemplate { template: String },
     Done {
         hide_overlay: bool,
         hud: Option<String>,

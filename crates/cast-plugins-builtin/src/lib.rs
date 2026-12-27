@@ -24,6 +24,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
+pub mod snippets;
+pub use snippets::SnippetsPlugin;
+
 /// Returns all default Tier-0 built-in plugins conforming to `BuiltinPlugin`.
 pub fn default_builtin_plugins(
     backend: Arc<dyn PlatformBackend>,
@@ -40,7 +43,7 @@ pub fn default_builtin_plugins(
         Box::new(ScriptsPlugin {
             config: config.clone(),
         }),
-        Box::new(SnippetsPlugin),
+        Box::new(SnippetsPlugin::load(&config)),
         Box::new(EmojiPlugin),
         Box::new(AeroGridPlugin { config }),
         Box::new(SystemPlugin { backend }),
@@ -631,82 +634,6 @@ fn run_script(
         }
         result
     })
-}
-
-/// Tier-0 Plugin: `builtin.snippets` (dotfiles-friendly text templates)
-pub struct SnippetsPlugin;
-
-impl BuiltinPlugin for SnippetsPlugin {
-    fn manifest(&self) -> PluginManifest {
-        builtin_manifest(
-            "builtin.snippets",
-            "Snippets",
-            "Expandable text templates from ~/.config/aerocast/snippets.toml",
-            vec![CommandContribution {
-                id: "index".into(),
-                title: "Snippets".into(),
-                subtitle: None,
-                mode: CommandMode::RootItemProvider,
-                keywords: vec!["snippet".into(), "template".into()],
-                prefix: None,
-                interval_secs: None,
-                arguments: Vec::new(),
-                preferences: Vec::new(),
-            }],
-        )
-    }
-
-    fn root_items(&self) -> Vec<CatalogEntry> {
-        let builtins = [
-            ("shrug", "Shrug ¯\\_(ツ)_/¯", "¯\\_(ツ)_/¯", vec!["shrug", "kaomoji"]),
-            ("lgtm", "LGTM Review Approval", "LGTM! Clean architecture and solid tests.", vec!["pr", "review", "lgtm"]),
-            ("iso-date", "Today's ISO Date Template", "2026-12-26", vec!["date", "today"]),
-        ];
-        builtins
-            .into_iter()
-            .map(|(id, title, body, kws)| {
-                let mut payload = BTreeMap::new();
-                payload.insert("body".into(), body.into());
-                CatalogEntry {
-                    stable_key: StableCommandKey::new("builtin.snippets", id),
-                    plugin_id: PluginId::new("builtin.snippets"),
-                    title: title.into(),
-                    subtitle: Some(body.into()),
-                    keywords: kws.into_iter().map(String::from).collect(),
-                    icon: IconSpec::Badge {
-                        text: "SN".into(),
-                        accent: "#8B5CF6".into(),
-                    },
-                    category: "Snippet".into(),
-                    priority: 4,
-                    actions: vec![ActionNode {
-                        id: ActionId("copy".into()),
-                        title: "Copy Snippet".into(),
-                        shortcut: Some("Enter".into()),
-                        destructive: false,
-                        section: None,
-                    }],
-                    payload,
-                }
-            })
-            .collect()
-    }
-
-    fn execute(
-        &self,
-        _stable_key: &StableCommandKey,
-        _action_id: &str,
-        payload: &BTreeMap<String, String>,
-        _fallback_text: Option<&str>,
-    ) -> PluginActionOutcome {
-        let body = payload.get("body").cloned().unwrap_or_default();
-        PluginActionOutcome::CopyToClipboard {
-            text: body,
-            concealed: false,
-            hud: Some("Snippet Copied".into()),
-            hide_overlay: true,
-        }
-    }
 }
 
 /// Tier-0 Plugin: `builtin.emoji` (offline bundled Emoji & Unicode Symbol picker)

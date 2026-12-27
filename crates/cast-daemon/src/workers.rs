@@ -1,4 +1,5 @@
 //! Bounded queues. Only the Brain thread owns and mutates LauncherState.
+mod snippets;
 use super::*;
 use cast_platform::FrontmostApp;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -270,7 +271,6 @@ impl BrainHost {
                                 return;
                             }
                             brain.complete(plugin_id, outcome);
-                            brain.publish_snapshot();
                         }));
                     });
                 }
@@ -315,6 +315,12 @@ impl BrainHost {
 
     fn complete(&mut self, plugin_id: PluginId, outcome: PluginActionOutcome) {
         let hide = match outcome {
+            PluginActionOutcome::InsertTemplate { template } => {
+                if plugin_id.as_str() == "builtin.snippets" {
+                    self.expand_template(template);
+                }
+                return;
+            }
             PluginActionOutcome::Done {
                 hide_overlay,
                 hud,
@@ -357,8 +363,12 @@ impl BrainHost {
         if hide {
             self.state.hide(false, self.now_monotonic());
         }
+        self.publish_snapshot();
     }
 }
+
+#[cfg(test)]
+mod snippet_tests;
 
 #[cfg(test)]
 mod tests {

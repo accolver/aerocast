@@ -17,12 +17,18 @@ pub struct AeroCastConfig {
     pub ipc: IpcConfig,
     pub clipboard: ClipboardConfig,
     pub scripts: ScriptsConfig,
+    pub snippets: SnippetsConfig,
     pub aerogrid: AeroGridConfig,
     pub plugins_runtime: PluginRuntimeConfig,
     pub plugin_overrides: BTreeMap<String, PluginOverrideConfig>,
     pub aliases: BTreeMap<String, String>,
     pub hotkeys: BTreeMap<String, String>,
     pub quicklinks: Vec<QuicklinkConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnippetsConfig {
+    pub file: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +190,9 @@ impl AeroCastConfig {
             plugin_overrides: BTreeMap::new(),
             aliases,
             hotkeys,
+            snippets: SnippetsConfig {
+                file: "~/.config/aerocast/snippets.toml".into(),
+            },
             quicklinks: vec![
                 QuicklinkConfig {
                     id: "web-search".into(),
@@ -474,6 +483,16 @@ fn apply_layer(cfg: &mut AeroCastConfig, table: &toml::map::Map<String, toml::Va
                     }
                 }
             }
+        }
+    }
+
+    if let Some(snippets) = table.get("snippets") {
+        match snippets.as_table().map(|t| t.get("file")) {
+            Some(None) => {}
+            Some(Some(toml::Value::String(path))) if !path.trim().is_empty() => {
+                cfg.snippets.file.clone_from(path);
+            }
+            _ => errors.push("snippets.file must be a nonempty path".into()),
         }
     }
 
