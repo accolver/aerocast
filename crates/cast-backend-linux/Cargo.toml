@@ -11,6 +11,8 @@ serde.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = "5.19"
+x11rb = { version = "0.13", features = ["xfixes"] }
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

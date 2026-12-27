@@ -18,6 +18,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+#[cfg(target_os = "linux")]
+mod snippet_clipboard;
+
 /// Runtime diagnostics reported by `aerocast doctor` on Linux / Bazzite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinuxDiagnostics {
@@ -271,6 +274,17 @@ impl PlatformBackend for LinuxBackend {
         // Active-window attribution via KWin/wlr/GNOME-bridge lands in full v0.3.0;
         // prototype returns None cleanly.
         None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_filtered_text(
+        &self,
+        policy: &cast_platform::ClipboardTextPolicy,
+    ) -> Option<cast_platform::ClipboardCapture> {
+        if self.profile != OsProfile::LinuxX11 {
+            return None;
+        }
+        snippet_clipboard::read(policy)
     }
 
     fn write_clipboard(

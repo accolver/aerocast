@@ -25,13 +25,13 @@ are labeled. The template body does not appear in the search catalog.
 
 * `{date}` and `{time}` use one local timestamp at expansion, in `YYYY-MM-DD`
   and 24-hour `HH:MM:SS` format.
-* `{clipboard}` requests current plain text once on activation. **The current
-  Linux and macOS backends do not yet provide verified reads**, so templates
-  using this token fail with “Clipboard text unavailable” and leave the
-  clipboard unchanged. Other templates work without a clipboard read.
-  With a provider, substitutions are literal, even if they contain braces.
-  Disabled clipboard access, missing attribution, excluded apps, sensitive
-  formats, file offers, timeout or oversize data abort the action.
+* `{clipboard}` requests current plain text once on activation on **Linux X11**.
+  Substitutions are literal, even if they contain braces. Disabled clipboard
+  access, missing attribution, excluded apps, sensitive formats, file offers,
+  timeout or oversize data abort the action. On Wayland (including XWayland)
+  and macOS this token fails with “Clipboard text unavailable” because the
+  backend cannot verify the source. The clipboard is left unchanged on failure.
+  Other templates work without a clipboard read.
 * `{cursor}` marks the desired insertion point. Use it at most once. Copy
   omits the marker and shows how many left-arrow presses follow paste,
   counting Unicode grapheme clusters. A marker inside a cluster after
@@ -68,17 +68,31 @@ names are nonblank, with no controls, up to 256 UTF-8 bytes. Unknown fields,
 duplicate IDs, NULs, and empty or marker-only bodies are invalid. Expansion
 is capped at 1 MiB. Files are plaintext.
 
-### Clipboard provider integration
+### X11 clipboard limits
 
-Implement `PlatformBackend::read_filtered_text(&ClipboardTextPolicy)` through
-the clipboard provider's source and format gates. Check the offer before
-fetching bytes, read only plain text, enforce the policy byte cap (at most
-1 MiB) and absolute two-second deadline while reading, and return `None` if
-source or sensitivity cannot be verified. Snippets always require attribution
-even if history allows unknown sources. The daemon rechecks the returned
-capture and bounds the wait independently. An uncooperative provider can
-still occupy the single clipboard worker until it returns; no UI thread waits
-for the read. There is no raw GPUI read or path-to-string conversion.
+The reader uses the X11 `CLIPBOARD` selection, not `PRIMARY`, the active
+window or history. It requires XFixes and a selection owner with a complete
+`WM_CLASS` (two nonempty ASCII fields, at most 1 KiB together). Both fields
+are checked against the configured exclusions before requesting `TARGETS`.
+The reader rechecks the window ID and both fields before and after the text
+transfer and rejects selection changes. Attribution is required even if
+history allows unknown sources. `WM_CLASS` is client-supplied, not authenticated;
+an intermediary clipboard manager may be the owner instead of the original
+application. Owners without a usable class are rejected.
+
+The entire offer must contain only recognized plain-text or X11 conversion
+targets (at most 128 targets). The reader prefers `UTF8_STRING`, then UTF-8
+`text/plain`, then unqualified `text/plain` if it decodes as UTF-8. A private
+marker, unknown format, file list, image or HTML representation disqualifies
+the whole offer, even if text is also available. Incremental (`INCR`),
+truncated, empty, NUL-containing and invalid UTF-8 results are rejected.
+There is no raw GPUI read or file-to-path conversion.
+
+The cap is the smaller of the policy limit and 1 MiB. One absolute deadline
+(at most two seconds) covers connection, metadata and transfer. If a blocking
+X server call outlives it, the result is discarded. At most one such helper
+thread can remain blocked; further reads fail until it exits or the daemon
+restarts. The daemon checks the returned capture and bounds its wait separately.
 
 ## Verification record
 
@@ -112,3 +126,13 @@ paths and `RUST_FONTCONFIG_DLOPEN=1`, via `heavy.cjs wait` / `claim`:
   passed 39 tests (23 snippet tests), one latency test ignored. The mock
   provider covers verified input and rejected captures. A deliberately busy
   clipboard lane verifies timeout and rejection of late reads.
+
+### Native X11 reader
+
+* Red: `cargo test -j 3 -p cast-backend-linux x11_snippet` against the
+  unavailable reader failed five tests (success, owner checks, mixed offers,
+  ownership changes and wire validation); the no-access case passed.
+* Green: `cargo test -j 3 -p cast-backend-linux -p cast-daemon --no-fail-fast snippet`
+  passed eight backend tests and twelve daemon tests. Mock transport tests
+  include byte/target limits and a blocked exchange. No real X server,
+  desktop clipboard or native paste was exercised.
