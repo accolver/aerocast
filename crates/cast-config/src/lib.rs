@@ -162,7 +162,7 @@ impl AeroCastConfig {
                 allow_cli_clipboard: false,
             },
             clipboard: ClipboardConfig {
-                enabled: true,
+                enabled: false,
                 max_items: 1000,
                 max_item_mb: 10,
                 max_total_mb: 250,
@@ -228,11 +228,19 @@ impl AeroCastConfig {
             cfg.config_version = v as u32;
         }
 
+        // Keep explicit exclusions separate from defaults until all layers are applied.
+        cfg.clipboard.excluded_apps.clear();
         apply_layer(&mut cfg, root, &mut errors);
 
         // Apply `[os.<family>]` overlay if present
-        if let Some(os_tbl) = root.get("os").and_then(|v| v.as_table()) {
-            if let Some(fam_tbl) = os_tbl.get(profile.family()).and_then(|v| v.as_table()) {
+        if let Some(os) = root.get("os") {
+            let os_tbl = os
+                .as_table()
+                .ok_or_else(|| ConfigError::Parse("os must be a table".into()))?;
+            if let Some(family) = os_tbl.get(profile.family()) {
+                let fam_tbl = family
+                    .as_table()
+                    .ok_or_else(|| ConfigError::Parse("os family must be a table".into()))?;
                 apply_layer(&mut cfg, fam_tbl, &mut errors);
             }
         }
@@ -255,13 +263,12 @@ impl AeroCastConfig {
             merged.retain(|a| !allowed.contains(a));
             cfg.clipboard.excluded_apps = merged;
         } else {
-            let defaults = default_excluded_apps(profile);
             cfg.clipboard.excluded_apps = cfg
                 .clipboard
                 .excluded_apps
                 .iter()
                 .map(|a| a.to_ascii_lowercase())
-                .filter(|a| !defaults.contains(a) && !allowed.contains(a))
+                .filter(|a| !allowed.contains(a))
                 .collect();
         }
 
@@ -382,7 +389,38 @@ fn apply_layer(cfg: &mut AeroCastConfig, table: &toml::map::Map<String, toml::Va
         }
     }
 
+    if table.get("clipboard").is_some_and(|v| !v.is_table()) {
+        errors.push("clipboard must be a table".into());
+    }
     if let Some(clip) = table.get("clipboard").and_then(|v| v.as_table()) {
+        for (key, value) in clip {
+            let valid = match key.as_str() {
+                "enabled" | "allow-unknown-source" | "use-default-excluded-apps" => value.is_bool(),
+                "max-items" | "max-total-mb" | "max-item-mb" | "retention-days" => {
+                    value.is_integer()
+                }
+                "allow-apps" | "excluded-apps" => value.as_array().is_some_and(|items| {
+                    items.iter().all(|v| {
+                        v.as_str()
+                            .is_some_and(|s| !s.trim().is_empty() && s.trim() == s)
+                    })
+                }),
+                "default-action" => matches!(value.as_str(), Some("paste" | "copy")),
+                _ => false,
+            };
+            if !valid {
+                errors.push(format!("invalid clipboard setting: {key}"));
+            }
+        }
+        if let Some(action) = clip.get("default-action").and_then(|v| v.as_str()) {
+            cfg.clipboard.default_action = action.into();
+        }
+        if let Some(days) = clip.get("retention-days") {
+            match days.as_integer().and_then(|n| u32::try_from(n).ok()) {
+                Some(n) if n > 0 => cfg.clipboard.retention_days = n,
+                _ => errors.push("clipboard.retention-days must be a positive integer".into()),
+            }
+        }
         if let Some(b) = clip.get("enabled").and_then(|v| v.as_bool()) {
             cfg.clipboard.enabled = b;
         }
@@ -532,22 +570,30 @@ pub fn default_excluded_apps(profile: OsProfile) -> Vec<String> {
             "me.proton.pass.electron",
             "com.dashlane.dashlane",
         ],
-        OsProfile::LinuxWaylandLayerShell | OsProfile::LinuxWaylandGnome | OsProfile::LinuxX11 => vec![
-            "1password",
-            "com.onepassword.onepassword",
-            "bitwarden",
-            "com.bitwarden.desktop",
-            "org.keepassxc.keepassxc",
-            "keepassxc",
-            "proton-pass",
-            "me.proton.pass",
-            "dashlane",
-        ],
+        OsProfile::LinuxWaylandLayerShell | OsProfile::LinuxWaylandGnome | OsProfile::LinuxX11 => {
+            vec![
+                "1password",
+                "com.onepassword.onepassword",
+                "bitwarden",
+                "com.bitwarden.desktop",
+                "org.keepassxc.keepassxc",
+                "keepassxc",
+                "proton-pass",
+                "me.proton.pass",
+                "me.proton.pass.electron",
+                "com.apple.passwords",
+                "com.dashlane.dashlane",
+                "com.1password.1password",
+                "dashlane",
+            ]
+        }
         OsProfile::Windows => vec![
             "1password.exe",
             "bitwarden.exe",
             "keepassxc.exe",
             "proton pass.exe",
+            "passwords.exe",
+            "icloudpasswords.exe",
             "dashlane.exe",
         ],
     }

@@ -5,7 +5,7 @@ mod snippets;
 use super::*;
 mod search;
 use cast_platform::FrontmostApp;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 #[path = "system.rs"]
 mod system;
@@ -15,6 +15,8 @@ mod system_tests;
 
 #[path = "scripts.rs"]
 mod scripts;
+mod history;
+use zeroize::Zeroizing;
 
 type Job = Box<dyn FnOnce() + Send>;
 type Update = Box<dyn FnOnce(&mut BrainHost) + Send>;
@@ -28,6 +30,8 @@ pub(super) struct BrainSender {
     // Odd epochs are locked. The watcher invalidates work immediately, even
     // when the state owner has a backlog.
     epoch: Arc<AtomicU64>,
+    sensitive: history::Sensitive,
+    monitored: Arc<AtomicBool>,
 }
 
 impl BrainSender {
@@ -40,6 +44,8 @@ impl BrainSender {
                 revision: Arc::default(),
                 observed_lock: Arc::default(),
                 epoch: Arc::new(AtomicU64::new(epoch)),
+                sensitive: history::Sensitive::default(),
+                monitored: Arc::default(),
             },
             rx,
         )
@@ -101,10 +107,89 @@ impl BrainSender {
     }
 
     pub fn watch(&self, backend: Arc<dyn PlatformBackend>, mailbox: UiMailbox) {
+        use cast_platform::SleepEvent;
+        enum Event {
+            Session(Option<bool>),
+            Power(SleepEvent, SyncSender<()>),
+        }
         let sender = self.clone();
+        let power = backend.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let suspend = tx.clone();
         std::thread::spawn(move || {
-            backend.watch_session_observations(&mut |locked| sender.session_observation(locked, &mailbox))
+            let mut notify = |event| {
+                let (done, wait) = sync_channel(1);
+                if suspend.send(Event::Power(event, done)).is_ok()
+                    && event == SleepEvent::Preparing
+                    && wait
+                        .recv_timeout(std::time::Duration::from_millis(1500))
+                        .is_err()
+                {
+                    tracing::warn!("Sleep purge acknowledgement timed out");
+                }
+            };
+            power.watch_sleep(&mut notify);
+            notify(SleepEvent::Unavailable);
         });
+        let session = backend.clone();
+        std::thread::spawn(move || {
+            session.watch_session_observations(&mut |locked| {
+                let _ = tx.send(Event::Session(locked));
+            })
+        });
+        std::thread::spawn(move || {
+            let mut locked = sender.epoch() % 2 == 1;
+            let mut asleep = false;
+            for event in rx {
+                match event {
+                    Event::Session(value) => {
+                        locked = value.unwrap_or(true);
+                        sender.session_observation(if asleep { None } else { value }, &mailbox);
+                    }
+                    Event::Power(event, done) => {
+                        if asleep && event != SleepEvent::Preparing {
+                            locked = backend.is_session_locked();
+                        }
+                        asleep = event == SleepEvent::Preparing;
+                        sender.power_event(event, locked, &mailbox, done);
+                    }
+                }
+            }
+        });
+    }
+
+    fn power_event(
+        &self,
+        event: cast_platform::SleepEvent,
+        locked: bool,
+        mailbox: &UiMailbox,
+        done: SyncSender<()>,
+    ) {
+        use cast_platform::SleepEvent::*;
+        let was_ready = self.monitored.swap(event == Awake, Ordering::AcqRel);
+        match event {
+            Preparing => {
+                self.session_observation(None, mailbox);
+                // FIFO behind change_lock: state and mailbox are purged before
+                // the worker acknowledges dropping its key and ephemeral store.
+                let _ = self.tx.send(Box::new(move |brain| {
+                    brain.workers.history.purge_barrier(done)
+                }));
+            }
+            Unavailable => {
+                if was_ready {
+                    self.session_observation(None, mailbox);
+                }
+                self.session_observation((!locked).then_some(false), mailbox);
+            }
+            Awake => {
+                let already_unlocked = self.epoch() % 2 == 0;
+                self.session_observation((!locked).then_some(false), mailbox);
+                if !locked && already_unlocked && !was_ready {
+                    let _ = self.tx.send(Box::new(|brain| brain.init_history()));
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -124,6 +209,7 @@ impl BrainSender {
         }
         let epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
         if locked {
+            self.sensitive.reset(None);
             mailbox.publish(BrainToUi::SessionLockedPurge { lock_epoch: epoch });
         }
         let _ = self
@@ -145,6 +231,7 @@ fn lane() -> SyncSender<Job> {
 pub(super) struct Workers {
     search: search::Lane,
     scripts: scripts::Scripts,
+    history: history::History,
     actions: SyncSender<Job>,
     clipboard: SyncSender<Job>,
     storage: SyncSender<Job>,
@@ -174,6 +261,7 @@ impl Workers {
         Self {
             search: search::Lane::new(),
             scripts: Default::default(),
+            history: history::History::new(sender.clone()),
             actions: lane(),
             clipboard: lane(),
             storage,
@@ -202,6 +290,7 @@ impl Workers {
 impl BrainHost {
     fn change_lock(&mut self, locked: bool) {
         if locked {
+            self.workers.history.lock();
             let effects = self.state.on_session_locked();
             self.sync_search();
             self.apply_effects(effects);
@@ -209,6 +298,7 @@ impl BrainHost {
             let _ = self.workers.storage.try_send(Box::new(|| {}));
         } else {
             self.state.on_session_unlocked();
+            self.init_history();
             self.publish_snapshot();
         }
     }
@@ -248,6 +338,7 @@ impl BrainHost {
         let mailbox = self.mailbox.clone();
         let lock_epoch = self.state.lock_epoch();
         let cancelled = self.cancellation();
+        let mut text = Zeroizing::new(text);
         Self::schedule(&mut self.state, &self.workers.clipboard, move || {
             if cancelled() {
                 return;
@@ -262,7 +353,12 @@ impl BrainHost {
                 && !concealed
                 && !cancelled()
             {
-                mailbox.publish(BrainToUi::WriteClipboard { text, lock_epoch });
+                if !text.starts_with("\0PNG ") {
+                    mailbox.publish(BrainToUi::WriteClipboard {
+                        text: std::mem::take(&mut *text),
+                        lock_epoch,
+                    });
+                }
             }
         });
     }
@@ -278,7 +374,14 @@ impl BrainHost {
                     self.reset_scripts();
                 }
                 CoreEffect::CopyToClipboard { text, concealed } => {
-                    self.clipboard(text, concealed, None)
+                    if !concealed
+                        && self.state.private_detail()
+                        && let Some(ticket) = self.state.current_ticket()
+                    {
+                        self.write_history(Zeroizing::new(text), false, ticket);
+                    } else {
+                        self.clipboard(text, concealed, None)
+                    }
                 }
                 CoreEffect::PasteToOriginApp { origin_app, text } => {
                     self.clipboard(text, false, Some(origin_app))
@@ -290,6 +393,10 @@ impl BrainHost {
                     payload,
                     fallback_text,
                 } => {
+                    if plugin_id.as_str() == cast_plugins_builtin::clipboard::ID {
+                        self.history_action(stable_key, action_id.0);
+                        continue;
+                    }
                     let Some(plugin) = self.plugins.get(&plugin_id).cloned() else {
                         continue;
                     };
@@ -364,9 +471,24 @@ impl BrainHost {
                         }));
                     });
                 }
-                CoreEffect::PersistClipboard { .. } | CoreEffect::PersistFrecency { .. } => {
+                CoreEffect::PersistClipboard {
+                    text,
+                    source_app_id,
+                    ..
+                } => {
+                    self.capture_history(cast_platform::ClipboardCapture {
+                        text,
+                        source_app_id,
+                        sensitivity: cast_platform::ClipboardSensitivity::Normal,
+                        echo_nonce: None,
+                    });
+                }
+                CoreEffect::PersistFrecency {
+                    stable_key,
+                    score,
+                    last_used_epoch_secs,
+                } => {
                     let store = self.store.clone();
-                    let max_items = self.state.config().clipboard.max_items;
                     let cancelled = self.cancellation();
                     Self::schedule(&mut self.state, &self.workers.storage, move || {
                         let mut guard = store.lock().unwrap();
@@ -374,29 +496,7 @@ impl BrainHost {
                         if cancelled() {
                             return;
                         }
-                        match effect {
-                            CoreEffect::PersistFrecency {
-                                stable_key,
-                                score,
-                                last_used_epoch_secs,
-                            } => {
-                                let _ =
-                                    db.upsert_frecency(&stable_key, score, last_used_epoch_secs);
-                            }
-                            CoreEffect::PersistClipboard {
-                                text,
-                                source_app_id,
-                                wall_now_secs,
-                            } => {
-                                let _ = db.upsert_clipboard_text(
-                                    &text,
-                                    source_app_id.as_deref(),
-                                    wall_now_secs,
-                                    max_items,
-                                );
-                            }
-                            _ => unreachable!(),
-                        }
+                        let _ = db.upsert_frecency(&stable_key, score, last_used_epoch_secs);
                     });
                 }
             }
@@ -467,6 +567,7 @@ mod snippet_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("clipboard_tests.rs");
     use cast_platform::{BackendCapabilities, MockPlatformBackend};
     use cast_protocol::UiSnapshot;
     use std::time::Duration;

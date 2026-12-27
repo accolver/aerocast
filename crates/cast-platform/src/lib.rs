@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use zeroize::Zeroizing;
+pub mod clipboard;
 
 pub mod system;
 
@@ -263,6 +264,13 @@ pub trait FileSearchBackend: Send + Sync {
     ) -> Result<Vec<String>, PlatformError>;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SleepEvent {
+    Unavailable,
+    Awake,
+    Preparing,
+}
+
 /// Core platform backend trait implemented per OS (`cast-backend-macos`, etc.) and mocked in tests.
 pub trait PlatformBackend: Send + Sync {
     fn file_search(&self) -> Option<&dyn FileSearchBackend> {
@@ -271,6 +279,10 @@ pub trait PlatformBackend: Send + Sync {
     fn system(&self) -> Option<&dyn system::SystemActionsBackend> {
         None
     }
+    fn watch_sleep(&self, notify: &mut dyn FnMut(SleepEvent)) {
+        notify(SleepEvent::Unavailable);
+    }
+    fn watch_clipboard(&self, _watch: &dyn clipboard::Watch) {}
     fn profile(&self) -> OsProfile;
     fn capabilities(&self) -> BackendCapabilities;
     fn discover_apps(&self) -> Result<Vec<InstalledApp>, PlatformError>;
@@ -327,6 +339,7 @@ pub struct MockPlatformBackend {
     pub clipboard: Mutex<Option<String>>,
     pub clipboard_capture: Mutex<Option<ClipboardCapture>>,
     pub clipboard_write_unavailable: bool,
+    pub fail_clipboard_write: Mutex<bool>,
     pub locked: Mutex<bool>,
 }
 
@@ -402,6 +415,9 @@ impl PlatformBackend for MockPlatformBackend {
     ) -> Result<(), PlatformError> {
         if self.clipboard_write_unavailable {
             return Err(PlatformError::Unsupported("clipboard unavailable".into()));
+        }
+        if *self.fail_clipboard_write.lock().unwrap() {
+            return Err(PlatformError::Failed("mock write rejected".into()));
         }
         *self.clipboard.lock().expect("mock clipboard") = Some(text.to_string());
         Ok(())

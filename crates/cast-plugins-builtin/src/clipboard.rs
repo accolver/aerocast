@@ -1,0 +1,126 @@
+use super::*;
+
+pub const ID: &str = "builtin.clipboard";
+pub struct Clipboard(pub bool);
+
+fn action(id: &str, title: &str, key: Option<&str>) -> ActionNode {
+    ActionNode {
+        id: ActionId(id.into()),
+        title: title.into(),
+        shortcut: key.map(str::to_owned),
+        destructive: matches!(id, "delete" | "clear"),
+        section: None,
+    }
+}
+
+impl BuiltinPlugin for Clipboard {
+    fn manifest(&self) -> PluginManifest {
+        builtin_manifest(
+            ID,
+            "Clipboard History",
+            "Search encrypted clipboard history",
+            vec![CommandContribution {
+                id: "history".into(),
+                title: "Clipboard History".into(),
+                subtitle: None,
+                mode: CommandMode::View,
+                keywords: vec!["paste".into()],
+                prefix: None,
+                interval_secs: None,
+                arguments: vec![],
+                preferences: vec![],
+            }],
+        )
+    }
+    fn root_items(&self) -> Vec<CatalogEntry> {
+        if !self.0 {
+            return vec![];
+        }
+        vec![CatalogEntry {
+            stable_key: StableCommandKey::new(ID, "history"),
+            plugin_id: PluginId::new(ID),
+            title: "Clipboard History".into(),
+            subtitle: Some("Search previous copies".into()),
+            keywords: vec!["paste".into(), "copy".into()],
+            icon: IconSpec::Emoji("📋".into()),
+            category: "Utilities".into(),
+            priority: 5,
+            actions: vec![action("open", "Show Clipboard History", Some("Enter"))],
+            payload: BTreeMap::new(),
+        }]
+    }
+    fn execute(
+        &self,
+        _: &StableCommandKey,
+        _: &str,
+        _: &BTreeMap<String, String>,
+        _: Option<&str>,
+    ) -> PluginActionOutcome {
+        PluginActionOutcome::Error("Clipboard requires an interactive launcher session".into())
+    }
+}
+
+pub fn row(
+    uid: [u8; 16],
+    preview: &str,
+    source: Option<&str>,
+    epoch: i64,
+    pinned: bool,
+) -> ListItem {
+    let id = format!("{:032x}", u128::from_be_bytes(uid));
+    let timestamp = time::OffsetDateTime::from_unix_timestamp(epoch)
+        .map(|t| format!("{} {:02}:{:02} UTC", t.date(), t.hour(), t.minute()))
+        .unwrap_or_else(|_| "Unknown date".into());
+    let image = preview.starts_with("\0PNG ");
+    let mut actions = vec![
+        action("paste", "Paste", Some("Enter")),
+        action("copy", "Copy", Some("Mod+Enter")),
+    ];
+    if !image {
+        actions.push(action("plain", "Paste as Plain Text", None));
+        actions.push(action("preview", "View Full Text", None));
+    }
+    actions.extend([
+        if pinned {
+            action("unpin", "Unpin", None)
+        } else {
+            action("pin", "Pin", None)
+        },
+        action("delete", "Delete Item", None),
+        action("clear", "Clear Unpinned History", None),
+    ]);
+    let title = preview
+        .trim_start_matches('\0')
+        .trim()
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(100)
+        .collect::<String>();
+    ListItem {
+        id: ItemId(id.clone()),
+        stable_key: StableCommandKey::new(ID, &id),
+        title: if title.is_empty() {
+            "Whitespace".into()
+        } else {
+            cast_core::sanitize_bidi_and_controls(&title)
+        },
+        subtitle: Some(format!(
+            "{} · {timestamp}",
+            cast_core::sanitize_bidi_and_controls(source.unwrap_or("Unknown source"))
+        )),
+        icon: IconSpec::Emoji(
+            if pinned {
+                "📌"
+            } else if image {
+                "🖼"
+            } else {
+                "📋"
+            }
+            .into(),
+        ),
+        accessories: vec![],
+        actions,
+    }
+}

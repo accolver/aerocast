@@ -54,6 +54,14 @@ impl PlatformBackend for MacOsBackend {
         Some(self)
     }
 
+    #[cfg(target_os = "macos")]
+    fn watch_sleep(&self, notify: &mut dyn FnMut(cast_platform::SleepEvent)) {
+        macos_native::watch_sleep(notify);
+    }
+    #[cfg(target_os = "macos")]
+    fn watch_clipboard(&self, watch: &dyn cast_platform::clipboard::Watch) {
+        macos_native::watch(watch);
+    }
     fn profile(&self) -> OsProfile {
         OsProfile::Macos
     }
@@ -61,7 +69,6 @@ impl PlatformBackend for MacOsBackend {
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities::GLOBAL_HOTKEYS
             | BackendCapabilities::CLIPBOARD_WATCH
-            | BackendCapabilities::CLIPBOARD_SOURCE_APP
             | BackendCapabilities::DARK_MODE_TOGGLE
             | BackendCapabilities::FILE_SEARCH
     }
@@ -132,7 +139,7 @@ impl PlatformBackend for MacOsBackend {
     ) -> Result<(), PlatformError> {
         #[cfg(target_os = "macos")]
         {
-            macos_native::write_clipboard(text, concealed)
+            macos_native::write_clipboard(text, concealed, _echo_nonce)
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -336,18 +343,130 @@ mod macos_native {
         })
     }
 
-    pub fn write_clipboard(text: &str, concealed: bool) -> Result<(), PlatformError> {
+    pub fn watch_sleep(notify: &mut dyn FnMut(cast_platform::SleepEvent)) {
+        use cast_platform::SleepEvent::*;
+        use objc2_app_kit::{NSWorkspaceDidWakeNotification, NSWorkspaceWillSleepNotification};
+        let center = NSWorkspace::sharedWorkspace().notificationCenter();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let observe = |name, sleeping| {
+            let tx = tx.clone();
+            let callback = block2::RcBlock::new(
+                move |_: std::ptr::NonNull<objc2_foundation::NSNotification>| {
+                    let (done, wait) = std::sync::mpsc::sync_channel(1);
+                    if tx.send((sleeping, done)).is_ok() && sleeping {
+                        // Hold the synchronous will-sleep notification until the purge
+                        // completes or our deadline expires. Never wait indefinitely on AppKit.
+                        let _ = wait.recv_timeout(std::time::Duration::from_millis(1800));
+                    }
+                },
+            );
+            // SAFETY: no object or queue constraint; the block captures only a
+            // thread-safe sender and a boolean, and never dereferences the notification.
+            unsafe {
+                center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &callback)
+            }
+        };
+        // SAFETY: AppKit provides both immutable notification constants.
+        let _sleep = observe(unsafe { NSWorkspaceWillSleepNotification }, true);
+        let _wake = observe(unsafe { NSWorkspaceDidWakeNotification }, false);
+        notify(Awake);
+        for (sleeping, done) in rx {
+            notify(if sleeping { Preparing } else { Awake });
+            let _ = done.try_send(());
+        }
+        notify(Unavailable);
+    }
+
+    pub fn watch(watch: &dyn cast_platform::clipboard::Watch) {
+        use cast_platform::clipboard::{choose, decode};
+        use zeroize::Zeroizing;
+        let mut last = None;
+        watch.status("NSPasteboard: owner unknown; foreground can only veto a capture");
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let Some(policy) = watch.policy() else {
+                last = None;
+                continue;
+            };
+            if !policy.unknown {
+                watch
+                    .status("NSPasteboard owner unverified; strict source policy disables capture");
+                last = None;
+                continue;
+            }
+            watch.status("NSPasteboard owner unknown; foreground veto only, background copies cannot be attributed");
+            objc2::rc::autoreleasepool(|_| {
+                let pb = NSPasteboard::generalPasteboard();
+                let count = pb.changeCount();
+                let source = frontmost_app().map(|a| (a.pid, a.app_id));
+                let Some((e, r, n, before)) =
+                    last.replace((policy.epoch, policy.revision, count, source.clone()))
+                else {
+                    return;
+                };
+                if e != policy.epoch
+                    || r != policy.revision
+                    || n == count
+                    || before != source
+                    || !policy.allows_foreground(
+                        before.as_ref().map(|a| a.1.as_str()),
+                        source.as_ref().map(|a| a.1.as_str()),
+                    )
+                {
+                    return;
+                }
+                let Some(types) = pb.types() else { return };
+                let types = types.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+                let Some(mime) = choose(&types) else { return };
+                let Some(data) = pb.dataForType(&NSString::from_str(mime)) else {
+                    return;
+                };
+                if data.length() > policy.cap
+                    || pb.changeCount() != count
+                    || frontmost_app().map(|a| (a.pid, a.app_id)) != source
+                {
+                    return;
+                }
+                let bytes = Zeroizing::new(data.to_vec());
+                if let Some(text) = decode(mime, &bytes, policy.cap) {
+                    watch.submit(&policy, None, Zeroizing::new(text));
+                }
+            });
+        }
+    }
+
+    pub fn write_clipboard(
+        text: &str,
+        concealed: bool,
+        nonce: [u8; 16],
+    ) -> Result<(), PlatformError> {
+        use objc2_foundation::NSData;
         let pb = NSPasteboard::generalPasteboard();
         pb.clearContents();
-        let ns_str = NSString::from_str(text);
-        let ok = unsafe { pb.setString_forType(&ns_str, NSPasteboardTypeString) };
+        if !pb.setData_forType(
+            Some(&NSData::with_bytes(&nonce)),
+            &NSString::from_str("io.aerocast.self-echo"),
+        ) {
+            return Err(PlatformError::Failed("clipboard marker failed".into()));
+        }
+        if concealed
+            && !pb.setString_forType(
+                &NSString::from_str(""),
+                &NSString::from_str("org.nspasteboard.ConcealedType"),
+            )
+        {
+            return Err(PlatformError::Failed("clipboard concealment failed".into()));
+        }
+        let ok = if let Some(png) = cast_platform::clipboard::png_bytes(text) {
+            pb.setData_forType(
+                Some(&NSData::with_bytes(&png)),
+                &NSString::from_str("public.png"),
+            )
+        } else {
+            unsafe { pb.setString_forType(&NSString::from_str(text), NSPasteboardTypeString) }
+        };
         if !ok {
             return Err(PlatformError::Failed("NSPasteboard write failed".into()));
-        }
-        if concealed {
-            let concealed_type = NSString::from_str("org.nspasteboard.ConcealedType");
-            let empty = NSString::from_str("");
-            let _ = pb.setString_forType(&empty, &concealed_type);
         }
         Ok(())
     }

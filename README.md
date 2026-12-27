@@ -9,7 +9,7 @@ AeroCast is a native Rust + [GPUI](https://github.com/zed-industries/gpui) launc
 ## What AeroCast Does
 
 - **Launcher & Fuzzy Search** — Launch apps and commands with persisted frecency. Choose [Search Files](docs/FILE_SEARCH.md) for a separate native search. File results stay out of usage history.
-- **Encrypted Clipboard History** — Search text and image history, pin items, paste directly into the previous app (or copy with an instant HUD notice where Wayland restricts synthetic input), and automatically ignore password managers and concealed clipboard entries.
+- **[Encrypted Clipboard History](docs/CLIPBOARD.md)** — Opt in with `[clipboard] enabled = true`, then type `cb` to search, preview, pin, delete, or copy items. Check `aerocast doctor` for monitoring and keychain availability. Current desktop backends use manual paste.
 - **Inline Calculator, Units & Quicklinks** — Evaluate decimal math, unit conversions, base conversions, and timezones live in the search bar, or launch parameterized quicklinks and [text snippets](docs/snippets.md).
 - **[Raycast Script Commands](docs/SCRIPT_COMMANDS.md)** — Run trusted executable `@raycast.schemaVersion 1` scripts on Linux and macOS with typed arguments, masked password prompts, and inline refresh.
 - **[Emoji and symbols](docs/emoji.md)** — Type `emoji ` followed by a keyword, glyph, or Unicode code point. Enter copies the complete sequence.
@@ -31,7 +31,7 @@ AeroCast is a native Rust + [GPUI](https://github.com/zed-industries/gpui) launc
 | Open Action Panel | `Mod + K` |
 | Navigate list | `Up` / `Down` or `Ctrl + N` / `Ctrl + P` |
 | Go back / clear query / dismiss | `Esc` |
-| Open Clipboard History | `Mod + Shift + V` (configurable) |
+| Open Clipboard History | Type `cb` and press Enter (when enabled) |
 | Open settings / reload config | `Mod + ,` |
 
 *(Where `Mod` is `Cmd` on macOS and `Ctrl` on Linux and Windows, customizable in `~/.aerocast.toml`.)*

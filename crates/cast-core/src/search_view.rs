@@ -59,6 +59,7 @@ impl LauncherState {
                 rendered_items: vec![],
             },
             selected_index: None,
+            private: None,
             search: Some(Search {
                 placeholder,
                 loading: false,

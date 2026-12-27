@@ -17,6 +17,8 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
+mod clipboard;
 
 use cast_launch::launch;
 
@@ -197,6 +199,10 @@ impl PlatformBackend for LinuxBackend {
         Some(self)
     }
 
+    #[cfg(target_os = "linux")]
+    fn watch_clipboard(&self, watch: &dyn cast_platform::clipboard::Watch) {
+        clipboard::watch(self.profile, watch)
+    }
     fn profile(&self) -> OsProfile {
         self.profile
     }
@@ -318,9 +324,21 @@ impl PlatformBackend for LinuxBackend {
     fn write_clipboard(
         &self,
         text: &str,
-        _concealed: bool,
+        concealed: bool,
         _echo_nonce: [u8; 16],
     ) -> Result<(), PlatformError> {
+        if concealed {
+            return Err(PlatformError::Unsupported(
+                "concealed clipboard unavailable".into(),
+            ));
+        }
+        let png = cast_platform::clipboard::png_bytes(text);
+        let mime = if png.is_some() {
+            "image/png"
+        } else {
+            "text/plain;charset=utf-8"
+        };
+        let bytes = png.as_ref().map_or(text.as_bytes(), |p| p.as_slice());
         let is_wayland = matches!(
             self.profile,
             OsProfile::LinuxWaylandLayerShell | OsProfile::LinuxWaylandGnome
@@ -328,15 +346,29 @@ impl PlatformBackend for LinuxBackend {
 
         if is_wayland {
             if let Some(wl_copy) = find_in_path("wl-copy") {
-                return pipe_to_clipboard_helper(&wl_copy, &["--type", "text/plain;charset=utf-8"], text);
+                return pipe_to_clipboard_helper(&wl_copy, &["--type", mime], bytes);
             }
+            return Err(PlatformError::Unsupported(
+                "Wayland requires wl-copy".into(),
+            ));
         }
 
         if let Some(xclip) = find_in_path("xclip") {
-            return pipe_to_clipboard_helper(&xclip, &["-selection", "clipboard", "-in"], text);
+            let target = if png.is_some() {
+                "image/png"
+            } else {
+                "UTF8_STRING"
+            };
+            return pipe_to_clipboard_helper(
+                &xclip,
+                &["-selection", "clipboard", "-in", "-target", target],
+                bytes,
+            );
         }
-        if let Some(xsel) = find_in_path("xsel") {
-            return pipe_to_clipboard_helper(&xsel, &["--clipboard", "--input"], text);
+        if png.is_none()
+            && let Some(xsel) = find_in_path("xsel")
+        {
+            return pipe_to_clipboard_helper(&xsel, &["--clipboard", "--input"], bytes);
         }
 
         Err(PlatformError::Unsupported(
@@ -358,11 +390,68 @@ impl PlatformBackend for LinuxBackend {
 
     fn is_session_locked(&self) -> bool {
         #[cfg(target_os = "linux")]
-        return login_session()
+        return login_session(&self.watched_session)
             .and_then(|s| s.get_property("LockedHint"))
             .unwrap_or(true);
         #[cfg(not(target_os = "linux"))]
         true
+    }
+
+    #[cfg(target_os = "linux")]
+    fn watch_sleep(&self, notify: &mut dyn FnMut(cast_platform::SleepEvent)) {
+        use cast_platform::SleepEvent::*;
+        use zbus::blocking::{Connection, Proxy};
+        use zbus::zvariant::OwnedFd;
+        const LOGIN: &str = "org.freedesktop.login1";
+        loop {
+            if let Ok(bus) = Connection::system()
+                && let Ok(manager) = Proxy::new(
+                    &bus,
+                    LOGIN,
+                    "/org/freedesktop/login1",
+                    "org.freedesktop.login1.Manager",
+                )
+                && let Ok(changes) = manager.receive_signal("PrepareForSleep")
+                && let Ok(initial) = manager.get_property::<bool>("PreparingForSleep")
+            {
+                let inhibit = || -> zbus::Result<OwnedFd> {
+                    manager.call(
+                        "Inhibit",
+                        &(
+                            "sleep",
+                            "AeroCast",
+                            "Purge private clipboard session",
+                            "delay",
+                        ),
+                    )
+                };
+                if let Ok(fd) = inhibit() {
+                    let mut guard = Some(fd);
+                    if initial {
+                        notify(Preparing);
+                        drop(guard.take());
+                    } else {
+                        notify(Awake);
+                    }
+                    for signal in changes {
+                        let Ok(sleeping) = signal.body().deserialize::<bool>() else {
+                            break;
+                        };
+                        if sleeping {
+                            // The callback waits for Brain and storage, bounded by the daemon.
+                            notify(Preparing);
+                            drop(guard.take());
+                        } else {
+                            let Ok(fd) = inhibit() else { break };
+                            guard = Some(fd);
+                            notify(Awake);
+                        }
+                    }
+                }
+            }
+            notify(Unavailable);
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -373,12 +462,9 @@ impl PlatformBackend for LinuxBackend {
     #[cfg(target_os = "linux")]
     fn watch_session_observations(&self, notify: &mut dyn FnMut(Option<bool>)) {
         loop {
-            if let Ok(session) = login_session() {
+            if let Ok(session) = login_session(&self.watched_session) {
                 let changes = session.receive_property_changed::<bool>("LockedHint");
                 if let Ok(initial) = session.get_property("LockedHint") {
-                    // Pin the actual session behind logind's "auto" alias.
-                    // A later resolution could point at another desktop.
-                    *self.watched_session.lock().unwrap() = session.get_property("Id").ok();
                     notify(Some(initial));
                     for event in changes {
                         let Ok(locked) = event.get() else { break };
@@ -387,7 +473,6 @@ impl PlatformBackend for LinuxBackend {
                 }
             }
             // Losing the session bus is not evidence that the desktop unlocked.
-            *self.watched_session.lock().unwrap() = None;
             notify(None);
             std::thread::sleep(std::time::Duration::from_secs(2));
         }
@@ -395,7 +480,7 @@ impl PlatformBackend for LinuxBackend {
 }
 
 #[cfg(target_os = "linux")]
-fn login_session() -> zbus::Result<zbus::blocking::Proxy<'static>> {
+fn login_session(pinned: &std::sync::Mutex<Option<String>>) -> zbus::Result<zbus::blocking::Proxy<'static>> {
     use zbus::blocking::{Connection, Proxy};
     const LOGIN: &str = "org.freedesktop.login1";
     let bus = Connection::system()?;
@@ -405,12 +490,39 @@ fn login_session() -> zbus::Result<zbus::blocking::Proxy<'static>> {
         "/org/freedesktop/login1",
         "org.freedesktop.login1.Manager",
     )?;
-    let id = std::env::var("XDG_SESSION_ID").unwrap_or_else(|_| "auto".into());
+    // Startup, watcher reconnects and resume must all refer to the same
+    // desktop, even if logind changes the target of its "auto" alias.
+    let id = pinned.lock().unwrap().clone()
+        .or_else(|| std::env::var("XDG_SESSION_ID").ok())
+        .unwrap_or_else(|| "auto".into());
     let path: zbus::zvariant::OwnedObjectPath = manager.call("GetSession", &(id,))?;
-    Proxy::new_owned(bus, LOGIN, path, "org.freedesktop.login1.Session")
+    let session = Proxy::new_owned(bus, LOGIN, path, "org.freedesktop.login1.Session")?;
+    let actual: String = session.get_property("Id")?;
+    pin_session(pinned, actual)?;
+    Ok(session)
 }
 
-fn pipe_to_clipboard_helper(bin: &Path, args: &[&str], text: &str) -> Result<(), PlatformError> {
+#[cfg(target_os = "linux")]
+fn pin_session(pinned: &std::sync::Mutex<Option<String>>, actual: String) -> zbus::Result<()> {
+    let mut pin = pinned.lock().unwrap();
+    if actual.is_empty() || actual == "auto" || pin.as_ref().is_some_and(|old| old != &actual) {
+        return Err(zbus::Error::Failure("Desktop session identity changed".into()));
+    }
+    *pin = Some(actual);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resume_cannot_rebind_to_another_desktop() {
+    let pin = std::sync::Mutex::new(None);
+    assert!(pin_session(&pin, "auto".into()).is_err());
+    pin_session(&pin, "c1".into()).unwrap();
+    assert!(pin_session(&pin, "c2".into()).is_err());
+    pin_session(&pin, "c1".into()).unwrap();
+}
+
+fn pipe_to_clipboard_helper(bin: &Path, args: &[&str], text: &[u8]) -> Result<(), PlatformError> {
     let mut child = Command::new(bin)
         .args(args)
         .stdin(Stdio::piped())
@@ -421,7 +533,7 @@ fn pipe_to_clipboard_helper(bin: &Path, args: &[&str], text: &str) -> Result<(),
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
-            .write_all(text.as_bytes())
+            .write_all(text)
             .map_err(|e| PlatformError::Failed(format!("clipboard write failed: {e}")))?;
     }
     let status = child

@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
+pub mod clipboard;
 
 #[cfg(test)]
 mod file_tests;
@@ -58,6 +59,7 @@ pub fn builtins_with_snippets(
         }),
         Box::new(CalcPlugin),
         Box::new(files::FilesPlugin(backend.clone())),
+        Box::new(clipboard::Clipboard(config.clipboard.enabled)),
         Box::new(QuicklinksPlugin {
             config: config.clone(),
         }),

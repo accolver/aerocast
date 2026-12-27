@@ -23,6 +23,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use zeroize::Zeroize;
+mod clipboard_preview;
 
 const OVERLAY_WIDTH: f32 = 740.0;
 const OVERLAY_HEIGHT: f32 = 470.0;
@@ -59,6 +60,16 @@ struct ActivatedCopy {
 }
 
 fn clear_private_text(snapshot: &mut UiSnapshot) {
+    if let Some(ViewNode::List {
+        detail_pane: Some(pane),
+        ..
+    }) = snapshot.active_view.as_mut()
+    {
+        pane.markdown.zeroize();
+        for m in &mut pane.metadata {
+            m.value.zeroize();
+        }
+    }
     match snapshot.active_view.as_mut() {
         Some(
             ViewNode::List {
@@ -159,8 +170,8 @@ impl UiMailbox {
                     clear_private_text(&mut snap);
                     return;
                 }
+                clear_private_text(&mut state.snapshot);
                 if snap.lock_epoch > epoch {
-                    clear_private_text(&mut state.snapshot);
                     state.clipboard.drain(..).for_each(|mut s| s.zeroize());
                 }
                 state.purged = false;
@@ -331,9 +342,7 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                         if let Some(handle) = open_win {
                             let updated = cx.update(|cx| {
                                 handle.update(cx, |view, window, cx| {
-                                    if next_snap.lock_epoch != view.snapshot.lock_epoch {
-                                        clear_private_text(&mut view.snapshot);
-                                    }
+                                    clear_private_text(&mut view.snapshot);
                                     view.snapshot = next_snap.clone();
                                     if !was_visible {
                                         window.activate_window();
@@ -378,9 +387,7 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                     if let Some(handle) = open_win {
                         cx.update(|cx| {
                             let _ = handle.update(cx, |view, window, cx| {
-                                if next_snap.lock_epoch != view.snapshot.lock_epoch {
-                                    clear_private_text(&mut view.snapshot);
-                                }
+                                clear_private_text(&mut view.snapshot);
                                 view.snapshot = next_snap;
                                 cx.notify();
                                 if now_visible && !was_visible {
@@ -779,6 +786,7 @@ impl Render for LauncherView {
                 sections,
                 selected_index,
                 empty_state,
+                detail_pane,
                 ..
             }) => {
                 let items: Vec<&ListItem> = sections.iter().flat_map(|s| s.items.iter()).collect();
@@ -891,12 +899,18 @@ impl Render for LauncherView {
                                         )
                                         .child(
                                             div()
+                                                .when(detail_pane.is_some(), |d| {
+                                                    d.max_w(px(175.)).truncate()
+                                                })
                                                 .text_color(text_primary)
                                                 .child(SharedString::from(item.title.clone())),
                                         )
                                         .when_some(item.subtitle.clone(), |d, sub| {
                                             d.child(
                                                 div()
+                                                    .when(detail_pane.is_some(), |d| {
+                                                        d.max_w(px(160.)).truncate()
+                                                    })
                                                     .text_color(text_muted)
                                                     .text_sm()
                                                     .child(SharedString::from(sub)),
@@ -926,7 +940,21 @@ impl Render for LauncherView {
                             .text_lg()
                             .child(search_display),
                     )
-                    .child(list_col)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .overflow_hidden()
+                            .child(list_col.min_w_0().overflow_hidden())
+                            .when_some(detail_pane.as_ref(), |d, pane| {
+                                d.child(
+                                    clipboard_preview::pane(pane)
+                                        .border_l_1()
+                                        .border_color(border)
+                                        .text_color(text_primary),
+                                )
+                            }),
+                    )
             }
             Some(ViewNode::Detail {
                 title,
@@ -953,28 +981,29 @@ impl Render for LauncherView {
                             ),
                     );
                 }
-                div()
-                    .flex_1()
-                    .p(px(16.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .text_lg()
-                            .text_color(text_primary)
-                            .child(SharedString::from(title.clone())),
-                    )
-                    .child(
-                        div()
-                            .id("detail-output")
-                            .flex_1()
-                            .overflow_y_scroll()
-                            .text_sm()
-                            .text_color(text_primary)
-                            .child(SharedString::from(markdown.clone())),
-                    )
-                    .child(meta_col)
+                div().flex_1().overflow_hidden().child(
+                    div()
+                        .id("detail-content")
+                        .overflow_y_scroll()
+                        .size_full()
+                        .p(px(16.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_lg()
+                                .text_color(text_primary)
+                                .child(SharedString::from(title.clone())),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(text_primary)
+                                .child(SharedString::from(markdown.clone())),
+                        )
+                        .child(meta_col),
+                )
             }
             Some(ViewNode::Form {
                 title,

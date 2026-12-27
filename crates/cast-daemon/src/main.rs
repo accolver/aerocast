@@ -227,11 +227,21 @@ fn config_path() -> PathBuf {
 
 fn load_config(profile: OsProfile) -> Result<AeroCastConfig, String> {
     let path = config_path();
-    if !path.exists() {
+    load_config_path(profile, &path)
+}
+
+fn load_config_path(profile: OsProfile, path: &std::path::Path) -> Result<AeroCastConfig, String> {
+    if !path.try_exists().map_err(|e| e.to_string())? {
         return Ok(AeroCastConfig::default_for_profile(profile));
     }
-    let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     AeroCastConfig::parse_for_profile(&raw, profile).map_err(|e| e.to_string())
+}
+
+#[test]
+fn config_probe_errors_are_not_missing_config() {
+    let impossible = PathBuf::from("x".repeat(8192));
+    assert!(load_config_path(OsProfile::LinuxX11, &impossible).is_err());
 }
 
 fn store_path() -> PathBuf {
@@ -403,6 +413,7 @@ fn dispatch(
                     "capabilities": format!("{capabilities:?}"), "hotkey": brain.state.config().general.hotkey,
                     "apps_discovered": app_count, "socket": default_socket_path().display().to_string(),
                     "zero_boot_lazy_plugins": true, "linux": linux,
+                    "clipboard":brain.history_status(),
                 })),
             })
         }
@@ -451,7 +462,9 @@ fn main() {
 
     let config = load_config(backend.profile()).unwrap_or_else(|e| {
         tracing::warn!("config error, using defaults: {e}");
-        AeroCastConfig::default_for_profile(backend.profile())
+        let mut fallback = AeroCastConfig::default_for_profile(backend.profile());
+        fallback.clipboard.enabled = false;
+        fallback
     });
 
     let store = Arc::new(Mutex::new(Store::open(&store_path()).ok()));
@@ -528,6 +541,7 @@ fn main() {
         sender: sender.clone(),
         mailbox: mailbox.clone(),
     };
+    brain.start_history();
     std::thread::spawn(move || {
         loop {
             let next = brain.script_tick();

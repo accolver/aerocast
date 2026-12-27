@@ -81,6 +81,7 @@ impl BrainHost {
         self.state
             .install_catalog(staged, self.now_monotonic(), self.now_wall());
         self.plugins = plugins;
+        self.init_history();
         self.state
             .show_toast(ToastStyle::Success, "Config reloaded", None);
         self.publish_snapshot();
