@@ -147,3 +147,20 @@ with `CARGO_TARGET_DIR=$PWD/target`, `CARGO_PROFILE_DEV_DEBUG=0`,
   acknowledgement, unavailable monitoring, rejected writes, stable selection,
   unknown macOS ownership and interrupted X11 transfer events. The macOS
   backend cross-check also passed. No live clipboard or keychain was used.
+
+### Clear / modal race
+
+`cargo test -j 3 --no-fail-fast -p cast-daemon reconciliation` exited 101
+before the fix. Five cases failed: a reopened panel, a second confirmation,
+an already visible full detail, a delayed detail, and a full Brain channel
+(delivery timeout). The worker had already cleared the test database.
+
+Mutations now reserve bounded reply capacity before storage work. If no
+slot is available the launcher reports busy and the mutation is not started.
+Only the delivery relay waits on Brain capacity. Applying a result to the
+original private frame dismisses dependent modals and details, invalidates
+late previews, and filters the replacement rows using the current query.
+If the refresh fails after deletion the old rows are discarded. The test
+suite also checks that a blocked reply cannot delay purge or reopen history.
+Green: `cargo test -j 3 --no-fail-fast -p cast-daemon -p cast-core` passed
+22 tests, including all six race regressions, with one latency benchmark ignored.

@@ -109,6 +109,55 @@ impl LauncherState {
         })
     }
 
+    /// A committed mutation belongs to the original list, even if a detail or
+    /// modal has since covered it. Never recreate a popped or replaced frame.
+    pub fn reconcile_private_list(
+        &mut self,
+        ticket: QueryTicket,
+        owner: &PluginId,
+        rows: Vec<PrivateRow>,
+    ) -> bool {
+        if ticket.epoch != self.lock_epoch
+            || !self.plugins.is_active(owner)
+            || rows
+                .iter()
+                .any(|r| r.item.stable_key.plugin_id() != Some(owner.as_str()))
+        {
+            return false;
+        }
+        let OverlayState::Visible {
+            session_id,
+            stack,
+            action_panel,
+            confirmation,
+            ..
+        } = &mut self.overlay
+        else {
+            return false;
+        };
+        if *session_id != ticket.session {
+            return false;
+        }
+        let Some(index) = stack.iter().position(|frame| {
+            frame.frame_id == ticket.frame
+                && &frame.owner_plugin == owner
+                && frame.private.is_some()
+        }) else {
+            return false;
+        };
+
+        if let Some(mut panel) = action_panel.take() {
+            panel.filter_query.zeroize();
+        }
+        *confirmation = None;
+        // ViewFrame::drop wipes any full text above the list. Invalidate late
+        // preview/copy completions as well, without changing the user's query.
+        stack.truncate(index + 1);
+        stack[index].query_gen = allocate_query(&mut self.next_query_gen);
+        stack[index].private = Some(rows);
+        self.filter_private_list()
+    }
+
     pub fn show_private_list(&mut self, owner: PluginId, rows: Vec<PrivateRow>) {
         if !self.plugins.is_active(&owner)
             || rows

@@ -130,6 +130,7 @@ type Task = Box<dyn FnOnce(&mut Option<Session>) + Send>;
 #[derive(Clone)]
 pub(super) struct History {
     queue: Arc<Queue>,
+    mutation_replies: SyncSender<std::sync::mpsc::Receiver<Update>>,
     sender: BrainSender,
     policy: Arc<Mutex<Option<Policy>>>,
     mode: Arc<Mutex<String>>,
@@ -149,6 +150,20 @@ impl History {
         }));
     }
     pub(super) fn new(sender: BrainSender) -> Self {
+        // Reserve a one-shot reply *before* admitting a mutation. Only this
+        // relay may wait on the Brain; the key-owning worker can always purge.
+        // Waiting updates carry revocable tickets, never raw private rows.
+        let (mutation_replies, reservations) = sync_channel::<std::sync::mpsc::Receiver<Update>>(1);
+        let brain = sender.tx.clone();
+        std::thread::spawn(move || {
+            for reservation in reservations {
+                if let Ok(update) = reservation.recv()
+                    && brain.send(update).is_err()
+                {
+                    break;
+                }
+            }
+        });
         let queue = Arc::new(Queue::default());
         let rx = Arc::downgrade(&queue);
         let epoch = sender.epoch.clone();
@@ -189,6 +204,7 @@ impl History {
         });
         Self {
             queue,
+            mutation_replies,
             sender,
             policy,
             mode: Arc::default(),
@@ -499,6 +515,24 @@ impl BrainHost {
         if op != "open" && self.state.private_owner() != Some(PluginId::new(ID)) {
             return;
         }
+        let mutation = matches!(op.as_str(), "delete" | "clear" | "pin" | "unpin");
+        let reserved = if mutation {
+            let (reply, receive) = sync_channel(1);
+            if self
+                .workers
+                .history
+                .mutation_replies
+                .try_send(receive)
+                .is_err()
+            {
+                self.state
+                    .show_toast(ToastStyle::Warning, "Clipboard busy", None);
+                return;
+            }
+            Some(reply)
+        } else {
+            None
+        };
         let sender = self.sender.clone();
         let cancelled = self.cancellation();
         let mode = self.workers.history.mode.clone();
@@ -528,20 +562,35 @@ impl BrainHost {
             let result = sender
                 .sensitive
                 .keep(policy.epoch, policy.revision, reply, bytes);
-            let _ = sender.tx.try_send(Box::new(move |brain| {
-                let mutation = matches!(op.as_str(), "delete" | "clear" | "pin" | "unpin");
-                if cancelled()
-                    || !brain.state.same_frame(ticket)
-                    || (!mutation && brain.state.current_ticket() != Some(ticket))
-                {
+            let update: Update = Box::new(move |brain| {
+                if cancelled() || (!mutation && brain.state.current_ticket() != Some(ticket)) {
                     return;
                 }
                 let reply = result
                     .and_then(|held| held.take())
                     .unwrap_or(Err(StorageError::Cancelled));
+                // A post-commit read or buffer reservation can also fail. In
+                // that case retire the old rows instead of displaying a lie.
+                if matches!(op.as_str(), "delete" | "clear")
+                    && reply.is_err()
+                    && !brain
+                        .state
+                        .reconcile_private_list(ticket, &PluginId::new(ID), vec![])
+                {
+                    return;
+                }
                 match reply {
                     Ok(Reply::List(rows)) => {
-                        brain.state.show_private_list(PluginId::new(ID), rows);
+                        if mutation {
+                            if !brain
+                                .state
+                                .reconcile_private_list(ticket, &PluginId::new(ID), rows)
+                            {
+                                return;
+                            }
+                        } else {
+                            brain.state.show_private_list(PluginId::new(ID), rows);
+                        }
                         if mode.lock().unwrap().starts_with("memory") {
                             brain.state.show_toast(
                                 ToastStyle::Warning,
@@ -571,13 +620,22 @@ impl BrainHost {
                     ),
                 }
                 brain.publish_snapshot();
-            }));
+            });
+            if let Some(reply) = reserved {
+                // Single producer, exactly one message, one reserved slot.
+                let _ = reply.try_send(update);
+            } else {
+                let _ = sender.tx.try_send(update);
+            }
         })) {
             self.state
                 .show_toast(ToastStyle::Warning, "Clipboard busy", None);
         }
     }
 }
+#[cfg(test)]
+mod reconciliation;
+
 #[test]
 fn saturation_purges_without_waiting_and_only_latest_init_runs() {
     let (sender, _) = BrainSender::channel(0);
