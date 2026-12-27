@@ -25,6 +25,7 @@ mod catalog;
 mod clipboard;
 mod registry;
 mod search_view;
+mod scope;
 
 pub use catalog::{decay_frecency, fuzzy_score};
 pub use registry::{PluginRegistry, RegisteredPlugin};
@@ -159,6 +160,7 @@ pub struct LauncherState {
     entries: SlotMap<EntryId, CatalogEntry>,
     titles: slotmap::SecondaryMap<EntryId, String>,
     by_key: HashMap<StableCommandKey, EntryId>,
+    search_index: scope::SearchIndex,
     ranked: Vec<ListItem>,
     inline_results: BTreeMap<PluginId, (QueryGen, InlineProviderResult)>,
     frecency: HashMap<StableCommandKey, FrecencyRecord>,
@@ -213,6 +215,7 @@ impl LauncherState {
             entries: SlotMap::with_key(),
             titles: slotmap::SecondaryMap::new(),
             by_key: HashMap::new(),
+            search_index: scope::SearchIndex::default(),
             ranked: Vec::new(),
             inline_results: BTreeMap::new(),
             frecency: HashMap::new(),
@@ -994,6 +997,19 @@ impl LauncherState {
                     if let Some(effect) = self.search_action(&target_item_id, &action_id) {
                         effects.push(effect);
                         return effects;
+                    }
+                    if action_id.0 == "open" && !is_destructive {
+                        if let Some(prefix) = self.catalog_prefix(&stable_key) {
+                            return self.handle_intent(
+                                UiIntent::QueryChanged {
+                                    session_id,
+                                    frame_id,
+                                    query: format!("{prefix} "),
+                                },
+                                now,
+                                wall_now,
+                            );
+                        }
                     }
                     // Check inline results first (e.g. builtin.calc)
                     if let Some((_, inline)) = self

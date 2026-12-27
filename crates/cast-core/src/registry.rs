@@ -160,6 +160,7 @@ impl LauncherState {
         self.entries.clear();
         self.titles.clear();
         self.by_key.clear();
+        self.search_index = scope::SearchIndex::default();
         self.plugins = plugins;
         Ok(())
     }
@@ -180,6 +181,7 @@ impl LauncherState {
         self.entries = staged.entries;
         self.titles = staged.titles;
         self.by_key = staged.by_key;
+        self.search_index = staged.search_index;
         self.toast = None;
         self.hud = None;
         if let Some(origin) = origin {

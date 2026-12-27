@@ -124,9 +124,12 @@ fn collect(
     filter: Option<&str>,
 ) -> Results {
     static CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
-    let permit = CAPACITY.try_acquire().map_err(|_| failed())?;
     let rt = runtime()?;
     rt.block_on(async {
+        // Allow a concurrent short-lived opener to finish, but never wait
+        // indefinitely for slots held by stalled reapers.
+        let permit = tokio::time::timeout(Duration::from_millis(100), CAPACITY.acquire())
+            .await.map_err(|_| failed())?.map_err(|_| failed())?;
         if cancelled() { return Err(failed()); }
         let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
             .kill_on_drop(true).spawn().map_err(|_| failed())?;
