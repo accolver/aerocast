@@ -1,0 +1,323 @@
+use super::*;
+use cast_platform::MockPlatformBackend;
+use cast_protocol::{ActionId, FrameId, ListItem, ViewNode};
+use std::time::Duration;
+
+type Updates = std::sync::mpsc::Receiver<Box<dyn FnOnce(&mut BrainHost) + Send>>;
+
+fn setup(enabled: bool) -> (BrainHost, Updates, Arc<MockPlatformBackend>) {
+    let mock = Arc::new(MockPlatformBackend::default());
+    let backend: Arc<dyn PlatformBackend> = mock.clone();
+    let cfg = AeroCastConfig::parse_for_profile(
+        &format!("[scripts]\ndirectories=[]\n[plugins.\"builtin.files\"]\nenabled={enabled}"),
+        OsProfile::Macos,
+    )
+    .unwrap();
+    let (mut state, plugins) = index_catalog(cfg, &backend, vec![], &HashMap::new()).unwrap();
+    state.show(None, SimInstant(0), SimWallTime(0));
+    let (sender, updates) = BrainSender::channel(0);
+    let store = Arc::new(Mutex::new(None));
+    let mut brain = BrainHost {
+        mailbox: UiMailbox::new(state.snapshot(), |_| {}),
+        workers: Workers::new(&sender, store.clone()),
+        sender,
+        state,
+        backend,
+        plugins,
+        store,
+        boot_instant: Instant::now(),
+    };
+    query(&mut brain, "Search Files");
+    (brain, updates, mock)
+}
+
+fn list(b: &BrainHost) -> (FrameId, Vec<ListItem>, bool) {
+    let Some(ViewNode::List {
+        frame_id,
+        sections,
+        is_loading,
+        ..
+    }) = b.state.snapshot().active_view
+    else {
+        panic!("expected list")
+    };
+    (
+        frame_id,
+        sections.into_iter().flat_map(|s| s.items).collect(),
+        is_loading,
+    )
+}
+
+fn query(b: &mut BrainHost, text: &str) {
+    b.handle_intent(UiIntent::QueryChanged {
+        session_id: b.state.snapshot().session_id.unwrap(),
+        frame_id: list(b).0,
+        query: text.into(),
+    });
+}
+
+fn activate(b: &mut BrainHost, item: &ListItem, action: ActionId) {
+    b.handle_intent(UiIntent::Activate {
+        session_id: b.state.snapshot().session_id.unwrap(),
+        frame_id: list(b).0,
+        target_item_id: item.id.clone(),
+        action_id: action,
+    });
+}
+
+fn enter(b: &mut BrainHost, updates: &Updates) {
+    let (root, items, _) = list(b);
+    let command = items
+        .iter()
+        .find(|i| i.stable_key.as_str() == "builtin.files:search")
+        .expect("Search Files root command");
+    activate(b, command, command.actions[0].id.clone());
+    updates.recv_timeout(Duration::from_secs(2)).unwrap()(b);
+    assert_ne!(root, list(b).0);
+    assert!(list(b).1.is_empty());
+    assert!(b.state.active_root_query().is_none());
+}
+
+#[test]
+fn files_rapid_edits_target_the_search_frame() {
+    let (mut brain, updates, _) = setup(true);
+    enter(&mut brain, &updates);
+    let session_id = brain.state.snapshot().session_id.unwrap();
+    let frame_id = list(&brain).0;
+    for text in ["a", "b", "文"] {
+        brain.handle_intent(UiIntent::EditQuery {
+            session_id,
+            frame_id,
+            panel: false,
+            insert: Some(text.into()),
+        });
+    }
+    assert_eq!(brain.state.active_search().unwrap().2, "ab文");
+}
+
+#[test]
+fn files_oversized_edit_never_enters_snapshot_or_pending_work() {
+    let (mut b, updates, _) = setup(true);
+    enter(&mut b, &updates);
+    query(&mut b, &"é".repeat(512));
+    assert_eq!(b.state.active_search().unwrap().2.len(), 1024);
+    query(&mut b, &"é".repeat(513));
+    assert!(b.state.active_search().unwrap().2.len() <= 1024);
+    assert!(!list(&b).2);
+    let Some(ViewNode::List {
+        query,
+        empty_state: Some(empty),
+        ..
+    }) = b.state.snapshot().active_view
+    else {
+        panic!()
+    };
+    assert!(query.len() <= 1024);
+    assert_eq!(empty.title, "Search failed");
+}
+
+#[test]
+fn files_queued_open_is_cancelled_on_lock_and_reload() {
+    for lock in [true, false] {
+        let (mut b, updates, mock) = setup(true);
+        *mock.files.lock().unwrap() = vec!["/tmp/secret".into()];
+        enter(&mut b, &updates);
+        query(&mut b, "secret");
+        updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut b);
+        let item = list(&b).1.remove(0);
+        let (release, wait) = std::sync::mpsc::channel();
+        b.workers
+            .enqueue_for_test(move || wait.recv_timeout(Duration::from_secs(2)).unwrap());
+        activate(&mut b, &item, item.actions[0].id.clone());
+        if lock {
+            b.lock_for_test();
+        } else {
+            b.workers.invalidate();
+            let (new, _, _) = setup(false);
+            b.state
+                .install_catalog(new.state, SimInstant(1), SimWallTime(1));
+        }
+        let (done, finished) = std::sync::mpsc::channel();
+        b.workers.enqueue_for_test(move || done.send(()).unwrap());
+        release.send(()).unwrap();
+        finished.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(mock.opened.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn files_disabled_removes_command() {
+    let (b, _, _) = setup(false);
+    assert!(!b.plugins.contains_key(&PluginId::new("builtin.files")));
+    assert!(!list(&b).1.iter().any(|i| i.title == "Search Files"));
+}
+
+#[test]
+fn files_select_duplicate_basename_and_copy_exact_path_via_action_panel() {
+    let (mut b, updates, mock) = setup(true);
+    *mock.files.lock().unwrap() = vec!["/tmp/a/name".into(), "/tmp/二/name".into()];
+    enter(&mut b, &updates);
+    query(&mut b, "name");
+    updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut b);
+    let snap = b.state.snapshot();
+    let session_id = snap.session_id.unwrap();
+    let Some(ViewNode::List {
+        frame_id, view_gen, ..
+    }) = snap.active_view
+    else {
+        panic!()
+    };
+    b.handle_intent(UiIntent::MoveSelection {
+        session_id,
+        frame_id,
+        view_gen,
+        delta: 1,
+    });
+    b.handle_intent(UiIntent::ToggleActionPanel {
+        session_id,
+        frame_id,
+    });
+    query(&mut b, "interrupted");
+    assert_eq!(b.state.active_search().unwrap().2, "name");
+    b.handle_intent(UiIntent::ActionPanelMove {
+        session_id,
+        delta: 1,
+    });
+    b.handle_intent(UiIntent::ActionPanelRunSelected { session_id });
+    updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut b);
+    assert!(!b.state.is_visible());
+    assert!(mock.opened.lock().unwrap().is_empty());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while mock.clipboard.lock().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        mock.clipboard.lock().unwrap().as_deref(),
+        Some("/tmp/二/name")
+    );
+}
+
+#[test]
+fn files_reject_double_completion_and_foreign_or_destructive_rows() {
+    let (mut b, updates, _) = setup(true);
+    enter(&mut b, &updates);
+    query(&mut b, "test");
+    let (ticket, owner, _) = b.state.active_search().unwrap();
+    let mut foreign = b.plugins[owner].root_items().remove(0);
+    let mut destructive = foreign.clone();
+    foreign.plugin_id = PluginId::new("builtin.apps");
+    destructive.actions[0].destructive = true;
+    assert!(
+        b.state
+            .finish_search(ticket, Ok(vec![foreign, destructive]))
+    );
+    assert!(list(&b).1.is_empty());
+    assert!(!b.state.finish_search(ticket, Err("stale error".into())));
+    assert!(b.state.assert_invariants().is_ok());
+}
+
+#[test]
+fn files_ipc_hide_invalidates_even_a_queued_completion() {
+    let (mut b, updates, mock) = setup(true);
+    *mock.files.lock().unwrap() = vec!["/tmp/secret".into()];
+    enter(&mut b, &updates);
+    query(&mut b, "secret");
+    let late = updates.recv_timeout(Duration::from_secs(2)).unwrap();
+    b.handle_ipc(IpcRequest::Hide, None, OsProfile::Macos);
+    b.handle_ipc(IpcRequest::Show, None, OsProfile::Macos);
+    let before = b.state.snapshot();
+    late(&mut b);
+    assert_eq!(before, b.state.snapshot());
+    assert_eq!(b.state.active_root_query().unwrap().1, "");
+}
+
+#[test]
+fn files_pending_result_dropped_on_catalog_reload() {
+    let (mut b, updates, mock) = setup(true);
+    *mock.files.lock().unwrap() = vec!["/private/secret".into()];
+    enter(&mut b, &updates);
+    query(&mut b, "secret");
+    let late = updates.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (disabled, _, _) = setup(false);
+    b.state
+        .install_catalog(disabled.state, SimInstant(1), SimWallTime(1));
+    let before = b.state.snapshot();
+    late(&mut b);
+    assert_eq!(b.state.snapshot(), before);
+}
+
+#[test]
+fn files_blank_and_invalid_query_leave_no_actionable_rows() {
+    let (mut b, updates, _) = setup(true);
+    enter(&mut b, &updates);
+    query(&mut b, "   ");
+    assert!(!list(&b).2);
+    assert!(updates.try_recv().is_err());
+    query(&mut b, "bad\0query");
+    updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut b);
+    assert!(!list(&b).2);
+    assert!(list(&b).1.is_empty());
+    let Some(ViewNode::List {
+        empty_state: Some(empty),
+        ..
+    }) = b.state.snapshot().active_view
+    else {
+        panic!()
+    };
+    assert_eq!(empty.title, "Search failed");
+}
+
+#[test]
+fn files_latest_only_stale_activation_rejected_and_opens_exact_path() {
+    let (mut b, updates, mock) = setup(true);
+    *mock.files.lock().unwrap() = vec!["/tmp/old".into(), "/tmp/new file".into()];
+    enter(&mut b, &updates);
+    query(&mut b, "old");
+    assert!(list(&b).2);
+    let stale = updates.recv_timeout(Duration::from_secs(2)).unwrap();
+    for n in 0..150 {
+        query(&mut b, &format!("unused{n}"));
+    }
+    query(&mut b, "new");
+    stale(&mut b);
+    assert!(list(&b).1.is_empty());
+    while list(&b).2 {
+        updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut b);
+    }
+    let old_item = list(&b).1.remove(0);
+    assert_eq!(old_item.title, "new file");
+    query(&mut b, "old");
+    assert!(list(&b).1.is_empty());
+    updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut b);
+    let item = list(&b).1.remove(0);
+    activate(&mut b, &old_item, old_item.actions[0].id.clone());
+    activate(&mut b, &item, ActionId("forged".into()));
+    activate(&mut b, &item, item.actions[0].id.clone());
+    updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut b);
+    assert_eq!(*mock.opened.lock().unwrap(), ["/tmp/old"]);
+    assert!(!b.state.is_visible());
+}
+
+#[test]
+fn files_escape_clears_then_pops_and_late_results_cannot_cross_frames_or_lock() {
+    let (mut b, updates, _) = setup(true);
+    let root = list(&b).0;
+    let session_id = b.state.snapshot().session_id.unwrap();
+    enter(&mut b, &updates);
+    query(&mut b, "a");
+    let stale = updates.recv_timeout(Duration::from_secs(2)).unwrap();
+    b.handle_intent(UiIntent::Escape { session_id });
+    assert!(list(&b).1.is_empty() && !list(&b).2);
+    b.handle_intent(UiIntent::Escape { session_id });
+    assert_eq!(list(&b).0, root);
+    assert_eq!(b.state.active_root_query().unwrap().1, "Search Files");
+    enter(&mut b, &updates);
+    query(&mut b, "a");
+    stale(&mut b);
+    assert!(list(&b).2);
+    let late = updates.recv_timeout(Duration::from_secs(2)).unwrap();
+    b.state.on_session_locked();
+    late(&mut b);
+    assert!(!b.state.is_visible());
+    assert!(b.state.assert_invariants().is_ok());
+}

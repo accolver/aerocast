@@ -15,6 +15,7 @@ members = [
     "crates/cast-cli",
     "crates/cast-launch",
     "crates/cast-backend-linux",
+    "crates/cast-file-search",
     "crates/cast-backend-macos",
     "crates/cast-ui",
     "crates/cast-daemon",

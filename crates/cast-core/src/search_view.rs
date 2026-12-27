@@ -1,0 +1,243 @@
+//! Query-scoped lists share navigation and activation validation with root,
+//! but never put results, payloads or usage records into the global catalog.
+use super::*;
+
+#[derive(Debug, Clone)]
+pub(super) struct Search {
+    pub placeholder: String,
+    pub loading: bool,
+    error: Option<String>,
+    payloads: Vec<BTreeMap<String, String>>,
+}
+
+impl Search {
+    pub fn purge(&mut self) {
+        for value in self.payloads.iter_mut().flat_map(|p| p.values_mut()) {
+            value.zeroize();
+        }
+        self.payloads.clear();
+    }
+
+    pub fn empty(&self, query: &str) -> EmptyState {
+        let (title, description) = if let Some(error) = &self.error {
+            ("Search failed", error.as_str())
+        } else if self.loading {
+            ("Searching…", "")
+        } else if query.trim().is_empty() {
+            ("Start typing", self.placeholder.as_str())
+        } else {
+            ("No results", "Try a different query")
+        };
+        EmptyState {
+            title: title.into(),
+            description: description.into(),
+        }
+    }
+}
+
+impl LauncherState {
+    pub fn push_search(&mut self, owner: PluginId, placeholder: String) {
+        let OverlayState::Visible {
+            stack,
+            confirmation: None,
+            action_panel: None,
+            ..
+        } = &mut self.overlay
+        else {
+            return;
+        };
+        if stack.len() != 1 || !self.plugins.is_active(&owner) {
+            return;
+        }
+        stack.push(ViewFrame {
+            frame_id: FrameId(self.next_frame_id),
+            view_gen: ViewGen(self.next_view_gen),
+            query_gen: allocate_query(&mut self.next_query_gen),
+            owner_plugin: owner,
+            kind: FrameKind::RootSearch {
+                query: String::new(),
+                rendered_items: vec![],
+            },
+            selected_index: None,
+            search: Some(Search {
+                placeholder,
+                loading: false,
+                error: None,
+                payloads: vec![],
+            }),
+        });
+        self.next_view_gen += 1;
+        self.next_frame_id += 1;
+    }
+
+    pub fn active_search(&self) -> Option<(QueryTicket, &PluginId, &str)> {
+        let OverlayState::Visible {
+            session_id, stack, ..
+        } = &self.overlay
+        else {
+            return None;
+        };
+        let f = stack.last()?;
+        f.search.as_ref()?;
+        let FrameKind::RootSearch { query, .. } = &f.kind else {
+            return None;
+        };
+        Some((
+            QueryTicket {
+                session: *session_id,
+                frame: f.frame_id,
+                generation: f.query_gen,
+                epoch: self.lock_epoch,
+            },
+            &f.owner_plugin,
+            query,
+        ))
+    }
+
+    pub fn active_list_ticket(&self) -> Option<QueryTicket> {
+        self.active_root_query()
+            .map(|(t, _)| t)
+            .or_else(|| self.active_search().map(|(t, ..)| t))
+    }
+
+    pub(super) fn handle_search_input(&mut self, intent: &UiIntent) -> bool {
+        let OverlayState::Visible {
+            session_id: current,
+            stack,
+            confirmation: None,
+            action_panel: None,
+            ..
+        } = &mut self.overlay
+        else {
+            return false;
+        };
+        let Some(f) = stack.last_mut() else {
+            return false;
+        };
+        let Some(search) = &mut f.search else {
+            return false;
+        };
+        let FrameKind::RootSearch {
+            query,
+            rendered_items,
+        } = &mut f.kind
+        else {
+            return false;
+        };
+        let mut error = None;
+        match intent {
+            UiIntent::QueryChanged {
+                session_id,
+                frame_id,
+                query: next,
+            } if current == session_id && *frame_id == f.frame_id => {
+                if next.len() > cast_platform::MAX_SEARCH_QUERY_BYTES {
+                    query.clear();
+                    error = Some("Search text exceeds 1,024 bytes".into());
+                } else {
+                    query.clone_from(next);
+                }
+            }
+            UiIntent::Escape { session_id } if session_id == current => {
+                if query.is_empty() {
+                    stack.pop();
+                    return true;
+                }
+                query.clear();
+            }
+            _ => return false,
+        }
+        f.query_gen = allocate_query(&mut self.next_query_gen);
+        f.view_gen = ViewGen(self.next_view_gen);
+        self.next_view_gen += 1;
+        search.purge();
+        search.loading = !query.trim().is_empty();
+        search.error = error;
+        rendered_items.clear();
+        f.selected_index = None;
+        true
+    }
+
+    pub fn finish_search(
+        &mut self,
+        ticket: QueryTicket,
+        results: Result<Vec<CatalogEntry>, String>,
+    ) -> bool {
+        let Some((active, owner, _)) = self.active_search() else {
+            return false;
+        };
+        if ticket != active || !self.plugins.is_active(owner) {
+            return false;
+        }
+        let OverlayState::Visible { stack, .. } = &mut self.overlay else {
+            return false;
+        };
+        let f = stack.last_mut().unwrap();
+        let search = f.search.as_mut().unwrap();
+        if !search.loading {
+            return false;
+        }
+        search.loading = false;
+        let FrameKind::RootSearch { rendered_items, .. } = &mut f.kind else {
+            return false;
+        };
+        match results {
+            Err(e) => search.error = Some(e),
+            Ok(rows) => {
+                for row in rows.into_iter().take(100) {
+                    if row.plugin_id != f.owner_plugin
+                        || row.stable_key.plugin_id() != Some(f.owner_plugin.as_str())
+                        || row.actions.is_empty()
+                        || row.actions.iter().any(|a| a.destructive)
+                        || row
+                            .payload
+                            .get("needs_confirmation")
+                            .is_some_and(|v| v == "true")
+                    {
+                        continue;
+                    }
+                    rendered_items.push(ListItem {
+                        id: ItemId(format!(
+                            "search:{}:{}",
+                            ticket.generation.0,
+                            rendered_items.len()
+                        )),
+                        stable_key: row.stable_key,
+                        title: row.title,
+                        subtitle: row.subtitle,
+                        icon: row.icon,
+                        accessories: vec![],
+                        actions: row.actions,
+                    });
+                    search.payloads.push(row.payload);
+                }
+            }
+        }
+        f.selected_index = (!rendered_items.is_empty()).then_some(0);
+        f.view_gen = ViewGen(self.next_view_gen);
+        self.next_view_gen += 1;
+        true
+    }
+
+    pub(super) fn search_action(&self, id: &ItemId, action: &ActionId) -> Option<CoreEffect> {
+        let OverlayState::Visible { stack, .. } = &self.overlay else {
+            return None;
+        };
+        let f = stack.last()?;
+        let search = f.search.as_ref()?;
+        let FrameKind::RootSearch { rendered_items, .. } = &f.kind else {
+            return None;
+        };
+        let (index, item) = rendered_items
+            .iter()
+            .enumerate()
+            .find(|(_, i)| &i.id == id)?;
+        Some(CoreEffect::ExecutePluginAction {
+            plugin_id: f.owner_plugin.clone(),
+            stable_key: item.stable_key.clone(),
+            action_id: action.clone(),
+            payload: search.payloads[index].clone(),
+            fallback_text: None,
+        })
+    }
+}

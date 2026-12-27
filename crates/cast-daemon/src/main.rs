@@ -11,6 +11,8 @@
 
 mod stdio_host;
 mod workers;
+#[cfg(test)]
+mod file_search_tests;
 use workers::{BrainSender, Workers};
 
 use cast_config::AeroCastConfig;
@@ -61,7 +63,8 @@ impl BrainHost {
         SimWallTime::from_epoch_secs(secs)
     }
 
-    fn publish_snapshot(&self) {
+    fn publish_snapshot(&mut self) {
+        self.sync_search();
         self.mailbox
             .publish(BrainToUi::Snapshot(self.state.snapshot()));
     }

@@ -27,7 +27,22 @@ impl Default for MacOsBackend {
     }
 }
 
+impl cast_platform::FileSearchBackend for MacOsBackend {
+    fn search_files(
+        &self,
+        query: &str,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<String>, PlatformError> {
+        cast_file_search::macos(query, limit, cancelled)
+    }
+}
+
 impl PlatformBackend for MacOsBackend {
+    fn file_search(&self) -> Option<&dyn cast_platform::FileSearchBackend> {
+        Some(self)
+    }
+
     fn profile(&self) -> OsProfile {
         OsProfile::Macos
     }

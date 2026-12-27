@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 cast-launch.workspace = true
+cast-file-search = { path = "../cast-file-search" }
 cast-platform.workspace = true
 dirs.workspace = true
 plist.workspace = true
