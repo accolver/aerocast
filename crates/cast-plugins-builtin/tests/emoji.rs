@@ -11,6 +11,76 @@ fn glyph(e: &CatalogEntry) -> &str {
 }
 
 #[test]
+fn standalone_codes_beat_frequently_used_sequences_in_both_modes() {
+    let mut s = launcher(Default::default());
+    for (code, glyph, component) in [("U+1F469", "👩", "👩🏽‍💻"), ("U+2764", "❤️", "❤️‍🔥")]
+    {
+        let popular = search(&mut s, &format!("emoji {component}")).remove(0);
+        activate(&mut s, &popular, "copy");
+        for prefix in ["", "emoji "] {
+            let q = format!("{prefix}{code}");
+            assert_eq!(
+                search(&mut s, &q)[0].icon,
+                IconSpec::Emoji(glyph.into()),
+                "{q}"
+            );
+        }
+    }
+}
+
+#[test]
+fn literal_glyphs_beat_annotation_matches_and_accept_missing_vs16() {
+    let mut s = launcher(Default::default());
+    for (query, glyph) in [
+        ("+", "+"),
+        ("!", "!"),
+        ("❤", "❤️"),
+        ("❤️", "❤️"),
+        ("🏳‍🌈", "🏳️‍🌈"),
+    ] {
+        for prefix in ["emoji ", ""] {
+            let q = format!("{prefix}{query}");
+            assert_eq!(
+                search(&mut s, &q).first().map(|i| &i.icon),
+                Some(&IconSpec::Emoji(glyph.into())),
+                "{q}"
+            );
+        }
+    }
+}
+
+#[test]
+fn picker_index_replacement_drops_stale_keys_and_deduplicates_aliases() {
+    let mut cfg = AeroCastConfig::default_for_profile(OsProfile::Macos);
+    cfg.aliases
+        .insert("builtin.emoji:rocket".into(), "launch".into());
+    let mut s = configured_launcher(cfg, Default::default());
+    assert_eq!(
+        search(&mut s, "launch")
+            .iter()
+            .filter(|item| item.stable_key.command_id() == Some("rocket"))
+            .count(),
+        1
+    );
+    let id = PluginId::new("builtin.emoji");
+    let mut entries = EmojiPlugin.root_items();
+    entries.retain(|entry| matches!(entry.stable_key.command_id(), Some("picker" | "rocket")));
+    s.set_plugin_entries(&id, entries, SimWallTime(12)).unwrap();
+    assert!(search(&mut s, "🦀").is_empty());
+    assert_eq!(search(&mut s, "launch").len(), 1);
+    s.set_plugin_entries(&id, Vec::new(), SimWallTime(13))
+        .unwrap();
+    assert!(search(&mut s, "launch").is_empty());
+    assert!(search(&mut s, "emoji ").is_empty());
+    s.install_catalog(
+        launcher(Default::default()),
+        SimInstant(14),
+        SimWallTime(14),
+    );
+    assert_eq!(search(&mut s, "🦀").len(), 1);
+}
+
+#[test]
 fn bundled_data_covers_sequences_symbols_and_non_title_annotations() {
     let entries = EmojiPlugin.root_items();
     let mut seen = HashSet::new();
