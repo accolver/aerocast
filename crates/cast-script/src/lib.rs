@@ -7,6 +7,20 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop};
+mod argv;
+pub use argv::*;
+
+/// Local-only edit events; never serialized into a UI intent or RPC.
+pub enum Edit {
+    Insert(SecretString),
+    Backspace,
+    Next,
+    Previous,
+    Left,
+    Right,
+    Submit,
+    Cancel,
+}
 
 /// Password/secret wrapper that redacts Debug output and zeroizes on drop (`I5`).
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -19,6 +33,16 @@ impl SecretString {
 
     pub fn expose(&self) -> &str {
         &self.0
+    }
+
+    pub fn append(&mut self, text: &str) {
+        if self.0.len() + text.len() <= 8192 {
+            self.0.push_str(text);
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        self.0.pop();
     }
 }
 
@@ -39,13 +63,24 @@ pub enum ScriptMode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptArgument {
+    #[serde(default)]
     pub index: u8,
+    #[serde(rename = "type")]
     pub arg_type: String,
+    #[serde(default)]
     pub placeholder: String,
     #[serde(default)]
     pub optional: bool,
-    #[serde(default)]
+    #[serde(default, rename = "percentEncoded")]
     pub percent_encoded: bool,
+    #[serde(default)]
+    pub data: Vec<Choice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Choice {
+    pub title: String,
+    pub value: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +89,11 @@ pub struct ScriptMetadata {
     pub title: String,
     pub mode: ScriptMode,
     pub package_name: Option<String>,
+    pub author: Option<String>,
+    pub author_url: Option<String>,
+    pub icon: Option<String>,
+    pub icon_dark: Option<String>,
+    pub current_directory_path: Option<String>,
     pub description: Option<String>,
     pub needs_confirmation: bool,
     pub refresh_time_secs: Option<u64>,
@@ -62,6 +102,8 @@ pub struct ScriptMetadata {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ScriptParseError {
+    #[error("invalid or duplicate metadata")]
+    InvalidMetadata,
     #[error("missing @raycast.schemaVersion 1 header")]
     MissingSchemaVersion,
     #[error("missing required @raycast.{0}")]
@@ -87,20 +129,41 @@ pub fn parse_script_header(source: &str) -> Result<ScriptMetadata, ScriptParseEr
     let mut needs_confirmation = false;
     let mut refresh_time_secs = None;
     let mut arguments = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let (mut author, mut author_url, mut icon, mut icon_dark, mut current_directory_path) =
+        (None, None, None, None, None);
 
-    for line in source.lines().take(64) {
-        let trimmed = line.trim();
+    for (index, line) in source.lines().enumerate() {
+        let trimmed = line.trim_start_matches('\u{feff}').trim();
+        if index >= 256 || line.len() > 65536 {
+            return Err(ScriptParseError::InvalidMetadata);
+        }
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("@echo off") {
+            continue;
+        }
         let rest = trimmed
             .strip_prefix('#')
             .or_else(|| trimmed.strip_prefix("//"))
             .or_else(|| trimmed.strip_prefix("--"))
             .or_else(|| trimmed.strip_prefix("::"))
-            .or_else(|| trimmed.strip_prefix("REM "))
+            .or_else(|| {
+                trimmed
+                    .get(..4)
+                    .filter(|p| p.eq_ignore_ascii_case("REM "))
+                    .map(|_| &trimmed[4..])
+            })
             .map(str::trim);
-        let Some(comment) = rest else { continue };
-        let Some(tag) = comment.strip_prefix("@raycast.") else { continue };
-        let Some((key, value)) = tag.split_once(char::is_whitespace) else { continue };
+        let Some(comment) = rest else { break };
+        let Some(tag) = comment.strip_prefix("@raycast.") else {
+            continue;
+        };
+        let (key, value) = tag
+            .split_once(char::is_whitespace)
+            .ok_or(ScriptParseError::InvalidMetadata)?;
         let val = value.trim();
+        if !seen.insert(key) || val.is_empty() || val.contains('\0') {
+            return Err(ScriptParseError::InvalidMetadata);
+        }
         match key {
             "schemaVersion" => {
                 if val == "1" {
@@ -119,7 +182,14 @@ pub fn parse_script_header(source: &str) -> Result<ScriptMetadata, ScriptParseEr
             }
             "packageName" => package_name = Some(val.to_string()),
             "description" => description = Some(val.to_string()),
-            "needsConfirmation" => needs_confirmation = val.eq_ignore_ascii_case("true"),
+            "author" => author = Some(val.into()),
+            "authorURL" => author_url = Some(val.into()),
+            "icon" => icon = Some(val.into()),
+            "iconDark" => icon_dark = Some(val.into()),
+            "currentDirectoryPath" => current_directory_path = Some(val.into()),
+            "needsConfirmation" => {
+                needs_confirmation = val.parse().map_err(|_| ScriptParseError::InvalidMetadata)?
+            }
             "refreshTime" => {
                 let secs = parse_refresh_time(val)
                     .ok_or_else(|| ScriptParseError::InvalidRefreshTime(val.to_string()))?;
@@ -130,16 +200,23 @@ pub fn parse_script_header(source: &str) -> Result<ScriptMetadata, ScriptParseEr
             }
             "argument1" | "argument2" | "argument3" => {
                 let idx = key.as_bytes()[8] - b'0';
-                let parsed: serde_json::Value = serde_json::from_str(val)
+                let mut parsed: ScriptArgument = serde_json::from_str(val)
                     .map_err(|e| ScriptParseError::InvalidArgument(e.to_string()))?;
-                arguments.push(ScriptArgument {
-                    index: idx,
-                    arg_type: parsed["type"].as_str().unwrap_or("text").to_string(),
-                    placeholder: parsed["placeholder"].as_str().unwrap_or("").to_string(),
-                    optional: parsed["optional"].as_bool().unwrap_or(false),
-                    percent_encoded: parsed["percentEncoded"].as_bool().unwrap_or(false),
-                });
+                parsed.index = idx;
+                match parsed.arg_type.as_str() {
+                    "text" | "password" if parsed.data.is_empty() => {}
+                    "dropdown"
+                        if !parsed.data.is_empty()
+                            && parsed.data.iter().all(|c| {
+                                !c.title.is_empty()
+                                    && !c.value.is_empty()
+                                    && !c.value.contains('\0')
+                            }) => {}
+                    _ => return Err(ScriptParseError::InvalidMetadata),
+                }
+                arguments.push(parsed);
             }
+            _ if key.starts_with("argument") => return Err(ScriptParseError::InvalidMetadata),
             _ => {}
         }
     }
@@ -156,7 +233,20 @@ pub fn parse_script_header(source: &str) -> Result<ScriptMetadata, ScriptParseEr
     }
 
     arguments.sort_by_key(|a| a.index);
+    if arguments
+        .iter()
+        .enumerate()
+        .any(|(i, a)| a.index as usize != i + 1)
+        || (refresh_time_secs.is_some() && mode != ScriptMode::Inline)
+    {
+        return Err(ScriptParseError::InvalidMetadata);
+    }
     Ok(ScriptMetadata {
+        author,
+        author_url,
+        icon,
+        icon_dark,
+        current_directory_path,
         schema_version,
         title,
         mode,
@@ -169,7 +259,7 @@ pub fn parse_script_header(source: &str) -> Result<ScriptMetadata, ScriptParseEr
 }
 
 fn parse_refresh_time(s: &str) -> Option<u64> {
-    if s.len() < 2 {
+    if s.len() < 2 || !s.is_ascii() || !s[..s.len() - 1].bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let (num, unit) = s.split_at(s.len() - 1);
@@ -217,7 +307,10 @@ echo "hi $1"
         assert_eq!(percent_encode_rfc3986("a b/c"), "a%20b%2Fc");
 
         let bad = "# @raycast.schemaVersion 1\n# @raycast.title Bad\n# @raycast.mode inline\n# @raycast.needsConfirmation true\n";
-        assert_eq!(parse_script_header(bad), Err(ScriptParseError::ConfirmationOnInline));
+        assert_eq!(
+            parse_script_header(bad),
+            Err(ScriptParseError::ConfirmationOnInline)
+        );
     }
 
     #[test]

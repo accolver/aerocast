@@ -61,9 +61,10 @@ impl BrainHost {
         SimWallTime::from_epoch_secs(secs)
     }
 
-    fn publish_snapshot(&self) {
-        self.mailbox
-            .publish(BrainToUi::Snapshot(self.state.snapshot()));
+    fn publish_snapshot(&mut self) {
+        let mut snapshot = self.state.snapshot();
+        self.script_snapshot(&mut snapshot);
+        self.mailbox.publish(BrainToUi::Snapshot(snapshot));
     }
 
     fn evaluate_inline_providers(&mut self) {
@@ -89,6 +90,9 @@ impl BrainHost {
     }
 
     fn handle_intent(&mut self, intent: UiIntent) {
+        if self.script_modal() && !matches!(intent, UiIntent::BlurHide) {
+            return;
+        }
         let now = self.now_monotonic();
         let wall = self.now_wall();
         let previous = self.state.active_root_query().map(|(t, _)| t);
@@ -368,6 +372,7 @@ fn dispatch(
                     return error("restart_required", "Hotkey changes require a restart");
                 }
                 brain.workers.invalidate();
+                brain.reset_scripts();
                 brain
                     .state
                     .install_catalog(staged, brain.now_monotonic(), brain.now_wall());
@@ -503,7 +508,9 @@ fn main() {
 
     let (sender, updates) = BrainSender::channel(state.lock_epoch());
     let ui = sender.clone();
-    let mailbox = UiMailbox::new(initial_snap, move |intent| ui.ui(intent));
+    let edits = sender.clone();
+    let mailbox = UiMailbox::new(initial_snap, move |intent| ui.ui(intent))
+        .with_script_editor(move |session, token, edit| edits.script_edit(session, token, edit));
     if state.is_locked() {
         mailbox.publish(BrainToUi::SessionLockedPurge {
             lock_epoch: state.lock_epoch(),
@@ -520,8 +527,19 @@ fn main() {
         mailbox: mailbox.clone(),
     };
     std::thread::spawn(move || {
-        for update in updates {
-            update(&mut brain);
+        loop {
+            let next = brain.script_tick();
+            if let Some(wait) = next {
+                match updates.recv_timeout(wait) {
+                    Ok(update) => update(&mut brain),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(_) => break,
+                }
+            } else if let Ok(update) = updates.recv() {
+                update(&mut brain);
+            } else {
+                break;
+            }
         }
     });
     sender.watch(backend.clone(), mailbox.clone());

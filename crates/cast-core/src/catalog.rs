@@ -2,6 +2,10 @@
 use super::*;
 
 impl LauncherState {
+    pub fn catalog_entries(&self) -> impl Iterator<Item = &CatalogEntry> {
+        self.entries.values()
+    }
+
     /// Replaces all cached catalog entries belonging to `plugin_id` (`I11` enforced).
     pub fn set_plugin_entries(
         &mut self,

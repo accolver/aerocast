@@ -4,6 +4,9 @@ use cast_platform::FrontmostApp;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 
+#[path = "scripts.rs"]
+mod scripts;
+
 type Job = Box<dyn FnOnce() + Send>;
 type Update = Box<dyn FnOnce(&mut BrainHost) + Send>;
 
@@ -101,6 +104,7 @@ fn lane() -> SyncSender<Job> {
 }
 
 pub(super) struct Workers {
+    scripts: scripts::Scripts,
     actions: SyncSender<Job>,
     clipboard: SyncSender<Job>,
     storage: SyncSender<Job>,
@@ -126,6 +130,7 @@ impl Workers {
             }
         });
         Self {
+            scripts: Default::default(),
             actions: lane(),
             clipboard: lane(),
             storage,
@@ -208,7 +213,10 @@ impl BrainHost {
     pub(super) fn apply_effects(&mut self, effects: Vec<CoreEffect>) {
         for effect in effects {
             match effect {
-                CoreEffect::TerminateAllExternalPlugins => self.workers.invalidate(),
+                CoreEffect::TerminateAllExternalPlugins => {
+                    self.workers.invalidate();
+                    self.reset_scripts();
+                }
                 CoreEffect::CopyToClipboard { text, concealed } => {
                     self.clipboard(text, concealed, None)
                 }
@@ -231,6 +239,12 @@ impl BrainHost {
                     let Some(ticket) = self.state.active_root_query().map(|(t, _)| t) else {
                         continue;
                     };
+                    if plugin_id.as_str() == cast_plugins_builtin::scripts::ID {
+                        if action_id.0 == "run" {
+                            self.open_script(stable_key, payload, ticket);
+                        }
+                        continue;
+                    }
                     let cancelled = self.cancellation();
                     let sender = self.sender.clone();
                     let backend = self.backend.clone();

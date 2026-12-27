@@ -13,10 +13,12 @@ cast-platform.workspace = true
 cast-plugin-api.workspace = true
 cast-protocol.workspace = true
 cast-script.workspace = true
+blake3.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", features = ["process"] }
+rustix = { version = "1.1", features = ["process", "fs"] }
 
 [dev-dependencies]
 tempfile.workspace = true
