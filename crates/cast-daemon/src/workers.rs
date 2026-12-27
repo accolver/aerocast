@@ -1,4 +1,6 @@
 //! Bounded queues. Only the Brain thread owns and mutates LauncherState.
+#[cfg(test)]
+mod emoji_test;
 use super::*;
 use cast_platform::FrontmostApp;
 use std::sync::atomic::{AtomicU64, Ordering};
