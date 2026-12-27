@@ -8,11 +8,15 @@ use cast_platform::FrontmostApp;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 
+#[path = "scripts.rs"]
+mod scripts;
+
 type Job = Box<dyn FnOnce() + Send>;
 type Update = Box<dyn FnOnce(&mut BrainHost) + Send>;
 
 #[derive(Clone)]
 pub(super) struct BrainSender {
+    script_signal: scripts::Signal,
     tx: SyncSender<Update>,
     // Odd epochs are locked. The watcher invalidates work immediately, even
     // when the state owner has a backlog.
@@ -25,6 +29,7 @@ impl BrainSender {
         (
             Self {
                 tx,
+                script_signal:Default::default(),
                 epoch: Arc::new(AtomicU64::new(epoch)),
             },
             rx,
@@ -106,6 +111,7 @@ fn lane() -> SyncSender<Job> {
 
 pub(super) struct Workers {
     search: search::Lane,
+    scripts: scripts::Scripts,
     actions: SyncSender<Job>,
     clipboard: SyncSender<Job>,
     storage: SyncSender<Job>,
@@ -134,6 +140,7 @@ impl Workers {
         });
         Self {
             search: search::Lane::new(),
+            scripts: Default::default(),
             actions: lane(),
             clipboard: lane(),
             storage,
@@ -230,7 +237,10 @@ impl BrainHost {
     pub(super) fn apply_effects(&mut self, effects: Vec<CoreEffect>) {
         for effect in effects {
             match effect {
-                CoreEffect::TerminateAllExternalPlugins => self.workers.invalidate(),
+                CoreEffect::TerminateAllExternalPlugins => {
+                    self.workers.invalidate();
+                    self.reset_scripts();
+                }
                 CoreEffect::CopyToClipboard { text, concealed } => {
                     self.clipboard(text, concealed, None)
                 }
@@ -253,6 +263,12 @@ impl BrainHost {
                     let Some(ticket) = self.state.active_list_ticket() else {
                         continue;
                     };
+                    if plugin_id.as_str() == cast_plugins_builtin::scripts::ID {
+                        if action_id.0 == "run" {
+                            self.open_script(stable_key, payload, ticket);
+                        }
+                        continue;
+                    }
                     self.workers.sync_ticket(Some(ticket));
                     let cancelled = self.action_cancellation(plugin_id.as_str() == "builtin.snippets");
                     let stale = self.workers.search.cancellation();

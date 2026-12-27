@@ -28,6 +28,8 @@ const OVERLAY_WIDTH: f32 = 740.0;
 const OVERLAY_HEIGHT: f32 = 470.0;
 const LINUX_APP_ID: &str = "io.aerocast.AeroCast";
 
+mod script_editor;
+
 /// Runtime presentation options for the GPUI overlay shell.
 #[derive(Debug, Clone, Copy)]
 pub struct OverlayOptions {
@@ -106,6 +108,7 @@ fn clear_private_text(snapshot: &mut UiSnapshot) {
 /// Snapshot and clipboard share a lock so a purge is a single transition.
 #[derive(Clone)]
 pub struct UiMailbox {
+    script_edit: Option<script_editor::Editor>,
     latest: Arc<Mutex<MailboxState>>,
     intent_tx: Arc<dyn Fn(UiIntent) + Send + Sync>,
     on_ready: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
@@ -115,11 +118,19 @@ pub struct UiMailbox {
 mod snippet_tests;
 
 impl UiMailbox {
+    pub fn with_script_editor(
+        mut self,
+        handler: impl Fn(cast_protocol::SessionId, u64, cast_script::Edit) + Send + Sync + 'static,
+    ) -> Self {
+        self.script_edit = Some(Arc::new(handler));
+        self
+    }
     pub fn new<F>(initial: UiSnapshot, intent_tx: F) -> Self
     where
         F: Fn(UiIntent) + Send + Sync + 'static,
     {
         Self {
+            script_edit: None,
             latest: Arc::new(Mutex::new(MailboxState {
                 revision: 0,
                 snapshot: initial,
@@ -566,6 +577,11 @@ impl LauncherView {
             return;
         }
 
+        if let (Some(send), Some(view)) = (&self.mailbox.script_edit, &self.snapshot.active_view) {
+            if script_editor::consume(send, session_id, view, &event.keystroke) {
+                return;
+            }
+        }
         // 2. ActionPanel modal takes exclusive keyboard ownership (I6)
         let edit = |panel, insert| {
             if let Some(frame_id) = self.active_frame_id() {
@@ -950,6 +966,9 @@ impl Render for LauncherView {
                     )
                     .child(
                         div()
+                            .id("detail-output")
+                            .flex_1()
+                            .overflow_y_scroll()
                             .text_sm()
                             .text_color(text_primary)
                             .child(SharedString::from(markdown.clone())),
@@ -1030,6 +1049,10 @@ impl Render for LauncherView {
             _ => div().flex_1(),
         };
 
+        let shortcut_hint = self.snapshot.active_view.as_ref()
+            .and_then(script_editor::footer)
+            .map(String::from)
+            .unwrap_or_else(|| format!("Enter Run   ·   {mod_label}K Actions   ·   Esc Back/Hide"));
         let footer = div()
             .px(px(14.0))
             .py(px(8.0))
@@ -1041,9 +1064,7 @@ impl Render for LauncherView {
             .text_xs()
             .text_color(text_muted)
             .child("AeroCast · Pluggable Microkernel")
-            .child(SharedString::from(format!(
-                "Enter Run   ·   {mod_label}K Actions   ·   Esc Back/Hide"
-            )));
+            .child(SharedString::from(shortcut_hint));
 
         let mut root = div()
             .track_focus(&self.focus_handle)

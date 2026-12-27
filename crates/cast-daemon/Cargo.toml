@@ -24,6 +24,7 @@ cast-platform.workspace = true
 cast-plugin-api.workspace = true
 cast-plugins-builtin.workspace = true
 cast-protocol.workspace = true
+cast-script.workspace = true
 cast-storage.workspace = true
 cast-ui = { workspace = true, default-features = false }
 dirs.workspace = true

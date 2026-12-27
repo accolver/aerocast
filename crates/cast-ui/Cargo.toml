@@ -11,6 +11,7 @@ linux-x11 = ["gpui_platform/x11"]
 
 [dependencies]
 cast-protocol.workspace = true
+cast-script.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 tracing.workspace = true
