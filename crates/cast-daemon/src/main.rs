@@ -358,34 +358,7 @@ fn dispatch(
 ) -> IpcResponse {
     let profile = backend.profile();
     match req {
-        IpcRequest::ReloadConfig => {
-            let result = load_config(profile).and_then(|cfg| stage(cfg, backend, store));
-            let (staged, plugins) = match result {
-                Ok(pair) => pair,
-                Err(e) => return error("config_invalid", &e),
-            };
-            sender.request(move |brain| {
-                if brain.state.is_locked() {
-                    return error("locked", "Session locked");
-                }
-                if staged.config().general.hotkey != brain.state.config().general.hotkey {
-                    return error("restart_required", "Hotkey changes require a restart");
-                }
-                brain.workers.invalidate();
-                brain
-                    .state
-                    .install_catalog(staged, brain.now_monotonic(), brain.now_wall());
-                brain.plugins = plugins;
-                brain
-                    .state
-                    .show_toast(ToastStyle::Success, "Config reloaded", None);
-                brain.publish_snapshot();
-                IpcResponse::Ok {
-                    message: Some("config reloaded".into()),
-                    data: None,
-                }
-            })
-        }
+        IpcRequest::ReloadConfig => sender.reload(backend, store, sender.reload_ticket()),
         IpcRequest::Doctor => {
             #[cfg(target_os = "linux")]
             let linux = Some(cast_backend_linux::LinuxBackend::with_profile(profile).diagnostics());

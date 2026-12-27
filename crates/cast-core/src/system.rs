@@ -2,7 +2,7 @@ use super::*;
 use cast_platform::system::SystemAction;
 
 impl LauncherState {
-    /// Ephemeral picker. The UI sees opaque indices, never a dispatchable target.
+    /// Resolve only against the Brain's stored actions, never a parsed UI target.
     pub fn system_choices(&mut self, ticket: QueryTicket, choices: Vec<(String, SystemAction)>) {
         if self.active_root_query().map(|x| x.0) != Some(ticket) || choices.is_empty() {
             return;
@@ -18,19 +18,23 @@ impl LauncherState {
         if action_panel.is_some() {
             return;
         }
-        let (actions, system): (Vec<_>, Vec<_>) = choices
+        let (actions, system): (Vec<_>, HashMap<_, _>) = choices
             .into_iter()
             .enumerate()
             .map(|(i, (title, op))| {
+                let id = ActionId(match &op {
+                    SystemAction::Signal(p, s) => format!("{}:{}:{s:?}", p.pid, p.start),
+                    _ => i.to_string(),
+                });
                 (
                     ActionNode {
-                        id: ActionId(i.to_string()),
+                        id: id.clone(),
                         title: sanitize_bidi_and_controls(&title),
                         shortcut: None,
                         destructive: op.destructive(),
                         section: None,
                     },
-                    op,
+                    (id, op),
                 )
             })
             .unzip();
@@ -55,7 +59,11 @@ impl LauncherState {
         else {
             return None;
         };
-        matches!(panel.system.first(), Some(SystemAction::Signal(..))).then_some(panel.revision)
+        panel
+            .system
+            .values()
+            .any(|op| matches!(op, SystemAction::Signal(..)))
+            .then_some(panel.revision)
     }
 
     /// Preserve the exact selected identity and signal across CPU reordering.
@@ -76,8 +84,7 @@ impl LauncherState {
         let selected = old
             .selected_index
             .and_then(|i| old.filtered_actions.get(i))
-            .and_then(|row| row.id.0.parse::<usize>().ok())
-            .and_then(|i| old.system.get(i));
+            .map(|row| &row.id);
         self.system_choices(ticket, choices);
         let OverlayState::Visible { action_panel, .. } = &mut self.overlay else {
             return;
@@ -91,14 +98,7 @@ impl LauncherState {
             .retain(|a| a.title.to_ascii_lowercase().contains(&filter));
         panel.selected_index = match selected {
             None => (!panel.filtered_actions.is_empty()).then_some(0),
-            Some(op) => panel.filtered_actions.iter().position(|row| {
-                row.id
-                    .0
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|i| panel.system.get(i))
-                    == Some(op)
-            }),
+            Some(id) => panel.filtered_actions.iter().position(|row| &row.id == id),
         };
         if selected.is_some() && panel.selected_index.is_none() {
             *action_panel = None;
@@ -129,13 +129,7 @@ impl LauncherState {
         let Some(row) = selected else {
             return Some(vec![]);
         };
-        let Some(op) = row
-            .id
-            .0
-            .parse::<usize>()
-            .ok()
-            .and_then(|i| panel.system.get(i))
-        else {
+        let Some(op) = panel.system.get(&row.id) else {
             return Some(vec![]);
         };
         let effect = CoreEffect::System(op.clone());

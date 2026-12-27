@@ -242,7 +242,8 @@ fn detail_panel_and_enter_copy_once_and_reject_stale_frames() {
         NOW,
         WALL,
     );
-    let panel = s.handle_intent(UiIntent::ActionPanelRunSelected { session_id }, NOW, WALL);
+    let run = s.snapshot().action_panel.unwrap().run_selected(session_id).unwrap();
+    let panel = s.handle_intent(run, NOW, WALL);
     for effects in [direct, panel] {
         assert!(
             matches!(effects.as_slice(), [CoreEffect::CopyToClipboard { text, .. }] if text == "content")

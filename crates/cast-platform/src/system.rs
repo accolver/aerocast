@@ -37,9 +37,13 @@ impl SystemAction {
     }
 }
 pub trait SystemActionsBackend: Send + Sync {
-    fn devices(&self, direction: Direction) -> Result<Vec<String>, String>;
-    fn processes(&self) -> Result<Vec<Process>, String>;
-    fn perform(&self, action: &SystemAction) -> Result<(), String>;
+    fn devices(
+        &self,
+        direction: Direction,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<String>, String>;
+    fn processes(&self, cancelled: &dyn Fn() -> bool) -> Result<Vec<Process>, String>;
+    fn perform(&self, action: &SystemAction, cancelled: &dyn Fn() -> bool) -> Result<(), String>;
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Desktop {
@@ -50,6 +54,35 @@ pub enum Desktop {
 }
 pub trait Runner {
     fn run(&self, program: &str, args: &[&str]) -> Result<String, String>;
+}
+
+pub fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+    if cancelled() {
+        Err("Cancelled".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Re-check before every step, including the second half of read/modify/write.
+pub struct Guarded<'a>(&'a dyn Runner, &'a dyn Fn() -> bool);
+impl<'a> Guarded<'a> {
+    pub fn new(r: &'a dyn Runner, cancelled: &'a dyn Fn() -> bool) -> Self {
+        Self(r, cancelled)
+    }
+}
+impl Runner for Guarded<'_> {
+    fn run(&self, program: &str, args: &[&str]) -> Result<String, String> {
+        check_cancelled(self.1)?;
+        self.0.run(program, args)
+    }
+}
+
+pub fn linux_lock(r: &impl Runner, id: &str) -> Result<(), String> {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err("Invalid login session".into());
+    }
+    r.run("loginctl", &["lock-session", id]).map(|_| ())
 }
 impl Direction {
     fn mac(self) -> &'static str {
@@ -106,7 +139,7 @@ pub fn apply(r: &impl Runner, os: Desktop, action: &SystemAction) -> Result<(), 
         (Desktop::Mac, Sleep) => r.run("/usr/bin/pmset", &["sleepnow"]),
         (Desktop::Mac, EmptyTrash) => script(r#"tell application "Finder" to empty trash"#),
         (Desktop::Mac, DarkMode) => script(TOGGLE),
-        (_, Lock) => r.run("loginctl", &["lock-session"]),
+        (_, Lock) => return Err("Lock requires resolved login session".into()),
         (_, Sleep) => r.run("systemctl", &["suspend"]),
         (_, EmptyTrash) => r.run("gio", &["trash", "--empty"]),
         (Desktop::Gnome, DarkMode) => {
@@ -207,12 +240,15 @@ pub fn verified_signal(
     signal: Signal,
     read: impl FnOnce(u32) -> Option<ProcessId>,
     send: impl FnOnce(u32, Signal) -> Result<(), String>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
+    check_cancelled(cancelled)?;
     if !safe_pid(id.pid, own) {
         return Err("Protected PID".into());
     }
     if id.start.is_empty() || read(id.pid).as_ref() != Some(id) {
         return Err("Process exited or identity changed".into());
     }
+    check_cancelled(cancelled)?;
     send(id.pid, signal)
 }

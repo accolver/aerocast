@@ -40,7 +40,7 @@ pub(super) fn parse_stat(raw: &str, hz: u64, page_size: usize, uptime: f64) -> O
 pub(super) fn same_process(id: &ProcessId, stat: &str) -> bool {
     parse_stat(stat, 1, 1, 0.).is_some_and(|row| row.id == *id)
 }
-fn signal(id: &ProcessId, signal: Signal) -> Result<(), String> {
+fn signal(id: &ProcessId, signal: Signal, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
     if !safe_pid(id.pid, std::process::id()) {
         return Err("Protected PID".into());
     }
@@ -59,19 +59,33 @@ fn signal(id: &ProcessId, signal: Signal) -> Result<(), String> {
         Signal::Term => rustix::process::Signal::TERM,
         Signal::Kill => rustix::process::Signal::KILL,
     };
+    check_cancelled(cancelled)?;
     pidfd_send_signal(fd, sig).map_err(|e| e.to_string())
 }
 impl SystemActionsBackend for LinuxBackend {
-    fn devices(&self, d: Direction) -> Result<Vec<String>, String> {
-        devices(&Native, desktop(), d)
+    fn devices(&self, d: Direction, cancelled: &dyn Fn() -> bool) -> Result<Vec<String>, String> {
+        devices(&Native(cancelled), desktop(), d)
     }
-    fn perform(&self, action: &SystemAction) -> Result<(), String> {
+    fn perform(&self, action: &SystemAction, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+        check_cancelled(cancelled)?;
+        let native = Native(cancelled);
+        let runner = Guarded::new(&native, cancelled);
         match action {
-            SystemAction::Signal(id, sig) => signal(id, *sig),
-            _ => apply(&Native, desktop(), action),
+            SystemAction::Signal(id, sig) => signal(id, *sig, cancelled),
+            SystemAction::Lock => {
+                let id = self
+                    .watched_session
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or("No verified login session to lock")?;
+                linux_lock(&runner, &id)
+            }
+            _ => apply(&runner, desktop(), action),
         }
     }
-    fn processes(&self) -> Result<Vec<Process>, String> {
+    fn processes(&self, cancelled: &dyn Fn() -> bool) -> Result<Vec<Process>, String> {
+        check_cancelled(cancelled)?;
         let uptime = fs::read_to_string("/proc/uptime")
             .map_err(|e| e.to_string())?
             .split_whitespace()
@@ -83,6 +97,7 @@ impl SystemActionsBackend for LinuxBackend {
         Ok(fs::read_dir("/proc")
             .map_err(|e| e.to_string())?
             .flatten()
+            .take_while(|_| !cancelled())
             .filter_map(|entry| {
                 let pid = entry.file_name().to_str()?.parse().ok()?;
                 if !safe_pid(pid, std::process::id()) {

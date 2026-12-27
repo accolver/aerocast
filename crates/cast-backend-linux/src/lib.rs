@@ -89,17 +89,21 @@ pub fn detect_linux_profile_from_env(
 
 pub struct LinuxBackend {
     profile: OsProfile,
+    #[cfg(target_os = "linux")]
+    watched_session: std::sync::Mutex<Option<String>>,
 }
 
 impl LinuxBackend {
     pub fn new() -> Self {
-        Self {
-            profile: detect_linux_profile(),
-        }
+        Self::with_profile(detect_linux_profile())
     }
 
     pub fn with_profile(profile: OsProfile) -> Self {
-        Self { profile }
+        Self {
+            profile,
+            #[cfg(target_os = "linux")]
+            watched_session: Default::default(),
+        }
     }
 
     /// Collects actionable Linux & Bazzite diagnostics for `aerocast doctor`.
@@ -338,19 +342,28 @@ impl PlatformBackend for LinuxBackend {
 
     #[cfg(target_os = "linux")]
     fn watch_session(&self, notify: &mut dyn FnMut(bool)) {
+        self.watch_session_observations(&mut |state| notify(state.unwrap_or(true)));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn watch_session_observations(&self, notify: &mut dyn FnMut(Option<bool>)) {
         loop {
             if let Ok(session) = login_session() {
                 let changes = session.receive_property_changed::<bool>("LockedHint");
                 if let Ok(initial) = session.get_property("LockedHint") {
-                    notify(initial);
+                    // Pin the actual session behind logind's "auto" alias.
+                    // A later resolution could point at another desktop.
+                    *self.watched_session.lock().unwrap() = session.get_property("Id").ok();
+                    notify(Some(initial));
                     for event in changes {
                         let Ok(locked) = event.get() else { break };
-                        notify(locked);
+                        notify(Some(locked));
                     }
                 }
             }
             // Losing the session bus is not evidence that the desktop unlocked.
-            notify(true);
+            *self.watched_session.lock().unwrap() = None;
+            notify(None);
             std::thread::sleep(std::time::Duration::from_secs(2));
         }
     }

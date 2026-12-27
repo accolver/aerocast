@@ -2,6 +2,92 @@ use super::system::*;
 use cast_platform::system::*;
 
 #[test]
+fn staged_reload_loses_to_newer_commit_and_lock_unlock() {
+    use super::*;
+    let backend: Arc<dyn PlatformBackend> = Arc::new(cast_platform::MockPlatformBackend::default());
+    let catalog = |count| {
+        index_catalog(
+            AeroCastConfig::parse_for_profile(
+                &format!("[scripts]\ndirectories=[]\n[search]\nmax-results={count}"),
+                OsProfile::Macos,
+            )
+            .unwrap(),
+            &backend,
+            vec![],
+            &HashMap::new(),
+        )
+        .unwrap()
+    };
+    let (state, plugins) = catalog(12);
+    let (sender, updates) = BrainSender::channel(0);
+    let store = Arc::new(Mutex::new(None));
+    let mut brain = BrainHost {
+        mailbox: UiMailbox::new(state.snapshot(), |_| {}),
+        backend: backend.clone(),
+        boot_instant: Instant::now(),
+        state,
+        plugins,
+        workers: Workers::new(&sender, store.clone()),
+        store,
+        sender: sender.clone(),
+    };
+    let old = sender.reload_ticket();
+    let slow = catalog(15);
+    assert!(matches!(
+        brain.commit_reload(sender.reload_ticket(), catalog(20)),
+        IpcResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        brain.commit_reload(old, slow),
+        IpcResponse::Error { .. }
+    ));
+    assert_eq!(brain.state.config().search.max_results, 20);
+    let pending = sender.reload_ticket();
+    sender.session_event(true, &brain.mailbox);
+    sender.session_event(false, &brain.mailbox);
+    assert!(matches!(
+        brain.commit_reload(pending, catalog(19)),
+        IpcResponse::Error { .. }
+    ));
+    for _ in 0..2 {
+        updates.recv().unwrap()(&mut brain);
+    }
+    assert!(matches!(
+        brain.commit_reload(pending, catalog(21)),
+        IpcResponse::Error { .. }
+    ));
+    assert_eq!(brain.state.config().search.max_results, 20);
+}
+
+#[test]
+fn lock_success_needs_fresh_positive_watcher_evidence() {
+    use super::*;
+    let (sender, _updates) = BrainSender::channel(0);
+    let mailbox = UiMailbox::new(cast_protocol::UiSnapshot::hidden(0), |_| {});
+    let brief = std::time::Duration::from_millis(5);
+    assert!(sender.await_lock(0, brief, &|| false).is_err());
+    sender.session_observation(None, &mailbox);
+    assert!(
+        sender.await_lock(0, brief, &|| false).is_err(),
+        "bus loss isn't proof"
+    );
+    sender.session_observation(Some(false), &mailbox);
+    sender.session_observation(Some(true), &mailbox);
+    assert!(sender.await_lock(2, brief, &|| true).is_ok());
+    sender.session_observation(Some(false), &mailbox);
+    assert!(sender.await_lock(4, brief, &|| false).is_err());
+    // Transition racing the worker's cancellation read is evidence too.
+    assert!(
+        sender
+            .await_lock(4, brief, &|| {
+                sender.session_observation(Some(true), &mailbox);
+                true
+            })
+            .is_ok()
+    );
+}
+
+#[test]
 fn root_activation_reaches_worker_picker_and_unsupported_backend_fails_closed() {
     use super::*;
     use cast_protocol::{ActionId, ViewNode};
@@ -56,7 +142,15 @@ fn root_activation_reaches_worker_picker_and_unsupported_backend_fails_closed() 
         session_id,
         query: "37%".into(),
     });
-    brain.handle_intent(UiIntent::ActionPanelRunSelected { session_id });
+    brain.handle_intent(
+        brain
+            .state
+            .snapshot()
+            .action_panel
+            .unwrap()
+            .run_selected(session_id)
+            .unwrap(),
+    );
     updates
         .recv_timeout(std::time::Duration::from_secs(2))
         .unwrap()(&mut brain);

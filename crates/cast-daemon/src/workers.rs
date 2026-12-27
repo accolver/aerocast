@@ -15,6 +15,8 @@ type Update = Box<dyn FnOnce(&mut BrainHost) + Send>;
 #[derive(Clone)]
 pub(super) struct BrainSender {
     tx: SyncSender<Update>,
+    revision: Arc<AtomicU64>,
+    observed_lock: Arc<AtomicU64>,
     // Odd epochs are locked. The watcher invalidates work immediately, even
     // when the state owner has a backlog.
     epoch: Arc<AtomicU64>,
@@ -26,6 +28,8 @@ impl BrainSender {
         (
             Self {
                 tx,
+                revision: Arc::default(),
+                observed_lock: Arc::default(),
                 epoch: Arc::new(AtomicU64::new(epoch)),
             },
             rx,
@@ -77,13 +81,24 @@ impl BrainSender {
     pub fn watch(&self, backend: Arc<dyn PlatformBackend>, mailbox: UiMailbox) {
         let sender = self.clone();
         std::thread::spawn(move || {
-            backend.watch_session(&mut |locked| sender.session_event(locked, &mailbox))
+            backend.watch_session_observations(&mut |locked| sender.session_observation(locked, &mailbox))
         });
     }
 
+    #[cfg(test)]
     fn session_event(&self, locked: bool, mailbox: &UiMailbox) {
+        self.session_observation(Some(locked), mailbox);
+    }
+
+    fn session_observation(&self, observation: Option<bool>, mailbox: &UiMailbox) {
+        let locked = observation.unwrap_or(true);
         if locked == (self.epoch() % 2 == 1) {
             return;
+        }
+        // Publish positive evidence before the epoch invalidates the worker.
+        // The single watcher is the only writer. Unknown must purge, not attest.
+        if observation == Some(true) {
+            self.observed_lock.store(self.epoch() + 1, Ordering::Release);
         }
         let epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
         if locked {
@@ -134,7 +149,7 @@ impl Workers {
             actions: lane(),
             clipboard: lane(),
             storage,
-            revision: Arc::default(),
+            revision: sender.revision.clone(),
         }
     }
 

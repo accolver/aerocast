@@ -4,6 +4,46 @@ use cast_platform::{OsProfile, SimInstant, SimWallTime, system::*};
 use cast_protocol::{ConfirmFocus, UiIntent};
 
 #[test]
+fn delayed_enter_cannot_activate_replacement_or_moved_selection() {
+    let mut s = state();
+    let session_id = s.snapshot().session_id.unwrap();
+    let ticket = s.active_root_query().unwrap().0;
+    s.system_choices(ticket, choices());
+    let old = enter(&s);
+    s.handle_intent(
+        UiIntent::Escape { session_id },
+        SimInstant(0),
+        SimWallTime(0),
+    );
+    s.system_choices(
+        ticket,
+        vec![
+            ("new".into(), SystemAction::Volume(99)),
+            ("other".into(), SystemAction::Volume(25)),
+        ],
+    );
+    assert!(
+        s.handle_intent(old, SimInstant(1), SimWallTime(0))
+            .is_empty(),
+        "queued Enter ran replacement"
+    );
+    let before_move = enter(&s);
+    s.handle_intent(
+        UiIntent::ActionPanelMove {
+            session_id,
+            delta: 1,
+        },
+        SimInstant(2),
+        SimWallTime(0),
+    );
+    assert!(
+        s.handle_intent(before_move, SimInstant(3), SimWallTime(0))
+            .is_empty()
+    );
+    assert_eq!(s.snapshot().action_panel.unwrap().selected_index, Some(1));
+}
+
+#[test]
 fn live_refresh_pins_signal_identity_through_reorder_and_closes_on_pid_reuse() {
     let mut s = state();
     let t = s.active_root_query().unwrap().0;
@@ -21,16 +61,30 @@ fn live_refresh_pins_signal_identity_through_reorder_and_closes_on_pid_reuse() {
     };
     s.system_choices(t, vec![row(11, "a"), row(12, "b")]);
     let token = s.process_panel().unwrap();
+    let queued = enter(&s);
     s.refresh_processes(token, vec![row(12, "b"), row(11, "a")]);
+    assert_eq!(queued, enter(&s));
     assert_eq!(s.snapshot().action_panel.unwrap().selected_index, Some(1));
     s.refresh_processes(token, vec![row(11, "reused")]);
     assert!(s.snapshot().action_panel.is_none());
     s.system_choices(t, vec![row(13, "c")]);
+    assert!(
+        s.handle_intent(queued, SimInstant(2), SimWallTime(0))
+            .is_empty()
+    );
+    assert!(s.snapshot().confirmation.is_none());
     assert_ne!(s.process_panel(), Some(token));
     s.refresh_processes(token, vec![]);
     assert!(s.snapshot().action_panel.is_some());
 }
 
+fn enter(s: &LauncherState) -> UiIntent {
+    let snap = s.snapshot();
+    snap.action_panel
+        .unwrap()
+        .run_selected(snap.session_id.unwrap())
+        .unwrap()
+}
 fn state() -> LauncherState {
     let mut s = LauncherState::new(
         AeroCastConfig::default_for_profile(OsProfile::Macos),
@@ -69,12 +123,8 @@ fn filtered_process_requires_specific_focused_dwelled_confirmation_once() {
         SimWallTime(0),
     );
     assert!(
-        s.handle_intent(
-            UiIntent::ActionPanelRunSelected { session_id },
-            SimInstant(10),
-            SimWallTime(0)
-        )
-        .is_empty()
+        s.handle_intent(enter(&s), SimInstant(10), SimWallTime(0))
+            .is_empty()
     );
     let c = s.snapshot().confirmation.unwrap();
     assert_eq!(c.focus, ConfirmFocus::Cancel);
@@ -135,6 +185,7 @@ fn empty_filter_and_duplicate_activation_never_dispatch() {
     let t = s.active_root_query().unwrap().0;
     let session_id = s.snapshot().session_id.unwrap();
     s.system_choices(t, choices());
+    let old = enter(&s);
     s.handle_intent(
         UiIntent::ActionPanelQueryChanged {
             session_id,
@@ -143,12 +194,24 @@ fn empty_filter_and_duplicate_activation_never_dispatch() {
         SimInstant(1),
         SimWallTime(0),
     );
-    let run = UiIntent::ActionPanelRunSelected { session_id };
     assert!(
-        s.handle_intent(run.clone(), SimInstant(2), SimWallTime(0))
+        s.snapshot()
+            .action_panel
+            .unwrap()
+            .run_selected(session_id)
+            .is_none()
+    );
+    assert!(
+        s.handle_intent(old, SimInstant(2), SimWallTime(0))
             .is_empty()
     );
+    s.handle_intent(
+        UiIntent::Escape { session_id },
+        SimInstant(2),
+        SimWallTime(0),
+    );
     s.system_choices(t, choices());
+    let run = enter(&s);
     assert!(matches!(
         s.handle_intent(run.clone(), SimInstant(3), SimWallTime(0))
             .as_slice(),

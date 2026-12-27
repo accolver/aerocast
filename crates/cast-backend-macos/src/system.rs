@@ -22,7 +22,7 @@ fn identity(pid: u32) -> Option<(ProcessId, String)> {
     }
     // SAFETY: the kernel filled a full structure of integers and byte arrays.
     let info = unsafe { info.assume_init() };
-    if info.pbi_pid != pid || info.pbi_start_tvsec == 0 {
+    if info.pbi_pid != pid || info.pbi_start_tvsec == 0 || info.pbi_start_tvusec >= 1_000_000 {
         return None;
     }
     let start = format!("{}.{:06}", info.pbi_start_tvsec, info.pbi_start_tvusec);
@@ -55,10 +55,10 @@ fn send(pid: u32, signal: Signal) -> Result<(), String> {
     }
 }
 impl SystemActionsBackend for MacOsBackend {
-    fn devices(&self, d: Direction) -> Result<Vec<String>, String> {
-        devices(&Native, Desktop::Mac, d)
+    fn devices(&self, d: Direction, cancelled: &dyn Fn() -> bool) -> Result<Vec<String>, String> {
+        devices(&Native(cancelled), Desktop::Mac, d)
     }
-    fn perform(&self, action: &SystemAction) -> Result<(), String> {
+    fn perform(&self, action: &SystemAction, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
         match action {
             SystemAction::Signal(id, sig) => verified_signal(
                 id,
@@ -66,14 +66,20 @@ impl SystemActionsBackend for MacOsBackend {
                 *sig,
                 |pid| identity(pid).map(|x| x.0),
                 send,
+                cancelled,
             ),
-            _ => apply(&Native, Desktop::Mac, action),
+            _ => apply(
+                &Guarded::new(&Native(cancelled), cancelled),
+                Desktop::Mac,
+                action,
+            ),
         }
     }
-    fn processes(&self) -> Result<Vec<Process>, String> {
-        let rows = Native.run("/bin/ps", &["-axww", "-o", PS_FORMAT])?;
+    fn processes(&self, cancelled: &dyn Fn() -> bool) -> Result<Vec<Process>, String> {
+        let rows = Native(cancelled).run("/bin/ps", &["-axww", "-o", PS_FORMAT])?;
         Ok(parse_ps(&rows)
             .into_iter()
+            .take_while(|_| !cancelled())
             .filter_map(|mut row| {
                 // ps supplies metrics only. Bind the displayed name and high-resolution
                 // identity to a single kernel snapshot, dropping exited processes.

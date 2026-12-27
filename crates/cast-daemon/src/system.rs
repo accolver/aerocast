@@ -4,6 +4,91 @@ use cast_platform::system::{Process, Signal, SystemAction};
 use cast_plugins_builtin::system::Command;
 use std::path::Path;
 use std::process::Command as Child;
+use std::time::Duration;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReloadTicket {
+    epoch: u64,
+    revision: u64,
+}
+
+impl BrainSender {
+    pub(crate) fn reload_ticket(&self) -> ReloadTicket {
+        ReloadTicket {
+            epoch: self.epoch(),
+            revision: self.revision.load(Ordering::Acquire),
+        }
+    }
+
+    pub(crate) fn reload(
+        &self,
+        backend: &Arc<dyn PlatformBackend>,
+        store: &Database,
+        ticket: ReloadTicket,
+    ) -> IpcResponse {
+        if ticket.epoch % 2 == 1 || self.reload_ticket() != ticket {
+            return error("stale_reload", "Session or config changed");
+        }
+        let result = load_config(backend.profile()).and_then(|cfg| stage(cfg, backend, store));
+        match result {
+            Err(e) => error("config_invalid", &e),
+            Ok(pair) => self.request(move |brain| brain.commit_reload(ticket, pair)),
+        }
+    }
+
+    pub(super) fn await_lock(
+        &self,
+        epoch: u64,
+        timeout: Duration,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        let start = Instant::now();
+        loop {
+            // A real lock invalidates the action. Read evidence after cancellation
+            // so a concurrent positive transition wins over that invalidation.
+            let invalidated = cancelled();
+            let current = self.epoch();
+            if current == epoch + 1 && self.observed_lock.load(Ordering::Acquire) == current {
+                return Ok(());
+            }
+            if current != epoch || invalidated || start.elapsed() >= timeout {
+                return Err("Screen lock was not verified".into());
+            }
+            std::thread::sleep(
+                Duration::from_millis(20).min(timeout.saturating_sub(start.elapsed())),
+            );
+        }
+    }
+}
+
+impl BrainHost {
+    pub(super) fn commit_reload(
+        &mut self,
+        ticket: ReloadTicket,
+        (staged, plugins): (LauncherState, Providers),
+    ) -> IpcResponse {
+        if self.state.is_locked()
+            || self.state.lock_epoch() != ticket.epoch
+            || self.sender.reload_ticket() != ticket
+        {
+            return error("stale_reload", "Session or config changed");
+        }
+        if staged.config().general.hotkey != self.state.config().general.hotkey {
+            return error("restart_required", "Hotkey changes require a restart");
+        }
+        self.workers.invalidate();
+        self.state
+            .install_catalog(staged, self.now_monotonic(), self.now_wall());
+        self.plugins = plugins;
+        self.state
+            .show_toast(ToastStyle::Success, "Config reloaded", None);
+        self.publish_snapshot();
+        IpcResponse::Ok {
+            message: Some("config reloaded".into()),
+            data: None,
+        }
+    }
+}
 
 type Choices = Vec<(String, SystemAction)>;
 enum Completion {
@@ -67,6 +152,7 @@ pub(super) fn write_report(path: &Path, data: &serde_json::Value) -> Result<(), 
 
 fn execute(
     cmd: Command,
+    ticket: ReloadTicket,
     backend: &Arc<dyn PlatformBackend>,
     sender: &BrainSender,
     store: &Database,
@@ -75,8 +161,17 @@ fn execute(
     let system = || backend.system().ok_or("System controls unavailable");
     match cmd {
         Command::Perform(action) => {
-            system()?.perform(&action)?;
-            if matches!(action, SystemAction::Lock | SystemAction::Sleep) {
+            let result = system()?.perform(&action, cancelled);
+            if action == SystemAction::Lock {
+                // The lock transition may cancel the helper before it exits.
+                if sender.epoch() == ticket.epoch {
+                    result?;
+                }
+                sender.await_lock(ticket.epoch, Duration::from_secs(3), cancelled)?;
+                return Ok(Completion::Hide);
+            }
+            result?;
+            if matches!(action, SystemAction::Sleep) {
                 Ok(Completion::Hide)
             } else {
                 Ok(Completion::Done("System command completed".into()))
@@ -84,25 +179,31 @@ fn execute(
         }
         Command::Devices(d) => Ok(Completion::Choices(
             system()?
-                .devices(d)?
+                .devices(d, cancelled)?
                 .into_iter()
                 .map(|name| (name.clone(), SystemAction::Device(d, name)))
                 .collect(),
         )),
-        Command::Processes => Ok(Completion::Choices(process_choices(system()?.processes()?))),
+        Command::Processes => Ok(Completion::Choices(process_choices(
+            system()?.processes(cancelled)?,
+        ))),
         Command::Volume => Ok(Completion::Choices(
             (0..=100)
                 .map(|n| (format!("{n}% output volume"), SystemAction::Volume(n)))
                 .collect(),
         )),
-        Command::Reload => match dispatch(sender, backend, store, IpcRequest::ReloadConfig) {
+        Command::Reload => match sender.reload(backend, store, ticket) {
             IpcResponse::Ok { .. } => Ok(Completion::Done("Config reloaded".into())),
             IpcResponse::Error { message, .. } => Err(message),
         },
         Command::Edit => {
             let spec = std::env::var("EDITOR").map_err(|_| "Set $EDITOR first")?;
             let path = std::path::absolute(config_path()).map_err(|e| e.to_string())?;
-            let mut child = editor(&spec, &path)?
+            let mut command = editor(&spec, &path)?;
+            if cancelled() {
+                return Err("Cancelled".into());
+            }
+            let mut child = command
                 .spawn()
                 .map_err(|e| format!("Cannot launch editor: {e}"))?;
             std::thread::spawn(move || {
@@ -175,7 +276,7 @@ impl BrainHost {
                 let Some(system) = backend.system() else {
                     break;
                 };
-                let result = system.processes().map(process_choices);
+                let result = system.processes(&cancelled).map(process_choices);
                 if cancelled() {
                     break;
                 }
@@ -211,6 +312,7 @@ impl BrainHost {
             return;
         }
         let cancelled = self.cancellation();
+        let reload_ticket = self.sender.reload_ticket();
         let backend = self.backend.clone();
         let store = self.store.clone();
         let sender = self.sender.clone();
@@ -218,7 +320,18 @@ impl BrainHost {
             if cancelled() {
                 return;
             }
-            let result = execute(command, &backend, &sender, &store, &cancelled);
+            let lock = matches!(command, Command::Perform(SystemAction::Lock));
+            let result = execute(
+                command,
+                reload_ticket,
+                &backend,
+                &sender,
+                &store,
+                &cancelled,
+            );
+            if lock && let Err(message) = &result {
+                tracing::warn!("Lock request failed: {message}");
+            }
             let _ = sender.tx.send(Box::new(move |brain| {
                 if cancelled()
                     || brain.state.active_root_query().map(|x| x.0) != Some(ticket)

@@ -235,6 +235,11 @@ pub trait PlatformBackend: Send + Sync {
     ) -> Result<PasteOutcome, PlatformError>;
     fn is_session_locked(&self) -> bool;
 
+    /// None means unavailable: purge the session, but never claim a verified lock.
+    fn watch_session_observations(&self, notify: &mut dyn FnMut(Option<bool>)) {
+        self.watch_session(&mut |locked| notify(Some(locked)));
+    }
+
     /// Runs on a dedicated watcher thread, never the UI or state owner.
     fn watch_session(&self, notify: &mut dyn FnMut(bool)) {
         loop {

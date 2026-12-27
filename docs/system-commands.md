@@ -30,7 +30,7 @@ by the daemon, not by the CLI `run` placeholder or external plugin protocol.
 
 ## Native requirements
 
-Linux: `loginctl lock-session`, `systemctl suspend`, `gio trash --empty`,
+Linux: `loginctl lock-session <watched-session-id>`, `systemctl suspend`, `gio trash --empty`,
 `pactl` (PulseAudio or PipeWire's PulseAudio compatibility server).
 GNOME uses `gsettings`; KDE Plasma 6 uses `kreadconfig6` and
 `plasma-apply-colorscheme` for Breeze schemes only. Other desktops report
@@ -42,15 +42,37 @@ macOS: `osascript` (Automation and Accessibility permissions may be required),
 `pmset`, and `SwitchAudioSource` on the daemon's PATH for device switching.
 `ps` supplies CPU and RSS without command arguments. `proc_pidinfo` supplies
 the displayed name and microsecond start time. The worker re-reads PID and
-start time immediately before `kill(2)`. These are separate system calls, so
-there is a residual race between them. Helpers are time-limited and errors are
+start time immediately before `kill(2)`. Missing, malformed or changed identity
+refuses dispatch; there is no `ps`-only fallback. These are separate system
+calls, so a PID could still be reused in the small interval between them.
+Helpers are time-limited and errors are
 reported in the launcher. Windows has no native backend in this workspace.
+
+## Ordering and cancellation
+
+* Both IPC and launcher reloads capture a session epoch and catalog revision
+  before staging. The Brain checks both again at installation. A completed
+  reload or a lock/unlock cycle invalidates earlier staged snapshots.
+* Enter carries the displayed panel revision and selected action ID. Process
+  IDs in the panel bind PID, start time and signal across CPU reordering.
+  A replaced panel or changed selection rejects a queued Enter.
+* Helper success alone cannot confirm a screen lock. Linux targets the exact
+  logind session ID held by the watcher. AeroCast waits up to three seconds
+  after the helper returns for a positive transition from the original epoch.
+  An unavailable watcher purges state but is not lock evidence. Failure is
+  logged and shown if the originating launcher view is still active.
+* Native workers check cancellation before mutation, between reads and writes,
+  and while draining nonblocking stdout (4 MiB, ten-second helper limit).
+  A descendant holding the pipe open after its parent exits causes an error;
+  no reader thread remains. Cancellation cannot undo an already accepted
+  OS action.
 
 ## Verification
 
-All tests use recorded helper arguments, fixture process data, a mock backend
-or temporary files. No test locks, suspends, empties trash, changes audio or
-appearance, signals a real process, starts an editor or restarts the daemon.
+Tests use recorded helper arguments, fixture process data, a mock backend
+and temporary files. Linux pipe tests additionally run short-lived timer
+fixtures and cancel a test-owned child. No test invokes disruptive desktop
+actions, targets user processes, starts an editor or restarts the daemon.
 
 Initial red runs (`cargo test --offline -j 3 -p <package> --test system`):
 `cast-plugins-builtin` failed `missing lock`; `cast-platform` failed E0432
@@ -65,10 +87,20 @@ Green (Linux worktree, heavy queue `wait` then `claim`, local target):
 export CARGO_TARGET_DIR="$PWD/target" CARGO_PROFILE_DEV_DEBUG=0 RUST_FONTCONFIG_DLOPEN=1
 export LIBRARY_PATH=/tmp/opencode/cast-libs/usr/lib/x86_64-linux-gnu
 export LD_LIBRARY_PATH="$LIBRARY_PATH"
-cargo test --offline -j 3 -p cast-platform -p cast-core -p cast-plugins-builtin -p cast-backend-linux -p cast-backend-macos -p cast-daemon -p cast-ui --no-fail-fast --message-format=short
+cargo test --offline -j 3 -p cast-platform -p cast-core -p cast-plugins-builtin -p cast-backend-linux -p cast-backend-macos -p cast-daemon -p cast-ui -p cast-protocol --no-fail-fast --message-format=short
 cargo check --offline -j 3 -p cast-backend-macos --target aarch64-apple-darwin --message-format=short
 ```
 
-39 passed, 0 failed, 1 ignored (pre-existing manual latency benchmark).
+Review red runs (`cargo test --offline -j 3 -p <package> --no-fail-fast`):
+`cast-core` failed “queued Enter ran replacement”; `cast-backend-linux`
+failed “reader blocked after parent exit” after 1.01 s. `cast-platform`
+failed E0433/E0061 for the guard and cancellation contract, and `cast-daemon`
+failed E0599 for missing reload-ticket and lock-evidence APIs. A further
+`cargo test --offline -j 3 -p cast-daemon lock_success_needs_fresh_positive_watcher_evidence`
+failed when a positive observation raced the cancellation check. The pipe
+fixture initially inspected redirected stdout; it now duplicates the original
+pipe before redirection and checks its inode against `/proc/self/fd`.
+
+Final review green: 46 passed, 0 failed, 1 ignored (pre-existing manual latency benchmark).
 The Apple backend cross-check passed. Native desktop helpers, permissions,
 hardware, and the graphical overlay were not exercised interactively.

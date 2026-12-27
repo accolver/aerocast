@@ -548,9 +548,11 @@ impl LauncherView {
                     session_id,
                     delta: -1,
                 }),
-                "enter" => self
-                    .mailbox
-                    .emit(UiIntent::ActionPanelRunSelected { session_id }),
+                "enter" => {
+                    if let Some(intent) = ap.run_selected(session_id) {
+                        self.mailbox.emit(intent);
+                    }
+                }
                 "backspace" => {
                     let mut q = ap.filter_query.clone();
                     q.pop();

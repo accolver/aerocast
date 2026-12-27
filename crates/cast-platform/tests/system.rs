@@ -1,6 +1,58 @@
 use cast_platform::system::*;
 use std::cell::RefCell;
 
+#[test]
+fn cancellation_after_enumeration_or_theme_read_prevents_mutation() {
+    for (os, reply, action) in [
+        (Desktop::Gnome, "'default'", SystemAction::DarkMode),
+        (Desktop::Kde, "BreezeDark", SystemAction::DarkMode),
+        (
+            Desktop::Mac,
+            "Speaker",
+            SystemAction::Device(Direction::Output, "Speaker".into()),
+        ),
+        (
+            Desktop::Other,
+            "1\tmic\talsa",
+            SystemAction::Device(Direction::Input, "mic".into()),
+        ),
+    ] {
+        let fake = Fake {
+            answer: reply.into(),
+            ..Default::default()
+        };
+        let cancelled = || !fake.calls.borrow().is_empty();
+        let runner = Guarded::new(&fake, &cancelled);
+        assert!(apply(&runner, os, &action).is_err());
+        assert_eq!(fake.calls.borrow().len(), 1);
+    }
+}
+
+#[test]
+fn cancellation_during_identity_read_or_missing_proof_never_signals() {
+    let id = ProcessId {
+        pid: 42,
+        start: "1234".into(),
+    };
+    let cancelled = std::cell::Cell::new(false);
+    let never = |_, _| -> Result<(), String> { panic!("must not signal") };
+    assert!(verified_signal(&id, 9001, Signal::Kill, |_| None, never, &|| false).is_err());
+    assert!(
+        verified_signal(
+            &id,
+            9001,
+            Signal::Kill,
+            |_| {
+                cancelled.set(true);
+                Some(id.clone())
+            },
+            never,
+            &|| cancelled.get()
+        )
+        .is_err()
+    );
+}
+
 #[derive(Default)]
 struct Fake {
     calls: RefCell<Vec<Vec<String>>>,
@@ -32,8 +84,14 @@ fn invalid_volume_never_runs_and_bounds_are_exact() {
 }
 #[test]
 fn native_plans_use_only_expected_programs() {
+    let fake = Fake::default();
+    for id in ["", "--all", "bad\nsession"] {
+        assert!(linux_lock(&fake, id).is_err());
+    }
+    assert!(fake.calls.borrow().is_empty());
+    linux_lock(&fake, "c12").unwrap();
+    assert_eq!(fake.calls.borrow()[0], ["loginctl", "lock-session", "c12"]);
     for (os, action, expected) in [
-        (Desktop::Gnome, SystemAction::Lock, "loginctl"),
         (Desktop::Kde, SystemAction::Sleep, "systemctl"),
         (Desktop::Gnome, SystemAction::EmptyTrash, "gio"),
         (Desktop::Mac, SystemAction::Lock, "/usr/bin/osascript"),
@@ -145,9 +203,14 @@ fn signal_rechecks_pid_start_and_protects_special_targets() {
             pid,
             start: "1800000000.001234".into(),
         };
-        assert!(verified_signal(&id, 9001, Signal::Kill, read, send).is_err());
+        assert!(verified_signal(&id, 9001, Signal::Kill, read, send, &|| false).is_err());
         if pid != 42 && pid != 43 {
-            assert!(verified_signal(&id, 9001, Signal::Kill, |_| Some(id.clone()), send).is_err());
+            assert!(
+                verified_signal(&id, 9001, Signal::Kill, |_| Some(id.clone()), send, &|| {
+                    false
+                })
+                .is_err()
+            );
         }
     }
     assert!(calls.borrow().is_empty());
@@ -156,7 +219,7 @@ fn signal_rechecks_pid_start_and_protects_special_targets() {
         start: "1800000000.001235".into(),
     };
     for signal in [Signal::Term, Signal::Kill] {
-        verified_signal(&id, 9001, signal, read, send).unwrap();
+        verified_signal(&id, 9001, signal, read, send, &|| false).unwrap();
         assert_eq!(calls.borrow().last(), Some(&(42, signal)));
     }
 }

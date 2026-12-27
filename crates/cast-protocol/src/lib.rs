@@ -188,10 +188,21 @@ pub struct ActionNode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionPanelModel {
+    pub revision: u64,
     pub filter_query: String,
     pub actions: Vec<ActionNode>,
     pub selected_index: Option<usize>,
     pub target_item_id: Option<ItemId>,
+}
+
+impl ActionPanelModel {
+    pub fn run_selected(&self, session_id: SessionId) -> Option<UiIntent> {
+        Some(UiIntent::ActionPanelRunSelected {
+            session_id,
+            revision: self.revision,
+            action_id: self.actions.get(self.selected_index?)?.id.clone(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,6 +312,8 @@ pub enum UiIntent {
     },
     ActionPanelRunSelected {
         session_id: SessionId,
+        revision: u64,
+        action_id: ActionId,
     },
     ConfirmationToggleFocus {
         session_id: SessionId,
