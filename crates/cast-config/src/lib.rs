@@ -43,6 +43,7 @@ pub struct GeneralConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchConfig {
+    pub default_currency: String,
     pub max_results: usize,
     pub show_calculator: bool,
     pub excluded_apps: Vec<String>,
@@ -150,6 +151,7 @@ impl AeroCastConfig {
                 clear_query_after_hide_secs: 30,
             },
             search: SearchConfig {
+                default_currency: "USD".into(),
                 max_results: 50,
                 show_calculator: true,
                 excluded_apps: Vec::new(),
@@ -351,6 +353,12 @@ fn apply_layer(cfg: &mut AeroCastConfig, table: &toml::map::Map<String, toml::Va
     }
 
     if let Some(search) = table.get("search").and_then(|v| v.as_table()) {
+        if let Some(value) = search.get("default-currency") {
+            match value.as_str().and_then(|s| cast_calc::currency::lookup(s.trim())) {
+                Some(currency) => cfg.search.default_currency = currency.code.into(),
+                None => errors.push("search.default-currency must be a supported currency code, e.g. USD or EUR".into()),
+            }
+        }
         if let Some(n) = search.get("max-results").and_then(|v| v.as_integer()) {
             cfg.search.max_results = n.max(0) as usize;
         }
@@ -605,6 +613,16 @@ pub fn default_excluded_apps(profile: OsProfile) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_currency_is_validated_and_layered() {
+        let parse = |src| AeroCastConfig::parse_for_profile(src, OsProfile::Macos);
+        assert_eq!(parse("").unwrap().search.default_currency, "USD");
+        let src = "[search]\ndefault-currency='EUR'\n[os.macos.search]\ndefault-currency='gbp'";
+        assert_eq!(parse(src).unwrap().search.default_currency, "GBP");
+        assert!(parse("[search]\ndefault-currency='XYZ'").is_err());
+        assert!(parse("[search]\ndefault-currency=0").is_err());
+    }
 
     #[test]
     fn additive_denylist_preserves_password_managers_across_all_5_profiles() {

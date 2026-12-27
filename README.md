@@ -38,6 +38,40 @@ AeroCast is a native Rust + [GPUI](https://github.com/zed-industries/gpui) launc
 
 ---
 
+## Offline unit conversions
+
+Type a conversion directly into the launcher. Use `in`, `to`, or `into` between
+units. Press **Enter** to copy the number without its unit.
+
+- `32 in Celsius` → `0 °C`. With no source unit, Celsius assumes Fahrenheit and vice versa.
+- `12 inches in feet` → `1 ft`. Compact forms like `12in to ft` work too.
+- `1 acre in square feet` → `43560 ft²`
+- `36 km/h to m/s` → `10 m/s`
+- `80 Mbps in MB/s` → `10 MB/s`
+
+The [local conversion table](crates/cast-calc/src/units.rs) covers temperature,
+length, mass, area, volume, time, speed, angles, pressure, energy, power, force,
+frequency, torque, density, current, voltage, charge, storage and transfer rates.
+Cooking measures default to US customary units. Use `imperial gallon` or `metric cup`
+for other standards. A year is 365 days. Case distinguishes `Mb` from `MB`, `mW`
+from `MW`, and `kn` (knots) from `kN` (kilonewtons).
+
+## Currencies and stocks
+
+Prices default to USD. To change the display currency, set a three-letter code in
+the `[search]` section of `~/.aerocast.toml`, then run `aerocast reload-config`:
+
+```toml
+[search]
+default-currency = "GBP"
+```
+
+- Type `EUR` or `250 EUR` in the launcher to convert to your default. Use `250 EUR to JPY` for a one-off conversion.
+- Open **Search Currencies** and type a name or code, such as `yen` or `CAD`. The 30 supported currencies use bundled ECB reference rates from December 24, 2026. Rates work offline and do not refresh automatically.
+- Open **Search Stocks** and type a company or ticker, such as `Apple` or `AAPL`. Only this view sends searches to Yahoo Finance, using `curl`. Results show the latest available regular-market price per share (possibly delayed), converted with the same bundled rates. The listing currency must be supported.
+
+Press **Enter** on a result to copy its numeric value.
+
 ## Architecture at a Glance
 
 AeroCast mirrors [AeroGrid](https://github.com/accolver/aerogrid)'s separation of concerns:

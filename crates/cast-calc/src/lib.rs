@@ -8,6 +8,9 @@ use cast_platform::SimWallTime;
 use rust_decimal::prelude::*;
 use serde::{Deserialize, Serialize};
 
+pub mod currency;
+mod units;
+
 const MAX_INPUT_LEN: usize = 256;
 const MAX_AST_DEPTH: usize = 32;
 const MAX_AST_NODES: usize = 128;
@@ -22,6 +25,10 @@ pub struct CalcResult {
 
 /// Evaluates an inline expression deterministically with zero I/O or OS clock reads.
 pub fn eval(input: &str, _wall_now: SimWallTime) -> Option<CalcResult> {
+    eval_with_currency(input, _wall_now, "USD")
+}
+
+pub fn eval_with_currency(input: &str, _wall_now: SimWallTime, currency: &str) -> Option<CalcResult> {
     let trimmed = input.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_INPUT_LEN {
         return None;
@@ -30,7 +37,10 @@ pub fn eval(input: &str, _wall_now: SimWallTime) -> Option<CalcResult> {
     if let Some(res) = eval_programmer_base(trimmed) {
         return Some(res);
     }
-    if let Some(res) = eval_unit_conversion(trimmed) {
+    if let Some(res) = units::eval(trimmed) {
+        return Some(res);
+    }
+    if let Some(res) = currency::eval(trimmed, currency) {
         return Some(res);
     }
 
@@ -93,53 +103,6 @@ fn eval_programmer_base(input: &str) -> Option<CalcResult> {
         formatted: formatted.clone(),
         copy_value: formatted,
         category: "Base Conversion".to_string(),
-    })
-}
-
-fn eval_unit_conversion(input: &str) -> Option<CalcResult> {
-    let lower = input.to_ascii_lowercase();
-    let (lhs, to_unit_raw) = lower.split_once(" to ").or_else(|| lower.split_once(" in "))?;
-    let to_unit = to_unit_raw.trim();
-    let mut parts = lhs.trim().split_whitespace();
-    let num_str = parts.next()?;
-    let from_unit = parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    let val = Decimal::from_str(num_str).ok()?;
-
-    // Temperature
-    let converted = match (from_unit, to_unit) {
-        ("c" | "celsius", "f" | "fahrenheit") => Some((val * Decimal::from(9) / Decimal::from(5) + Decimal::from(32), "°F")),
-        ("f" | "fahrenheit", "c" | "celsius") => Some(((val - Decimal::from(32)) * Decimal::from(5) / Decimal::from(9), "°C")),
-        ("c" | "celsius", "k" | "kelvin") => Some((val + Decimal::from_str("273.15").ok()?, "K")),
-        ("k" | "kelvin", "c" | "celsius") => Some((val - Decimal::from_str("273.15").ok()?, "°C")),
-        // Mass
-        ("lb" | "lbs", "kg") => Some((val * Decimal::from_str("0.45359237").ok()?, "kg")),
-        ("kg", "lb" | "lbs") => Some((val / Decimal::from_str("0.45359237").ok()?, "lb")),
-        // Length
-        ("km", "mi" | "miles") => Some((val * Decimal::from_str("0.62137119").ok()?, "mi")),
-        ("mi" | "miles", "km") => Some((val * Decimal::from_str("1.609344").ok()?, "km")),
-        ("cm", "in" | "inches") => Some((val / Decimal::from_str("2.54").ok()?, "in")),
-        ("in" | "inches", "cm") => Some((val * Decimal::from_str("2.54").ok()?, "cm")),
-        ("ft" | "feet", "m" | "meters") => Some((val * Decimal::from_str("0.3048").ok()?, "m")),
-        ("m" | "meters", "ft" | "feet") => Some((val / Decimal::from_str("0.3048").ok()?, "ft")),
-        // Data sizes
-        ("mib", "gb") => Some((val * Decimal::from(1_048_576) / Decimal::from(1_000_000_000), "GB")),
-        ("gb", "mib") => Some((val * Decimal::from(1_000_000_000) / Decimal::from(1_048_576), "MiB")),
-        ("mb", "gb") => Some((val / Decimal::from(1000), "GB")),
-        ("gb", "mb") => Some((val * Decimal::from(1000), "MB")),
-        _ => None,
-    }?;
-
-    let rounded = converted.0.round_dp(4).normalize();
-    let copy_value = rounded.to_string();
-    let formatted = format!("{copy_value} {}", converted.1);
-    Some(CalcResult {
-        expression: input.to_string(),
-        formatted,
-        copy_value,
-        category: "Unit Conversion".to_string(),
     })
 }
 

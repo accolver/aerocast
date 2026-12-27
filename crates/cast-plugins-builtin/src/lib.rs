@@ -31,6 +31,7 @@ pub mod clipboard;
 #[cfg(test)]
 mod file_tests;
 mod files;
+mod markets;
 
 pub mod snippets;
 pub use snippets::SnippetsPlugin;
@@ -57,7 +58,9 @@ pub fn builtins_with_snippets(
         Box::new(AppsPlugin {
             backend: Arc::clone(&backend),
         }),
-        Box::new(CalcPlugin),
+        Box::new(CalcPlugin(config.search.default_currency.clone())),
+        Box::new(markets::Market::Currencies(config.search.default_currency.clone())),
+        Box::new(markets::Market::Stocks(config.search.default_currency.clone())),
         Box::new(files::FilesPlugin(backend.clone())),
         Box::new(clipboard::Clipboard(config.clipboard.enabled)),
         Box::new(QuicklinksPlugin {
@@ -236,7 +239,7 @@ impl BuiltinPlugin for AppsPlugin {
 }
 
 /// Tier-0 Plugin: `builtin.calc`
-pub struct CalcPlugin;
+pub struct CalcPlugin(pub String);
 
 impl BuiltinPlugin for CalcPlugin {
     fn manifest(&self) -> PluginManifest {
@@ -259,7 +262,7 @@ impl BuiltinPlugin for CalcPlugin {
     }
 
     fn inline_query(&self, query: &str, wall_now: SimWallTime) -> Option<InlineProviderResult> {
-        let res = cast_calc::eval(query, wall_now)?;
+        let res = cast_calc::eval_with_currency(query, wall_now, &self.0)?;
         let key = StableCommandKey::new("builtin.calc", "inline");
         Some(InlineProviderResult {
             plugin_id: PluginId::new("builtin.calc"),

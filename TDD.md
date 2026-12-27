@@ -266,6 +266,7 @@ clear-query-after-hide-secs = 30
 [search]
 max-results = 50
 show-calculator = true
+default-currency = "USD" # Display currency for inline conversions and stock quotes
 currency-refresh = "off" # "off" | "manual" | "daily" (live refresh lands in v0.5.0)
 excluded-apps = []
 fallback-commands = ["builtin.quicklinks:web-search"]
