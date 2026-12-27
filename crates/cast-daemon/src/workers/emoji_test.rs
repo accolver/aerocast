@@ -21,9 +21,9 @@ fn emoji_through_default_catalog_worker_clipboard_and_sqlite() {
     assert!(plugins.contains_key(&id));
     state.show(None, SimInstant(0), SimWallTime(0));
     let (sender, updates) = BrainSender::channel(0);
-    let store = Arc::new(Mutex::new(Some(
-        Store::open(std::path::Path::new(":memory:")).unwrap(),
-    )));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let store = Arc::new(Mutex::new(Some(Store::open(&path).unwrap())));
     let mut brain = BrainHost {
         mailbox: UiMailbox::new(state.snapshot(), |_| {}),
         boot_instant: Instant::now(),
@@ -67,12 +67,6 @@ fn emoji_through_default_catalog_worker_clipboard_and_sqlite() {
         rx.recv_timeout(timeout).unwrap();
     }
     assert_eq!(mock.clipboard.lock().unwrap().as_deref(), Some("👩🏽‍💻"));
-    let records = store
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .load_frecency()
-        .unwrap();
+    let records = Store::open(&path).unwrap().load_frecency().unwrap();
     assert_eq!(records[&item.stable_key].0, 1.);
 }
