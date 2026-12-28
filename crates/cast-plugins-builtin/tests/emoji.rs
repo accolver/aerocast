@@ -109,6 +109,63 @@ fn bundled_data_covers_sequences_symbols_and_non_title_annotations() {
 }
 
 #[test]
+fn emojis_use_emoji_category_without_unicode_subtitle_while_symbols_keep_both() {
+    let mut s = launcher(HashMap::new());
+    for (query, glyph) in [
+        ("flag in hole", "⛳"),
+        ("flag: Afghanistan", "🇦🇫"),
+        ("rocket", "🚀"),
+        ("emoji 👩🏽‍💻", "👩🏽‍💻"),
+        ("emoji 1️⃣", "1️⃣"),
+        ("emoji ❤️", "❤️"),
+    ] {
+        let hits = search(&mut s, query);
+        let item = hits
+            .iter()
+            .find(|it| it.icon == IconSpec::Emoji(glyph.into()))
+            .unwrap_or_else(|| panic!("{query} missed {glyph}"));
+        assert_eq!(item.subtitle, None, "{glyph} should omit codepoint subtitle");
+        assert_eq!(
+            item.accessories.first().map(|a| a.text.as_str()),
+            Some("Emoji"),
+            "{glyph} should show Emoji accessory"
+        );
+        assert_eq!(item.actions[0].title, "Copy Emoji");
+    }
+
+    // Searching by Unicode codepoint still finds emojis even though the subtitle is hidden.
+    let by_code = search(&mut s, "U+26F3");
+    let flag_in_hole = by_code
+        .iter()
+        .find(|it| it.icon == IconSpec::Emoji("⛳".into()))
+        .expect("U+26F3 should still match ⛳");
+    assert_eq!(flag_in_hole.subtitle, None);
+    assert_eq!(
+        flag_in_hole.accessories.first().map(|a| a.text.as_str()),
+        Some("Emoji")
+    );
+
+    // Non-emoji Unicode symbols still display their Symbol label and U+ codepoint.
+    for (query, glyph, code) in [
+        ("emoji U+221E", "∞", "U+221E"),
+        ("emoji command key", "⌘", "U+2318"),
+        ("emoji right-pointing arrow", "→", "U+2192"),
+    ] {
+        let hits = search(&mut s, query);
+        let item = hits
+            .iter()
+            .find(|it| it.icon == IconSpec::Emoji(glyph.into()))
+            .unwrap_or_else(|| panic!("{query} missed {glyph}"));
+        assert_eq!(item.subtitle.as_deref(), Some(code));
+        assert_eq!(
+            item.accessories.first().map(|a| a.text.as_str()),
+            Some("Symbol")
+        );
+        assert_eq!(item.actions[0].title, "Copy Symbol");
+    }
+}
+
+#[test]
 fn legacy_keys_survive_and_copy_rejects_bad_actions_and_forged_payloads() {
     let entries = EmojiPlugin.root_items();
     for (id, g) in [

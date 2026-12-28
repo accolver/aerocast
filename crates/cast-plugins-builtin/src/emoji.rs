@@ -43,6 +43,59 @@ fn action(id: &str, title: &str) -> ActionNode {
     }
 }
 
+/// Returns `true` for Unicode emoji (UTS #51 sequences and `Emoji_Presentation`
+/// code points) and `false` for plain text Unicode symbols such as punctuation,
+/// currency, math operators, arrows, and `⌘`.
+fn is_emoji(glyph: &str) -> bool {
+    let mut chars = glyph.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if chars.next().is_some() {
+        // Every multi-scalar sequence in the bundled CLDR/UTS #51 dataset is an
+        // emoji sequence (VS16 emoji, keycap, flag, skin-tone, tag, or ZWJ).
+        return true;
+    }
+    let cp = first as u32;
+    cp >= 0x1F000
+        || matches!(
+            cp,
+            0x231A..=0x231B
+                | 0x23E9..=0x23EC
+                | 0x23F0
+                | 0x23F3
+                | 0x25FD..=0x25FE
+                | 0x2614..=0x2615
+                | 0x2648..=0x2653
+                | 0x267F
+                | 0x2693
+                | 0x26A1
+                | 0x26AA..=0x26AB
+                | 0x26BD..=0x26BE
+                | 0x26C4..=0x26C5
+                | 0x26CE
+                | 0x26D4
+                | 0x26EA
+                | 0x26F2..=0x26F3
+                | 0x26F5
+                | 0x26FA
+                | 0x26FD
+                | 0x2705
+                | 0x270A..=0x270B
+                | 0x2728
+                | 0x274C
+                | 0x274E
+                | 0x2753..=0x2755
+                | 0x2757
+                | 0x2795..=0x2797
+                | 0x27B0
+                | 0x27BF
+                | 0x2B1B..=0x2B1C
+                | 0x2B50
+                | 0x2B55
+        )
+}
+
 fn entry(row: &str) -> CatalogEntry {
     let mut fields = row.split('\t');
     let glyph = fields.next().unwrap();
@@ -68,16 +121,21 @@ fn entry(row: &str) -> CatalogEntry {
         let plain_codes = sequence.replace(" U+FE0F", "");
         literals.push_str(&format!("\n{plain}\n{plain_codes}"));
     }
+    let (subtitle, category, action_title) = if is_emoji(glyph) {
+        (None, "Emoji", "Copy Emoji")
+    } else {
+        (Some(sequence), "Symbol", "Copy Symbol")
+    };
     CatalogEntry {
         stable_key: StableCommandKey::new(ID, &id),
         plugin_id: PluginId::new(ID),
         title: format!("{name}  {glyph}"),
-        subtitle: Some(sequence),
+        subtitle,
         keywords,
         icon: IconSpec::Emoji(glyph.into()),
-        category: "Symbol".into(),
+        category: category.into(),
         priority: -5,
-        actions: vec![action("copy", "Copy Symbol")],
+        actions: vec![action("copy", action_title)],
         payload: [
             ("glyph".into(), glyph.into()),
             ("picker_exact".into(), literals),
@@ -102,17 +160,21 @@ fn grid_entry(row: &str) -> CatalogEntry {
     keywords.push(glyph.into());
     keywords.push(name.to_lowercase());
     keywords.extend(codes.iter().map(|c| c.to_ascii_lowercase()));
-    let sequence = codes.join(" ");
+    let (subtitle, category, action_title) = if is_emoji(glyph) {
+        (None, "Emoji", "Copy Emoji")
+    } else {
+        (Some(codes.join(" ")), "Symbol", "Copy Symbol")
+    };
     CatalogEntry {
         stable_key: StableCommandKey::new(ID, &id),
         plugin_id: PluginId::new(ID),
         title: name.into(),
-        subtitle: Some(sequence),
+        subtitle,
         keywords,
         icon: IconSpec::Emoji(glyph.into()),
-        category: "Emoji".into(),
+        category: category.into(),
         priority: 0,
-        actions: vec![action("copy", "Copy Emoji")],
+        actions: vec![action("copy", action_title)],
         payload: [("glyph".into(), glyph.into())].into(),
     }
 }
@@ -365,13 +427,16 @@ mod tests {
     fn grid_search_and_copy_action_work_and_respect_cancellation() {
         let initial = EmojiPlugin.search("", 24, &|| false).unwrap();
         assert_eq!(initial.len(), 24);
-        assert!(
-            initial
-                .iter()
-                .all(|e| matches!(e.icon, IconSpec::Emoji(_))
-                    && e.actions[0].id.0 == "copy"
-                    && e.actions[0].title == "Copy Emoji")
-        );
+        assert!(initial.iter().all(|e| {
+            let IconSpec::Emoji(g) = &e.icon else {
+                return false;
+            };
+            let emoji = is_emoji(g);
+            e.actions[0].id.0 == "copy"
+                && e.actions[0].title == if emoji { "Copy Emoji" } else { "Copy Symbol" }
+                && e.category == if emoji { "Emoji" } else { "Symbol" }
+                && e.subtitle.is_none() == emoji
+        }));
         assert!(EmojiPlugin.search("", 24, &|| true).unwrap().is_empty());
 
         let hits = EmojiPlugin.search("rocket", 10, &|| false).unwrap();
@@ -381,6 +446,9 @@ mod tests {
             .expect("rocket emoji should appear in grid search");
         assert_eq!(hits[0].icon, IconSpec::Emoji("🚀".into()));
         assert_eq!(rocket.icon, IconSpec::Emoji("🚀".into()));
+        assert_eq!(rocket.category, "Emoji");
+        assert_eq!(rocket.subtitle, None);
+        assert_eq!(rocket.actions[0].title, "Copy Emoji");
         assert_eq!(
             EmojiPlugin.execute(&rocket.stable_key, "copy", &rocket.payload, None),
             PluginActionOutcome::CopyToClipboard {

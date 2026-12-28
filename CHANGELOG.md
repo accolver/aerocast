@@ -13,6 +13,7 @@
 - The text cursor now blinks so you can see where you’re typing.
 - Fixed a macOS issue where the launcher could disappear just after opening.
 - Application results no longer show their file path; paths are only shown for file search results.
+- Emoji results now show "Emoji" instead of "Symbol" and no longer display Unicode code points.
 
 ### December 27, 2026
 
