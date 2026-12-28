@@ -157,6 +157,7 @@ impl LauncherState {
         }
         plugins.resolve()?;
         self.hide(false, SimInstant(0));
+        self.clear_stashed_form();
         self.entries.clear();
         self.titles.clear();
         self.by_key.clear();
@@ -173,6 +174,7 @@ impl LauncherState {
             _ => None,
         };
         self.hide(false, now);
+        self.clear_stashed_form();
         if self.config.clipboard != staged.config.clipboard {
             self.clipboard_index.clear();
         }

@@ -284,6 +284,7 @@ pub enum FormFieldKind {
     TextArea,
     Checkbox,
     DatePicker,
+    TimePicker,
     Dropdown { options: Vec<(String, String)> },
     TagPicker { options: Vec<(String, String)> },
 }
@@ -387,6 +388,15 @@ pub enum UiIntent {
     ActionPanelMove {
         session_id: SessionId,
         delta: i32,
+    },
+    OpenSettings {
+        session_id: SessionId,
+    },
+    ActionPanelClick {
+        session_id: SessionId,
+        revision: u64,
+        index: usize,
+        action_id: ActionId,
     },
     ActionPanelRunSelected {
         session_id: SessionId,

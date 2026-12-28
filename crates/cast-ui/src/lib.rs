@@ -11,8 +11,8 @@
 //!   on compositors without `zwlr_layer_shell_v1` (Bazzite GNOME Mutter) or on X11.
 
 use cast_protocol::{
-    ActionPanelModel, BrainToUi, ConfirmFocus, ConfirmationDialogModel, FormFieldKind, IconSpec,
-    ListItem, QueryDeleteUnit, UiIntent, UiSnapshot, ViewNode,
+    ActionPanelModel, BrainToUi, ConfirmFocus, ConfirmationDialogModel, FormFieldKind, FrameId,
+    IconSpec, ListItem, QueryDeleteUnit, UiIntent, UiSnapshot, ViewNode,
 };
 use gpui::{
     div, img, point, prelude::*, px, rgb, rgba, size, App, Application, AsyncApp, Bounds,
@@ -24,6 +24,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 mod clipboard_preview;
+mod form_pickers;
+mod floating;
 mod icons;
 mod theme;
 
@@ -513,7 +515,7 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                     if let Some(handle) = open_win {
                         let _ = cx.update(|cx| {
                             let _ = handle.update(cx, |view, _win, cx| {
-                                if view.tick_confetti() {
+                                if view.tick_confetti() | view.tick_cursor() {
                                     cx.notify();
                                 }
                             });
@@ -532,6 +534,24 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                                 handle.update(cx, |view, window, cx| {
                                     if next_snap.lock_epoch != view.snapshot.lock_epoch {
                                         view.preview_image.purge(window);
+                                    }
+                                    let prev_frame = view.active_frame_id();
+                                    let next_frame = match &next_snap.active_view {
+                                        Some(ViewNode::List { frame_id, .. })
+                                        | Some(ViewNode::Grid { frame_id, .. })
+                                        | Some(ViewNode::Detail { frame_id, .. })
+                                        | Some(ViewNode::Form { frame_id, .. }) => Some(*frame_id),
+                                        None => None,
+                                    };
+                                    if !next_snap.visible
+                                        || next_snap.lock_epoch != view.snapshot.lock_epoch
+                                        || next_snap.session_id != view.snapshot.session_id
+                                        || prev_frame != next_frame
+                                        || next_snap.action_panel.is_some()
+                                        || next_snap.confirmation.is_some()
+                                    {
+                                        view.open_calendar = None;
+                                        view.app_menu = None;
                                     }
                                     clear_private_text(&mut view.snapshot);
                                     view.snapshot = next_snap.clone();
@@ -586,6 +606,8 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                                     view.confetti = None;
                                 }
                                 if !next_snap.visible {
+                                    view.has_been_active = false;
+                                    view.last_shown_at = None;
                                     view.preview_image.purge(window);
                                     view.confetti = None;
                                 }
@@ -617,14 +639,30 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                                 {
                                     view.filter_menu_open = false;
                                 }
+                                if !next_snap.visible
+                                    || next_snap.lock_epoch != view.snapshot.lock_epoch
+                                    || next_snap.session_id != view.snapshot.session_id
+                                    || next_snap.action_panel.is_some()
+                                    || next_snap.confirmation.is_some()
+                                    || prev_frame != next_frame
+                                {
+                                    view.open_calendar = None;
+                                    view.app_menu = None;
+                                }
                                 clear_private_text(&mut view.snapshot);
                                 view.snapshot = next_snap;
                                 view.sync_confetti(confetti_seq, confetti_epoch);
+                                view.reset_cursor();
                                 cx.notify();
                                 if now_visible && !was_visible {
+                                    view.has_been_active = false;
+                                    view.last_shown_at = Some(Instant::now());
                                     cx.activate(true);
                                     window.activate_window();
                                     view.focus_handle.focus(window, cx);
+                                    if window.is_window_active() {
+                                        view.has_been_active = true;
+                                    }
                                 }
                             });
                             if !now_visible && was_visible {
@@ -751,10 +789,21 @@ fn build_launcher_view(
         if overlay_opts.dismiss_on_blur {
             cx.observe_window_activation(window, |view: &mut LauncherView, window, _cx| {
                 let active = window.is_window_active();
+                tracing::debug!(
+                    active,
+                    has_been_active = view.has_been_active,
+                    visible = view.snapshot.visible,
+                    "overlay window activation changed"
+                );
                 if active {
                     view.has_been_active = true;
                 } else if view.has_been_active && view.snapshot.visible {
-                    view.mailbox.emit(UiIntent::BlurHide);
+                    let within_show_grace = view
+                        .last_shown_at
+                        .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+                    if !within_show_grace {
+                        view.mailbox.emit(UiIntent::BlurHide);
+                    }
                 }
             })
             .detach();
@@ -763,17 +812,23 @@ fn build_launcher_view(
         let (confetti_seq, confetti_epoch) = mailbox.confetti_state();
         let initial_confetti = (snapshot.visible && confetti_epoch == Some(snapshot.lock_epoch))
             .then(|| ConfettiOverlay::new(snapshot.lock_epoch, confetti_seq, Instant::now()));
+        let initially_visible = snapshot.visible;
 
         LauncherView {
             mailbox,
             snapshot,
             focus_handle: focus,
-            has_been_active: window.is_window_active(),
+            has_been_active: initially_visible && window.is_window_active(),
+            last_shown_at: initially_visible.then(Instant::now),
             icons: icons::IconCache::default(),
             preview_image: clipboard_preview::PreviewImageCache::default(),
+            app_menu: None,
             filter_menu_open: false,
+            open_calendar: None,
             confetti: initial_confetti,
             last_confetti_seq: confetti_seq,
+            cursor_epoch: Instant::now(),
+            cursor_visible: true,
         }
     })
 }
@@ -783,14 +838,37 @@ struct LauncherView {
     snapshot: UiSnapshot,
     focus_handle: FocusHandle,
     has_been_active: bool,
+    last_shown_at: Option<Instant>,
     icons: icons::IconCache,
     preview_image: clipboard_preview::PreviewImageCache,
+    app_menu: Option<floating::Menu>,
     filter_menu_open: bool,
+    open_calendar: Option<(FrameId, String, i16, i8)>,
     confetti: Option<ConfettiOverlay>,
     last_confetti_seq: u64,
+    cursor_epoch: Instant,
+    cursor_visible: bool,
 }
 
 impl LauncherView {
+    fn reset_cursor(&mut self) {
+        self.cursor_epoch = Instant::now();
+        self.cursor_visible = true;
+    }
+
+    fn tick_cursor(&mut self) -> bool {
+        if !self.snapshot.visible {
+            return false;
+        }
+        let next = ((self.cursor_epoch.elapsed().as_millis() / 530) % 2) == 0;
+        if next != self.cursor_visible {
+            self.cursor_visible = next;
+            true
+        } else {
+            false
+        }
+    }
+
     fn sync_confetti(&mut self, confetti_seq: u64, confetti_epoch: Option<u64>) {
         if !self.snapshot.visible {
             self.confetti = None;
@@ -833,6 +911,7 @@ impl Focusable for LauncherView {
 
 impl LauncherView {
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.reset_cursor();
         let Some(session_id) = self.snapshot.session_id else {
             return;
         };
@@ -871,6 +950,9 @@ impl LauncherView {
             if script_editor::consume(send, session_id, view, &event.keystroke) {
                 return;
             }
+        }
+        if self.snapshot.action_panel.is_none() && self.menu_key(event, _cx) {
+            return;
         }
         // 2. ActionPanel modal takes exclusive keyboard ownership (I6)
         let active_frame = self.active_frame_id();
@@ -956,6 +1038,11 @@ impl LauncherView {
                 _cx.notify();
                 return;
             }
+            if self.open_calendar.is_some() {
+                self.open_calendar = None;
+                _cx.notify();
+                return;
+            }
             self.mailbox.emit(UiIntent::Escape { session_id });
             return;
         }
@@ -1002,10 +1089,179 @@ impl LauncherView {
                                     });
                                 }
                             }
+                            FormFieldKind::DatePicker => match key {
+                                "up" => {
+                                    let delta = if mods.shift { 7 } else { 1 };
+                                    self.mailbox.emit(UiIntent::FormEditField {
+                                        session_id,
+                                        frame_id: *frame_id,
+                                        field_id: field.id.clone(),
+                                        value: form_pickers::step_date(&field.value, delta),
+                                    });
+                                }
+                                "down" => {
+                                    let delta = if mods.shift { -7 } else { -1 };
+                                    self.mailbox.emit(UiIntent::FormEditField {
+                                        session_id,
+                                        frame_id: *frame_id,
+                                        field_id: field.id.clone(),
+                                        value: form_pickers::step_date(&field.value, delta),
+                                    });
+                                }
+                                "right" => {
+                                    self.mailbox.emit(UiIntent::FormEditField {
+                                        session_id,
+                                        frame_id: *frame_id,
+                                        field_id: field.id.clone(),
+                                        value: form_pickers::step_date(&field.value, 1),
+                                    });
+                                }
+                                "left" => {
+                                    self.mailbox.emit(UiIntent::FormEditField {
+                                        session_id,
+                                        frame_id: *frame_id,
+                                        field_id: field.id.clone(),
+                                        value: form_pickers::step_date(&field.value, -1),
+                                    });
+                                }
+                                _ if is_space => {
+                                    let is_same = self.open_calendar.as_ref().is_some_and(
+                                        |(f, id, _, _)| *f == *frame_id && id == &field.id,
+                                    );
+                                    if is_same {
+                                        self.open_calendar = None;
+                                    } else {
+                                        let d = form_pickers::parse_date_prefix(&field.value)
+                                            .unwrap_or_else(form_pickers::local_today);
+                                        self.open_calendar =
+                                            Some((*frame_id, field.id.clone(), d.year(), d.month()));
+                                    }
+                                    _cx.notify();
+                                }
+                                "backspace" | "delete" if mods.platform => {
+                                    self.mailbox.emit(UiIntent::FormEditField {
+                                        session_id,
+                                        frame_id: *frame_id,
+                                        field_id: field.id.clone(),
+                                        value: String::new(),
+                                    });
+                                }
+                                "backspace" => {
+                                    let mut next = field.value.clone();
+                                    next.pop();
+                                    self.mailbox.emit(UiIntent::FormEditField {
+                                        session_id,
+                                        frame_id: *frame_id,
+                                        field_id: field.id.clone(),
+                                        value: next,
+                                    });
+                                }
+                                _ if !mod_pressed && !mods.alt => {
+                                    if let Some(ch) = &event.keystroke.key_char
+                                        && !ch.is_empty()
+                                        && ch.chars().all(|c| c.is_ascii_digit() || c == '-')
+                                        && field.value.len() + ch.len() <= 10
+                                    {
+                                        let mut next = field.value.clone();
+                                        next.push_str(ch);
+                                        self.mailbox.emit(UiIntent::FormEditField {
+                                            session_id,
+                                            frame_id: *frame_id,
+                                            field_id: field.id.clone(),
+                                            value: next,
+                                        });
+                                    }
+                                }
+                                _ => {}
+                            },
+                            FormFieldKind::TimePicker => match key {
+                                "up" | "right" => {
+                                    let delta = if mods.shift { 60 } else { 15 };
+                                    self.mailbox.emit(UiIntent::FormEditField {
+                                        session_id,
+                                        frame_id: *frame_id,
+                                        field_id: field.id.clone(),
+                                        value: form_pickers::step_time(&field.value, delta),
+                                    });
+                                }
+                                "down" | "left" => {
+                                    let delta = if mods.shift { -60 } else { -15 };
+                                    self.mailbox.emit(UiIntent::FormEditField {
+                                        session_id,
+                                        frame_id: *frame_id,
+                                        field_id: field.id.clone(),
+                                        value: form_pickers::step_time(&field.value, delta),
+                                    });
+                                }
+                                "a" | "A" if !mod_pressed && !mods.alt => {
+                                    self.mailbox.emit(UiIntent::FormEditField {
+                                        session_id,
+                                        frame_id: *frame_id,
+                                        field_id: field.id.clone(),
+                                        value: form_pickers::set_meridiem(&field.value, false),
+                                    });
+                                }
+                                "p" | "P" if !mod_pressed && !mods.alt => {
+                                    self.mailbox.emit(UiIntent::FormEditField {
+                                        session_id,
+                                        frame_id: *frame_id,
+                                        field_id: field.id.clone(),
+                                        value: form_pickers::set_meridiem(&field.value, true),
+                                    });
+                                }
+                                "backspace" | "delete" if mods.platform => {
+                                    self.mailbox.emit(UiIntent::FormEditField {
+                                        session_id,
+                                        frame_id: *frame_id,
+                                        field_id: field.id.clone(),
+                                        value: String::new(),
+                                    });
+                                }
+                                "backspace" => {
+                                    let next = if form_pickers::is_all_day(&field.value) {
+                                        String::new()
+                                    } else {
+                                        let (mut clock, _) =
+                                            form_pickers::split_time_display(&field.value);
+                                        clock.pop();
+                                        form_pickers::apply_time_edit(&field.value, &clock)
+                                    };
+                                    self.mailbox.emit(UiIntent::FormEditField {
+                                        session_id,
+                                        frame_id: *frame_id,
+                                        field_id: field.id.clone(),
+                                        value: next,
+                                    });
+                                }
+                                _ if !mod_pressed && !mods.alt => {
+                                    if let Some(ch) = &event.keystroke.key_char
+                                        && !ch.is_empty()
+                                        && ch.chars().all(|c| c.is_ascii_digit() || c == ':')
+                                    {
+                                        let (mut clock, _) =
+                                            if form_pickers::is_all_day(&field.value) {
+                                                (String::new(), None)
+                                            } else {
+                                                form_pickers::split_time_display(&field.value)
+                                            };
+                                        if clock.len() + ch.len() <= 5 {
+                                            clock.push_str(ch);
+                                            let next =
+                                                form_pickers::apply_time_edit(&field.value, &clock);
+                                            self.mailbox.emit(UiIntent::FormEditField {
+                                                session_id,
+                                                frame_id: *frame_id,
+                                                field_id: field.id.clone(),
+                                                value: next,
+                                            });
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            },
                             FormFieldKind::Text
                             | FormFieldKind::Password
-                            | FormFieldKind::TextArea
-                            | FormFieldKind::DatePicker => match key {
+                            | FormFieldKind::TextArea => match key {
                                 "enter"
                                     if matches!(field.kind, FormFieldKind::TextArea)
                                         && !mod_pressed =>
@@ -1025,6 +1281,16 @@ impl LauncherView {
                                         frame_id: *frame_id,
                                         field_id: field.id.clone(),
                                         value: String::new(),
+                                    });
+                                }
+                                "backspace" | "delete" if word_delete_mod => {
+                                    let mut next = field.value.clone();
+                                    form_pickers::pop_word(&mut next);
+                                    self.mailbox.emit(UiIntent::FormEditField {
+                                        session_id,
+                                        frame_id: *frame_id,
+                                        field_id: field.id.clone(),
+                                        value: next,
                                     });
                                 }
                                 "backspace" => {
@@ -1201,7 +1467,32 @@ impl LauncherView {
                 }
                 "backspace" => edit(false, None),
                 _ => {
-                    if !mod_pressed && !mods.alt {
+                    if let Some(idx) = quick_select_index(
+                        key,
+                        mods.platform,
+                        mods.control,
+                        mods.alt,
+                        mods.shift,
+                        cfg!(target_os = "macos"),
+                    ) {
+                        if let Some(item) = flat_items.get(idx) {
+                            if let Some(action) = item.actions.first() {
+                                self.mailbox.emit(UiIntent::SelectIndex {
+                                    session_id,
+                                    frame_id: *frame_id,
+                                    view_gen: *view_gen,
+                                    index: idx,
+                                });
+                                self.mailbox.emit(UiIntent::ActivateSelection {
+                                    session_id,
+                                    frame_id: *frame_id,
+                                    view_gen: *view_gen,
+                                    target_item_id: item.id.clone(),
+                                    action_id: action.id.clone(),
+                                });
+                            }
+                        }
+                    } else if !mod_pressed && !mods.alt {
                         if let Some(ch) = &event.keystroke.key_char {
                             if !ch.chars().any(|c| c.is_control()) {
                                 edit(false, Some(ch.to_string()));
@@ -1294,7 +1585,32 @@ impl LauncherView {
                 }
                 "backspace" => edit(false, None),
                 _ => {
-                    if !mod_pressed && !mods.alt {
+                    if let Some(idx) = quick_select_index(
+                        key,
+                        mods.platform,
+                        mods.control,
+                        mods.alt,
+                        mods.shift,
+                        cfg!(target_os = "macos"),
+                    ) {
+                        if let Some(item) = flat_items.get(idx) {
+                            if let Some(action) = item.actions.first() {
+                                self.mailbox.emit(UiIntent::SelectIndex {
+                                    session_id,
+                                    frame_id: *frame_id,
+                                    view_gen: *view_gen,
+                                    index: idx,
+                                });
+                                self.mailbox.emit(UiIntent::ActivateSelection {
+                                    session_id,
+                                    frame_id: *frame_id,
+                                    view_gen: *view_gen,
+                                    target_item_id: item.id.clone(),
+                                    action_id: action.id.clone(),
+                                });
+                            }
+                        }
+                    } else if !mod_pressed && !mods.alt {
                         if let Some(ch) = &event.keystroke.key_char {
                             if !ch.chars().any(|c| c.is_control()) {
                                 edit(false, Some(ch.to_string()));
@@ -1317,6 +1633,84 @@ impl LauncherView {
     }
 }
 
+fn quick_select_index(
+    key: &str,
+    platform: bool,
+    control: bool,
+    alt: bool,
+    shift: bool,
+    is_macos: bool,
+) -> Option<usize> {
+    if alt || shift {
+        return None;
+    }
+    let allowed_mod = if is_macos {
+        platform && !control
+    } else {
+        platform || control
+    };
+    if !allowed_mod {
+        return None;
+    }
+    match key {
+        "1" => Some(0),
+        "2" => Some(1),
+        "3" => Some(2),
+        "4" => Some(3),
+        "5" => Some(4),
+        "6" => Some(5),
+        "7" => Some(6),
+        "8" => Some(7),
+        "9" => Some(8),
+        _ => None,
+    }
+}
+
+fn render_caret(visible: bool, color: u32, height: f32) -> gpui::Div {
+    let mut bar = div()
+        .w(px(1.5))
+        .h(px(height))
+        .rounded(px(1.0))
+        .flex_shrink_0();
+    if visible {
+        bar = bar.bg(rgb(color));
+    }
+    bar
+}
+
+fn render_editable_text(
+    text: &str,
+    placeholder: &str,
+    focused: bool,
+    cursor_visible: bool,
+    text_color: gpui::Rgba,
+    muted_color: gpui::Rgba,
+    caret_color: u32,
+    caret_height: f32,
+) -> gpui::Div {
+    let mut row = div().flex().items_center().min_h(px(caret_height));
+    if text.is_empty() {
+        if focused {
+            row = row.child(render_caret(cursor_visible, caret_color, caret_height).mr(px(1.0)));
+        }
+        row = row.child(
+            div()
+                .text_color(muted_color)
+                .child(SharedString::from(placeholder.to_owned())),
+        );
+    } else {
+        row = row.child(
+            div()
+                .text_color(text_color)
+                .child(SharedString::from(text.to_owned())),
+        );
+        if focused {
+            row = row.child(render_caret(cursor_visible, caret_color, caret_height).ml(px(1.5)));
+        }
+    }
+    row
+}
+
 fn mod_key_label() -> &'static str {
     if cfg!(target_os = "macos") {
         "⌘"
@@ -1335,7 +1729,7 @@ impl Render for LauncherView {
         let text_muted = rgb(theme.muted);
         let panel_text = rgb(theme::readable(theme.text, theme.panel));
         let panel_muted = rgb(theme::readable(theme.muted, theme.panel));
-        let mod_label = mod_key_label();
+        let menu_closed = self.app_menu.is_none();
 
         if !self.snapshot.visible {
             return div()
@@ -1363,15 +1757,18 @@ impl Render for LauncherView {
                 ..
             }) => {
                 let items: Vec<&ListItem> = sections.iter().flat_map(|s| s.items.iter()).collect();
-                let search_display = if query.is_empty() {
-                    div()
-                        .text_color(text_muted)
-                        .child(SharedString::from(search_placeholder.clone()))
-                } else {
-                    div()
-                        .text_color(text_primary)
-                        .child(SharedString::from(format!("{query}|")))
-                };
+                let search_focused = menu_closed && self.snapshot.action_panel.is_none()
+                    && self.snapshot.confirmation.is_none();
+                let search_display = render_editable_text(
+                    query,
+                    search_placeholder,
+                    search_focused,
+                    self.cursor_visible,
+                    text_primary,
+                    text_muted,
+                    theme.accent,
+                    18.0,
+                );
 
                 let mut list_col = div().flex_1().flex().flex_col().gap(px(2.0)).p(px(8.0));
                 if items.is_empty() {
@@ -1637,15 +2034,18 @@ impl Render for LauncherView {
             }) => {
                 let cols = (*columns).clamp(2, 8) as usize;
                 let total_items: usize = sections.iter().map(|s| s.items.len()).sum();
-                let search_display = if query.is_empty() {
-                    div()
-                        .text_color(text_muted)
-                        .child(SharedString::from(search_placeholder.clone()))
-                } else {
-                    div()
-                        .text_color(text_primary)
-                        .child(SharedString::from(format!("{query}|")))
-                };
+                let search_focused = menu_closed && self.snapshot.action_panel.is_none()
+                    && self.snapshot.confirmation.is_none();
+                let search_display = render_editable_text(
+                    query,
+                    search_placeholder,
+                    search_focused,
+                    self.cursor_visible,
+                    text_primary,
+                    text_muted,
+                    theme.accent,
+                    18.0,
+                );
                 let filter_pill = filter.as_ref().map(|f| {
                     let active_label = f
                         .options
@@ -2257,18 +2657,6 @@ impl Render for LauncherView {
                         }
                         FormFieldKind::TextArea => {
                             let mb_focus = self.mailbox.clone();
-                            let is_empty = f.value.is_empty();
-                            let display_val = if is_empty {
-                                if is_focused {
-                                    format!("|{}", f.placeholder)
-                                } else {
-                                    f.placeholder.clone()
-                                }
-                            } else if is_focused {
-                                format!("{}|", f.value)
-                            } else {
-                                f.value.clone()
-                            };
                             div()
                                 .id(SharedString::from(format!("form-field-{idx}")))
                                 .min_h(px(72.0))
@@ -2280,7 +2668,6 @@ impl Render for LauncherView {
                                 .when(!is_focused, |d| d.border_1())
                                 .border_color(field_border)
                                 .text_sm()
-                                .text_color(if is_empty { panel_muted } else { panel_text })
                                 .cursor_pointer()
                                 .on_mouse_down(gpui::MouseButton::Left, move |_ev, _win, _cx| {
                                     if let Some(sid) = session_id {
@@ -2291,29 +2678,144 @@ impl Render for LauncherView {
                                         });
                                     }
                                 })
-                                .child(SharedString::from(display_val))
+                                .child(render_editable_text(
+                                    &f.value,
+                                    &f.placeholder,
+                                    is_focused,
+                                    self.cursor_visible,
+                                    panel_text,
+                                    panel_muted,
+                                    theme.accent,
+                                    15.0,
+                                ))
                                 .into_any_element()
                         }
                         FormFieldKind::DatePicker => {
-                            let mb_focus = self.mailbox.clone();
                             let placeholder = if f.placeholder.is_empty() {
                                 "YYYY-MM-DD".to_owned()
                             } else {
                                 f.placeholder.clone()
                             };
-                            let is_empty = f.value.is_empty();
-                            let display_val = if is_empty {
-                                if is_focused {
-                                    format!("|{placeholder}")
-                                } else {
-                                    placeholder
+                            let today = form_pickers::local_today();
+                            let today_str = form_pickers::format_date(today);
+                            let tomorrow_str = form_pickers::step_date(&today_str, 1);
+                            let prev_day_str = form_pickers::step_date(&f.value, -1);
+                            let next_day_str = form_pickers::step_date(&f.value, 1);
+                            let plus_week_str = form_pickers::step_date(&f.value, 7);
+                            let selected_date = form_pickers::parse_date_prefix(&f.value);
+                            let open_cal = if self.snapshot.action_panel.is_none()
+                                && self.snapshot.confirmation.is_none()
+                            {
+                                match &self.open_calendar {
+                                    Some((cf, cid, cy, cm)) if *cf == fid && cid == &f.id => {
+                                        Some((*cy, *cm))
+                                    }
+                                    _ => None,
                                 }
-                            } else if is_focused {
-                                format!("{}|", f.value)
                             } else {
-                                f.value.clone()
+                                None
                             };
-                            div()
+
+                            let date_btn =
+                                |cx: &mut Context<Self>,
+                                 id_suffix: &str,
+                                 label: &str,
+                                 next_val: String| {
+                                    let field_id = f.id.clone();
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "form-date-{idx}-{id_suffix}"
+                                        )))
+                                        .px(px(7.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .bg(rgb(theme.bg))
+                                        .border_1()
+                                        .border_color(border)
+                                        .text_xs()
+                                        .text_color(text_primary)
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            gpui::MouseButton::Left,
+                                            cx.listener(move |view, _ev, _win, cx| {
+                                                cx.stop_propagation();
+                                                if let Some(sid) = view.snapshot.session_id {
+                                                    view.mailbox.emit(UiIntent::FormFocusField {
+                                                        session_id: sid,
+                                                        frame_id: fid,
+                                                        index: idx,
+                                                    });
+                                                    view.mailbox.emit(UiIntent::FormEditField {
+                                                        session_id: sid,
+                                                        frame_id: fid,
+                                                        field_id: field_id.clone(),
+                                                        value: next_val.clone(),
+                                                    });
+                                                }
+                                            }),
+                                        )
+                                        .child(SharedString::from(label.to_owned()))
+                                };
+
+                            let cal_toggle_id = f.id.clone();
+                            let cal_init_date = selected_date.unwrap_or(today);
+                            let cal_btn_bg = if open_cal.is_some() {
+                                theme.accent
+                            } else {
+                                theme.bg
+                            };
+                            let cal_btn = div()
+                                .id(SharedString::from(format!("form-date-{idx}-cal")))
+                                .px(px(7.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .bg(rgb(cal_btn_bg))
+                                .border_1()
+                                .border_color(border)
+                                .text_xs()
+                                .text_color(rgb(theme::readable(
+                                    if open_cal.is_some() {
+                                        0xffffff
+                                    } else {
+                                        theme.text
+                                    },
+                                    cal_btn_bg,
+                                )))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(move |view, _ev, _win, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(sid) = view.snapshot.session_id {
+                                            view.mailbox.emit(UiIntent::FormFocusField {
+                                                session_id: sid,
+                                                frame_id: fid,
+                                                index: idx,
+                                            });
+                                        }
+                                        let is_same = view.open_calendar.as_ref().is_some_and(
+                                            |(cf, cid, _, _)| *cf == fid && cid == &cal_toggle_id,
+                                        );
+                                        if is_same {
+                                            view.open_calendar = None;
+                                        } else {
+                                            view.open_calendar = Some((
+                                                fid,
+                                                cal_toggle_id.clone(),
+                                                cal_init_date.year(),
+                                                cal_init_date.month(),
+                                            ));
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(if open_cal.is_some() {
+                                    "Cal ▴"
+                                } else {
+                                    "Cal ▾"
+                                });
+
+                            let main_row = div()
                                 .id(SharedString::from(format!("form-field-{idx}")))
                                 .px(px(10.0))
                                 .py(px(6.0))
@@ -2325,41 +2827,435 @@ impl Render for LauncherView {
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(8.0))
                                 .cursor_pointer()
-                                .on_mouse_down(gpui::MouseButton::Left, move |_ev, _win, _cx| {
-                                    if let Some(sid) = session_id {
-                                        mb_focus.emit(UiIntent::FormFocusField {
-                                            session_id: sid,
-                                            frame_id: fid,
-                                            index: idx,
-                                        });
-                                    }
-                                })
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(move |view, _ev, _win, _cx| {
+                                        if let Some(sid) = view.snapshot.session_id {
+                                            view.mailbox.emit(UiIntent::FormFocusField {
+                                                session_id: sid,
+                                                frame_id: fid,
+                                                index: idx,
+                                            });
+                                        }
+                                    }),
+                                )
                                 .child(
                                     div()
                                         .font_family("monospace")
                                         .text_sm()
-                                        .text_color(if is_empty { panel_muted } else { panel_text })
-                                        .child(SharedString::from(display_val)),
+                                        .child(render_editable_text(
+                                            &f.value,
+                                            &placeholder,
+                                            is_focused,
+                                            self.cursor_visible,
+                                            panel_text,
+                                            panel_muted,
+                                            theme.accent,
+                                            15.0,
+                                        )),
                                 )
-                                .child(div().text_xs().text_color(panel_muted).child("DATE"))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(date_btn(cx, "prev", "‹", prev_day_str))
+                                        .child(date_btn(cx, "next", "›", next_day_str))
+                                        .child(date_btn(cx, "today", "Today", today_str))
+                                        .child(date_btn(cx, "tomorrow", "Tomorrow", tomorrow_str))
+                                        .child(date_btn(cx, "plus1w", "+1w", plus_week_str))
+                                        .child(cal_btn),
+                                );
+
+                            let mut wrapper = div().flex().flex_col().gap(px(6.0)).child(main_row);
+
+                            if let Some((cal_year, cal_month)) = open_cal {
+                                let (month_header, cells) =
+                                    form_pickers::month_grid(cal_year, cal_month);
+                                let prev_m = form_pickers::step_month(cal_year, cal_month, -1);
+                                let next_m = form_pickers::step_month(cal_year, cal_month, 1);
+                                let prev_cid = f.id.clone();
+                                let next_cid = f.id.clone();
+
+                                let mut cal_panel = div()
+                                    .id(SharedString::from(format!("form-cal-panel-{idx}")))
+                                    .p(px(10.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(theme.panel))
+                                    .border_1()
+                                    .border_color(border)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "form-cal-prev-{idx}"
+                                                    )))
+                                                    .px(px(8.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(rgb(theme.bg))
+                                                    .text_xs()
+                                                    .text_color(text_primary)
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        gpui::MouseButton::Left,
+                                                        cx.listener(move |view, _ev, _win, cx| {
+                                                            cx.stop_propagation();
+                                                            view.open_calendar = Some((
+                                                                fid,
+                                                                prev_cid.clone(),
+                                                                prev_m.0,
+                                                                prev_m.1,
+                                                            ));
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child("‹"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(panel_text)
+                                                    .child(SharedString::from(month_header)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "form-cal-next-{idx}"
+                                                    )))
+                                                    .px(px(8.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(rgb(theme.bg))
+                                                    .text_xs()
+                                                    .text_color(text_primary)
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        gpui::MouseButton::Left,
+                                                        cx.listener(move |view, _ev, _win, cx| {
+                                                            cx.stop_propagation();
+                                                            view.open_calendar = Some((
+                                                                fid,
+                                                                next_cid.clone(),
+                                                                next_m.0,
+                                                                next_m.1,
+                                                            ));
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child("›"),
+                                            ),
+                                    );
+
+                                let mut dow_row = div().w_full().flex().gap(px(2.0));
+                                for dow in ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"] {
+                                    dow_row = dow_row.child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .justify_center()
+                                            .text_xs()
+                                            .text_color(panel_muted)
+                                            .child(dow),
+                                    );
+                                }
+                                cal_panel = cal_panel.child(dow_row);
+
+                                for (week_i, chunk) in cells.chunks(7).enumerate() {
+                                    let mut week_row = div().w_full().flex().gap(px(2.0));
+                                    for (col_i, cell) in chunk.iter().enumerate() {
+                                        if let Some((date, day_num)) = cell {
+                                            let is_sel = selected_date == Some(*date);
+                                            let is_today = *date == today;
+                                            let day_bg =
+                                                if is_sel { theme.accent } else { theme.bg };
+                                            let day_fg = theme::readable(
+                                                if is_sel { 0xffffff } else { theme.text },
+                                                day_bg,
+                                            );
+                                            let day_str = form_pickers::format_date(*date);
+                                            let day_fid = f.id.clone();
+                                            week_row = week_row.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "form-cal-d-{idx}-{week_i}-{col_i}"
+                                                    )))
+                                                    .flex_1()
+                                                    .py(px(4.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(rgb(day_bg))
+                                                    .when(is_today && !is_sel, |d| {
+                                                        d.border_1().border_color(rgb(theme.accent))
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_xs()
+                                                    .text_color(rgb(day_fg))
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        gpui::MouseButton::Left,
+                                                        cx.listener(move |view, _ev, _win, cx| {
+                                                            cx.stop_propagation();
+                                                            view.open_calendar = None;
+                                                            if let Some(sid) =
+                                                                view.snapshot.session_id
+                                                            {
+                                                                view.mailbox.emit(
+                                                                    UiIntent::FormFocusField {
+                                                                        session_id: sid,
+                                                                        frame_id: fid,
+                                                                        index: idx,
+                                                                    },
+                                                                );
+                                                                view.mailbox.emit(
+                                                                    UiIntent::FormEditField {
+                                                                        session_id: sid,
+                                                                        frame_id: fid,
+                                                                        field_id: day_fid.clone(),
+                                                                        value: day_str.clone(),
+                                                                    },
+                                                                );
+                                                            }
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child(SharedString::from(format!("{day_num}"))),
+                                            );
+                                        } else {
+                                            week_row = week_row.child(div().flex_1());
+                                        }
+                                    }
+                                    for _ in chunk.len()..7 {
+                                        week_row = week_row.child(div().flex_1());
+                                    }
+                                    cal_panel = cal_panel.child(week_row);
+                                }
+
+                                wrapper = wrapper.child(cal_panel);
+                            }
+
+                            wrapper.into_any_element()
+                        }
+                        FormFieldKind::TimePicker => {
+                            let placeholder = if f.placeholder.is_empty() {
+                                "9:30 AM".to_owned()
+                            } else {
+                                f.placeholder.clone()
+                            };
+                            let is_all_day = form_pickers::is_all_day(&f.value);
+                            let (clock_display, active_pm) =
+                                form_pickers::split_time_display(&f.value);
+                            let minus_15 = form_pickers::step_time(&f.value, -15);
+                            let plus_15 = form_pickers::step_time(&f.value, 15);
+                            let am_val = form_pickers::set_meridiem(&f.value, false);
+                            let pm_val = form_pickers::set_meridiem(&f.value, true);
+                            let all_day_toggle_val = if is_all_day {
+                                "9:00 AM".to_owned()
+                            } else {
+                                form_pickers::ALL_DAY_VALUE.to_owned()
+                            };
+
+                            let time_btn =
+                                |cx: &mut Context<Self>,
+                                 id_suffix: &str,
+                                 label: &str,
+                                 next_val: String,
+                                 active: bool| {
+                                    let field_id = f.id.clone();
+                                    let btn_bg = if active { theme.accent } else { theme.bg };
+                                    let btn_fg = theme::readable(
+                                        if active { 0xffffff } else { theme.text },
+                                        btn_bg,
+                                    );
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "form-time-{idx}-{id_suffix}"
+                                        )))
+                                        .px(px(7.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .bg(rgb(btn_bg))
+                                        .border_1()
+                                        .border_color(if active {
+                                            rgb(theme.accent)
+                                        } else {
+                                            border
+                                        })
+                                        .text_xs()
+                                        .text_color(rgb(btn_fg))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            gpui::MouseButton::Left,
+                                            cx.listener(move |view, _ev, _win, cx| {
+                                                cx.stop_propagation();
+                                                if let Some(sid) = view.snapshot.session_id {
+                                                    view.mailbox.emit(UiIntent::FormFocusField {
+                                                        session_id: sid,
+                                                        frame_id: fid,
+                                                        index: idx,
+                                                    });
+                                                    view.mailbox.emit(UiIntent::FormEditField {
+                                                        session_id: sid,
+                                                        frame_id: fid,
+                                                        field_id: field_id.clone(),
+                                                        value: next_val.clone(),
+                                                    });
+                                                }
+                                            }),
+                                        )
+                                        .child(SharedString::from(label.to_owned()))
+                                };
+
+                            let main_row = div()
+                                .id(SharedString::from(format!("form-field-{idx}")))
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(rgb(theme.panel))
+                                .when(is_focused, |d| d.border_2())
+                                .when(!is_focused, |d| d.border_1())
+                                .border_color(field_border)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(move |view, _ev, _win, _cx| {
+                                        if let Some(sid) = view.snapshot.session_id {
+                                            view.mailbox.emit(UiIntent::FormFocusField {
+                                                session_id: sid,
+                                                frame_id: fid,
+                                                index: idx,
+                                            });
+                                        }
+                                    }),
+                                )
+                                .child(if is_all_day {
+                                    div()
+                                        .text_sm()
+                                        .text_color(panel_text)
+                                        .child("All Day")
+                                } else {
+                                    div()
+                                        .font_family("monospace")
+                                        .text_sm()
+                                        .child(render_editable_text(
+                                            &clock_display,
+                                            &placeholder,
+                                            is_focused,
+                                            self.cursor_visible,
+                                            panel_text,
+                                            panel_muted,
+                                            theme.accent,
+                                            15.0,
+                                        ))
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(time_btn(
+                                            cx,
+                                            "am",
+                                            "AM",
+                                            am_val,
+                                            !is_all_day && active_pm == Some(false),
+                                        ))
+                                        .child(time_btn(
+                                            cx,
+                                            "pm",
+                                            "PM",
+                                            pm_val,
+                                            !is_all_day && active_pm == Some(true),
+                                        ))
+                                        .child(time_btn(
+                                            cx,
+                                            "allday",
+                                            "All Day",
+                                            all_day_toggle_val,
+                                            is_all_day,
+                                        ))
+                                        .child(time_btn(cx, "m15", "−15m", minus_15, false))
+                                        .child(time_btn(cx, "p15", "+15m", plus_15, false)),
+                                );
+
+                            let mut presets_row = div().flex().flex_wrap().gap(px(4.0));
+                            for (p_i, preset) in form_pickers::TIME_PRESETS.iter().enumerate() {
+                                let selected = !is_all_day
+                                    && form_pickers::parse_time(&f.value)
+                                        == form_pickers::parse_time(preset);
+                                let chip_bg = if selected { theme.accent } else { theme.panel };
+                                let chip_fg = theme::readable(
+                                    if selected { 0xffffff } else { theme.text },
+                                    chip_bg,
+                                );
+                                let preset_val = (*preset).to_owned();
+                                let field_id = f.id.clone();
+                                presets_row = presets_row.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "form-time-preset-{idx}-{p_i}"
+                                        )))
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .bg(rgb(chip_bg))
+                                        .border_1()
+                                        .border_color(if selected {
+                                            rgb(theme.accent)
+                                        } else {
+                                            border
+                                        })
+                                        .text_xs()
+                                        .text_color(rgb(chip_fg))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            gpui::MouseButton::Left,
+                                            cx.listener(move |view, _ev, _win, cx| {
+                                                cx.stop_propagation();
+                                                if let Some(sid) = view.snapshot.session_id {
+                                                    view.mailbox.emit(UiIntent::FormFocusField {
+                                                        session_id: sid,
+                                                        frame_id: fid,
+                                                        index: idx,
+                                                    });
+                                                    view.mailbox.emit(UiIntent::FormEditField {
+                                                        session_id: sid,
+                                                        frame_id: fid,
+                                                        field_id: field_id.clone(),
+                                                        value: preset_val.clone(),
+                                                    });
+                                                }
+                                            }),
+                                        )
+                                        .child(*preset),
+                                );
+                            }
+
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .child(main_row)
+                                .child(presets_row)
                                 .into_any_element()
                         }
                         FormFieldKind::Password => {
                             let mb_focus = self.mailbox.clone();
-                            let is_empty = f.value.is_empty();
                             let masked = "•".repeat(f.value.chars().count());
-                            let display_val = if is_empty {
-                                if is_focused {
-                                    format!("|{}", f.placeholder)
-                                } else {
-                                    f.placeholder.clone()
-                                }
-                            } else if is_focused {
-                                format!("{masked}|")
-                            } else {
-                                masked
-                            };
                             div()
                                 .id(SharedString::from(format!("form-field-{idx}")))
                                 .px(px(10.0))
@@ -2370,7 +3266,6 @@ impl Render for LauncherView {
                                 .when(!is_focused, |d| d.border_1())
                                 .border_color(field_border)
                                 .text_sm()
-                                .text_color(if is_empty { panel_muted } else { panel_text })
                                 .cursor_pointer()
                                 .on_mouse_down(gpui::MouseButton::Left, move |_ev, _win, _cx| {
                                     if let Some(sid) = session_id {
@@ -2381,23 +3276,20 @@ impl Render for LauncherView {
                                         });
                                     }
                                 })
-                                .child(SharedString::from(display_val))
+                                .child(render_editable_text(
+                                    &masked,
+                                    &f.placeholder,
+                                    is_focused,
+                                    self.cursor_visible,
+                                    panel_text,
+                                    panel_muted,
+                                    theme.accent,
+                                    15.0,
+                                ))
                                 .into_any_element()
                         }
                         FormFieldKind::Text => {
                             let mb_focus = self.mailbox.clone();
-                            let is_empty = f.value.is_empty();
-                            let display_val = if is_empty {
-                                if is_focused {
-                                    format!("|{}", f.placeholder)
-                                } else {
-                                    f.placeholder.clone()
-                                }
-                            } else if is_focused {
-                                format!("{}|", f.value)
-                            } else {
-                                f.value.clone()
-                            };
                             div()
                                 .id(SharedString::from(format!("form-field-{idx}")))
                                 .px(px(10.0))
@@ -2408,7 +3300,6 @@ impl Render for LauncherView {
                                 .when(!is_focused, |d| d.border_1())
                                 .border_color(field_border)
                                 .text_sm()
-                                .text_color(if is_empty { panel_muted } else { panel_text })
                                 .cursor_pointer()
                                 .on_mouse_down(gpui::MouseButton::Left, move |_ev, _win, _cx| {
                                     if let Some(sid) = session_id {
@@ -2419,7 +3310,16 @@ impl Render for LauncherView {
                                         });
                                     }
                                 })
-                                .child(SharedString::from(display_val))
+                                .child(render_editable_text(
+                                    &f.value,
+                                    &f.placeholder,
+                                    is_focused,
+                                    self.cursor_visible,
+                                    panel_text,
+                                    panel_muted,
+                                    theme.accent,
+                                    15.0,
+                                ))
                                 .into_any_element()
                         }
                     };
@@ -2453,33 +3353,7 @@ impl Render for LauncherView {
             None => div().flex_1(),
         };
 
-        let shortcut_hint = self
-            .snapshot
-            .active_view
-            .as_ref()
-            .and_then(script_editor::footer)
-            .map(String::from)
-            .unwrap_or_else(|| match &self.snapshot.active_view {
-                Some(ViewNode::Form { submit_label, .. }) => format!(
-                    "Tab Next   ·   Shift+Tab Prev   ·   {mod_label}Enter {submit_label}   ·   Esc Back"
-                ),
-                Some(ViewNode::Grid { .. }) => {
-                    format!("←↑↓→ Move   ·   Enter Run   ·   {mod_label}K Actions   ·   Esc Back")
-                }
-                _ => format!("Enter Run   ·   {mod_label}K Actions   ·   Esc Back/Hide"),
-            });
-        let footer = div()
-            .px(px(14.0))
-            .py(px(8.0))
-            .border_t_1()
-            .border_color(border)
-            .flex()
-            .items_center()
-            .justify_between()
-            .text_xs()
-            .text_color(text_muted)
-            .child("AeroCast · Pluggable Microkernel")
-            .child(SharedString::from(shortcut_hint));
+        let footer = self.floating_controls(&theme, cx);
 
         let mut root = div()
             .when_some(theme.family.clone(), |d, family| d.font_family(family))
@@ -2504,6 +3378,7 @@ impl Render for LauncherView {
                 }),
             )
             .child(content)
+            .child(div().h(px(44.0)).flex_shrink_0())
             .child(footer);
 
         if self.filter_menu_open
@@ -2574,8 +3449,8 @@ impl Render for LauncherView {
             }
         }
 
-        if let Some(ap) = &self.snapshot.action_panel {
-            root = root.child(render_action_panel(ap, &theme));
+        if let (Some(ap), Some(session)) = (&self.snapshot.action_panel, self.snapshot.session_id) {
+            root = root.child(render_action_panel(ap, &theme, self.mailbox.clone(), session));
         }
         if let Some(confirm) = &self.snapshot.confirmation {
             root = root.child(render_confirmation_dialog(confirm, &theme));
@@ -2584,7 +3459,7 @@ impl Render for LauncherView {
             root = root.child(
                 div()
                     .absolute()
-                    .bottom(px(36.0))
+                    .bottom(px(50.0))
                     .left(px(14.0))
                     .px(px(12.0))
                     .py(px(6.0))
@@ -2665,44 +3540,50 @@ impl Render for LauncherView {
     }
 }
 
-fn render_action_panel(ap: &ActionPanelModel, theme: &theme::Theme) -> gpui::Div {
+fn render_action_panel(
+    ap: &ActionPanelModel,
+    theme: &theme::Theme,
+    mailbox: UiMailbox,
+    session_id: cast_protocol::SessionId,
+) -> gpui::Div {
     let mut col = div()
         .absolute()
-        .bottom(px(38.0))
-        .right(px(14.0))
-        .w(px(if ap.target_item_id.is_none() { 540.0 } else { 280.0 }))
-        .p(px(8.0))
-        .rounded(px(10.0))
-        .bg(rgb(theme.panel))
+        .occlude()
+        .bottom(px(49.0))
+        .right(px(9.0))
+        .w(px(if ap.target_item_id.is_none() { 540.0 } else { 330.0 }))
+        .p(px(7.0))
+        .rounded(px(18.0))
+        .shadow_md()
+        .bg(rgba((theme.panel << 8) | 0xf4))
         .border_1()
         .border_color(rgb(theme.border))
         .flex()
         .flex_col()
-        .gap(px(4.0))
-        .child(
-            div()
-                .px(px(8.0))
-                .py(px(4.0))
-                .text_xs()
-                .text_color(rgb(theme::readable(theme.muted, theme.panel)))
-                .child(SharedString::from(if ap.filter_query.is_empty() {
-                    "Search Actions...".into()
-                } else {
-                    ap.filter_query.clone()
-                })),
-        );
+        .gap(px(2.0));
+    if ap.actions.is_empty() {
+        col = col.child(div().p(px(9.)).child("No matching actions"));
+    }
 
     // Keep selection visible even for large, filtered system pickers.
     let start = ap.selected_index.unwrap_or(0).saturating_sub(4);
     for (i, act) in ap.actions.iter().enumerate().skip(start).take(8) {
         let selected = ap.selected_index == Some(i);
-        let surface = if selected { theme.accent } else { theme.panel };
+        let surface = if selected { theme.selection } else { theme.panel };
+        let hover = rgb(theme.selection);
+        let mb = mailbox.clone();
+        let intent = UiIntent::ActionPanelClick {
+            session_id, revision: ap.revision, index: i, action_id: act.id.clone(),
+        };
         col = col.child(
             div()
-                .px(px(8.0))
+                .px(px(9.0))
                 .py(px(6.0))
-                .rounded(px(6.0))
-                .bg(rgb(surface))
+                .rounded(px(9.0))
+                .cursor_pointer()
+                .when(selected, |d| d.bg(rgb(surface)))
+                .hover(move |d| d.bg(hover))
+                .on_mouse_down(gpui::MouseButton::Left, move |_, _, _| mb.emit(intent.clone()))
                 .flex()
                 .justify_between()
                 .text_sm()
@@ -2718,11 +3599,12 @@ fn render_action_panel(ap: &ActionPanelModel, theme: &theme::Theme) -> gpui::Div
                 }),
         );
     }
-    col
+    col.child(floating::search_line(&ap.filter_query, theme))
 }
 
 fn render_confirmation_dialog(c: &ConfirmationDialogModel, theme: &theme::Theme) -> gpui::Div {
     div()
+        .occlude()
         .absolute()
         .inset_0()
         .bg(rgba(0x00000099))
@@ -2791,4 +3673,31 @@ fn render_confirmation_dialog(c: &ConfirmationDialogModel, theme: &theme::Theme)
                         ),
                 ),
         )
+}
+
+#[cfg(test)]
+mod quick_select_tests {
+    use super::quick_select_index;
+
+    #[test]
+    fn quick_select_maps_super_1_through_9() {
+        assert_eq!(quick_select_index("1", true, false, false, false, true), Some(0));
+        assert_eq!(quick_select_index("2", true, false, false, false, true), Some(1));
+        assert_eq!(quick_select_index("9", true, false, false, false, true), Some(8));
+        assert_eq!(quick_select_index("0", true, false, false, false, true), None);
+        assert_eq!(quick_select_index("a", true, false, false, false, true), None);
+    }
+
+    #[test]
+    fn quick_select_rejects_unmodified_and_extra_modifiers() {
+        assert_eq!(quick_select_index("1", false, false, false, false, true), None);
+        assert_eq!(quick_select_index("4", true, false, false, true, true), None);
+        assert_eq!(quick_select_index("1", true, false, true, false, true), None);
+        assert_eq!(quick_select_index("1", false, true, false, false, true), None);
+        assert_eq!(quick_select_index("1", true, true, false, false, true), None);
+        // Non-macOS allows Super or Ctrl without Alt/Shift
+        assert_eq!(quick_select_index("3", true, false, false, false, false), Some(2));
+        assert_eq!(quick_select_index("3", false, true, false, false, false), Some(2));
+        assert_eq!(quick_select_index("3", false, true, true, false, false), None);
+    }
 }

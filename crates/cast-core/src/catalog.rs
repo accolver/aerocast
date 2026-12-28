@@ -38,6 +38,7 @@ impl LauncherState {
             origin = origin_app.clone();
             self.hide(false, now);
         }
+        self.clear_stashed_form();
         if !self.show(origin, now, wall) {
             return Err("Show suppressed");
         }

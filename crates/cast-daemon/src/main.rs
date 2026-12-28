@@ -296,6 +296,7 @@ impl BrainHost {
                         }
                     }
                     cast_cli_args::ParsedDeeplink::OpenSearch { query } => {
+                        self.state.clear_stashed_form();
                         if !self.state.show(origin, now, wall) {
                             return error("hidden", "Show suppressed");
                         }
@@ -339,6 +340,7 @@ impl BrainHost {
                         let Some(primary_action) = entry.actions.first() else {
                             return error("unavailable", "Command has no primary action");
                         };
+                        self.state.clear_stashed_form();
                         if !self.state.show(origin, now, wall) {
                             return error("hidden", "Show suppressed");
                         }
@@ -384,6 +386,7 @@ impl BrainHost {
                         if let Some(ctx) = launch_context {
                             payload.insert("__launch_context__".into(), ctx);
                         }
+                        self.state.clear_stashed_form();
                         if !self.state.show(origin, now, wall) {
                             return error("hidden", "Show suppressed");
                         }

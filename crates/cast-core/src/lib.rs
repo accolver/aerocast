@@ -293,6 +293,7 @@ pub struct LauncherState {
     paste_echo: VecDeque<PasteEchoGuard>,
     echo_key: Zeroizing<[u8; 32]>,
     overlay: OverlayState,
+    stashed_form: Option<ViewFrame>,
     toast: Option<ToastModel>,
     hud: Option<HudModel>,
     pending_hud: Option<String>,
@@ -356,6 +357,7 @@ impl LauncherState {
             overlay: OverlayState::Hidden {
                 last_blur_hide_at: None,
             },
+            stashed_form: None,
             toast: None,
             hud: None,
             pending_hud: None,
@@ -440,25 +442,38 @@ impl LauncherState {
         }
 
         self.last_wall_now = wall_now;
+        let mut stack = vec![ViewFrame {
+            is_extension: false,
+            search: None,
+            private: None,
+            filter: None,
+            frame_id,
+            view_gen,
+            query_gen,
+            owner_plugin: PluginId::new("core.root"),
+            kind: FrameKind::RootSearch {
+                query: String::new(),
+                rendered_items: Vec::new(),
+            },
+            selected_index: None,
+            completed_dir_path: None,
+        }];
+        if let Some(mut form_frame) = self.stashed_form.take() {
+            if self.plugins.is_active(&form_frame.owner_plugin) {
+                form_frame.frame_id = FrameId(self.next_frame_id);
+                self.next_frame_id += 1;
+                form_frame.view_gen = ViewGen(self.next_view_gen);
+                self.next_view_gen += 1;
+                form_frame.query_gen = allocate_query(&mut self.next_query_gen);
+                stack.push(form_frame);
+            } else {
+                zeroize_form_frame(&mut form_frame);
+            }
+        }
         self.overlay = OverlayState::Visible {
             session_id,
             origin_app,
-            stack: vec![ViewFrame {
-                is_extension: false,
-                search: None,
-                private: None,
-                filter: None,
-                frame_id,
-                view_gen,
-                query_gen,
-                owner_plugin: PluginId::new("core.root"),
-                kind: FrameKind::RootSearch {
-                    query: String::new(),
-                    rendered_items: Vec::new(),
-                },
-                selected_index: None,
-                completed_dir_path: None,
-            }],
+            stack,
             action_panel: None,
             confirmation: None,
         };
@@ -467,11 +482,132 @@ impl LauncherState {
         true
     }
 
+    pub fn clear_stashed_form(&mut self) {
+        if let Some(mut frame) = self.stashed_form.take() {
+            zeroize_form_frame(&mut frame);
+        }
+    }
+
+    pub fn pop_form_frame(&mut self, session_id: SessionId, frame_id: FrameId) -> bool {
+        let popped = if let OverlayState::Visible {
+            session_id: cur,
+            stack,
+            action_panel,
+            confirmation,
+            ..
+        } = &mut self.overlay
+        {
+            if *cur == session_id
+                && stack.len() > 1
+                && stack.last().is_some_and(|f| {
+                    f.frame_id == frame_id && matches!(f.kind, FrameKind::Form { .. })
+                })
+            {
+                *action_panel = None;
+                *confirmation = None;
+                if let Some(mut form) = stack.pop() {
+                    zeroize_form_frame(&mut form);
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if popped {
+            self.clear_stashed_form();
+        }
+        debug_assert!(self.assert_invariants().is_ok());
+        popped
+    }
+
+    pub fn set_form_validation_errors(
+        &mut self,
+        session_id: SessionId,
+        frame_id: FrameId,
+        errors: BTreeMap<String, String>,
+    ) -> bool {
+        let OverlayState::Visible {
+            session_id: cur,
+            stack,
+            ..
+        } = &mut self.overlay
+        else {
+            return false;
+        };
+        if *cur != session_id {
+            return false;
+        }
+        let Some(frame) = stack.last_mut() else {
+            return false;
+        };
+        if frame.frame_id != frame_id {
+            return false;
+        }
+        let FrameKind::Form {
+            fields,
+            focused_index,
+            validation_errors,
+            ..
+        } = &mut frame.kind
+        else {
+            return false;
+        };
+        for err in validation_errors.values_mut() {
+            err.zeroize();
+        }
+        validation_errors.clear();
+        let filtered: BTreeMap<String, String> = errors
+            .into_iter()
+            .filter(|(k, _)| fields.iter().any(|f| f.id == *k))
+            .collect();
+        if filtered.is_empty() {
+            return false;
+        }
+        if let Some(first_idx) = fields.iter().position(|f| filtered.contains_key(&f.id)) {
+            *focused_index = first_idx;
+        }
+        *validation_errors = filtered;
+        self.next_view_gen += 1;
+        frame.view_gen = ViewGen(self.next_view_gen);
+        debug_assert!(self.assert_invariants().is_ok());
+        true
+    }
+
     pub fn hide(&mut self, blur_triggered: bool, now: SimInstant) {
         self.ranked.clear();
-        self.overlay = OverlayState::Hidden {
-            last_blur_hide_at: if blur_triggered { Some(now) } else { None },
-        };
+        let prev = std::mem::replace(
+            &mut self.overlay,
+            OverlayState::Hidden {
+                last_blur_hide_at: if blur_triggered { Some(now) } else { None },
+            },
+        );
+        if let OverlayState::Visible { mut stack, .. } = prev {
+            let should_stash = stack.last().is_some_and(|frame| {
+                matches!(frame.kind, FrameKind::Form { .. })
+                    && !frame.is_extension
+                    && frame.private.is_none()
+                    && self.plugins.is_active(&frame.owner_plugin)
+            });
+            if should_stash {
+                if let Some(mut form_frame) = stack.pop() {
+                    if let FrameKind::Form { fields, .. } = &mut form_frame.kind {
+                        for field in fields {
+                            if matches!(field.kind, FormFieldKind::Password) {
+                                field.value.zeroize();
+                                field.value.clear();
+                            }
+                        }
+                    }
+                    self.clear_stashed_form();
+                    self.stashed_form = Some(form_frame);
+                }
+            }
+            for frame in &mut stack {
+                zeroize_form_frame(frame);
+            }
+        }
         self.inline_results.clear();
         self.purge_root_files();
         self.clear_toast();
@@ -644,6 +780,7 @@ impl LauncherState {
             zeroize_icon(&mut result.item.icon);
         }
         self.purge_root_files();
+        self.clear_stashed_form();
         self.clear_toast();
         if let Some(hud) = &mut self.hud {
             hud.message.zeroize();
@@ -1151,7 +1288,9 @@ impl LauncherState {
             } else {
                 *action_panel = None;
                 *confirmation = None;
-                stack.pop();
+                if let Some(mut popped_frame) = stack.pop() {
+                    zeroize_form_frame(&mut popped_frame);
+                }
                 popped_to_root = stack.len() == 1;
                 true
             }
@@ -1179,7 +1318,9 @@ impl LauncherState {
             popped = stack.len() > 1;
             *action_panel = None;
             *confirmation = None;
-            stack.truncate(1);
+            for mut popped_frame in stack.drain(1..) {
+                zeroize_form_frame(&mut popped_frame);
+            }
             if clear_query {
                 if let Some(root) = stack.first_mut() {
                     root.completed_dir_path = None;
@@ -1877,13 +2018,14 @@ impl LauncherState {
                         };
                         if !cleared_query {
                             if stack.len() > 1 {
-                                if let Some(popped) = stack.pop() {
+                                if let Some(mut popped) = stack.pop() {
                                     if popped.is_extension {
                                         effects.push(CoreEffect::ExtensionPopView {
                                             plugin_id: popped.owner_plugin.clone(),
                                             frame_id: popped.frame_id,
                                         });
                                     }
+                                    zeroize_form_frame(&mut popped);
                                 }
                                 if stack.len() == 1 {
                                     popped_to_root = true;
@@ -2237,6 +2379,33 @@ impl LauncherState {
                             move_bounded_index(ap.selected_index, ap.filtered_actions.len(), delta);
                     }
                 }
+            }
+            UiIntent::OpenSettings { session_id } => {
+                if !matches!(&self.overlay, OverlayState::Visible {
+                    session_id: active, confirmation: None, action_panel: None, ..
+                } if *active == session_id) {
+                    return effects;
+                }
+                let key = StableCommandKey::new("builtin.settings", "search");
+                match self.focus_command(&key, None, now, wall_now) {
+                    Ok(run) => return self.handle_intent(run, now, wall_now),
+                    Err(message) => self.show_toast(ToastStyle::Info, message, None),
+                }
+            }
+            UiIntent::ActionPanelClick { session_id, revision, index, action_id } => {
+                let OverlayState::Visible {
+                    session_id: active, action_panel: Some(panel), confirmation: None, ..
+                } = &mut self.overlay else { return effects };
+                if *active != session_id || panel.revision != revision
+                    || panel.filtered_actions.get(index).is_none_or(|row| row.id != action_id)
+                {
+                    return effects;
+                }
+                panel.selected_index = Some(index);
+                return self.handle_intent(
+                    UiIntent::ActionPanelRunSelected { session_id, revision, action_id },
+                    now, wall_now,
+                );
             }
             UiIntent::ActionPanelRunSelected { session_id, revision, action_id } => {
                 let OverlayState::Visible {
@@ -2732,11 +2901,36 @@ impl LauncherState {
                                 if let FrameKind::Form {
                                     fields,
                                     focused_index,
+                                    validation_errors,
                                     ..
                                 } = &mut frame.kind
                                 {
                                     if index < fields.len() {
-                                        *focused_index = index;
+                                        let prev_idx = *focused_index;
+                                        let next_idx = index;
+                                        if prev_idx != next_idx {
+                                            if let Some(leaving) = fields.get(prev_idx) {
+                                                if !leaving.value.trim().is_empty() {
+                                                    match validate_form_field(leaving) {
+                                                        Some(err) => {
+                                                            if let Some(mut old) = validation_errors
+                                                                .insert(leaving.id.clone(), err)
+                                                            {
+                                                                old.zeroize();
+                                                            }
+                                                        }
+                                                        None => {
+                                                            if let Some(mut old) =
+                                                                validation_errors.remove(&leaving.id)
+                                                            {
+                                                                old.zeroize();
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        *focused_index = next_idx;
                                         self.next_view_gen += 1;
                                         frame.view_gen = ViewGen(self.next_view_gen);
                                     }
@@ -2765,15 +2959,40 @@ impl LauncherState {
                                 if let FrameKind::Form {
                                     fields,
                                     focused_index,
+                                    validation_errors,
                                     ..
                                 } = &mut frame.kind
                                 {
                                     if !fields.is_empty() {
+                                        let prev_idx = *focused_index;
                                         let len = fields.len() as isize;
-                                        *focused_index = ((*focused_index as isize)
+                                        let next_idx = ((*focused_index as isize)
                                             + (delta as isize))
                                             .rem_euclid(len)
                                             as usize;
+                                        if prev_idx != next_idx {
+                                            if let Some(leaving) = fields.get(prev_idx) {
+                                                if !leaving.value.trim().is_empty() {
+                                                    match validate_form_field(leaving) {
+                                                        Some(err) => {
+                                                            if let Some(mut old) = validation_errors
+                                                                .insert(leaving.id.clone(), err)
+                                                            {
+                                                                old.zeroize();
+                                                            }
+                                                        }
+                                                        None => {
+                                                            if let Some(mut old) =
+                                                                validation_errors.remove(&leaving.id)
+                                                            {
+                                                                old.zeroize();
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        *focused_index = next_idx;
                                         self.next_view_gen += 1;
                                         frame.view_gen = ViewGen(self.next_view_gen);
                                     }
@@ -2950,21 +3169,10 @@ impl LauncherState {
                                     validation_errors.clear();
                                     let mut first_invalid = None;
                                     for (idx, field) in fields.iter().enumerate() {
-                                        if field.required {
-                                            let missing = match field.kind {
-                                                FormFieldKind::Checkbox => {
-                                                    !field.value.eq_ignore_ascii_case("true")
-                                                }
-                                                _ => field.value.trim().is_empty(),
-                                            };
-                                            if missing {
-                                                validation_errors.insert(
-                                                    field.id.clone(),
-                                                    "This field is required".into(),
-                                                );
-                                                if first_invalid.is_none() {
-                                                    first_invalid = Some(idx);
-                                                }
+                                        if let Some(err) = validate_form_field(field) {
+                                            validation_errors.insert(field.id.clone(), err);
+                                            if first_invalid.is_none() {
+                                                first_invalid = Some(idx);
                                             }
                                         }
                                     }
@@ -3209,6 +3417,9 @@ impl LauncherState {
         if self.session_locked && self.is_visible() {
             return Err(InvariantError::VisibleWhileLocked);
         }
+        if self.session_locked && self.stashed_form.is_some() {
+            return Err(InvariantError::VisibleWhileLocked);
+        }
         if let OverlayState::Visible {
             stack,
             action_panel,
@@ -3293,7 +3504,248 @@ impl LauncherState {
                 return Err(InvariantError::DisabledPluginEntry);
             }
         }
+        if let Some(f) = &self.stashed_form {
+            if !self.plugins.is_active(&f.owner_plugin) {
+                return Err(InvariantError::DisabledPluginEntry);
+            }
+        }
         Ok(())
+    }
+}
+
+fn zeroize_form_frame(frame: &mut ViewFrame) {
+    if let FrameKind::Form {
+        title,
+        fields,
+        validation_errors,
+        ..
+    } = &mut frame.kind
+    {
+        title.zeroize();
+        for field in fields {
+            field.value.zeroize();
+        }
+        for err in validation_errors.values_mut() {
+            err.zeroize();
+        }
+        validation_errors.clear();
+    }
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn is_valid_calendar_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !b[0..4].iter().all(u8::is_ascii_digit)
+        || !b[5..7].iter().all(u8::is_ascii_digit)
+        || !b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let Ok(year) = s[0..4].parse::<u32>() else {
+        return false;
+    };
+    let Ok(month) = s[5..7].parse::<u32>() else {
+        return false;
+    };
+    let Ok(day) = s[8..10].parse::<u32>() else {
+        return false;
+    };
+    (1..=12).contains(&month) && (1..=days_in_month(year, month)).contains(&day)
+}
+
+fn is_valid_hh_mm(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 5
+        || b[2] != b':'
+        || !b[0].is_ascii_digit()
+        || !b[1].is_ascii_digit()
+        || !b[3].is_ascii_digit()
+        || !b[4].is_ascii_digit()
+    {
+        return false;
+    }
+    let hour = (b[0] - b'0') * 10 + (b[1] - b'0');
+    let minute = (b[3] - b'0') * 10 + (b[4] - b'0');
+    hour <= 23 && minute <= 59
+}
+
+fn is_valid_12h_time(s: &str) -> bool {
+    let s = s.trim();
+    if !s.is_ascii() || s.len() < 6 || s.len() > 8 {
+        return false;
+    }
+    let suffix = &s[s.len() - 2..];
+    if !suffix.eq_ignore_ascii_case("AM") && !suffix.eq_ignore_ascii_case("PM") {
+        return false;
+    }
+    let clock = s[..s.len() - 2].trim_end_matches(' ');
+    let Some((h_str, m_str)) = clock.split_once(':') else {
+        return false;
+    };
+    if !(1..=2).contains(&h_str.len())
+        || m_str.len() != 2
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+        || !m_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let Ok(hour) = h_str.parse::<u8>() else {
+        return false;
+    };
+    let Ok(minute) = m_str.parse::<u8>() else {
+        return false;
+    };
+    (1..=12).contains(&hour) && minute <= 59
+}
+
+fn is_valid_iso_datetime_suffix(rest: &str) -> bool {
+    if rest.is_empty() {
+        return true;
+    }
+    let mut s = rest;
+    if let Some(after_colon) = s.strip_prefix(':') {
+        let b = after_colon.as_bytes();
+        if b.len() < 2 || !b[0].is_ascii_digit() || !b[1].is_ascii_digit() {
+            return false;
+        }
+        let sec = (b[0] - b'0') * 10 + (b[1] - b'0');
+        if sec > 60 {
+            return false;
+        }
+        s = &after_colon[2..];
+        if let Some(after_dot) = s.strip_prefix('.') {
+            let digits = after_dot
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .count();
+            if digits == 0 || digits > 9 {
+                return false;
+            }
+            s = &after_dot[digits..];
+        }
+    }
+    if s.is_empty() || s == "Z" || s == "z" {
+        return true;
+    }
+    if let Some(offset) = s.strip_prefix('+').or_else(|| s.strip_prefix('-')) {
+        return is_valid_hh_mm(offset);
+    }
+    false
+}
+
+fn validate_form_field(field: &FormField) -> Option<String> {
+    if field.required {
+        let missing = match field.kind {
+            FormFieldKind::Checkbox => !field.value.eq_ignore_ascii_case("true"),
+            FormFieldKind::TagPicker { .. } => field
+                .value
+                .split(',')
+                .map(str::trim)
+                .all(str::is_empty),
+            _ => field.value.trim().is_empty(),
+        };
+        if missing {
+            return Some("This field is required".into());
+        }
+    }
+    if field.value.trim().is_empty() {
+        return None;
+    }
+    match &field.kind {
+        FormFieldKind::Checkbox => None,
+        FormFieldKind::DatePicker => {
+            if field.value.len() > 64 || field.value.chars().any(char::is_control) {
+                return Some("Enter a valid date (YYYY-MM-DD)".into());
+            }
+            let v = field.value.trim();
+            let valid_date = is_valid_calendar_date(v);
+            let valid_iso_datetime = v.len() >= 16
+                && v.len() <= 64
+                && v.is_ascii()
+                && is_valid_calendar_date(&v[0..10])
+                && matches!(v.as_bytes()[10], b'T' | b't')
+                && is_valid_hh_mm(&v[11..16])
+                && is_valid_iso_datetime_suffix(&v[16..]);
+            if valid_date || valid_iso_datetime {
+                None
+            } else {
+                Some("Enter a valid date (YYYY-MM-DD)".into())
+            }
+        }
+        FormFieldKind::TimePicker => {
+            if field.value.len() > 16 || field.value.chars().any(char::is_control) {
+                return Some("Enter a valid time (e.g. 9:30 AM) or All Day".into());
+            }
+            let v = field.value.trim();
+            if v.eq_ignore_ascii_case("all-day") || is_valid_hh_mm(v) || is_valid_12h_time(v) {
+                None
+            } else {
+                Some("Enter a valid time (e.g. 9:30 AM) or All Day".into())
+            }
+        }
+        FormFieldKind::Dropdown { options } => {
+            if field.value.len() > 4096 || field.value.chars().any(char::is_control) {
+                return Some("Select a valid option".into());
+            }
+            let trimmed = field.value.trim();
+            if !options.is_empty() && !options.iter().any(|(v, _)| v == trimmed) {
+                Some("Select a valid option".into())
+            } else {
+                None
+            }
+        }
+        FormFieldKind::TagPicker { options } => {
+            if field.value.len() > 4096 || field.value.chars().any(char::is_control) {
+                return Some("Select valid options".into());
+            }
+            if !options.is_empty() {
+                for token in field.value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if !options.iter().any(|(v, _)| v.as_str() == token) {
+                        return Some("Select valid options".into());
+                    }
+                }
+            }
+            None
+        }
+        FormFieldKind::Text | FormFieldKind::Password => {
+            if field.value.len() > 4096 {
+                Some("Value is too long (max 4096 bytes)".into())
+            } else if field.value.chars().any(char::is_control) {
+                Some("Value contains invalid control characters".into())
+            } else {
+                None
+            }
+        }
+        FormFieldKind::TextArea => {
+            if field.value.len() > 16384 {
+                Some("Value is too long (max 16384 bytes)".into())
+            } else if field
+                .value
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            {
+                Some("Value contains invalid control characters".into())
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -5632,6 +6084,600 @@ mod tests {
                 ..
             } if stable_key.as_str() == "builtin.quicklinks:github" && text == "rust gpui"
         )));
+        assert!(state.assert_invariants().is_ok());
+    }
+
+    #[test]
+    fn form_validation_checks_dates_times_textarea_dropdown_and_tag_picker() {
+        let cfg = AeroCastConfig::default_for_profile(OsProfile::Macos);
+        let mut state = LauncherState::new(cfg, BackendCapabilities::all());
+        let pid = PluginId::new("builtin.reminders");
+        state
+            .configure_plugins([test_manifest("builtin.reminders")], &HashMap::new())
+            .unwrap();
+        assert!(state.show(None, SimInstant(1), SimWallTime(1000)));
+        let sid = state.snapshot().session_id.unwrap();
+        let fid = state
+            .push_form_view(
+                pid.clone(),
+                StableCommandKey::new("builtin.reminders", "create"),
+                "Create Reminder".into(),
+                "Create".into(),
+                vec![
+                    FormField {
+                        id: "due_date".into(),
+                        label: "Due Date".into(),
+                        placeholder: "YYYY-MM-DD".into(),
+                        kind: FormFieldKind::DatePicker,
+                        value: "2026-12-233".into(),
+                        required: false,
+                    },
+                    FormField {
+                        id: "due_time".into(),
+                        label: "Due Time".into(),
+                        placeholder: "HH:MM".into(),
+                        kind: FormFieldKind::TimePicker,
+                        value: "39999999".into(),
+                        required: false,
+                    },
+                    FormField {
+                        id: "notes".into(),
+                        label: "Notes".into(),
+                        placeholder: String::new(),
+                        kind: FormFieldKind::TextArea,
+                        value: "line 1\nline 2\tindented".into(),
+                        required: false,
+                    },
+                    FormField {
+                        id: "priority".into(),
+                        label: "Priority".into(),
+                        placeholder: String::new(),
+                        kind: FormFieldKind::Dropdown {
+                            options: vec![("low".into(), "Low".into()), ("high".into(), "High".into())],
+                        },
+                        value: "urgent".into(),
+                        required: false,
+                    },
+                    FormField {
+                        id: "tags".into(),
+                        label: "Tags".into(),
+                        placeholder: String::new(),
+                        kind: FormFieldKind::TagPicker {
+                            options: vec![("work".into(), "Work".into()), ("home".into(), "Home".into())],
+                        },
+                        value: "work,bogus".into(),
+                        required: false,
+                    },
+                ],
+            )
+            .unwrap();
+
+        // Submit rejects invalid DatePicker, TimePicker, Dropdown, TagPicker; allows newlines in TextArea
+        let fx = state.handle_intent(
+            UiIntent::FormSubmit {
+                session_id: sid,
+                frame_id: fid,
+            },
+            SimInstant(2),
+            SimWallTime(1000),
+        );
+        assert!(fx.is_empty());
+        match state.snapshot().active_view.unwrap() {
+            ViewNode::Form {
+                focused_index,
+                validation_errors,
+                ..
+            } => {
+                assert_eq!(focused_index, 0);
+                assert!(validation_errors.contains_key("due_date"));
+                assert!(validation_errors.contains_key("due_time"));
+                assert!(!validation_errors.contains_key("notes"));
+                assert!(validation_errors.contains_key("priority"));
+                assert!(validation_errors.contains_key("tags"));
+            }
+            _ => panic!("expected form"),
+        }
+
+        // Invalid calendar date (Feb 30) and invalid hour (25:00) also rejected
+        state.handle_intent(
+            UiIntent::FormEditField {
+                session_id: sid,
+                frame_id: fid,
+                field_id: "due_date".into(),
+                value: "2026-02-30".into(),
+            },
+            SimInstant(3),
+            SimWallTime(1000),
+        );
+        state.handle_intent(
+            UiIntent::FormEditField {
+                session_id: sid,
+                frame_id: fid,
+                field_id: "due_time".into(),
+                value: "25:00".into(),
+            },
+            SimInstant(4),
+            SimWallTime(1000),
+        );
+        state.handle_intent(
+            UiIntent::FormEditField {
+                session_id: sid,
+                frame_id: fid,
+                field_id: "priority".into(),
+                value: "high".into(),
+            },
+            SimInstant(5),
+            SimWallTime(1000),
+        );
+        state.handle_intent(
+            UiIntent::FormEditField {
+                session_id: sid,
+                frame_id: fid,
+                field_id: "tags".into(),
+                value: "work, home".into(),
+            },
+            SimInstant(6),
+            SimWallTime(1000),
+        );
+        let fx2 = state.handle_intent(
+            UiIntent::FormSubmit {
+                session_id: sid,
+                frame_id: fid,
+            },
+            SimInstant(7),
+            SimWallTime(1000),
+        );
+        assert!(fx2.is_empty());
+        match state.snapshot().active_view.unwrap() {
+            ViewNode::Form {
+                validation_errors, ..
+            } => {
+                assert!(validation_errors.contains_key("due_date"));
+                assert!(validation_errors.contains_key("due_time"));
+                assert!(!validation_errors.contains_key("priority"));
+                assert!(!validation_errors.contains_key("tags"));
+            }
+            _ => panic!("expected form"),
+        }
+
+        // Valid YYYY-MM-DD and HH:MM pass
+        state.handle_intent(
+            UiIntent::FormEditField {
+                session_id: sid,
+                frame_id: fid,
+                field_id: "due_date".into(),
+                value: "2026-12-28".into(),
+            },
+            SimInstant(8),
+            SimWallTime(1000),
+        );
+        state.handle_intent(
+            UiIntent::FormEditField {
+                session_id: sid,
+                frame_id: fid,
+                field_id: "due_time".into(),
+                value: "09:30".into(),
+            },
+            SimInstant(9),
+            SimWallTime(1000),
+        );
+        let fx3 = state.handle_intent(
+            UiIntent::FormSubmit {
+                session_id: sid,
+                frame_id: fid,
+            },
+            SimInstant(10),
+            SimWallTime(1000),
+        );
+        assert!(matches!(fx3.as_slice(), [CoreEffect::SubmitPluginForm { .. }]));
+
+        // ISO-8601 date-time also passes DatePicker validation
+        state.handle_intent(
+            UiIntent::FormEditField {
+                session_id: sid,
+                frame_id: fid,
+                field_id: "due_date".into(),
+                value: "2026-12-28T15:41:28.000Z".into(),
+            },
+            SimInstant(11),
+            SimWallTime(1000),
+        );
+        let fx4 = state.handle_intent(
+            UiIntent::FormSubmit {
+                session_id: sid,
+                frame_id: fid,
+            },
+            SimInstant(12),
+            SimWallTime(1000),
+        );
+        assert!(matches!(fx4.as_slice(), [CoreEffect::SubmitPluginForm { .. }]));
+        assert!(state.assert_invariants().is_ok());
+    }
+
+    #[test]
+    fn form_focus_leave_validates_non_empty_field_only_when_changing_focus() {
+        let cfg = AeroCastConfig::default_for_profile(OsProfile::Macos);
+        let mut state = LauncherState::new(cfg, BackendCapabilities::all());
+        let pid = PluginId::new("builtin.reminders");
+        state
+            .configure_plugins([test_manifest("builtin.reminders")], &HashMap::new())
+            .unwrap();
+        assert!(state.show(None, SimInstant(1), SimWallTime(1000)));
+        let sid = state.snapshot().session_id.unwrap();
+        let fid = state
+            .push_form_view(
+                pid,
+                StableCommandKey::new("builtin.reminders", "create"),
+                "Create".into(),
+                "Save".into(),
+                vec![
+                    FormField {
+                        id: "due_date".into(),
+                        label: "Due Date".into(),
+                        placeholder: "YYYY-MM-DD".into(),
+                        kind: FormFieldKind::DatePicker,
+                        value: "not-a-date".into(),
+                        required: false,
+                    },
+                    FormField {
+                        id: "title".into(),
+                        label: "Title".into(),
+                        placeholder: String::new(),
+                        kind: FormFieldKind::Text,
+                        value: String::new(),
+                        required: true,
+                    },
+                ],
+            )
+            .unwrap();
+
+        // Clicking the already-focused field (0 -> 0) must NOT trigger validation
+        state.handle_intent(
+            UiIntent::FormFocusField {
+                session_id: sid,
+                frame_id: fid,
+                index: 0,
+            },
+            SimInstant(2),
+            SimWallTime(1000),
+        );
+        match state.snapshot().active_view.unwrap() {
+            ViewNode::Form {
+                validation_errors, ..
+            } => assert!(validation_errors.is_empty()),
+            _ => panic!("expected form"),
+        }
+
+        // Moving focus away (0 -> 1) validates the non-empty invalid field 0
+        state.handle_intent(
+            UiIntent::FormMoveFocus {
+                session_id: sid,
+                frame_id: fid,
+                delta: 1,
+            },
+            SimInstant(3),
+            SimWallTime(1000),
+        );
+        match state.snapshot().active_view.unwrap() {
+            ViewNode::Form {
+                focused_index,
+                validation_errors,
+                ..
+            } => {
+                assert_eq!(focused_index, 1);
+                assert!(validation_errors.contains_key("due_date"));
+            }
+            _ => panic!("expected form"),
+        }
+
+        // Leaving empty required field 1 back to 0 must NOT mark field 1 invalid yet
+        state.handle_intent(
+            UiIntent::FormFocusField {
+                session_id: sid,
+                frame_id: fid,
+                index: 0,
+            },
+            SimInstant(4),
+            SimWallTime(1000),
+        );
+        match state.snapshot().active_view.unwrap() {
+            ViewNode::Form {
+                validation_errors, ..
+            } => {
+                assert!(!validation_errors.contains_key("title"));
+            }
+            _ => panic!("expected form"),
+        }
+        assert!(state.assert_invariants().is_ok());
+    }
+
+    #[test]
+    fn form_stash_persists_builtin_values_zeroizes_passwords_and_wipes_on_lock() {
+        let cfg = AeroCastConfig::default_for_profile(OsProfile::Macos);
+        let mut state = LauncherState::new(cfg, BackendCapabilities::all());
+        let pid = PluginId::new("builtin.reminders");
+        let ext_pid = PluginId::new("ext.sample");
+        let mut ext_manifest = test_manifest("ext.sample");
+        ext_manifest.runtime = PluginRuntimeKind::NodeCompat;
+        state
+            .configure_plugins(
+                [test_manifest("builtin.reminders"), ext_manifest],
+                &HashMap::new(),
+            )
+            .unwrap();
+        assert!(state.show(None, SimInstant(1), SimWallTime(1000)));
+        let sid1 = state.snapshot().session_id.unwrap();
+        let fid1 = state
+            .push_form_view(
+                pid.clone(),
+                StableCommandKey::new("builtin.reminders", "create"),
+                "Create".into(),
+                "Save".into(),
+                vec![
+                    FormField {
+                        id: "title".into(),
+                        label: "Title".into(),
+                        placeholder: String::new(),
+                        kind: FormFieldKind::Text,
+                        value: "Buy milk".into(),
+                        required: true,
+                    },
+                    FormField {
+                        id: "secret".into(),
+                        label: "Secret".into(),
+                        placeholder: String::new(),
+                        kind: FormFieldKind::Password,
+                        value: "hunter2".into(),
+                        required: false,
+                    },
+                ],
+            )
+            .unwrap();
+
+        // Hide -> Show resumes built-in form with fresh frame_id, intact text, cleared password
+        state.hide(false, SimInstant(2));
+        assert!(state.show(None, SimInstant(3), SimWallTime(1000)));
+        let sid2 = state.snapshot().session_id.unwrap();
+        assert_ne!(sid1, sid2);
+        match state.snapshot().active_view.unwrap() {
+            ViewNode::Form {
+                frame_id, fields, ..
+            } => {
+                assert_ne!(frame_id, fid1);
+                assert_eq!(fields[0].value, "Buy milk");
+                assert_eq!(fields[1].value, "");
+            }
+            _ => panic!("expected resumed form"),
+        }
+
+        // Hide again, then session lock wipes stashed form completely
+        state.hide(false, SimInstant(4));
+        state.on_session_locked();
+        assert!(state.stashed_form.is_none());
+        assert!(state.assert_invariants().is_ok());
+        state.on_session_unlocked();
+        assert!(state.show(None, SimInstant(5), SimWallTime(1000)));
+        assert!(matches!(
+            state.snapshot().active_view.unwrap(),
+            ViewNode::List { .. }
+        ));
+
+        // Extension forms must NOT be stashed across hide/show
+        let _ext_fid = state
+            .push_extension_view(
+                ext_pid,
+                ViewNode::Form {
+                    frame_id: FrameId(0),
+                    view_gen: ViewGen(0),
+                    title: "Ext Form".into(),
+                    submit_label: "Go".into(),
+                    fields: vec![FormField {
+                        id: "q".into(),
+                        label: "Q".into(),
+                        placeholder: String::new(),
+                        kind: FormFieldKind::Text,
+                        value: "draft".into(),
+                        required: false,
+                    }],
+                    focused_index: 0,
+                    validation_errors: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        state.hide(false, SimInstant(6));
+        assert!(state.stashed_form.is_none());
+        assert!(state.show(None, SimInstant(7), SimWallTime(1000)));
+        assert!(matches!(
+            state.snapshot().active_view.unwrap(),
+            ViewNode::List { .. }
+        ));
+        assert!(state.assert_invariants().is_ok());
+    }
+
+    #[test]
+    fn set_form_validation_errors_focuses_first_invalid_and_rejects_mismatched_keys() {
+        let cfg = AeroCastConfig::default_for_profile(OsProfile::Macos);
+        let mut state = LauncherState::new(cfg, BackendCapabilities::all());
+        let pid = PluginId::new("builtin.reminders");
+        state
+            .configure_plugins([test_manifest("builtin.reminders")], &HashMap::new())
+            .unwrap();
+        assert!(state.show(None, SimInstant(1), SimWallTime(1000)));
+        let sid = state.snapshot().session_id.unwrap();
+        let fid = state
+            .push_form_view(
+                pid,
+                StableCommandKey::new("builtin.reminders", "create"),
+                "Create".into(),
+                "Save".into(),
+                vec![
+                    FormField {
+                        id: "title".into(),
+                        label: "Title".into(),
+                        placeholder: String::new(),
+                        kind: FormFieldKind::Text,
+                        value: "Task".into(),
+                        required: true,
+                    },
+                    FormField {
+                        id: "due_date".into(),
+                        label: "Due Date".into(),
+                        placeholder: String::new(),
+                        kind: FormFieldKind::DatePicker,
+                        value: "2026-12-28".into(),
+                        required: false,
+                    },
+                ],
+            )
+            .unwrap();
+
+        // Unknown field keys return false
+        assert!(!state.set_form_validation_errors(
+            sid,
+            fid,
+            BTreeMap::from([("nonexistent".into(), "bad".into())]),
+        ));
+        // Wrong session or frame returns false
+        assert!(!state.set_form_validation_errors(
+            SessionId(sid.0 + 99),
+            fid,
+            BTreeMap::from([("due_date".into(), "bad".into())]),
+        ));
+        // Matching key sets error, filters unknown keys, focuses field index 1
+        assert!(state.set_form_validation_errors(
+            sid,
+            fid,
+            BTreeMap::from([
+                ("due_date".into(), "Date must be in the future".into()),
+                ("ignored".into(), "Ignored".into()),
+            ]),
+        ));
+        match state.snapshot().active_view.unwrap() {
+            ViewNode::Form {
+                focused_index,
+                validation_errors,
+                ..
+            } => {
+                assert_eq!(focused_index, 1);
+                assert_eq!(
+                    validation_errors.get("due_date").map(String::as_str),
+                    Some("Date must be in the future")
+                );
+                assert!(!validation_errors.contains_key("ignored"));
+            }
+            _ => panic!("expected form"),
+        }
+        assert!(state.assert_invariants().is_ok());
+    }
+
+    #[test]
+    fn form_validation_handles_multibyte_utf8_and_blank_tag_picker_and_focus_command_clears_stash()
+    {
+        let cfg = AeroCastConfig::default_for_profile(OsProfile::Macos);
+        let mut state = LauncherState::new(cfg, BackendCapabilities::all());
+        let pid = PluginId::new("builtin.calendar");
+        state
+            .configure_plugins([test_manifest("builtin.calendar")], &HashMap::new())
+            .unwrap();
+        let entry = CatalogEntry {
+            stable_key: StableCommandKey::new("builtin.calendar", "create"),
+            plugin_id: pid.clone(),
+            title: "Create Calendar Event".into(),
+            subtitle: None,
+            keywords: vec![],
+            icon: IconSpec::Emoji("📅".into()),
+            category: "Calendar".into(),
+            priority: 10,
+            actions: vec![ActionNode {
+                id: ActionId("open".into()),
+                title: "Open".into(),
+                shortcut: None,
+                destructive: false,
+                section: None,
+            }],
+            payload: BTreeMap::new(),
+        };
+        state
+            .set_plugin_entries(&pid, vec![entry.clone()], SimWallTime(1000))
+            .unwrap();
+
+        let _ = state.show(None, SimInstant(100), SimWallTime(1000));
+        let sid = state.snapshot().session_id.unwrap();
+        let fid = state
+            .push_form_view(
+                pid,
+                entry.stable_key.clone(),
+                "Test".into(),
+                "Save".into(),
+                vec![
+                    FormField {
+                        id: "date".into(),
+                        label: "Date".into(),
+                        kind: FormFieldKind::DatePicker,
+                        value: "🎉🎉🎉🎉".into(),
+                        placeholder: String::new(),
+                        required: true,
+                    },
+                    FormField {
+                        id: "time".into(),
+                        label: "Time".into(),
+                        kind: FormFieldKind::TimePicker,
+                        value: "🎉🎉🎉🎉".into(),
+                        placeholder: String::new(),
+                        required: true,
+                    },
+                    FormField {
+                        id: "tags".into(),
+                        label: "Tags".into(),
+                        kind: FormFieldKind::TagPicker {
+                            options: vec![
+                                ("work".into(), "Work".into()),
+                                ("home".into(), "Home".into()),
+                            ],
+                        },
+                        value: ",,,".into(),
+                        placeholder: String::new(),
+                        required: true,
+                    },
+                ],
+            )
+            .unwrap();
+        let effs = state.handle_intent(
+            UiIntent::FormSubmit {
+                session_id: sid,
+                frame_id: fid,
+            },
+            SimInstant(200),
+            SimWallTime(1000),
+        );
+        assert!(
+            !effs
+                .iter()
+                .any(|e| matches!(e, CoreEffect::SubmitPluginForm { .. })),
+            "invalid UTF-8 date/time and blank TagPicker must block submit without panicking"
+        );
+        match state.snapshot().active_view.unwrap() {
+            ViewNode::Form {
+                validation_errors, ..
+            } => {
+                assert!(validation_errors.contains_key("date"));
+                assert!(validation_errors.contains_key("time"));
+                assert!(validation_errors.contains_key("tags"));
+            }
+            _ => panic!("expected form"),
+        }
+
+        // Hiding stashes the form; focus_command must clear the stash and open root search.
+        let _ = state.hide(false, SimInstant(300));
+        assert!(state.stashed_form.is_some());
+        state
+            .focus_command(&entry.stable_key, None, SimInstant(400), SimWallTime(1000))
+            .expect("focus_command must succeed even when a built-in form is stashed");
+        assert!(state.stashed_form.is_none());
+        assert!(matches!(
+            state.snapshot().active_view,
+            Some(ViewNode::List { .. })
+        ));
         assert!(state.assert_invariants().is_ok());
     }
 

@@ -2,7 +2,7 @@ use super::*;
 use cast_platform::OsProfile;
 use cast_protocol::{FormField, FormFieldKind};
 use jiff::{
-    Timestamp, ToSpan,
+    RoundMode, Timestamp, ToSpan, Unit, Zoned, ZonedRound,
     civil::{Date, Time},
     tz::TimeZone,
 };
@@ -194,7 +194,32 @@ fn create_command() -> CatalogEntry {
     }
 }
 
-fn create_event_form(today: &str) -> PluginActionOutcome {
+fn format_time_12h(hour: i8, minute: i8) -> String {
+    let (h12, suffix) = match hour {
+        0 => (12, "AM"),
+        1..=11 => (hour, "AM"),
+        12 => (12, "PM"),
+        _ => (hour - 12, "PM"),
+    };
+    format!("{h12}:{minute:02} {suffix}")
+}
+
+fn default_event_date_time(now: &Zoned) -> (String, String) {
+    let rounded = now
+        .round(
+            ZonedRound::new()
+                .smallest(Unit::Minute)
+                .increment(30)
+                .mode(RoundMode::Ceil),
+        )
+        .unwrap_or_else(|_| now.clone());
+    (
+        rounded.strftime("%Y-%m-%d").to_string(),
+        format_time_12h(rounded.hour(), rounded.minute()),
+    )
+}
+
+fn create_event_form(default_date: &str, default_time: &str) -> PluginActionOutcome {
     PluginActionOutcome::PushForm {
         title: CREATE_TITLE.into(),
         submit_label: "Create Event".into(),
@@ -212,15 +237,15 @@ fn create_event_form(today: &str) -> PluginActionOutcome {
                 label: "Date".into(),
                 placeholder: "YYYY-MM-DD".into(),
                 kind: FormFieldKind::DatePicker,
-                value: today.to_string(),
+                value: default_date.to_string(),
                 required: true,
             },
             FormField {
                 id: "time".into(),
                 label: "Start Time".into(),
-                placeholder: "09:30".into(),
-                kind: FormFieldKind::Text,
-                value: String::new(),
+                placeholder: "9:30 AM".into(),
+                kind: FormFieldKind::TimePicker,
+                value: default_time.to_string(),
                 required: true,
             },
             FormField {
@@ -836,8 +861,9 @@ impl BuiltinPlugin for Calendar {
             return PluginActionOutcome::Error("Session locked".into());
         }
         if key.as_str() == "builtin.calendar:create" && action == "create" {
-            let today = jiff::Zoned::now().strftime("%Y-%m-%d").to_string();
-            return create_event_form(&today);
+            let now = Zoned::now();
+            let (default_date, default_time) = default_event_date_time(&now);
+            return create_event_form(&default_date, &default_time);
         }
         if let Some(placeholder) = self.search_placeholder(key, action) {
             return PluginActionOutcome::PushSearch {
@@ -886,7 +912,11 @@ impl BuiltinPlugin for Calendar {
         if stable_key.as_str() != "builtin.calendar:create" {
             return PluginActionOutcome::Error("Unknown calendar form".into());
         }
-        match self.create_event_from_form(values, Timestamp::now(), cancelled) {
+        let validated = match validate_event_form(values) {
+            Ok(form) => form,
+            Err(errors) => return PluginActionOutcome::FormValidationErrors(errors),
+        };
+        match self.create_event_from_form(&validated, Timestamp::now(), cancelled) {
             Ok(()) => PluginActionOutcome::Done {
                 hide_overlay: false,
                 hud: Some("Event created".into()),
@@ -895,6 +925,170 @@ impl BuiltinPlugin for Calendar {
             Err(err) => PluginActionOutcome::Error(err),
         }
     }
+}
+
+struct ValidatedEventForm<'a> {
+    title: &'a str,
+    date: Date,
+    time: Option<Time>,
+    duration_mins: i64,
+    location: &'a str,
+    notes: &'a str,
+}
+
+fn parse_event_time_field(raw: &str) -> Result<Option<Time>, ()> {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("all-day") {
+        return Ok(None);
+    }
+    if !s.is_ascii() {
+        return Err(());
+    }
+    if s.len() == 5 {
+        if let Some(t) = Time::strptime("%H:%M", s)
+            .ok()
+            .filter(|t| t.strftime("%H:%M").to_string() == s)
+        {
+            return Ok(Some(t));
+        }
+    }
+    if (6..=8).contains(&s.len()) {
+        let suffix = &s[s.len() - 2..];
+        let is_pm = if suffix.eq_ignore_ascii_case("PM") {
+            true
+        } else if suffix.eq_ignore_ascii_case("AM") {
+            false
+        } else {
+            return Err(());
+        };
+        let clock = s[..s.len() - 2].trim_end_matches(' ');
+        let Some((h_str, m_str)) = clock.split_once(':') else {
+            return Err(());
+        };
+        if !(1..=2).contains(&h_str.len())
+            || m_str.len() != 2
+            || !h_str.bytes().all(|b| b.is_ascii_digit())
+            || !m_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(());
+        }
+        let h12: i8 = h_str.parse().map_err(|_| ())?;
+        let mm: i8 = m_str.parse().map_err(|_| ())?;
+        if !(1..=12).contains(&h12) || !(0..=59).contains(&mm) {
+            return Err(());
+        }
+        let h24 = match (h12, is_pm) {
+            (12, false) => 0,
+            (12, true) => 12,
+            (h, false) => h,
+            (h, true) => h + 12,
+        };
+        return Time::new(h24, mm, 0, 0).map(Some).map_err(|_| ());
+    }
+    Err(())
+}
+
+fn validate_event_form(
+    values: &BTreeMap<String, String>,
+) -> Result<ValidatedEventForm<'_>, BTreeMap<String, String>> {
+    let mut errors = BTreeMap::new();
+
+    let title = values.get("title").map(String::as_str).unwrap_or("").trim();
+    if title.is_empty() || title.chars().count() > 512 || title.chars().any(char::is_control) {
+        errors.insert(
+            "title".into(),
+            "Enter an event title (1–512 characters, no control characters)".into(),
+        );
+    }
+
+    let date_str = values.get("date").map(String::as_str).unwrap_or("").trim();
+    let parsed_date = if date_str.len() == 10 && date_str.is_ascii() {
+        Date::strptime("%Y-%m-%d", date_str)
+            .ok()
+            .filter(|d| d.strftime("%Y-%m-%d").to_string() == date_str)
+    } else {
+        None
+    };
+    if parsed_date.is_none() {
+        errors.insert("date".into(), "Date must use YYYY-MM-DD format".into());
+    }
+
+    let time_str = values.get("time").map(String::as_str).unwrap_or("").trim();
+    let parsed_time = match parse_event_time_field(time_str) {
+        Ok(opt_time) => Some(opt_time),
+        Err(()) => {
+            errors.insert(
+                "time".into(),
+                "Enter a valid time (e.g. 9:30 AM) or All Day".into(),
+            );
+            None
+        }
+    };
+    let is_all_day = matches!(parsed_time, Some(None));
+
+    let duration_str = values
+        .get("duration")
+        .map(String::as_str)
+        .unwrap_or("30")
+        .trim();
+    let parsed_duration = if is_all_day {
+        Some(0)
+    } else {
+        match duration_str.parse::<i64>() {
+            Ok(mins) if (1..=1440).contains(&mins) => Some(mins),
+            Ok(_) => {
+                errors.insert(
+                    "duration".into(),
+                    "Duration must be between 1 and 1440 minutes".into(),
+                );
+                None
+            }
+            Err(_) => {
+                errors.insert(
+                    "duration".into(),
+                    "Duration must be a number of minutes (15, 30, 45, 60, 90, 120)".into(),
+                );
+                None
+            }
+        }
+    };
+
+    let location = values
+        .get("location")
+        .map(String::as_str)
+        .unwrap_or("")
+        .trim();
+    if location.chars().count() > 4096 || location.chars().any(char::is_control) {
+        errors.insert(
+            "location".into(),
+            "Location is too long or contains control characters".into(),
+        );
+    }
+
+    let notes = values.get("notes").map(String::as_str).unwrap_or("");
+    if notes.chars().count() > 16384
+        || notes
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        errors.insert(
+            "notes".into(),
+            "Notes are too long or contain invalid control characters".into(),
+        );
+    }
+
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    Ok(ValidatedEventForm {
+        title,
+        date: parsed_date.expect("validated date"),
+        time: parsed_time.expect("validated time"),
+        duration_mins: parsed_duration.expect("validated duration"),
+        location,
+        notes,
+    })
 }
 
 impl Calendar {
@@ -916,7 +1110,7 @@ impl Calendar {
 
     fn create_event_from_form(
         &self,
-        values: &BTreeMap<String, String>,
+        form: &ValidatedEventForm<'_>,
         stamp: Timestamp,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), String> {
@@ -927,67 +1121,15 @@ impl Calendar {
         if cancelled() {
             return Err("Cancelled".into());
         }
-        let title = values.get("title").map(String::as_str).unwrap_or("").trim();
-        if title.is_empty() || title.chars().count() > 512 || title.chars().any(char::is_control) {
-            return Err("Enter an event title (1–512 characters, no control characters)".into());
-        }
-        let date_str = values.get("date").map(String::as_str).unwrap_or("").trim();
-        if date_str.len() != 10 || !date_str.is_ascii() {
-            return Err("Date must use YYYY-MM-DD format".into());
-        }
-        let date = Date::strptime("%Y-%m-%d", date_str)
-            .map_err(|_| "Date must use YYYY-MM-DD format".to_string())?;
-        if date.strftime("%Y-%m-%d").to_string() != date_str {
-            return Err("Date must use YYYY-MM-DD format".into());
-        }
-
-        let time_str = values.get("time").map(String::as_str).unwrap_or("").trim();
-        if time_str.len() != 5 || !time_str.is_ascii() {
-            return Err("Time must use 24-hour HH:MM format".into());
-        }
-        let time = Time::strptime("%H:%M", time_str)
-            .map_err(|_| "Time must use 24-hour HH:MM format".to_string())?;
-        if time.strftime("%H:%M").to_string() != time_str {
-            return Err("Time must use 24-hour HH:MM format".into());
-        }
-
-        let duration_str = values
-            .get("duration")
-            .map(String::as_str)
-            .unwrap_or("30")
-            .trim();
-        let duration_mins: i64 = duration_str
-            .parse()
-            .map_err(|_| "Duration must be a number of minutes (15, 30, 45, 60, 90, 120)".to_string())?;
-        if !(1..=1440).contains(&duration_mins) {
-            return Err("Duration must be between 1 and 1440 minutes".into());
-        }
-
-        let location = values
-            .get("location")
-            .map(String::as_str)
-            .unwrap_or("")
-            .trim();
-        if location.chars().count() > 4096 || location.chars().any(char::is_control) {
-            return Err("Location is too long or contains control characters".into());
-        }
-        let notes = values.get("notes").map(String::as_str).unwrap_or("");
-        if notes.chars().count() > 16384
-            || notes
-                .chars()
-                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-        {
-            return Err("Notes are too long or contain invalid control characters".into());
-        }
 
         let vevent = ics::format_vevent(
             &ics::NewEvent {
-                title,
-                date,
-                time,
-                duration_mins,
-                location,
-                notes,
+                title: form.title,
+                date: form.date,
+                time: form.time,
+                duration_mins: form.duration_mins,
+                location: form.location,
+                notes: form.notes,
             },
             stamp,
         )?;

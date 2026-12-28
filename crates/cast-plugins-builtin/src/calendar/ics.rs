@@ -694,7 +694,7 @@ impl Rule {
 pub(super) struct NewEvent<'a> {
     pub title: &'a str,
     pub date: Date,
-    pub time: Time,
+    pub time: Option<Time>,
     pub duration_mins: i64,
     pub location: &'a str,
     pub notes: &'a str,
@@ -762,24 +762,37 @@ fn random_uid() -> Result<String, String> {
 }
 
 pub(super) fn format_vevent(event: &NewEvent<'_>, stamp: Timestamp) -> Result<String, String> {
-    let start = DateTime::from_parts(event.date, event.time);
-    let end = start
-        .checked_add(event.duration_mins.minutes())
-        .map_err(|_| "Invalid event date or duration".to_string())?;
     let uid = random_uid()?;
     let dtstamp = stamp
         .to_zoned(TimeZone::UTC)
         .strftime("%Y%m%dT%H%M%SZ")
         .to_string();
-    let dtstart = start.strftime("%Y%m%dT%H%M%S").to_string();
-    let dtend = end.strftime("%Y%m%dT%H%M%S").to_string();
+    let (dtstart_line, dtend_line) = if let Some(time) = event.time {
+        let start = DateTime::from_parts(event.date, time);
+        let end = start
+            .checked_add(event.duration_mins.minutes())
+            .map_err(|_| "Invalid event date or duration".to_string())?;
+        (
+            format!("DTSTART:{}", start.strftime("%Y%m%dT%H%M%S")),
+            format!("DTEND:{}", end.strftime("%Y%m%dT%H%M%S")),
+        )
+    } else {
+        let next_day = event
+            .date
+            .checked_add(1.day())
+            .map_err(|_| "Invalid event date".to_string())?;
+        (
+            format!("DTSTART;VALUE=DATE:{}", event.date.strftime("%Y%m%d")),
+            format!("DTEND;VALUE=DATE:{}", next_day.strftime("%Y%m%d")),
+        )
+    };
 
     let mut lines = vec![
         "BEGIN:VEVENT".to_string(),
         format!("UID:{uid}"),
         format!("DTSTAMP:{dtstamp}"),
-        format!("DTSTART:{dtstart}"),
-        format!("DTEND:{dtend}"),
+        dtstart_line,
+        dtend_line,
         format!("SUMMARY:{}", escape_ics_text(event.title.trim())),
     ];
     let location = event.location.trim();

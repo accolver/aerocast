@@ -16,7 +16,7 @@ mod system_tests;
 #[path = "scripts.rs"]
 mod scripts;
 mod history;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 type Job = Box<dyn FnOnce() + Send>;
 pub(crate) type Update = Box<dyn FnOnce(&mut BrainHost) + Send>;
@@ -420,9 +420,18 @@ impl BrainHost {
                 CoreEffect::SubmitPluginForm {
                     plugin_id,
                     stable_key,
-                    frame_id: _,
+                    frame_id,
                     values,
                 } => {
+                    struct ZeroizingFormValues(std::collections::BTreeMap<String, String>);
+                    impl Drop for ZeroizingFormValues {
+                        fn drop(&mut self) {
+                            for v in self.0.values_mut() {
+                                v.zeroize();
+                            }
+                        }
+                    }
+                    let values = ZeroizingFormValues(values);
                     let Some(plugin) = self.plugins.get(&plugin_id).cloned() else {
                         continue;
                     };
@@ -430,6 +439,9 @@ impl BrainHost {
                         continue;
                     }
                     let Some(ticket) = self.state.current_ticket() else {
+                        continue;
+                    };
+                    let Some(session_id) = self.state.snapshot().session_id else {
                         continue;
                     };
                     let cancelled = self.action_cancellation(true);
@@ -441,7 +453,8 @@ impl BrainHost {
                         if cancelled() {
                             return;
                         }
-                        let mut outcome = plugin.submit_form(&stable_key, &values, &cancelled);
+                        let mut outcome = plugin.submit_form(&stable_key, &values.0, &cancelled);
+                        drop(values);
                         if matches!(outcome, PluginActionOutcome::ReloadConfig) {
                             match sender.reload(&backend, &store, reload) {
                                 IpcResponse::Ok { .. } => return,
@@ -476,7 +489,13 @@ impl BrainHost {
                             {
                                 return;
                             }
-                            brain.complete_with_key(plugin_id, Some(stable_key), outcome, false);
+                            brain.complete_outcome(
+                                plugin_id,
+                                Some(stable_key),
+                                outcome,
+                                false,
+                                Some((session_id, frame_id)),
+                            );
                         }));
                     });
                 }
@@ -789,9 +808,21 @@ impl BrainHost {
         outcome: PluginActionOutcome,
         dismissed: bool,
     ) {
+        self.complete_outcome(plugin_id, stable_key, outcome, dismissed, None);
+    }
+
+    fn complete_outcome(
+        &mut self,
+        plugin_id: PluginId,
+        stable_key: Option<cast_protocol::StableCommandKey>,
+        outcome: PluginActionOutcome,
+        dismissed: bool,
+        form_target: Option<(cast_protocol::SessionId, cast_protocol::FrameId)>,
+    ) {
         let needs_overlay = matches!(
             outcome,
             PluginActionOutcome::Error(_)
+                | PluginActionOutcome::FormValidationErrors(_)
                 | PluginActionOutcome::PushDetail { .. }
                 | PluginActionOutcome::PushSearch { .. }
                 | PluginActionOutcome::PushGrid { .. }
@@ -810,6 +841,7 @@ impl BrainHost {
                 }
         );
         if dismissed && !self.state.is_visible() && needs_overlay {
+            self.state.clear_stashed_form();
             let _ = self.state.show(None, self.now_monotonic(), self.now_wall());
         }
         let hidden = !self.state.is_visible();
@@ -858,6 +890,9 @@ impl BrainHost {
                 hud,
                 toast,
             } => {
+                if let Some((sid, fid)) = form_target {
+                    self.state.pop_form_frame(sid, fid);
+                }
                 if hidden {
                     self.state.queue_hidden_feedback(
                         hud,
@@ -879,6 +914,9 @@ impl BrainHost {
                 hud,
                 hide_overlay,
             } => {
+                if let Some((sid, fid)) = form_target {
+                    self.state.pop_form_frame(sid, fid);
+                }
                 self.clipboard(text, concealed, None);
                 if hidden {
                     self.state.queue_hidden_feedback(hud, None);
@@ -893,6 +931,9 @@ impl BrainHost {
                 hide_overlay,
             } => {
                 let origin = self.state.paste_origin();
+                if let Some((sid, fid)) = form_target {
+                    self.state.pop_form_frame(sid, fid);
+                }
                 self.clipboard(text, false, origin);
                 if hidden {
                     self.state.queue_hidden_feedback(hud, None);
@@ -902,6 +943,9 @@ impl BrainHost {
                 hide_overlay
             }
             PluginActionOutcome::Confetti { hud } => {
+                if let Some((sid, fid)) = form_target {
+                    self.state.pop_form_frame(sid, fid);
+                }
                 if !self.state.is_locked() {
                     self.mailbox.publish(BrainToUi::Confetti {
                         lock_epoch: self.state.lock_epoch(),
@@ -920,6 +964,17 @@ impl BrainHost {
                 metadata,
             } => {
                 self.state.push_detail(plugin_id, title, markdown, metadata);
+                false
+            }
+            PluginActionOutcome::FormValidationErrors(errors) => {
+                let fallback_msg = errors.values().next().cloned();
+                let applied = form_target.is_some_and(|(sid, fid)| {
+                    self.state.set_form_validation_errors(sid, fid, errors)
+                });
+                if !applied {
+                    let msg = fallback_msg.unwrap_or_else(|| "Validation failed".into());
+                    self.state.show_toast(ToastStyle::Failure, msg, None);
+                }
                 false
             }
             PluginActionOutcome::Error(msg) => {

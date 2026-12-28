@@ -567,3 +567,94 @@ fn git_sync_respects_sync_include_for_snippets_and_workspaces() {
     // Config was excluded from sync.include, so aerocast.toml was not created.
     assert!(!b_dir.join("aerocast.toml").exists());
 }
+
+#[test]
+fn bundle_form_returns_field_validation_errors_for_invalid_path_and_passphrase() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(cast_platform::MockPlatformBackend::default());
+    let sync = test_sync(
+        None,
+        backend,
+        vec!["config".into()],
+        Ok(settings("")),
+        None,
+        Some(bundle::BundlePaths {
+            config_path: dir.path().join("aerocast.toml"),
+            snippets_path: dir.path().join("snippets.toml"),
+            workspaces_dir: dir.path().join("workspaces"),
+        }),
+    );
+
+    let export_key = StableCommandKey::new(ID, "export-bundle");
+    let import_key = StableCommandKey::new(ID, "import-bundle");
+
+    // Export: empty path and short passphrase both fail with per-field errors.
+    let bad_export = BTreeMap::from([
+        ("path".into(), "   ".into()),
+        ("passphrase".into(), "short".into()),
+    ]);
+    assert!(matches!(
+        sync.submit_form(&export_key, &bad_export, &|| false),
+        PluginActionOutcome::FormValidationErrors(ref errors)
+            if errors.contains_key("path") && errors.contains_key("passphrase")
+    ));
+
+    // Export: relative path fails on "path" only when passphrase is >= 8 chars.
+    let relative_export = BTreeMap::from([
+        ("path".into(), "relative/backup.aerocast-backup".into()),
+        ("passphrase".into(), "valid-passphrase-123".into()),
+    ]);
+    assert!(matches!(
+        sync.submit_form(&export_key, &relative_export, &|| false),
+        PluginActionOutcome::FormValidationErrors(ref errors)
+            if errors.len() == 1 && errors.contains_key("path")
+    ));
+
+    // Export: control characters or oversized path fail on "path".
+    for bad_path in ["/tmp/bad\nbackup".to_string(), format!("/{}", "a".repeat(4096))] {
+        let vals = BTreeMap::from([
+            ("path".into(), bad_path),
+            ("passphrase".into(), "valid-passphrase-123".into()),
+        ]);
+        assert!(matches!(
+            sync.submit_form(&export_key, &vals, &|| false),
+            PluginActionOutcome::FormValidationErrors(ref errors)
+                if errors.len() == 1 && errors.contains_key("path")
+        ));
+    }
+
+    // Export: valid ~/ path with 7-char passphrase fails on "passphrase" only.
+    let short_pass_export = BTreeMap::from([
+        ("path".into(), "~/backup.aerocast-backup".into()),
+        ("passphrase".into(), "1234567".into()),
+    ]);
+    assert!(matches!(
+        sync.submit_form(&export_key, &short_pass_export, &|| false),
+        PluginActionOutcome::FormValidationErrors(ref errors)
+            if errors.len() == 1 && errors.contains_key("passphrase")
+    ));
+
+    // Import: relative path and empty passphrase return both field errors.
+    let bad_import = BTreeMap::from([
+        ("path".into(), "backup.aerocast-backup".into()),
+        ("passphrase".into(), String::new()),
+    ]);
+    assert!(matches!(
+        sync.submit_form(&import_key, &bad_import, &|| false),
+        PluginActionOutcome::FormValidationErrors(ref errors)
+            if errors.contains_key("path") && errors.contains_key("passphrase")
+    ));
+
+    // Import: non-empty short passphrase with valid missing absolute path reaches I/O and returns Error.
+    let missing_import = BTreeMap::from([
+        (
+            "path".into(),
+            dir.path().join("does-not-exist.aerocast-backup").display().to_string(),
+        ),
+        ("passphrase".into(), "abc".into()),
+    ]);
+    assert!(matches!(
+        sync.submit_form(&import_key, &missing_import, &|| false),
+        PluginActionOutcome::Error(ref msg) if msg == "Backup file not found"
+    ));
+}

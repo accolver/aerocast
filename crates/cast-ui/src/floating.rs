@@ -1,0 +1,485 @@
+use super::*;
+use gpui::{Div, MouseButton, linear_color_stop, linear_gradient};
+use theme::Theme;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Entry {
+    Feedback,
+    Manual,
+    Changelog,
+    About,
+    Settings,
+}
+
+impl Entry {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Feedback => "Send Feedback",
+            Self::Manual => "Manual",
+            Self::Changelog => "Changelog",
+            Self::About => "About AeroCast",
+            Self::Settings => "Settings",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Menu {
+    query: String,
+    index: usize,
+}
+
+impl Menu {
+    fn entries(&self) -> impl Iterator<Item = Entry> + '_ {
+        use Entry::*;
+        let query = self.query.to_lowercase();
+        [Feedback, Manual, Changelog, About, Settings]
+            .into_iter()
+            .filter(move |e| e.label().to_lowercase().contains(&query))
+    }
+    fn selected(&self) -> Option<Entry> {
+        self.entries().nth(self.index)
+    }
+    fn search(&mut self, query: String) {
+        self.query = query;
+        self.index = 0;
+    }
+    fn move_by(&mut self, delta: isize) {
+        self.index = self
+            .index
+            .saturating_add_signed(delta)
+            .min(self.entries().count().saturating_sub(1));
+    }
+}
+
+fn surface(t: &Theme) -> Div {
+    div()
+        .occlude()
+        .bg(rgba((t.panel << 8) | 0xf4))
+        .border_1()
+        .border_color(rgb(t.border))
+        .rounded(px(18.))
+        .shadow_md()
+        .text_sm()
+        .text_color(rgb(theme::readable(t.text, t.panel)))
+}
+
+pub(super) fn search_line(query: &str, t: &Theme) -> Div {
+    div()
+        .border_t_1()
+        .border_color(rgb(t.border))
+        .mt(px(4.))
+        .p(px(9.))
+        .truncate()
+        .text_color(rgb(theme::readable(
+            if query.is_empty() { t.muted } else { t.text },
+            t.panel,
+        )))
+        .child(if query.is_empty() {
+            "│Search for actions…".to_owned()
+        } else {
+            format!("{query}│")
+        })
+}
+
+fn keycap(key: &'static str, t: &Theme) -> Div {
+    div()
+        .flex_shrink_0()
+        .px(px(4.))
+        .text_xs()
+        .border_1()
+        .border_color(rgb(t.border))
+        .rounded(px(5.))
+        .child(key)
+}
+
+fn primary(s: &UiSnapshot) -> Option<(String, UiIntent)> {
+    let session_id = s.session_id?;
+    match s.active_view.as_ref()? {
+        ViewNode::List {
+            sections,
+            selected_index,
+            frame_id,
+            view_gen,
+            ..
+        }
+        | ViewNode::Grid {
+            sections,
+            selected_index,
+            frame_id,
+            view_gen,
+            ..
+        } => {
+            let item = sections
+                .iter()
+                .flat_map(|s| &s.items)
+                .nth((*selected_index)?)?;
+            let a = item.actions.first()?;
+            Some((
+                a.title.clone(),
+                UiIntent::ActivateSelection {
+                    session_id,
+                    frame_id: *frame_id,
+                    view_gen: *view_gen,
+                    target_item_id: item.id.clone(),
+                    action_id: a.id.clone(),
+                },
+            ))
+        }
+        ViewNode::Detail {
+            frame_id, actions, ..
+        } => {
+            let a = actions.first()?;
+            Some((
+                a.title.clone(),
+                UiIntent::Activate {
+                    session_id,
+                    frame_id: *frame_id,
+                    target_item_id: cast_protocol::ItemId("detail".into()),
+                    action_id: a.id.clone(),
+                },
+            ))
+        }
+        ViewNode::Form { .. } => None,
+    }
+}
+
+impl LauncherView {
+    fn choose_entry(&mut self, entry: Entry, cx: &mut Context<Self>) {
+        self.app_menu = None;
+        if let Some(session_id) = self.snapshot.session_id {
+            match entry {
+                Entry::Settings => self.mailbox.emit(UiIntent::OpenSettings { session_id }),
+                Entry::Feedback => cx.open_url("https://github.com/accolver/aerocast/issues/new"),
+                Entry::Manual => cx.open_url("https://github.com/accolver/aerocast#readme"),
+                Entry::Changelog => {
+                    cx.open_url("https://github.com/accolver/aerocast/commits/main/")
+                }
+                Entry::About => cx.open_url("https://github.com/accolver/aerocast"),
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_menu(&mut self, cx: &mut Context<Self>) {
+        self.filter_menu_open = false;
+        self.open_calendar = None;
+        self.app_menu = self.app_menu.is_none().then(Menu::default);
+        cx.notify();
+    }
+
+    pub(super) fn menu_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let k = &event.keystroke;
+        let modified = k.modifiers.platform || k.modifiers.control;
+        if modified && k.key == "," {
+            self.choose_entry(Entry::Settings, cx);
+            return true;
+        }
+        if k.key == "f10" {
+            self.toggle_menu(cx);
+            return true;
+        }
+        let Some(menu) = &mut self.app_menu else {
+            return false;
+        };
+        match k.key.as_str() {
+            "escape" => self.app_menu = None,
+            "k" if modified => {
+                self.app_menu = None;
+                cx.notify();
+                return false;
+            }
+            "up" => menu.move_by(-1),
+            "down" => menu.move_by(1),
+            "enter" => {
+                if let Some(entry) = menu.selected() {
+                    self.choose_entry(entry, cx)
+                }
+            }
+            "backspace" => {
+                menu.query.pop();
+                menu.index = 0;
+            }
+            _ if !modified => {
+                if let Some(ch) = &k.key_char {
+                    if menu.query.len() < 128 {
+                        menu.search(format!("{}{ch}", menu.query));
+                    }
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn floating_controls(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let layer = div().absolute().inset_0();
+        let (Some(session_id), Some(frame_id)) = (self.snapshot.session_id, self.active_frame_id())
+        else {
+            return layer;
+        };
+        let mut layer = layer.child(
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .h(px(68.))
+                .bg(linear_gradient(
+                    180.,
+                    linear_color_stop(rgba(t.bg << 8), 0.),
+                    linear_color_stop(rgb(t.bg), 1.),
+                )),
+        );
+        if let Some(hint) = self
+            .snapshot
+            .active_view
+            .as_ref()
+            .and_then(script_editor::footer)
+        {
+            return layer.child(
+                surface(t)
+                    .absolute()
+                    .bottom(px(6.))
+                    .right(px(9.))
+                    .px(px(14.))
+                    .py(px(7.))
+                    .child(hint),
+            );
+        }
+        let selection = rgb(t.selection);
+        let panel_open = self.snapshot.action_panel.is_some();
+        if panel_open || self.app_menu.is_some() {
+            layer = layer.child(div().absolute().inset_0().occlude().on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, _, _, cx| {
+                    if panel_open {
+                        view.mailbox.emit(UiIntent::Escape { session_id });
+                    }
+                    view.app_menu = None;
+                    cx.notify();
+                }),
+            ));
+        }
+        if !panel_open && self.app_menu.is_none() {
+            let bar = |width| {
+                div()
+                    .w(px(width))
+                    .h(px(1.5))
+                    .rounded_full()
+                    .bg(rgb(theme::readable(t.text, t.panel)))
+            };
+            layer = layer.child(
+                surface(t)
+                    .absolute()
+                    .left(px(9.))
+                    .bottom(px(7.))
+                    .size(px(36.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(selection))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _, cx| view.toggle_menu(cx)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(bar(14.))
+                            .child(bar(9.)),
+                    ),
+            );
+        }
+        let mut pill = surface(t)
+            .absolute()
+            .bottom(px(7.))
+            .right(px(9.))
+            .h(px(36.))
+            .flex()
+            .items_center()
+            .px(px(4.))
+            .gap(px(3.));
+        let button = || {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .px(px(9.))
+                .py(px(4.))
+                .rounded_full()
+                .cursor_pointer()
+                .hover(move |d| d.bg(selection))
+        };
+        let modifier = mod_key_label().trim_end_matches('+');
+        if let Some(ViewNode::Form { submit_label, .. }) = &self.snapshot.active_view {
+            let mb = self.mailbox.clone();
+            pill = pill.child(
+                button()
+                    .child(submit_label.clone())
+                    .child(keycap(modifier, t))
+                    .child(keycap("↵", t))
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        mb.emit(UiIntent::FormSubmit {
+                            session_id,
+                            frame_id,
+                        })
+                    }),
+            );
+        } else {
+            if !panel_open && let Some((title, intent)) = primary(&self.snapshot) {
+                let mb = self.mailbox.clone();
+                pill = pill.child(
+                    button()
+                        .child(div().max_w(px(230.)).truncate().child(title))
+                        .child(keycap("↵", t))
+                        .on_mouse_down(MouseButton::Left, move |_, _, _| mb.emit(intent.clone())),
+                );
+            }
+            pill = pill.child(
+                button()
+                    .text_color(rgb(theme::readable(t.muted, t.panel)))
+                    .child("Actions")
+                    .child(keycap(modifier, t))
+                    .child(keycap("K", t))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, _, _, cx| {
+                            view.app_menu = None;
+                            view.mailbox.emit(UiIntent::ToggleActionPanel {
+                                session_id,
+                                frame_id,
+                            });
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
+        layer = layer.child(pill);
+        if let Some(menu) = &self.app_menu {
+            let mut pop = surface(t)
+                .absolute()
+                .left(px(9.))
+                .bottom(px(7.))
+                .w(px(330.))
+                .flex()
+                .flex_col()
+                .p(px(7.))
+                .child(
+                    div()
+                        .p(px(8.))
+                        .text_xs()
+                        .text_color(rgb(theme::readable(t.muted, t.panel)))
+                        .child(concat!("AeroCast v", env!("CARGO_PKG_VERSION"))),
+                );
+            for (i, entry) in menu.entries().enumerate() {
+                let icon = match entry {
+                    Entry::Feedback => "◇",
+                    Entry::Manual => "?",
+                    Entry::Changelog => "≡",
+                    Entry::About => "ⓘ",
+                    Entry::Settings => "⚙",
+                };
+                pop = pop.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(9.))
+                        .h(px(35.))
+                        .rounded(px(9.))
+                        .cursor_pointer()
+                        .when(i == menu.index, |d| d.bg(selection))
+                        .hover(move |d| d.bg(selection))
+                        .child(div().w(px(18.)).child(icon))
+                        .child(div().flex_1().child(entry.label()))
+                        .when(entry == Entry::Settings, |d| {
+                            d.child(keycap(modifier, t)).child(keycap(",", t))
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, _, _, cx| view.choose_entry(entry, cx)),
+                        ),
+                );
+            }
+            if menu.selected().is_none() {
+                pop = pop.child(div().p(px(9.)).child("No matching actions"));
+            }
+            layer = layer.child(pop.child(search_line(&menu.query, t)));
+        }
+        layer
+    }
+}
+
+#[test]
+fn floating_primary_tracks_painted_selection() {
+    use cast_protocol::{
+        ActionId, ActionNode, ItemId, ListSection, SessionId, StableCommandKey, ViewGen,
+    };
+    let mut s = UiSnapshot::hidden(0);
+    s.visible = true;
+    s.session_id = Some(SessionId(7));
+    let item = |title: &str| ListItem {
+        id: ItemId(title.into()),
+        stable_key: StableCommandKey::new("builtin.apps", title),
+        title: title.into(),
+        subtitle: None,
+        icon: IconSpec::Symbol("app".into()),
+        accessories: vec![],
+        actions: vec![ActionNode {
+            id: ActionId("open".into()),
+            title: "Open Application".into(),
+            shortcut: None,
+            destructive: false,
+            section: None,
+        }],
+    };
+    s.active_view = Some(ViewNode::List {
+        frame_id: FrameId(4),
+        view_gen: ViewGen(8),
+        search_placeholder: String::new(),
+        query: String::new(),
+        is_loading: false,
+        sections: vec![ListSection {
+            title: None,
+            items: vec![item("First"), item("Second")],
+        }],
+        selected_index: Some(1),
+        detail_pane: None,
+        empty_state: None,
+        filter: None,
+    });
+    assert_eq!(
+        primary(&s),
+        Some((
+            "Open Application".into(),
+            UiIntent::ActivateSelection {
+                session_id: SessionId(7),
+                frame_id: FrameId(4),
+                view_gen: ViewGen(8),
+                target_item_id: ItemId("Second".into()),
+                action_id: ActionId("open".into()),
+            }
+        ))
+    );
+    if let Some(ViewNode::List { selected_index, .. }) = &mut s.active_view {
+        *selected_index = None;
+    }
+    assert_eq!(primary(&s), None);
+}
+
+#[test]
+fn floating_menu_filters_and_bounds_selection() {
+    let mut menu = Menu::default();
+    menu.move_by(99);
+    assert_eq!(menu.selected(), Some(Entry::Settings));
+    menu.search("MaN".into());
+    assert_eq!(menu.selected(), Some(Entry::Manual));
+    menu.search("missing".into());
+    menu.move_by(-1);
+    assert_eq!(menu.selected(), None);
+}

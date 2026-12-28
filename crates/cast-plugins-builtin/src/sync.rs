@@ -95,6 +95,51 @@ fn default_bundle_path() -> String {
     "~/aerocast-backup.aerocast-backup".into()
 }
 
+fn validate_bundle_form(
+    path: &str,
+    passphrase: &str,
+    is_export: bool,
+) -> Result<(), BTreeMap<String, String>> {
+    let mut errors = BTreeMap::new();
+    let trimmed_path = path.trim();
+    if trimmed_path.is_empty()
+        || trimmed_path.len() > 4096
+        || trimmed_path.chars().any(|c| c.is_control() || c == '\0')
+    {
+        errors.insert("path".into(), "Enter a valid backup file path".into());
+    } else if !(trimmed_path.starts_with('/')
+        || trimmed_path.starts_with("~/")
+        || Path::new(trimmed_path).is_absolute())
+    {
+        errors.insert(
+            "path".into(),
+            "Backup file path must be absolute or start with ~/".into(),
+        );
+    }
+
+    if passphrase.is_empty() {
+        errors.insert(
+            "passphrase".into(),
+            if is_export {
+                "Enter a passphrase (at least 8 characters)".into()
+            } else {
+                "Enter the backup passphrase".into()
+            },
+        );
+    } else if is_export && passphrase.chars().count() < 8 {
+        errors.insert(
+            "passphrase".into(),
+            "Passphrase must be at least 8 characters".into(),
+        );
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
 fn bundle_form(is_export: bool) -> PluginActionOutcome {
     let (title, submit_label, pass_placeholder) = if is_export {
         (
@@ -279,30 +324,34 @@ impl BuiltinPlugin for SettingsSync {
         if cancelled() {
             return PluginActionOutcome::Error("Cancelled".into());
         }
+        let is_export = match stable_key.as_str() {
+            "builtin.sync:export-bundle" => true,
+            "builtin.sync:import-bundle" => false,
+            _ => return PluginActionOutcome::Error("Unknown settings sync form".into()),
+        };
         let path = values.get("path").map(String::as_str).unwrap_or("");
         let passphrase = values.get("passphrase").map(String::as_str).unwrap_or("");
+        if let Err(errors) = validate_bundle_form(path, passphrase, is_export) {
+            return PluginActionOutcome::FormValidationErrors(errors);
+        }
         let paths = match self.resolved_bundle_paths() {
             Ok(p) => p,
             Err(err) => return PluginActionOutcome::Error(err),
         };
-        match stable_key.as_str() {
-            "builtin.sync:export-bundle" => {
-                match bundle::export_bundle(path, passphrase, &paths, cancelled) {
-                    Ok(()) => PluginActionOutcome::Done {
-                        hide_overlay: false,
-                        hud: Some("Encrypted backup exported".into()),
-                        toast: None,
-                    },
-                    Err(err) => PluginActionOutcome::Error(err),
-                }
+        if is_export {
+            match bundle::export_bundle(path, passphrase, &paths, cancelled) {
+                Ok(()) => PluginActionOutcome::Done {
+                    hide_overlay: false,
+                    hud: Some("Encrypted backup exported".into()),
+                    toast: None,
+                },
+                Err(err) => PluginActionOutcome::Error(err),
             }
-            "builtin.sync:import-bundle" => {
-                match bundle::import_bundle(path, passphrase, self.profile, &paths, cancelled) {
-                    Ok(()) => PluginActionOutcome::ReloadConfig,
-                    Err(err) => PluginActionOutcome::Error(err),
-                }
+        } else {
+            match bundle::import_bundle(path, passphrase, self.profile, &paths, cancelled) {
+                Ok(()) => PluginActionOutcome::ReloadConfig,
+                Err(err) => PluginActionOutcome::Error(err),
             }
-            _ => PluginActionOutcome::Error("Unknown settings sync form".into()),
         }
     }
 }

@@ -38,7 +38,9 @@ AeroCast is a native Rust + [GPUI](https://github.com/zed-industries/gpui) launc
 | Toggle AeroCast | `Alt + Space` (customizable; supports `hyper-<key>`, `meh-<key>`, `double-shift`, `double-mod`, `double-alt`, `double-ctrl`) |
 | Run primary action | `Enter` |
 | Run secondary action | `Mod + Enter` |
-| Open Action Panel | `Mod + K` |
+| Open selected result’s Actions menu (bottom right) | `Mod + K` |
+| Open AeroCast menu (bottom left) | `F10` |
+| Open AeroCast Settings | `Mod + ,` |
 | Cycle list / grid filter (e.g. Clipboard types) | `Cmd + P` (macOS) / `Alt + P` (Linux & Windows) |
 | Navigate list | `Up` / `Down` or `Ctrl + N` / `Ctrl + P` |
 | Go back / clear query / dismiss | `Esc` |

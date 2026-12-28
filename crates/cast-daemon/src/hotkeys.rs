@@ -222,6 +222,9 @@ mod tests {
         } else {
             panic!("expected root list view after Escape");
         }
+        let session_id = brain.state.snapshot().session_id.unwrap();
+        brain.handle_intent(UiIntent::OpenSettings { session_id });
+        assert_eq!(brain.state.active_search().unwrap().1.as_str(), "builtin.settings");
         assert!(matches!(
             run(&mut brain, "builtin.system:restart"),
             IpcResponse::Ok { .. }
@@ -233,6 +236,8 @@ mod tests {
         ));
         let confirm = brain.state.snapshot().confirmation.unwrap();
         let sid = brain.state.snapshot().session_id.unwrap();
+        brain.handle_intent(UiIntent::OpenSettings { session_id: sid });
+        assert_eq!(brain.state.snapshot().confirmation.as_ref(), Some(&confirm));
         brain.handle_intent(UiIntent::ConfirmationCancel {
             session_id: sid,
             confirm_gen: confirm.confirm_gen,

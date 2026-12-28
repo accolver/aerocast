@@ -183,14 +183,23 @@ fn calendar_create_event_push_form_and_submit_round_trip() {
         field_ids,
         vec!["title", "date", "time", "duration", "location", "notes"]
     );
+    assert_eq!(fields[1].kind, FormFieldKind::DatePicker);
+    assert_eq!(fields[1].value.len(), 10);
+    assert!(Date::strptime("%Y-%m-%d", &fields[1].value).is_ok());
+    assert_eq!(fields[2].kind, FormFieldKind::TimePicker);
+    assert!(fields[2].value.ends_with(" AM") || fields[2].value.ends_with(" PM"));
+    let default_time = parse_event_time_field(&fields[2].value).unwrap().unwrap();
+    assert!(matches!(default_time.minute(), 0 | 30));
     assert_eq!(fields[3].value, "30");
 
-    // Validation failures do not create the file.
-    for (bad_date, bad_time, bad_dur) in [
-        ("2026-13-40", "09:30", "30"),
-        ("2026-03-05", "25:99", "30"),
-        ("2026-03-05", "09:30", "0"),
-        ("2026-03-05", "09:30", "not-a-number"),
+    // Validation failures return per-field FormValidationErrors and do not create the file.
+    for (bad_date, bad_time, bad_dur, expected_key) in [
+        ("2026-13-40", "09:30", "30", "date"),
+        ("2026-12-233", "09:30", "30", "date"),
+        ("2026-03-05", "25:99", "30", "time"),
+        ("2026-03-05", "39999999", "30", "time"),
+        ("2026-03-05", "09:30", "0", "duration"),
+        ("2026-03-05", "09:30", "not-a-number", "duration"),
     ] {
         let bad = BTreeMap::from([
             ("title".into(), "Broken".into()),
@@ -198,11 +207,37 @@ fn calendar_create_event_push_form_and_submit_round_trip() {
             ("time".into(), bad_time.into()),
             ("duration".into(), bad_dur.into()),
         ]);
-        assert!(matches!(
-            cal.submit_form(&create_key, &bad, &|| false),
-            PluginActionOutcome::Error(_)
-        ));
+        let outcome = cal.submit_form(&create_key, &bad, &|| false);
+        assert!(
+            matches!(
+                outcome,
+                PluginActionOutcome::FormValidationErrors(ref errors)
+                    if errors.len() == 1 && errors.contains_key(expected_key)
+            ),
+            "expected FormValidationErrors with key '{expected_key}', got {outcome:?}"
+        );
     }
+
+    // Multiple invalid fields are reported together in FormValidationErrors.
+    let all_bad = BTreeMap::from([
+        ("title".into(), "   ".into()),
+        ("date".into(), "2026-12-233".into()),
+        ("time".into(), "39999999".into()),
+        ("duration".into(), "2000".into()),
+        ("location".into(), "Room\x07A".into()),
+        ("notes".into(), "Agenda\x00note".into()),
+    ]);
+    let multi_outcome = cal.submit_form(&create_key, &all_bad, &|| false);
+    assert!(matches!(
+        multi_outcome,
+        PluginActionOutcome::FormValidationErrors(ref errors)
+            if errors.contains_key("title")
+                && errors.contains_key("date")
+                && errors.contains_key("time")
+                && errors.contains_key("duration")
+                && errors.contains_key("location")
+                && errors.contains_key("notes")
+    ));
     assert!(!path.exists());
 
     // Valid event creates the ICS file with proper escaping & folding and parses back cleanly.
@@ -520,4 +555,69 @@ fn calendar_fails_closed_when_session_locked() {
         calendar.execute(&initial[0].stable_key, "copy", &initial[0].payload, None),
         PluginActionOutcome::Error(msg) if msg == "Session locked"
     ));
+}
+
+#[test]
+fn calendar_default_event_date_time_rounds_up_to_half_hour_and_rolls_midnight() {
+    for (input, expected_date, expected_time) in [
+        ("2026-03-05T09:00:00Z", "2026-03-05", "9:00 AM"),
+        ("2026-03-05T09:00:01Z", "2026-03-05", "9:30 AM"),
+        ("2026-03-05T09:12:00Z", "2026-03-05", "9:30 AM"),
+        ("2026-03-05T09:30:00Z", "2026-03-05", "9:30 AM"),
+        ("2026-03-05T09:30:01Z", "2026-03-05", "10:00 AM"),
+        ("2026-03-05T13:15:00Z", "2026-03-05", "1:30 PM"),
+        ("2026-03-05T23:35:00Z", "2026-03-06", "12:00 AM"),
+        ("2026-12-31T23:45:00Z", "2027-01-01", "12:00 AM"),
+    ] {
+        let ts: Timestamp = input.parse().unwrap();
+        let zoned = ts.to_zoned(TimeZone::UTC);
+        let (date, time) = default_event_date_time(&zoned);
+        assert_eq!(date, expected_date, "date mismatch for {input}");
+        assert_eq!(time, expected_time, "time mismatch for {input}");
+    }
+}
+
+#[test]
+fn calendar_event_form_accepts_12h_am_pm_and_all_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.ics");
+    let backend = Arc::new(cast_platform::MockPlatformBackend::default());
+    let calendar = Calendar {
+        sources: vec![path.clone()],
+        feeds: vec![],
+        eventkit: EventKitMode::Off,
+        days: 30,
+        backend,
+        cache: Mutex::default(),
+        feed_cache: Mutex::default(),
+        eventkit_cache: Mutex::default(),
+    };
+    let key = StableCommandKey::new(ID, "create");
+
+    let pm_vals = BTreeMap::from([
+        ("title".into(), "Design Review".into()),
+        ("date".into(), "2026-03-10".into()),
+        ("time".into(), "2:30 PM".into()),
+        ("duration".into(), "45".into()),
+    ]);
+    assert!(matches!(
+        calendar.submit_form(&key, &pm_vals, &|| false),
+        PluginActionOutcome::Done { .. }
+    ));
+
+    let all_day_vals = BTreeMap::from([
+        ("title".into(), "Company Offsite".into()),
+        ("date".into(), "2026-03-11".into()),
+        ("time".into(), "all-day".into()),
+    ]);
+    assert!(matches!(
+        calendar.submit_form(&key, &all_day_vals, &|| false),
+        PluginActionOutcome::Done { .. }
+    ));
+
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(raw.contains("DTSTART:20260310T143000"));
+    assert!(raw.contains("DTEND:20260310T151500"));
+    assert!(raw.contains("DTSTART;VALUE=DATE:20260311"));
+    assert!(raw.contains("DTEND;VALUE=DATE:20260312"));
 }

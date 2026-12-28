@@ -323,6 +323,10 @@ fn subtitle(outcome: PluginActionOutcome) -> String {
             toast: Some(text), ..
         }
         | PluginActionOutcome::Error(text) => text,
+        PluginActionOutcome::FormValidationErrors(errors) => errors
+            .into_values()
+            .next()
+            .unwrap_or_else(|| "Validation failed".into()),
         _ => "Done".into(),
     }
 }

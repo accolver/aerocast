@@ -251,6 +251,21 @@ mod tests {
     }
 
     #[test]
+    fn floating_panel_click_requires_current_row() {
+        let mut state = launcher(true, &[]);
+        let session_id = state.active_root_query().unwrap().0.session;
+        let panel = panel(&mut state);
+        let index = panel.actions.iter().position(|a| a.id.0 == PIN).unwrap();
+        let click = |revision, index| UiIntent::ActionPanelClick {
+            session_id, revision, index, action_id: ActionId(PIN.into()),
+        };
+        assert!(send(&mut state, click(panel.revision + 1, index)).is_empty());
+        assert!(send(&mut state, click(panel.revision, index + 1)).is_empty());
+        assert_eq!(state.snapshot().action_panel, Some(panel.clone()));
+        assert!(matches!(send(&mut state, click(panel.revision, index)).as_slice(), [CoreEffect::SaveFavorites(_)]));
+    }
+
+    #[test]
     fn panel_edits_skip_missing_apps_and_follow_selection() {
         let mut state = launcher(
             true,
