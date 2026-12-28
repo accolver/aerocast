@@ -9,9 +9,12 @@
 //!   `.desktop` discovery, zero-shell launcher, `xdg-open`, `wl-copy`/GPUI UI-assisted clipboard)
 //!   and hosts the GPUI overlay (`LayerShell` with automatic `xdg_toplevel` fallback).
 
+mod expander;
+mod extensions;
 #[allow(dead_code)] // Tier-2 stdio plugin host scaffold; wired when external stdio plugins are enabled.
 mod stdio_host;
 mod workers;
+mod hotkeys;
 #[cfg(test)]
 mod file_search_tests;
 use workers::{BrainSender, Workers};
@@ -21,7 +24,7 @@ use cast_core::{CoreEffect, FrecencyRecord, LauncherState};
 use cast_ipc::{default_socket_path, server::serve_unix};
 use cast_platform::{OsProfile, PlatformBackend, SimInstant, SimWallTime};
 use cast_plugin_api::{BuiltinPlugin, PluginActionOutcome, PluginId, PluginManifest};
-use cast_plugins_builtin::{SnippetsPlugin, builtins_with_snippets, default_builtin_plugins};
+use cast_plugins_builtin::{SnippetsPlugin, builtins_with_snippets};
 use cast_protocol::{BrainToUi, IpcRequest, IpcResponse, ToastStyle, UiIntent};
 use cast_storage::Store;
 use cast_ui::{OverlayOptions, UiMailbox, run_overlay_app_with_options};
@@ -52,6 +55,14 @@ fn error(code: &str, message: &str) -> IpcResponse {
 }
 
 impl BrainHost {
+    fn apply_theme(&self) {
+        let config = self.state.config();
+        let prefs = config.plugin_overrides.get("builtin.themes")
+            .filter(|_| self.state.plugins().is_active(&PluginId::new("builtin.themes")))
+            .map(|p| &p.preferences);
+        self.mailbox.set_theme(&config.general.theme, prefs);
+    }
+
     fn now_monotonic(&self) -> SimInstant {
         SimInstant::from_millis(self.boot_instant.elapsed().as_millis() as u64)
     }
@@ -66,7 +77,11 @@ impl BrainHost {
 
     fn publish_snapshot(&mut self) {
         self.sync_search();
-        self.workers.sync_ticket(self.state.active_list_ticket());
+        self.workers.sync_ticket(
+            self.state
+                .active_list_ticket()
+                .or_else(|| self.state.active_grid_query().map(|(t, ..)| t)),
+        );
         let mut snapshot = self.state.snapshot();
         self.script_snapshot(&mut snapshot);
         self.mailbox.publish(BrainToUi::Snapshot(snapshot));
@@ -89,7 +104,21 @@ impl BrainHost {
                             .any(|cmd| cmd.mode == cast_plugin_api::CommandMode::InlineProvider)
                     })
             })
-            .map(|(id, plugin)| (id.clone(), plugin.inline_query(query, wall)))
+            .map(|(id, plugin)| {
+                let calculator = matches!(id.as_str(), "builtin.calc" | "builtin.math" | "builtin.calc-history");
+                let mut answer = if calculator && !self.state.config().search.show_calculator {
+                    None
+                } else {
+                    plugin.inline_query(query, wall)
+                };
+                if calculator
+                    && self.state.plugins().is_active(&PluginId::new("builtin.numbers"))
+                    && let Some(answer) = &mut answer
+                {
+                    cast_plugins_builtin::format_answer(self.state.config(), answer);
+                }
+                (id.clone(), answer)
+            })
             .collect();
         self.state.set_inline_results(ticket, results);
     }
@@ -187,39 +216,215 @@ impl BrainHost {
                 }
             }
             IpcRequest::ReloadConfig | IpcRequest::Doctor => unreachable!("handled outside brain"),
-            IpcRequest::OpenDeeplink { url } => {
-                if !self.state.show(origin, now, wall) {
-                    return error("hidden", "Show suppressed");
+            IpcRequest::PluginGrant { plugin_id } => {
+                let pid = PluginId::new(&plugin_id);
+                if pid.is_builtin() {
+                    return error("invalid_plugin", "Built-in plugins do not require grants");
                 }
-                self.state.request_confirmation(
-                    "Open External Deeplink?".into(),
-                    format!("Target: {url}"),
-                    "Confirm".into(),
-                    false,
-                    CoreEffect::CopyToClipboard {
-                        text: url,
-                        concealed: false,
-                    },
-                    now,
-                );
-                self.publish_snapshot();
+                let discovered = self
+                    .workers
+                    .extensions
+                    .get(&pid)
+                    .cloned()
+                    .or_else(|| {
+                        extensions::discover_for_config(self.state.config(), profile)
+                            .into_iter()
+                            .find(|ext| ext.manifest.id == pid)
+                    });
+                let Some(ext) = discovered else {
+                    return error("not_found", &format!("Extension '{plugin_id}' not found"));
+                };
+                let cap_hash = ext.manifest.capabilities.canonical_hash();
+                let saved = self.store.lock().unwrap().as_ref().map(|db| {
+                    db.upsert_ext_grant(&plugin_id, &cap_hash, wall.epoch_secs())
+                });
+                match saved {
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => return error("storage_error", &e.to_string()),
+                    None => return error("storage_unavailable", "Store unavailable"),
+                }
+                if let Err(msg) = self.reload_catalog_inline() {
+                    return error("reload_failed", &msg);
+                }
                 IpcResponse::Ok {
-                    message: Some("confirmation opened".into()),
+                    message: Some(format!("granted {plugin_id}")),
                     data: None,
                 }
             }
-            IpcRequest::RunCommand { stable_key, .. } => IpcResponse::Ok {
-                message: Some(format!("queued {stable_key}")),
-                data: None,
-            },
+            IpcRequest::PluginRevoke { plugin_id } => {
+                let pid = PluginId::new(&plugin_id);
+                if pid.is_builtin() {
+                    return error("invalid_plugin", "Built-in plugins cannot be revoked");
+                }
+                let revoked = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|db| db.revoke_ext_grant(&plugin_id));
+                match revoked {
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => return error("storage_error", &e.to_string()),
+                    None => return error("storage_unavailable", "Store unavailable"),
+                }
+                self.workers.extensions.terminate(&pid);
+                if let Err(msg) = self.reload_catalog_inline() {
+                    return error("reload_failed", &msg);
+                }
+                IpcResponse::Ok {
+                    message: Some(format!("revoked {plugin_id}")),
+                    data: None,
+                }
+            }
+            IpcRequest::OpenDeeplink { url } => {
+                let parsed = match cast_cli_args::parse_deeplink(&url) {
+                    Ok(p) => p,
+                    Err(err) => return error("invalid_deeplink", &err.to_string()),
+                };
+                match parsed {
+                    cast_cli_args::ParsedDeeplink::OAuthCallback { state, code } => {
+                        match self.workers.extensions.complete_oauth_callback(&state, &code) {
+                            Ok(()) => {
+                                self.state.show_hud("OAuth authorization received");
+                                self.publish_snapshot();
+                                IpcResponse::Ok {
+                                    message: Some("oauth callback delivered".into()),
+                                    data: None,
+                                }
+                            }
+                            Err(msg) => error("oauth_failed", &msg),
+                        }
+                    }
+                    cast_cli_args::ParsedDeeplink::OpenSearch { query } => {
+                        if !self.state.show(origin, now, wall) {
+                            return error("hidden", "Show suppressed");
+                        }
+                        if let Some(q) = query
+                            && let Some(session_id) = self.state.snapshot().session_id
+                            && let Some(cast_protocol::ViewNode::List { frame_id, .. }) =
+                                self.state.snapshot().active_view
+                        {
+                            self.handle_intent(UiIntent::QueryChanged {
+                                session_id,
+                                frame_id,
+                                query: q,
+                            });
+                            return IpcResponse::Ok {
+                                message: Some("search opened".into()),
+                                data: None,
+                            };
+                        }
+                        self.publish_snapshot();
+                        IpcResponse::Ok {
+                            message: Some("search opened".into()),
+                            data: None,
+                        }
+                    }
+                    cast_cli_args::ParsedDeeplink::RunCommand { stable_key, query } => {
+                        let key = cast_protocol::StableCommandKey(stable_key.clone());
+                        let Some(entry) = self
+                            .state
+                            .catalog_entries()
+                            .find(|e| e.stable_key == key)
+                            .cloned()
+                        else {
+                            return error("not_found", &format!("Command '{stable_key}' not found"));
+                        };
+                        if !self.state.plugins().is_active(&entry.plugin_id) {
+                            return error(
+                                "unavailable",
+                                &format!("Plugin '{}' is not active", entry.plugin_id.as_str()),
+                            );
+                        }
+                        let Some(primary_action) = entry.actions.first() else {
+                            return error("unavailable", "Command has no primary action");
+                        };
+                        if !self.state.show(origin, now, wall) {
+                            return error("hidden", "Show suppressed");
+                        }
+                        let pending_effect = CoreEffect::ExecutePluginAction {
+                            plugin_id: entry.plugin_id,
+                            stable_key: key,
+                            action_id: primary_action.id.clone(),
+                            payload: entry.payload,
+                            fallback_text: query,
+                        };
+                        self.state.request_confirmation(
+                            format!("Run {}?", entry.title),
+                            format!("Deeplink target: {stable_key}"),
+                            "Run".into(),
+                            primary_action.destructive,
+                            pending_effect,
+                            now,
+                        );
+                        self.publish_snapshot();
+                        IpcResponse::Ok {
+                            message: Some("confirmation opened".into()),
+                            data: None,
+                        }
+                    }
+                    cast_cli_args::ParsedDeeplink::ExtensionCommand {
+                        plugin_id,
+                        command_id,
+                        arguments,
+                        fallback_text,
+                        launch_context,
+                    } => {
+                        let pid = PluginId::new(plugin_id.clone());
+                        if !self.state.plugins().is_active(&pid) {
+                            return error(
+                                "unavailable",
+                                &format!(
+                                    "Extension '{plugin_id}' is not installed or not authorized"
+                                ),
+                            );
+                        }
+                        let key = cast_protocol::StableCommandKey::new(&plugin_id, &command_id);
+                        let mut payload = arguments;
+                        if let Some(ctx) = launch_context {
+                            payload.insert("__launch_context__".into(), ctx);
+                        }
+                        if !self.state.show(origin, now, wall) {
+                            return error("hidden", "Show suppressed");
+                        }
+                        let pending_effect = CoreEffect::ExecutePluginAction {
+                            plugin_id: pid,
+                            stable_key: key,
+                            action_id: cast_protocol::ActionId("run".into()),
+                            payload,
+                            fallback_text,
+                        };
+                        self.state.request_confirmation(
+                            "Run Extension Command?".into(),
+                            format!("Extension: {plugin_id}\nCommand: {command_id}"),
+                            "Run".into(),
+                            false,
+                            pending_effect,
+                            now,
+                        );
+                        self.publish_snapshot();
+                        IpcResponse::Ok {
+                            message: Some("confirmation opened".into()),
+                            data: None,
+                        }
+                    }
+                }
+            }
+            IpcRequest::RunCommand { stable_key, args } => {
+                if !args.is_empty() {
+                    return error("unsupported_args", "Command arguments are not supported");
+                }
+                self.run_command(&stable_key, origin)
+            }
         }
     }
 }
 
 fn config_path() -> PathBuf {
-    std::env::var("AEROCAST_CONFIG")
+    std::env::var_os("AEROCAST_CONFIG")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|_| {
+        .unwrap_or_else(|| {
             dirs::home_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join(".aerocast.toml")
@@ -260,46 +465,17 @@ fn store_path() -> PathBuf {
     }
 }
 
-/// Statically indexes external `plugin.toml` / `package.json` manifests without running any code (`I11`).
-fn index_external_manifests(manifests: &mut Vec<PluginManifest>, profile: OsProfile) {
-    let dir = dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("aerocast/plugins");
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        let toml_path = p.join("plugin.toml");
-        let pkg_path = p.join("package.json");
-        let manifest = if toml_path.exists() {
-            std::fs::read_to_string(&toml_path)
-                .ok()
-                .and_then(|s| PluginManifest::from_toml_str(&s).ok())
-        } else if pkg_path.exists() {
-            std::fs::read_to_string(&pkg_path)
-                .ok()
-                .and_then(|s| PluginManifest::from_raycast_package_json(&s).ok())
-        } else {
-            None
-        };
-        if let Some(m) = manifest {
-            if let Err(e) = m.validate_external() {
-                tracing::warn!("rejected external manifest at {}: {e}", p.display());
-                continue;
-            }
-            if !m.supports_profile(profile) {
-                continue;
-            }
-            manifests.push(m);
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 enum CatalogLoad {
     Startup,
     Reload,
+}
+
+pub(crate) struct StagedCatalog {
+    pub(crate) state: LauncherState,
+    pub(crate) plugins: Providers,
+    pub(crate) discovered: Vec<cast_ext_host::DiscoveredExtension>,
+    pub(crate) auto_expand: Vec<(String, String)>,
 }
 
 fn stage(
@@ -307,9 +483,12 @@ fn stage(
     backend: &Arc<dyn PlatformBackend>,
     store: &Database,
     mode: CatalogLoad,
-) -> Result<(LauncherState, Providers), String> {
-    let mut manifests = Vec::new();
-    index_external_manifests(&mut manifests, backend.profile());
+) -> Result<StagedCatalog, String> {
+    let discovered = extensions::discover_for_config(&config, backend.profile());
+    let manifests: Vec<PluginManifest> = discovered
+        .iter()
+        .map(|ext| ext.manifest.clone())
+        .collect();
     let grants = store
         .lock()
         .unwrap()
@@ -318,25 +497,51 @@ fn stage(
         .transpose()
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
-    index_catalog(config, backend, manifests, &grants, mode)
+    let snippets = match mode {
+        CatalogLoad::Startup => SnippetsPlugin::load(&config).unwrap_or_else(|error| {
+            tracing::warn!("{error}");
+            SnippetsPlugin::default()
+        }),
+        CatalogLoad::Reload => SnippetsPlugin::load(&config)?,
+    };
+    let auto_expand = snippets.auto_expand_entries();
+    let (state, plugins) =
+        index_catalog_with_snippets(config, backend, manifests, &grants, snippets)?;
+    Ok(StagedCatalog {
+        state,
+        plugins,
+        discovered,
+        auto_expand,
+    })
 }
 
 fn index_catalog(
     config: AeroCastConfig,
     backend: &Arc<dyn PlatformBackend>,
-    mut manifests: Vec<PluginManifest>,
+    manifests: Vec<PluginManifest>,
     grants: &HashMap<String, [u8; 32]>,
     mode: CatalogLoad,
 ) -> Result<(LauncherState, Providers), String> {
+    let snippets = match mode {
+        CatalogLoad::Startup => SnippetsPlugin::load(&config).unwrap_or_else(|error| {
+            tracing::warn!("{error}");
+            SnippetsPlugin::default()
+        }),
+        CatalogLoad::Reload => SnippetsPlugin::load(&config)?,
+    };
+    index_catalog_with_snippets(config, backend, manifests, grants, snippets)
+}
+
+fn index_catalog_with_snippets(
+    config: AeroCastConfig,
+    backend: &Arc<dyn PlatformBackend>,
+    mut manifests: Vec<PluginManifest>,
+    grants: &HashMap<String, [u8; 32]>,
+    snippets: SnippetsPlugin,
+) -> Result<(LauncherState, Providers), String> {
     let mut state = LauncherState::new(config.clone(), backend.capabilities());
     let mut plugins = Providers::new();
-    let builtins = match mode {
-        CatalogLoad::Startup => default_builtin_plugins(backend.clone(), config),
-        CatalogLoad::Reload => {
-            let snippets = SnippetsPlugin::load(&config)?;
-            builtins_with_snippets(backend.clone(), config, snippets)
-        }
-    };
+    let builtins = builtins_with_snippets(backend.clone(), config, snippets);
     for plugin in builtins {
         let manifest = plugin.manifest();
         plugins.insert(manifest.id.clone(), plugin.into());
@@ -346,6 +551,22 @@ fn index_catalog(
     plugins.retain(|id, _| state.plugins().is_active(id));
     for (id, plugin) in &plugins {
         state.set_plugin_entries(id, plugin.root_items(), SimWallTime(0))?;
+    }
+    let active_external_manifests: Vec<PluginManifest> = state
+        .plugins()
+        .iter()
+        .filter(|p| !p.manifest.id.is_builtin() && state.plugins().is_active(&p.manifest.id))
+        .map(|p| p.manifest.clone())
+        .collect();
+    for manifest in active_external_manifests {
+        let entries = extensions::catalog_entries_for_manifest(&manifest);
+        state.set_plugin_entries(&manifest.id, entries, SimWallTime(0))?;
+    }
+    if let Some(editor) = plugins.get_mut(&PluginId::new("builtin.shortcuts")) {
+        Arc::get_mut(editor).expect("unpublished provider").set_shortcut_targets(
+            &mut state.root_catalog_entries().filter(|e| !e.actions.is_empty())
+                .map(|e| (&e.stable_key, e.title.as_str())),
+        );
     }
     Ok((state, plugins))
 }
@@ -412,6 +633,7 @@ fn dispatch(
                 data: Some(serde_json::json!({
                     "version": env!("CARGO_PKG_VERSION"), "profile": format!("{profile:?}"),
                     "capabilities": format!("{capabilities:?}"), "hotkey": brain.state.config().general.hotkey,
+                    "command_hotkeys": brain.state.config().hotkeys,
                     "apps_discovered": app_count, "socket": default_socket_path().display().to_string(),
                     "zero_boot_lazy_plugins": true, "linux": linux,
                     "clipboard":brain.history_status(),
@@ -421,7 +643,7 @@ fn dispatch(
         _ => {
             let origin = if matches!(
                 req,
-                IpcRequest::Show | IpcRequest::Toggle | IpcRequest::OpenDeeplink { .. }
+                IpcRequest::Show | IpcRequest::Toggle | IpcRequest::OpenDeeplink { .. } | IpcRequest::RunCommand { .. }
             ) {
                 backend.frontmost_app()
             } else {
@@ -469,14 +691,23 @@ fn main() {
     });
 
     let store = Arc::new(Mutex::new(Store::open(&store_path()).ok()));
-    let (mut state, plugins) = match stage(config.clone(), &backend, &store, CatalogLoad::Startup) {
-        Ok(pair) => pair,
+    let staged = match stage(config.clone(), &backend, &store, CatalogLoad::Startup) {
+        Ok(staged) => staged,
         Err(err) => {
             tracing::error!("Cannot initialize plugin catalog: {err}");
             return;
         }
     };
+    let StagedCatalog {
+        mut state,
+        plugins,
+        discovered,
+        auto_expand,
+    } = staged;
     if let Some(st) = store.lock().unwrap().as_ref() {
+        if let Ok(keys) = st.load_favorites() {
+            state.set_favorites(keys);
+        }
         if let Ok(raw) = st.load_frecency() {
             let map = raw
                 .into_iter()
@@ -542,6 +773,14 @@ fn main() {
         sender: sender.clone(),
         mailbox: mailbox.clone(),
     };
+    brain.workers.extensions.set_discovered(discovered);
+    brain.workers.extensions.update_policy(brain.state.config());
+    brain.workers.expander = expander::AutoExpander::from_config(
+        brain.state.config(),
+        backend.profile(),
+        auto_expand,
+    );
+    brain.apply_theme();
     brain.start_history();
     std::thread::spawn(move || {
         loop {
@@ -561,7 +800,7 @@ fn main() {
     });
     sender.watch(backend.clone(), mailbox.clone());
     #[cfg(target_os = "macos")]
-    let hotkey = (sender.clone(), backend.clone(), store.clone());
+    hotkeys::mac::start(&mailbox, sender.clone(), backend.clone(), config.general.hotkey.clone());
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -577,30 +816,6 @@ fn main() {
             }
         });
     });
-
-    #[cfg(target_os = "macos")]
-    {
-        let hotkey_spec = config.general.hotkey.clone();
-        let (tx, rx) = std::sync::mpsc::sync_channel(4);
-        std::thread::spawn(move || {
-            for () in rx {
-                dispatch(&hotkey.0, &hotkey.1, &hotkey.2, IpcRequest::Toggle);
-            }
-        });
-        mailbox.set_on_ready(move || {
-            cast_backend_macos::configure_accessory_app();
-            if let Err(e) = cast_backend_macos::register_global_hotkey(
-                &hotkey_spec,
-                Box::new(move || {
-                    let _ = tx.try_send(());
-                }),
-            ) {
-                tracing::warn!("global hotkey registration warning: {e}");
-            } else {
-                tracing::info!("registered global hotkey '{hotkey_spec}'");
-            }
-        });
-    }
 
     // Run native GPUI overlay on main thread
     run_overlay_app_with_options(

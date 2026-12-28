@@ -73,6 +73,7 @@ fn private_keys_never_fall_through_and_ctrl_c_cancels() {
         title: String::new(),
         submit_label: String::new(),
         fields: vec![],
+        focused_index: 0,
         validation_errors: Default::default(),
     };
     for key in ["ctrl-k", "tab", "right", "enter", "ctrl-c"] {

@@ -13,7 +13,9 @@ cast-cli-args.workspace = true
 cast-ipc.workspace = true
 cast-plugin-api.workspace = true
 cast-protocol.workspace = true
+cast-storage.workspace = true
 clap.workspace = true
+dirs.workspace = true
 serde_json.workspace = true
 
 [lints]

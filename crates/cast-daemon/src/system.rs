@@ -32,7 +32,7 @@ impl BrainSender {
         let result = load_config(backend.profile()).and_then(|cfg| stage(cfg, backend, store, CatalogLoad::Reload));
         match result {
             Err(e) => error("config_invalid", &e),
-            Ok(pair) => self.request(move |brain| brain.commit_reload(ticket, pair)),
+            Ok(staged) => self.request(move |brain| brain.commit_reload_staged(ticket, staged)),
         }
     }
 
@@ -67,20 +67,53 @@ impl BrainHost {
         ticket: ReloadTicket,
         (staged, plugins): (LauncherState, Providers),
     ) -> IpcResponse {
+        let auto_expand = SnippetsPlugin::load(staged.config())
+            .map(|s| s.auto_expand_entries())
+            .unwrap_or_default();
+        self.commit_reload_staged(
+            ticket,
+            StagedCatalog {
+                state: staged,
+                plugins,
+                discovered: Vec::new(),
+                auto_expand,
+            },
+        )
+    }
+
+    pub(crate) fn commit_reload_staged(
+        &mut self,
+        ticket: ReloadTicket,
+        staged: StagedCatalog,
+    ) -> IpcResponse {
         if self.state.is_locked()
             || self.state.lock_epoch() != ticket.epoch
             || self.sender.reload_ticket() != ticket
         {
             return error("stale_reload", "Session or config changed");
         }
-        if staged.config().general.hotkey != self.state.config().general.hotkey {
+        if cast_platform::hotkey::canonical(&staged.state.config().general.hotkey).ok()
+            != cast_platform::hotkey::canonical(&self.state.config().general.hotkey).ok()
+        {
             return error("restart_required", "Hotkey changes require a restart");
         }
         self.workers.invalidate();
+        self.workers.extensions.terminate_all();
+        self.workers.expander.clear();
         self.reset_scripts();
         self.state
-            .install_catalog(staged, self.now_monotonic(), self.now_wall());
-        self.plugins = plugins;
+            .install_catalog(staged.state, self.now_monotonic(), self.now_wall());
+        self.plugins = staged.plugins;
+        self.workers.extensions.set_discovered(staged.discovered);
+        self.workers.extensions.update_policy(self.state.config());
+        self.workers.expander.reload(
+            self.state.config(),
+            self.backend.profile(),
+            staged.auto_expand,
+        );
+        self.apply_theme();
+        #[cfg(target_os = "macos")]
+        crate::hotkeys::mac::refresh(&self.state);
         self.init_history();
         self.state
             .show_toast(ToastStyle::Success, "Config reloaded", None);
@@ -88,6 +121,20 @@ impl BrainHost {
         IpcResponse::Ok {
             message: Some("config reloaded".into()),
             data: None,
+        }
+    }
+
+    pub(crate) fn reload_catalog_inline(&mut self) -> Result<(), String> {
+        let staged = stage(
+            self.state.config().clone(),
+            &self.backend,
+            &self.store,
+            CatalogLoad::Reload,
+        )?;
+        let ticket = self.sender.reload_ticket();
+        match self.commit_reload_staged(ticket, staged) {
+            IpcResponse::Ok { .. } => Ok(()),
+            IpcResponse::Error { message, .. } => Err(message),
         }
     }
 }
@@ -305,14 +352,22 @@ impl BrainHost {
         });
     }
 
-    pub(super) fn system_command(&mut self, command: Command) {
+    pub(crate) fn system_command(&mut self, command: Command) {
+        let plugin = PluginId::new("builtin.system");
+        if self.state.is_locked() || !self.state.plugins().is_active(&plugin) {
+            return;
+        }
+        if matches!(command, Command::Perform(SystemAction::Confetti)) {
+            self.mailbox.publish(BrainToUi::Confetti {
+                lock_epoch: self.state.lock_epoch(),
+            });
+            self.state.show_hud("Confetti!");
+            self.publish_snapshot();
+            return;
+        }
         let Some((ticket, _)) = self.state.active_root_query() else {
             return;
         };
-        let plugin = PluginId::new("builtin.system");
-        if !self.state.plugins().is_active(&plugin) {
-            return;
-        }
         let cancelled = self.action_cancellation(true);
         let reload_ticket = self.sender.reload_ticket();
         let backend = self.backend.clone();

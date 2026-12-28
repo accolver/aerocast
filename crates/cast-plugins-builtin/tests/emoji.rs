@@ -169,7 +169,7 @@ fn configured_launcher(
 ) -> LauncherState {
     let mut s = LauncherState::new(config, BackendCapabilities::all());
     s.configure_plugins(
-        [EmojiPlugin.manifest(), CalcPlugin("USD".into()).manifest()],
+        [EmojiPlugin.manifest(), CalcPlugin("USD".into(), Default::default()).manifest()],
         &HashMap::new(),
     )
     .unwrap();
@@ -209,7 +209,7 @@ fn custom_prefix_filters_fallbacks_and_obeys_result_limit() {
     assert_eq!(first, search(&mut s, "glyph "));
     assert!(search(&mut s, "glyph nonexistentqwerty").is_empty());
     let ticket = s.active_root_query().unwrap().0;
-    let calc = CalcPlugin("USD".into()).inline_query("2+2", SimWallTime(13)).unwrap();
+    let calc = CalcPlugin("USD".into(), Default::default()).inline_query("2+2", SimWallTime(13)).unwrap();
     s.set_inline_results(ticket, [(calc.plugin_id.clone(), Some(calc))]);
     assert!(
         matches!(s.snapshot().active_view, Some(ViewNode::List{sections,..}) if sections.is_empty())

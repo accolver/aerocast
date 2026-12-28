@@ -88,4 +88,17 @@ impl SystemActionsBackend for MacOsBackend {
             })
             .collect())
     }
+    fn disks(&self, cancelled: &dyn Fn() -> bool) -> Result<Vec<String>, String> {
+        check_cancelled(cancelled)?;
+        let raw = Native(cancelled).run(
+            "/usr/sbin/diskutil",
+            &["list", "-plist", "external", "physical"],
+        )?;
+        Ok(super::capabilities::parse_diskutil_plist(&raw))
+    }
+    fn battery_status(&self, cancelled: &dyn Fn() -> bool) -> Result<String, String> {
+        check_cancelled(cancelled)?;
+        let raw = Native(cancelled).run("/usr/bin/pmset", &["-g", "batt"])?;
+        super::capabilities::parse_pmset_batt(&raw)
+    }
 }

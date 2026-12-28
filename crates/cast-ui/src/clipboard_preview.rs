@@ -1,6 +1,7 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gpui::{RenderImage, Window};
+use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 #[derive(Default)]
@@ -18,42 +19,85 @@ impl PreviewImageCache {
         }
     }
 
-    fn get_or_decode(
+    fn get_or_decode_envelope(
         &mut self,
-        thumb_line: &str,
+        value: &str,
         window: &mut Window,
     ) -> Option<(u32, u32, Arc<RenderImage>)> {
-        if self.key.as_str() == thumb_line {
+        let thumb_line = value.split('\n').nth(1).unwrap_or("");
+        let cache_key = if !thumb_line.is_empty() && (thumb_line.starts_with("J:") || thumb_line.starts_with("P:")) {
+            thumb_line
+        } else {
+            value
+        };
+        if self.key.as_str() == cache_key {
             return self.image.clone();
         }
         self.purge(window);
-        let decoded = decode_jpeg_thumb(thumb_line)?;
-        self.key = Zeroizing::new(thumb_line.to_owned());
+        let decoded = decode_jpeg_thumb(thumb_line)
+            .or_else(|| decode_prefixed_png_thumb(thumb_line))
+            .or_else(|| decode_envelope_png(value))?;
+        self.key = Zeroizing::new(cache_key.to_owned());
+        self.image = Some(decoded.clone());
+        Some(decoded)
+    }
+
+    fn get_or_decode_file(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+    ) -> Option<(u32, u32, Arc<RenderImage>)> {
+        let cache_key = format!("file:{}", path.display());
+        if self.key.as_str() == cache_key {
+            return self.image.clone();
+        }
+        self.purge(window);
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > 8 * 1024 * 1024 {
+            return None;
+        }
+        let bytes = Zeroizing::new(std::fs::read(path).ok()?);
+        let format = match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("png") => image::ImageFormat::Png,
+            Some("jpg" | "jpeg") => image::ImageFormat::Jpeg,
+            _ => return None,
+        };
+        let decoded = decode_image_bytes(&bytes, format, 4096, 16 * 1024 * 1024)?;
+        self.key = Zeroizing::new(cache_key);
         self.image = Some(decoded.clone());
         Some(decoded)
     }
 }
 
-fn decode_jpeg_thumb(thumb_line: &str) -> Option<(u32, u32, Arc<RenderImage>)> {
-    let rest = thumb_line.strip_prefix("J:")?;
-    let mut parts = rest.splitn(3, ':');
-    let w = parts.next()?.parse::<u32>().ok()?;
-    let h = parts.next()?.parse::<u32>().ok()?;
-    if !(1..=512).contains(&w) || !(1..=512).contains(&h) {
+fn decode_image_bytes(
+    bytes: &[u8],
+    format: image::ImageFormat,
+    max_dim: u32,
+    max_alloc: u64,
+) -> Option<(u32, u32, Arc<RenderImage>)> {
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_dim);
+    limits.max_image_height = Some(max_dim);
+    limits.max_alloc = Some(max_alloc);
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?;
+    let (orig_w, orig_h) = (decoded.width(), decoded.height());
+    let thumb = if orig_w > 512 || orig_h > 512 {
+        decoded.thumbnail(512, 512)
+    } else {
+        decoded
+    };
+    let rgba = thumb.into_rgba8();
+    let (rw, rh) = rgba.dimensions();
+    if rw == 0 || rh == 0 {
         return None;
     }
-    let jpeg_bytes = Zeroizing::new(STANDARD.decode(parts.next()?).ok()?);
-    let mut reader = image::ImageReader::with_format(
-        std::io::Cursor::new(&*jpeg_bytes),
-        image::ImageFormat::Jpeg,
-    );
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(512);
-    limits.max_image_height = Some(512);
-    limits.max_alloc = Some(4 * 1024 * 1024);
-    reader.limits(limits);
-    let rgba = reader.decode().ok()?.into_rgba8();
-    let (rw, rh) = rgba.dimensions();
     let mut bgra = Vec::with_capacity((rw * rh * 4) as usize);
     for px in rgba.as_raw().chunks_exact(4) {
         bgra.push(px[2]); // B
@@ -65,7 +109,55 @@ fn decode_jpeg_thumb(thumb_line: &str) -> Option<(u32, u32, Arc<RenderImage>)> {
     let render = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
         buf
     )]));
+    Some((rw, rh, render))
+}
+
+fn decode_jpeg_thumb(thumb_line: &str) -> Option<(u32, u32, Arc<RenderImage>)> {
+    let rest = thumb_line.strip_prefix("J:")?;
+    let mut parts = rest.splitn(3, ':');
+    let w = parts.next()?.parse::<u32>().ok()?;
+    let h = parts.next()?.parse::<u32>().ok()?;
+    if !(1..=512).contains(&w) || !(1..=512).contains(&h) {
+        return None;
+    }
+    let jpeg_bytes = Zeroizing::new(STANDARD.decode(parts.next()?).ok()?);
+    let (_, _, render) = decode_image_bytes(&jpeg_bytes, image::ImageFormat::Jpeg, 512, 4 * 1024 * 1024)?;
     Some((w, h, render))
+}
+
+fn decode_prefixed_png_thumb(thumb_line: &str) -> Option<(u32, u32, Arc<RenderImage>)> {
+    let rest = thumb_line.strip_prefix("P:")?;
+    let png_bytes = Zeroizing::new(STANDARD.decode(rest.trim()).ok()?);
+    decode_image_bytes(&png_bytes, image::ImageFormat::Png, 4096, 16 * 1024 * 1024)
+}
+
+fn decode_envelope_png(value: &str) -> Option<(u32, u32, Arc<RenderImage>)> {
+    if !value.starts_with("\0PNG ") {
+        return None;
+    }
+    let lines: Vec<&str> = value.split('\n').collect();
+    let png_b64 = match lines.as_slice() {
+        [_, thumb, b64]
+            if thumb.contains(':')
+                && !b64.is_empty()
+                && !b64.starts_with("OCR:")
+                && !b64.contains(':') =>
+        {
+            *b64
+        }
+        [_, thumb, ocr, b64]
+            if thumb.contains(':')
+                && ocr.starts_with("OCR:")
+                && !b64.is_empty()
+                && !b64.starts_with("OCR:")
+                && !b64.contains(':') =>
+        {
+            *b64
+        }
+        _ => return None,
+    };
+    let png_bytes = Zeroizing::new(STANDARD.decode(png_b64).ok()?);
+    decode_image_bytes(&png_bytes, image::ImageFormat::Png, 4096, 16 * 1024 * 1024)
 }
 
 /// Legacy fallback for 24x24 raw RGB thumbnails stored before JPEG preview encoding.
@@ -114,12 +206,350 @@ fn ocr_snippet(value: &str) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub alpha: Option<u8>,
+}
+
+impl ParsedColor {
+    pub(crate) fn rgb_u32(&self) -> u32 {
+        ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
+    }
+
+    pub(crate) fn hex_string(&self) -> String {
+        match self.alpha {
+            Some(a) => format!("#{:02X}{:02X}{:02X}{:02X}", self.r, self.g, self.b, a),
+            None => format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b),
+        }
+    }
+
+    pub(crate) fn rgb_string(&self) -> String {
+        match self.alpha {
+            Some(a) => {
+                let af = (a as f32 / 255.0 * 100.0).round() / 100.0;
+                format!("rgba({}, {}, {}, {af:.2})", self.r, self.g, self.b)
+            }
+            None => format!("rgb({}, {}, {})", self.r, self.g, self.b),
+        }
+    }
+
+    pub(crate) fn hsl_string(&self) -> String {
+        let (h, s, l) = rgb_to_hsl(self.r, self.g, self.b);
+        format!("hsl({h}°, {s}%, {l}%)")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClipboardPreviewKind {
+    Image {
+        dimensions: String,
+        has_ocr: bool,
+    },
+    Color(ParsedColor),
+    Url {
+        scheme: String,
+        host: String,
+    },
+    File {
+        name: String,
+        size_bytes: u64,
+        is_dir: bool,
+        is_image_file: bool,
+        path: PathBuf,
+    },
+    PlainText,
+}
+
+pub(crate) fn classify_preview(value: &str) -> ClipboardPreviewKind {
+    if value.starts_with("\0PNG ") {
+        let header = value
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('\0');
+        let dimensions = header
+            .strip_prefix("PNG")
+            .unwrap_or(header)
+            .trim()
+            .to_owned();
+        return ClipboardPreviewKind::Image {
+            dimensions,
+            has_ocr: ocr_snippet(value).is_some(),
+        };
+    }
+    if let Some(color) = parse_color(value) {
+        return ClipboardPreviewKind::Color(color);
+    }
+    if let Some((scheme, host)) = parse_http_url(value) {
+        return ClipboardPreviewKind::Url { scheme, host };
+    }
+    if let Some((name, size_bytes, is_dir, is_image_file, path)) = classify_local_file(value) {
+        return ClipboardPreviewKind::File {
+            name,
+            size_bytes,
+            is_dir,
+            is_image_file,
+            path,
+        };
+    }
+    ClipboardPreviewKind::PlainText
+}
+
+pub(crate) fn parse_color(input: &str) -> Option<ParsedColor> {
+    let s = input.trim();
+    if let Some(hex) = s.strip_prefix('#') {
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        return match hex.len() {
+            3 => {
+                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+                Some(ParsedColor { r, g, b, alpha: None })
+            }
+            4 => {
+                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+                let a = u8::from_str_radix(&hex[3..4], 16).ok()? * 17;
+                Some(ParsedColor { r, g, b, alpha: Some(a) })
+            }
+            6 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                Some(ParsedColor { r, g, b, alpha: None })
+            }
+            8 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+                Some(ParsedColor { r, g, b, alpha: Some(a) })
+            }
+            _ => None,
+        };
+    }
+
+    let lower = s.to_ascii_lowercase();
+    if let Some(inner) = lower
+        .strip_prefix("rgb(")
+        .or_else(|| lower.strip_prefix("rgba("))
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner
+            .split([',', '/'])
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.len() != 3 && parts.len() != 4 {
+            return None;
+        }
+        let r = parts[0].parse::<u8>().ok()?;
+        let g = parts[1].parse::<u8>().ok()?;
+        let b = parts[2].parse::<u8>().ok()?;
+        let alpha = if parts.len() == 4 {
+            Some(parse_alpha_component(parts[3])?)
+        } else {
+            None
+        };
+        return Some(ParsedColor { r, g, b, alpha });
+    }
+
+    if let Some(inner) = lower
+        .strip_prefix("hsl(")
+        .or_else(|| lower.strip_prefix("hsla("))
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner
+            .split([',', '/'])
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.len() != 3 && parts.len() != 4 {
+            return None;
+        }
+        let h_str = parts[0].trim_end_matches("deg").trim_end_matches('°');
+        let h = h_str.parse::<f32>().ok()?;
+        let sat = parts[1].strip_suffix('%')?.trim().parse::<f32>().ok()?;
+        let lig = parts[2].strip_suffix('%')?.trim().parse::<f32>().ok()?;
+        if !(0.0..=360.0).contains(&h) || !(0.0..=100.0).contains(&sat) || !(0.0..=100.0).contains(&lig)
+        {
+            return None;
+        }
+        let (r, g, b) = hsl_to_rgb(h, sat / 100.0, lig / 100.0);
+        let alpha = if parts.len() == 4 {
+            Some(parse_alpha_component(parts[3])?)
+        } else {
+            None
+        };
+        return Some(ParsedColor { r, g, b, alpha });
+    }
+
+    None
+}
+
+fn parse_alpha_component(raw: &str) -> Option<u8> {
+    if let Some(pct) = raw.strip_suffix('%') {
+        let v = pct.trim().parse::<f32>().ok()?;
+        if !(0.0..=100.0).contains(&v) {
+            return None;
+        }
+        Some(((v / 100.0) * 255.0).round().clamp(0.0, 255.0) as u8)
+    } else {
+        let v = raw.parse::<f32>().ok()?;
+        if !(0.0..=1.0).contains(&v) {
+            return None;
+        }
+        Some((v * 255.0).round().clamp(0.0, 255.0) as u8)
+    }
+}
+
+fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (u16, u8, u8) {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let l = (max + min) * 0.5;
+    let delta = max - min;
+    if delta < f32::EPSILON {
+        return (0, 0, (l * 100.0).round() as u8);
+    }
+    let s = if l > 0.5 {
+        delta / (2.0 - max - min)
+    } else {
+        delta / (max + min)
+    };
+    let mut h = if (max - rf).abs() < f32::EPSILON {
+        ((gf - bf) / delta) + if gf < bf { 6.0 } else { 0.0 }
+    } else if (max - gf).abs() < f32::EPSILON {
+        ((bf - rf) / delta) + 2.0
+    } else {
+        ((rf - gf) / delta) + 4.0
+    };
+    h *= 60.0;
+    (
+        (h.round() as u16) % 360,
+        (s * 100.0).round().clamp(0.0, 100.0) as u8,
+        (l * 100.0).round().clamp(0.0, 100.0) as u8,
+    )
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (u8, u8, u8) {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let h_prime = (h % 360.0) / 60.0;
+    let x = c * (1.0 - (h_prime % 2.0 - 1.0).abs());
+    let (r1, g1, b1) = match h_prime as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c * 0.5;
+    (
+        ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+pub(crate) fn parse_http_url(input: &str) -> Option<(String, String)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (scheme, rest) = if let Some(r) = lower.strip_prefix("https://") {
+        ("HTTPS", r)
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        ("HTTP", r)
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if host_port.starts_with('[') {
+        host_port.split(']').next().unwrap_or("").trim_start_matches('[')
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let valid_host = host == "localhost"
+        || (host.contains('.') && host.split('.').all(|label| !label.is_empty()));
+    valid_host.then(|| (scheme.to_owned(), host.to_owned()))
+}
+
+fn classify_local_file(input: &str) -> Option<(String, u64, bool, bool, PathBuf)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\0') {
+        return None;
+    }
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = std::env::var_os("HOME")?;
+        PathBuf::from(home).join(rest)
+    } else if trimmed.starts_with('/') {
+        PathBuf::from(trimmed)
+    } else {
+        return None;
+    };
+    let meta = std::fs::metadata(&expanded).ok()?;
+    let is_dir = meta.is_dir();
+    let size_bytes = if is_dir { 0 } else { meta.len() };
+    let name = expanded
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| expanded.display().to_string());
+    let is_image_file = !is_dir
+        && size_bytes > 0
+        && size_bytes <= 8 * 1024 * 1024
+        && expanded
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"));
+    Some((name, size_bytes, is_dir, is_image_file, expanded))
+}
+
+pub(crate) fn format_file_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 pub(super) fn pane(
     pane: &cast_protocol::DetailPane,
     cache: &mut PreviewImageCache,
     window: &mut Window,
+    muted: gpui::Rgba,
+    theme: &theme::Theme,
 ) -> gpui::Div {
     let value = &pane.markdown;
+    let border = rgb(theme.border);
+    let panel_bg = rgb(theme.panel);
+    let accent_bg = rgb(theme.accent);
+    let accent_fg = rgb(theme::readable(0xffffff, theme.accent));
+    let panel_fg = rgb(theme::readable(theme.text, theme.panel));
+    let panel_muted = rgb(theme::readable(theme.muted, theme.panel));
+
     let mut col = div()
         .flex()
         .flex_col()
@@ -130,21 +560,69 @@ pub(super) fn pane(
         .overflow_hidden()
         .text_sm();
     for m in &pane.metadata {
-        col = col.child(m.value.clone());
+        col = col.child(div().text_xs().text_color(muted).child(m.value.clone()));
     }
-    if value.starts_with("\0PNG ") {
-        col = col.child(
-            value
-                .lines()
-                .next()
-                .unwrap_or("")
-                .trim_start_matches('\0')
-                .to_owned(),
-        );
-        if let Some(thumb_line) = value.split('\n').nth(1) {
-            if let Some((w, h, render)) = cache.get_or_decode(thumb_line, window) {
+
+    match classify_preview(value) {
+        ClipboardPreviewKind::Image {
+            dimensions,
+            has_ocr,
+        } => {
+            // Styled Image preview banner (dimensions & OCR hint)
+            let mut banner = div()
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(panel_bg)
+                .border_1()
+                .border_color(border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(accent_bg)
+                                .text_color(accent_fg)
+                                .text_xs()
+                                .child("IMAGE"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(panel_fg)
+                                .child(SharedString::from(if dimensions.is_empty() {
+                                    "PNG".to_owned()
+                                } else {
+                                    dimensions
+                                })),
+                        ),
+                );
+            if has_ocr {
+                banner = banner.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(theme.selection))
+                        .text_color(rgb(theme::readable(theme.text, theme.selection)))
+                        .text_xs()
+                        .child("OCR"),
+                );
+            }
+            col = col.child(banner);
+
+            if let Some((w, h, render)) = cache.get_or_decode_envelope(value, window) {
                 let max_w = 254.0f32;
-                let max_h = 200.0f32;
+                let max_h = 190.0f32;
                 let scale = (max_w / w as f32).min(max_h / h as f32).min(1.0);
                 let disp_w = (w as f32 * scale).max(16.0);
                 let disp_h = (h as f32 * scale).max(16.0);
@@ -155,25 +633,315 @@ pub(super) fn pane(
                         .rounded(px(6.0))
                         .flex_shrink_0(),
                 );
-            } else if let Some(thumb) = legacy_thumbnail(thumb_line) {
-                col = col.child(thumb);
+            } else if let Some(thumb_line) = value.split('\n').nth(1) {
+                if let Some(thumb) = legacy_thumbnail(thumb_line) {
+                    col = col.child(thumb);
+                }
+            }
+            if let Some(ocr) = ocr_snippet(value) {
+                col = col.child(
+                    div()
+                        .id("clipboard-ocr-text")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(ocr.to_owned()),
+                );
             }
         }
-        if let Some(ocr) = ocr_snippet(value) {
+        ClipboardPreviewKind::Color(color) => {
+            cache.purge(window);
+            let swatch_rgb = color.rgb_u32();
+            let swatch_fg = rgb(theme::readable(0xffffff, swatch_rgb));
+            let hex = color.hex_string();
+            let rgb_str = color.rgb_string();
+            let hsl_str = color.hsl_string();
+            col = col
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(76.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(swatch_rgb))
+                        .border_1()
+                        .border_color(border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_base()
+                        .text_color(swatch_fg)
+                        .child(SharedString::from(hex.clone())),
+                )
+                .child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(panel_bg)
+                        .border_1()
+                        .border_color(border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .child(div().text_color(panel_muted).child("HEX"))
+                                .child(
+                                    div()
+                                        .font_family("monospace")
+                                        .text_color(panel_fg)
+                                        .child(SharedString::from(hex)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .child(div().text_color(panel_muted).child("RGB"))
+                                .child(
+                                    div()
+                                        .font_family("monospace")
+                                        .text_color(panel_fg)
+                                        .child(SharedString::from(rgb_str)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .child(div().text_color(panel_muted).child("HSL"))
+                                .child(
+                                    div()
+                                        .font_family("monospace")
+                                        .text_color(panel_fg)
+                                        .child(SharedString::from(hsl_str)),
+                                ),
+                        ),
+                );
+        }
+        ClipboardPreviewKind::Url { scheme, host } => {
+            cache.purge(window);
+            col = col
+                .child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(panel_bg)
+                        .border_1()
+                        .border_color(border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(accent_bg)
+                                        .text_color(accent_fg)
+                                        .text_xs()
+                                        .child("LINK"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(panel_muted)
+                                        .child(SharedString::from(scheme)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_sm()
+                                .text_color(panel_fg)
+                                .child(SharedString::from(host)),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family("monospace")
+                        .text_xs()
+                        .text_color(muted)
+                        .child(value.clone()),
+                );
+        }
+        ClipboardPreviewKind::File {
+            name,
+            size_bytes,
+            is_dir,
+            is_image_file,
+            path,
+        } => {
+            let badge = if is_dir { "FOLDER" } else { "FILE" };
+            let detail_text = if is_dir {
+                "Directory".to_owned()
+            } else {
+                format_file_size(size_bytes)
+            };
             col = col.child(
                 div()
-                    .id("clipboard-ocr-text")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(panel_bg)
+                    .border_1()
+                    .border_color(border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(accent_bg)
+                                    .text_color(accent_fg)
+                                    .text_xs()
+                                    .child(badge),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(panel_muted)
+                                    .child(SharedString::from(detail_text)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_sm()
+                            .text_color(panel_fg)
+                            .child(SharedString::from(name)),
+                    ),
+            );
+            if is_image_file {
+                if let Some((w, h, render)) = cache.get_or_decode_file(&path, window) {
+                    let max_w = 254.0f32;
+                    let max_h = 170.0f32;
+                    let scale = (max_w / w as f32).min(max_h / h as f32).min(1.0);
+                    let disp_w = (w as f32 * scale).max(16.0);
+                    let disp_h = (h as f32 * scale).max(16.0);
+                    col = col.child(
+                        img(render)
+                            .w(px(disp_w))
+                            .h(px(disp_h))
+                            .rounded(px(6.0))
+                            .flex_shrink_0(),
+                    );
+                }
+            } else {
+                cache.purge(window);
+            }
+            col = col.child(
+                div()
+                    .font_family("monospace")
                     .text_xs()
-                    .text_color(rgb(0x94a3b8))
-                    .child(ocr.to_owned()),
+                    .text_color(muted)
+                    .child(value.clone()),
             );
         }
-    } else {
-        cache.purge(window);
-        col = col.child(div().font_family("monospace").child(value.clone()));
+        ClipboardPreviewKind::PlainText => {
+            cache.purge(window);
+            col = col.child(div().font_family("monospace").child(value.clone()));
+        }
     }
     col
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn color_classification_and_formatting() {
+        let hex = classify_preview("#FF5733");
+        let ClipboardPreviewKind::Color(c) = hex else {
+            panic!("expected color, got {hex:?}");
+        };
+        assert_eq!((c.r, c.g, c.b, c.alpha), (255, 87, 51, None));
+        assert_eq!(c.hex_string(), "#FF5733");
+        assert_eq!(c.rgb_string(), "rgb(255, 87, 51)");
+        assert_eq!(c.hsl_string(), "hsl(11°, 100%, 60%)");
+
+        let short_hex = parse_color("#0f8").unwrap();
+        assert_eq!((short_hex.r, short_hex.g, short_hex.b), (0, 255, 136));
+
+        let rgb_c = parse_color("rgb(16, 185, 129)").unwrap();
+        assert_eq!(rgb_c.hex_string(), "#10B981");
+
+        let rgba_c = parse_color("rgba(255, 0, 0, 0.5)").unwrap();
+        assert_eq!(rgba_c.alpha, Some(128));
+        assert!(rgba_c.rgb_string().starts_with("rgba(255, 0, 0,"));
+
+        let hsl_c = parse_color("hsl(240, 100%, 50%)").unwrap();
+        assert_eq!((hsl_c.r, hsl_c.g, hsl_c.b), (0, 0, 255));
+        assert_eq!(hsl_c.hex_string(), "#0000FF");
+    }
+
+    #[test]
+    fn url_classification_extracts_scheme_and_host() {
+        assert_eq!(
+            classify_preview("https://docs.rs/gpui/latest/gpui/"),
+            ClipboardPreviewKind::Url {
+                scheme: "HTTPS".into(),
+                host: "docs.rs".into(),
+            }
+        );
+        assert_eq!(
+            classify_preview("http://localhost:8080/api"),
+            ClipboardPreviewKind::Url {
+                scheme: "HTTP".into(),
+                host: "localhost".into(),
+            }
+        );
+        assert_eq!(
+            classify_preview("https://example.com with spaces"),
+            ClipboardPreviewKind::PlainText
+        );
+    }
+
+    #[test]
+    fn local_file_and_image_envelope_classification_and_size_formatting() {
+        assert_eq!(format_file_size(512), "512 B");
+        assert_eq!(format_file_size(2048), "2.0 KB");
+        assert_eq!(format_file_size(3 * 1024 * 1024), "3.0 MB");
+
+        let tmp = std::env::temp_dir().join("aerocast_preview_test_file.txt");
+        std::fs::write(&tmp, b"hello aerocast").unwrap();
+        let kind = classify_preview(&tmp.to_string_lossy());
+        let _ = std::fs::remove_file(&tmp);
+        assert!(matches!(
+            kind,
+            ClipboardPreviewKind::File {
+                ref name,
+                size_bytes: 14,
+                is_dir: false,
+                is_image_file: false,
+                ..
+            } if name == "aerocast_preview_test_file.txt"
+        ));
+
+        let img_kind = classify_preview("\0PNG 842×420\nJ:24:12:AAAA\nOCR:Hello World");
+        assert_eq!(
+            img_kind,
+            ClipboardPreviewKind::Image {
+                dimensions: "842×420".into(),
+                has_ocr: true,
+            }
+        );
+    }
 }

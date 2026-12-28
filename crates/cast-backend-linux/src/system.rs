@@ -109,4 +109,15 @@ impl SystemActionsBackend for LinuxBackend {
             })
             .collect())
     }
+    fn disks(&self, cancelled: &dyn Fn() -> bool) -> Result<Vec<String>, String> {
+        check_cancelled(cancelled)?;
+        let raw = Native(cancelled).run("lsblk", &["-rn", "-o", "NAME,RM,MOUNTPOINT"])?;
+        Ok(super::capabilities::parse_lsblk_removable_disks(&raw))
+    }
+    fn battery_status(&self, cancelled: &dyn Fn() -> bool) -> Result<String, String> {
+        check_cancelled(cancelled)?;
+        super::capabilities::read_battery_status_from_dir(std::path::Path::new(
+            "/sys/class/power_supply",
+        ))
+    }
 }

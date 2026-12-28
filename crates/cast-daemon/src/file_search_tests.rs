@@ -78,6 +78,44 @@ fn enter(b: &mut BrainHost, _updates: &Updates) {
 }
 
 #[test]
+fn settings_lists_current_values_before_typing_and_after_clearing() {
+    let (mut brain, updates, _) = setup(false);
+    query(&mut brain, "AeroCast Settings");
+    let command = list(&brain).1.into_iter()
+        .find(|row| row.stable_key.plugin_id() == Some("builtin.settings")).unwrap();
+    activate(&mut brain, &command, command.actions[0].id.clone());
+    for q in [None, Some("default currency"), Some("")] {
+        if let Some(text) = q {
+            query(&mut brain, text);
+        }
+        assert!(list(&brain).2);
+        updates.recv_timeout(Duration::from_secs(3)).unwrap()(&mut brain);
+        let (_, rows, loading) = list(&brain);
+        assert!(!loading);
+        assert!(rows.iter().any(|r| r.title.contains("Currency")));
+        assert_eq!(rows.len() == 1, q == Some("default currency"));
+    }
+}
+
+#[test]
+fn only_accepted_calculations_enter_history_and_lock_resets_ans() {
+    let (mut brain, _updates, _) = setup(false);
+    query(&mut brain, "6 * 7");
+    query(&mut brain, "ans");
+    assert!(!list(&brain).1.iter().any(|r| r.id.0.starts_with("inline:")));
+    query(&mut brain, "6 * 7");
+    let answer = list(&brain).1[0].clone();
+    assert_eq!(answer.title, "= 42");
+    activate(&mut brain, &answer, answer.actions[0].id.clone());
+    brain.state.show(None, SimInstant(10), SimWallTime(10));
+    query(&mut brain, "ans+1");
+    assert_eq!(list(&brain).1[0].title, "= 43");
+    brain.lock_for_test();
+    let history = &brain.plugins[&PluginId::new("builtin.calc-history")];
+    assert!(history.inline_query("ans", SimWallTime(11)).is_none());
+}
+
+#[test]
 fn file_frame_opens_before_the_next_keystroke() {
     let (mut brain, _updates, _) = setup(true);
     let (root, items, _) = list(&brain);

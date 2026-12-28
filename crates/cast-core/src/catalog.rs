@@ -6,6 +6,56 @@ impl LauncherState {
         self.entries.values()
     }
 
+    pub fn root_catalog_entries(&self) -> impl Iterator<Item = &CatalogEntry> {
+        self.search_index
+            .candidates(None, "")
+            .filter(|(_, child)| !*child)
+            .filter_map(|(id, _)| self.entries.get(id))
+    }
+
+    /// Focus an exact catalog entry, including commands outside the ranked limit.
+    /// The caller submits the returned intent through normal activation so picker
+    /// navigation, confirmations and action payloads follow the same path as Enter.
+    pub fn focus_command(
+        &mut self,
+        key: &StableCommandKey,
+        mut origin: Option<FrontmostApp>,
+        now: SimInstant,
+        wall: SimWallTime,
+    ) -> Result<UiIntent, &'static str> {
+        let id = *self.by_key.get(key).ok_or("Command not found")?;
+        let entry = &self.entries[id];
+        if !self.plugins.is_active(&entry.plugin_id) || self.session_locked {
+            return Err("Command unavailable");
+        }
+        let action_id = entry.actions.first().ok_or("No primary action")?.id.clone();
+        if let OverlayState::Visible {
+            origin_app, confirmation, ..
+        } = &self.overlay {
+            if confirmation.is_some() {
+                return Err("Finish the current confirmation first");
+            }
+            origin = origin_app.clone();
+            self.hide(false, now);
+        }
+        if !self.show(origin, now, wall) {
+            return Err("Show suppressed");
+        }
+        let (ticket, _) = self.active_root_query().ok_or("No root session")?;
+        let item = self.catalog_item(id);
+        let target_item_id = item.id.clone();
+        if !self.ranked.iter().any(|existing| existing.id == target_item_id) {
+            self.ranked.push(item);
+            self.render_ranked(false);
+        }
+        Ok(UiIntent::Activate {
+            session_id: ticket.session,
+            frame_id: ticket.frame,
+            target_item_id,
+            action_id,
+        })
+    }
+
     /// Replaces all cached catalog entries belonging to `plugin_id` (`I11` enforced).
     pub fn set_plugin_entries(
         &mut self,
@@ -138,7 +188,7 @@ impl LauncherState {
             if row.plugin_id != files_plugin
                 || row.stable_key.plugin_id() != Some(files_plugin.as_str())
                 || row.actions.is_empty()
-                || row.actions.iter().any(|a| a.destructive)
+                || row.actions[0].destructive
                 || row
                     .payload
                     .get("needs_confirmation")
@@ -230,6 +280,7 @@ impl LauncherState {
     }
 
     pub(super) fn recompute_root_items(&mut self, wall_now: SimWallTime) {
+        self.last_wall_now = wall_now;
         let query = match &self.overlay {
             OverlayState::Visible { stack, .. } => match stack.first() {
                 Some(ViewFrame {
@@ -255,6 +306,7 @@ impl LauncherState {
             .take(33)
             .collect();
         let mut scored = Vec::new();
+        let favorites = self.favorite_ranks(&query);
 
         for (id, picker) in self
             .search_index
@@ -321,7 +373,8 @@ impl LauncherState {
                 frecency_pts,
                 priority,
             ));
-            scored.push(((descending, title_lower, &entry.stable_key), id));
+            let rank = favorites.get(&entry.stable_key).copied().unwrap_or(usize::MAX);
+            scored.push(((rank, descending, title_lower, &entry.stable_key), id));
         }
 
         // Canonical total ordering (I3)
@@ -337,23 +390,27 @@ impl LauncherState {
         }
         scored.sort_unstable_by_key(|row| row.0);
         for (_, id) in scored {
-            let entry = &self.entries[id];
-            items.push(ListItem {
-                id: ItemId(format!("catalog:{}", id.data().as_ffi())),
-                stable_key: entry.stable_key.clone(),
-                title: entry.title.clone(),
-                subtitle: entry.subtitle.clone(),
-                icon: entry.icon.clone(),
-                accessories: vec![cast_protocol::Accessory {
-                    text: entry.category.clone(),
-                    tag: false,
-                }],
-                actions: entry.actions.clone(),
-            });
+            items.push(self.catalog_item(id));
         }
 
         self.ranked = items;
         self.render_ranked(false);
+    }
+
+    fn catalog_item(&self, id: EntryId) -> ListItem {
+        let entry = &self.entries[id];
+        ListItem {
+            id: ItemId(format!("catalog:{}", id.data().as_ffi())),
+            stable_key: entry.stable_key.clone(),
+            title: entry.title.clone(),
+            subtitle: entry.subtitle.clone(),
+            icon: entry.icon.clone(),
+            accessories: vec![cast_protocol::Accessory {
+                text: entry.category.clone(),
+                tag: false,
+            }],
+            actions: entry.actions.clone(),
+        }
     }
 
     fn render_ranked(&mut self, preserve_view_gen_on_tail_append: bool) {
@@ -386,31 +443,42 @@ impl LauncherState {
                 .chain(file_items)
                 .collect()
         };
-        // 3. Fallback commands when query is non-empty and no local hits matched
-        if !scoped && !path_mode && !q_trim.is_empty() && items.is_empty() {
-            for fb_key in &self.config.search.fallback_commands {
-                if let Some(entry) = self
-                    .by_key
-                    .get(&StableCommandKey(fb_key.clone()))
-                    .and_then(|id| self.entries.get(*id))
-                {
-                    items.push(ListItem {
-                        id: ItemId(format!(
-                            "fallback:{}:{}",
-                            ticket.generation.0,
-                            self.by_key[&entry.stable_key].data().as_ffi()
-                        )),
-                        stable_key: entry.stable_key.clone(),
-                        title: format!("{} \"{}\"", entry.title, q_trim),
-                        subtitle: Some("Fallback Command".into()),
-                        icon: entry.icon.clone(),
-                        accessories: vec![cast_protocol::Accessory {
-                            text: "Fallback".into(),
-                            tag: true,
-                        }],
-                        actions: entry.actions.clone(),
-                    });
+        // 3. Multi-Fallback commands: show ALL configured fallback_commands in configured order
+        //    whenever query is non-empty (at the bottom of root search, or as the primary section
+        //    when no local/inline matches exist).
+        if !scoped && !path_mode && !q_trim.is_empty() {
+            let mut seen_fallback: HashSet<&str> = HashSet::new();
+            for (fb_idx, fb_key) in self.config.search.fallback_commands.iter().enumerate() {
+                if !seen_fallback.insert(fb_key.as_str()) {
+                    continue;
                 }
+                let Some(&entry_id) = self.by_key.get(&StableCommandKey(fb_key.clone())) else {
+                    continue;
+                };
+                let Some(entry) = self
+                    .entries
+                    .get(entry_id)
+                    .filter(|e| self.plugins.is_active(&e.plugin_id))
+                else {
+                    continue;
+                };
+                items.push(ListItem {
+                    id: ItemId(format!(
+                        "fallback:{}:{}:{}",
+                        ticket.generation.0,
+                        fb_idx,
+                        entry_id.data().as_ffi()
+                    )),
+                    stable_key: entry.stable_key.clone(),
+                    title: format!("{} \"{}\"", entry.title, q_trim),
+                    subtitle: Some("Fallback Command".into()),
+                    icon: entry.icon.clone(),
+                    accessories: vec![cast_protocol::Accessory {
+                        text: "Fallback".into(),
+                        tag: true,
+                    }],
+                    actions: entry.actions.clone(),
+                });
             }
         }
 
@@ -422,8 +490,9 @@ impl LauncherState {
                 } else {
                     Some(frame.selected_index.unwrap_or(0).min(new_len - 1))
                 };
-                // Preserve view_gen on pure tail-append where the selected item and prefix are unchanged,
-                // so fast Enter activations are not dropped when async file results arrive at the tail.
+                // Preserve view_gen on pure tail-append where the selected item and prefix up to it
+                // are unchanged, so fast Enter activations are not dropped when async file results
+                // arrive before fallback commands.
                 let selected_stable = preserve_view_gen_on_tail_append
                     && match (&frame.kind, frame.selected_index, new_sel) {
                         (FrameKind::RootSearch { rendered_items, .. }, Some(old_i), Some(new_i))
@@ -434,6 +503,7 @@ impl LauncherState {
                                 && rendered_items.len() <= items.len()
                                 && rendered_items
                                     .iter()
+                                    .take(old_i + 1)
                                     .zip(&items)
                                     .all(|(a, b)| a.id == b.id)
                         }

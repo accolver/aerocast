@@ -1,14 +1,15 @@
 //! Clipboard has a separate serial connection: a keychain prompt cannot block
 //! frecency, config reload, session transitions, or the launcher input thread.
 use super::*;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use cast_core::PrivateRow;
 use cast_platform::{
     ClipboardCapture, ClipboardSensitivity, KeychainBackend, KeychainError,
     clipboard::{Policy, Watch},
 };
-use cast_plugins_builtin::clipboard::{ID, row};
+use cast_plugins_builtin::clipboard::{ID, row_with_default};
 use cast_protocol::StableCommandKey;
-use cast_storage::{ClipboardLimits, KeyStateKind, StorageError};
+use cast_storage::{ClipboardItemKind, ClipboardLimits, KeyStateKind, StorageError};
 use std::time::Duration;
 use zeroize::Zeroize;
 mod pending;
@@ -69,6 +70,7 @@ struct Session {
     revision: u64,
     db: Store,
     limits: ClipboardLimits,
+    copy_default: bool,
 }
 
 fn wall() -> i64 {
@@ -82,6 +84,7 @@ impl Session {
     fn open(
         p: &Policy,
         mut limits: ClipboardLimits,
+        copy_default: bool,
         disk: bool,
         mode: &Mutex<String>,
         cancelled: &dyn Fn() -> bool,
@@ -117,6 +120,7 @@ impl Session {
             revision: p.revision,
             db,
             limits,
+            copy_default,
         })
     }
 }
@@ -257,17 +261,52 @@ enum Reply {
     List(Vec<PrivateRow>),
     Copy(Zeroizing<String>),
 }
+
+pub(crate) fn clipboard_kind_from_filter(filter: Option<&str>) -> Option<ClipboardItemKind> {
+    match filter.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("text") => Some(ClipboardItemKind::Text),
+        Some("image" | "images") => Some(ClipboardItemKind::Image),
+        Some("link" | "links") => Some(ClipboardItemKind::Link),
+        Some("color" | "colors") => Some(ClipboardItemKind::Color),
+        Some("file" | "files") => Some(ClipboardItemKind::File),
+        _ => None,
+    }
+}
+
+/// Decodes raw PNG bytes from a decrypted clipboard item.
+/// Handles both the full `\0PNG W×H\n<thumb>\n[OCR:...]\n<base64>` envelope produced by
+/// `cast-platform` and direct `\0PNG <base64>` payloads.
+fn decode_clipboard_png(raw: &str) -> Option<Zeroizing<Vec<u8>>> {
+    if let Some(bytes) = cast_platform::clipboard::png_bytes(raw) {
+        return Some(bytes);
+    }
+    let rest = raw.strip_prefix("\0PNG ")?;
+    let candidate = rest
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())?
+        .trim();
+    let decoded = BASE64_STANDARD.decode(candidate).ok()?;
+    const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if decoded.len() >= PNG_MAGIC.len() && &decoded[..PNG_MAGIC.len()] == PNG_MAGIC {
+        Some(Zeroizing::new(decoded))
+    } else {
+        None
+    }
+}
+
 fn action(
     s: &Session,
     key: &StableCommandKey,
     action: &str,
+    filter_kind: Option<ClipboardItemKind>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Reply, StorageError> {
     if cancelled() {
         return Err(StorageError::Cancelled);
     }
     s.db.prune(wall(), s.limits)?;
-    if action != "open" {
+    if action != "open" && !action.starts_with("filter:") {
         let id = u128::from_str_radix(key.command_id().unwrap_or(""), 16)
             .map_err(|_| StorageError::Crypto)?
             .to_be_bytes();
@@ -275,7 +314,7 @@ fn action(
             return Err(StorageError::Cancelled);
         }
         match action {
-            "paste" | "plain" | "copy" | "preview" => {
+            "paste" | "plain" | "copy" | "preview" | "ocr" => {
                 return Ok(Reply::Copy(
                     s.db.decrypt_clipboard_item(&id)?
                         .ok_or(StorageError::Crypto)?,
@@ -292,18 +331,19 @@ fn action(
         }
     }
     let rows =
-        s.db.list_previews_until(s.limits.items, cancelled)?
+        s.db.list_previews_by_kind_until(filter_kind, s.limits.items, cancelled)?
             .into_iter()
             .map(|mut r| {
                 if cancelled() {
                     return Err(StorageError::Cancelled);
                 }
-                let item = row(
+                let item = row_with_default(
                     r.item_uid,
                     &r.preview,
                     r.source_app_id.as_deref(),
                     r.last_used_epoch_secs,
                     r.pinned,
+                    s.copy_default,
                 );
                 Ok(PrivateRow {
                     item,
@@ -447,6 +487,7 @@ impl BrainHost {
             bytes: cfg.max_total_mb * 1024 * 1024,
             ttl: i64::from(cfg.retention_days) * 86400,
         };
+        let copy_default = cfg.default_action == "copy";
         self.state.reset_clipboard_session(key);
         let mode = h.mode.clone();
         *mode.lock().unwrap() = "initializing".into();
@@ -464,7 +505,7 @@ impl BrainHost {
             if cancelled() {
                 return;
             }
-            let db = Session::open(&policy, limits, disk, &mode, &cancelled);
+            let db = Session::open(&policy, limits, copy_default, disk, &mode, &cancelled);
             if !cancelled() {
                 *s = db;
             }
@@ -540,6 +581,9 @@ impl BrainHost {
         // Committed mutations must reconcile even after a subsequent edit.
         let cancelled = self.action_cancellation(!mutation);
         let mode = self.workers.history.mode.clone();
+        let filter_kind = op
+            .strip_prefix("filter:")
+            .and_then(|f| clipboard_kind_from_filter(Some(f)));
         if !self.workers.history.queue.push(Box::new(move |session| {
             if cancelled() {
                 return;
@@ -547,7 +591,7 @@ impl BrainHost {
             let reply = session
                 .as_ref()
                 .ok_or(StorageError::NotUnlocked(KeyStateKind::Locked))
-                .and_then(|s| action(s, &key, &op, &cancelled));
+                .and_then(|s| action(s, &key, &op, filter_kind, &cancelled));
             if cancelled() {
                 return;
             }
@@ -612,6 +656,10 @@ impl BrainHost {
                             vec![],
                         );
                     }
+                    Ok(Reply::Copy(text)) if op == "ocr" => {
+                        brain.ocr_history_item(text, ticket);
+                        return;
+                    }
                     Ok(Reply::Copy(text)) => brain.write_history(text, op != "copy", ticket),
                     Err(StorageError::Quota) => brain.state.show_toast(
                         ToastStyle::Warning,
@@ -637,6 +685,100 @@ impl BrainHost {
                 .show_toast(ToastStyle::Warning, "Clipboard busy", None);
         }
     }
+
+    fn ocr_history_item(&mut self, raw: Zeroizing<String>, ticket: cast_core::QueryTicket) {
+        let png = decode_clipboard_png(&raw);
+        drop(raw);
+        let Some(png_bytes) = png else {
+            self.state.show_toast(
+                ToastStyle::Failure,
+                "Clipboard item is not a PNG image",
+                None,
+            );
+            self.publish_snapshot();
+            return;
+        };
+        let backend = self.backend.clone();
+        let sender = self.sender.clone();
+        let cancelled = self.action_cancellation(true);
+        Self::schedule(&mut self.state, &self.workers.actions, move || {
+            if cancelled() || backend.is_session_locked() {
+                return;
+            }
+            let result = cast_plugins_builtin::screenshots::ocr_png_bytes(
+                backend.as_ref(),
+                &png_bytes,
+                &cancelled,
+            );
+            drop(png_bytes);
+            if cancelled() {
+                return;
+            }
+            let _ = sender.tx.send(Box::new(move |brain| {
+                if cancelled() || !brain.state.same_frame(ticket) {
+                    return;
+                }
+                match result {
+                    Ok(text) if !text.trim().is_empty() => {
+                        brain.clipboard(text, true, None);
+                        brain.state.show_hud("Recognized text copied");
+                    }
+                    Ok(_) => {
+                        brain.state.show_toast(
+                            ToastStyle::Failure,
+                            "No text recognized in image",
+                            None,
+                        );
+                    }
+                    Err(msg) => {
+                        brain.state.show_toast(ToastStyle::Failure, msg, None);
+                    }
+                }
+                brain.publish_snapshot();
+            }));
+        });
+    }
+}
+
+#[test]
+fn clipboard_filter_and_png_decoder_handle_envelopes_and_types() {
+    let filter_opts = cast_plugins_builtin::clipboard::filter_options();
+    assert_eq!(filter_opts.selected, "all");
+    assert_eq!(clipboard_kind_from_filter(Some("all")), None);
+    assert_eq!(
+        clipboard_kind_from_filter(Some("text")),
+        Some(ClipboardItemKind::Text)
+    );
+    assert_eq!(
+        clipboard_kind_from_filter(Some("image")),
+        Some(ClipboardItemKind::Image)
+    );
+    assert_eq!(
+        clipboard_kind_from_filter(Some("link")),
+        Some(ClipboardItemKind::Link)
+    );
+    assert_eq!(
+        clipboard_kind_from_filter(Some("color")),
+        Some(ClipboardItemKind::Color)
+    );
+    assert_eq!(
+        clipboard_kind_from_filter(Some("file")),
+        Some(ClipboardItemKind::File)
+    );
+
+    let fake_png = b"\x89PNG\r\n\x1a\nhello";
+    let b64 = BASE64_STANDARD.encode(fake_png);
+    let envelope = format!("\0PNG 2×2\nJ:2:2:AAAA\n{b64}");
+    assert_eq!(
+        decode_clipboard_png(&envelope).as_deref().map(Vec::as_slice),
+        Some(fake_png.as_slice())
+    );
+    let direct = format!("\0PNG {b64}");
+    assert_eq!(
+        decode_clipboard_png(&direct).as_deref().map(Vec::as_slice),
+        Some(fake_png.as_slice())
+    );
+    assert!(decode_clipboard_png("plain text").is_none());
 }
 #[cfg(test)]
 mod reconciliation;

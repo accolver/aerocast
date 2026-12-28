@@ -1,0 +1,431 @@
+//! Local working trees, discovered only while the repository view is open.
+use super::*;
+use cast_platform::{MAX_SEARCH_QUERY_BYTES, valid_file_search_path};
+use std::collections::{BTreeSet, VecDeque};
+use std::ffi::{OsStr, OsString};
+use std::path::{Component, Path};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+const ID: &str = "builtin.repositories";
+const TITLE: &str = "Search Git Repositories";
+const DEFAULT_ROOTS: &str = "~/Projects,~/Developer,~/Code,~/src,~/repos,~/work";
+const MAX_DIRS: usize = 4096;
+const MAX_ENTRIES: usize = 32_768;
+
+pub(super) fn plugin(
+    config: &AeroCastConfig,
+    _backend: Arc<dyn PlatformBackend>,
+) -> Box<dyn BuiltinPlugin> {
+    let prefs = config.plugin_overrides.get(ID).map(|p| &p.preferences);
+    let get = |name: &str| prefs?.get(name).map(String::as_str);
+    let home = dirs::home_dir();
+    let roots = get("roots")
+        .unwrap_or(DEFAULT_ROOTS)
+        .split([',', ';', '\n'])
+        .map(str::trim)
+        .filter_map(|s| match s.strip_prefix("~/") {
+            Some(rel) if !rel.starts_with('/') => Some(home.as_ref()?.join(rel)),
+            _ => Some(PathBuf::from(s)),
+        })
+        .filter(|p| p.to_str().is_some_and(valid_file_search_path))
+        .take(32)
+        .collect();
+    Box::new(Repositories {
+        roots,
+        depth: get("max-depth")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3usize)
+            .min(8),
+        editor: get("editor").unwrap_or("code").into(),
+        terminal: get("terminal").map(str::to_owned),
+    })
+}
+
+struct Repositories {
+    roots: Vec<PathBuf>,
+    depth: usize,
+    editor: String,
+    terminal: Option<String>,
+}
+
+fn action(id: &str, title: &str, shortcut: Option<&str>) -> ActionNode {
+    ActionNode {
+        id: ActionId(id.into()),
+        title: title.into(),
+        shortcut: shortcut.map(str::to_owned),
+        destructive: false,
+        section: None,
+    }
+}
+
+fn command() -> CatalogEntry {
+    CatalogEntry {
+        plugin_id: PluginId::new(ID),
+        stable_key: StableCommandKey::new(ID, "search"),
+        title: TITLE.into(),
+        subtitle: Some("Open a local project".into()),
+        keywords: vec!["repo".into(), "project".into(), "git".into()],
+        category: "Command".into(),
+        priority: 10,
+        icon: IconSpec::Symbol("folder".into()),
+        actions: vec![action("search", TITLE, Some("Enter"))],
+        payload: BTreeMap::new(),
+    }
+}
+
+fn row(path: String) -> CatalogEntry {
+    CatalogEntry {
+        title: Path::new(&path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&path)
+            .into(),
+        subtitle: Some(path.clone()),
+        icon: IconSpec::FilePath {
+            path: path.clone(),
+            is_dir: true,
+        },
+        payload: BTreeMap::from([("path".into(), path)]),
+        actions: vec![
+            action("editor", "Open in Editor", Some("Enter")),
+            action("terminal", "Open in Terminal", Some("Mod+Enter")),
+            action("open", "Open in File Manager", None),
+            action("copy_path", "Copy Path", None),
+        ],
+        ..command()
+    }
+}
+
+fn repository(dir: &Path) -> bool {
+    // Worktrees and submodules use a regular .git file. Never follow its contents.
+    dir.join(".git")
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() || m.is_file())
+}
+
+fn included(name: &str) -> bool {
+    !name.starts_with('.')
+        && !matches!(
+            name,
+            "node_modules" | "target" | "vendor" | "build" | "dist"
+        )
+}
+
+impl Repositories {
+    fn roots(&self, stop: impl Fn() -> bool) -> impl Iterator<Item = PathBuf> {
+        self.roots
+            .iter()
+            .take_while(move |_| !stop())
+            .filter_map(|p| p.canonicalize().ok())
+            .filter(|p| p.parent().is_some() && p.to_str().is_some_and(valid_file_search_path))
+    }
+
+    fn allowed(&self, path: &Path, cancelled: &dyn Fn() -> bool) -> bool {
+        path.canonicalize().is_ok_and(|p| p == path)
+            && self.roots(cancelled).any(|root| {
+                path.strip_prefix(root).is_ok_and(|rel| {
+                    rel.components().count() <= self.depth
+                        && rel.iter().all(|s| s.to_str().is_some_and(included))
+                })
+            })
+            && repository(path)
+    }
+
+    fn launcher(&self, action: &str, path: &str) -> Command {
+        if action == "editor" {
+            let mut cmd = Command::new(&self.editor);
+            cmd.arg(path);
+            return cmd;
+        }
+        if cfg!(target_os = "macos") && self.terminal.is_none() {
+            let mut cmd = Command::new("/usr/bin/open");
+            cmd.args(["-a", "Terminal", "--", path]);
+            return cmd;
+        }
+        let mut cmd = Command::new(self.terminal.as_deref().unwrap_or("x-terminal-emulator"));
+        cmd.current_dir(path);
+        cmd
+    }
+}
+
+impl BuiltinPlugin for Repositories {
+    fn manifest(&self) -> PluginManifest {
+        builtin_manifest(
+            ID,
+            TITLE,
+            "Browse local Git working trees",
+            vec![CommandContribution {
+                id: "search".into(),
+                title: TITLE.into(),
+                subtitle: None,
+                mode: CommandMode::View,
+                keywords: command().keywords,
+                prefix: None,
+                interval_secs: None,
+                arguments: vec![],
+                preferences: vec![],
+            }],
+        )
+    }
+
+    fn root_items(&self) -> Vec<CatalogEntry> {
+        vec![command()]
+    }
+
+    fn search_placeholder(&self, key: &StableCommandKey, action: &str) -> Option<&'static str> {
+        (key.as_str() == "builtin.repositories:search" && action == "search")
+            .then_some("Search repositories by name or path…")
+    }
+
+    fn search_on_empty(&self) -> bool {
+        true
+    }
+
+    fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<CatalogEntry>, String> {
+        if limit == 0 || cancelled() {
+            return Ok(vec![]);
+        }
+        if query.len() > MAX_SEARCH_QUERY_BYTES || query.chars().any(char::is_control) {
+            return Err("Enter a shorter name or path without control characters".into());
+        }
+        let query = query.trim().to_lowercase();
+        let deadline = Instant::now() + Duration::from_millis(400);
+        let mut queue = VecDeque::new();
+        let mut seen = BTreeSet::new();
+        let mut hits = BTreeSet::new();
+        let mut remaining = MAX_ENTRIES;
+        for root in self.roots(|| cancelled() || Instant::now() >= deadline) {
+            if cancelled() {
+                return Ok(vec![]);
+            }
+            if seen.insert(root.clone()) {
+                queue.push_back((root, 0));
+            }
+        }
+        while let Some((dir, depth)) = queue.pop_front() {
+            if cancelled() {
+                return Ok(vec![]);
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            if repository(&dir) {
+                let path = dir.to_string_lossy();
+                let name = dir
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_lowercase();
+                let rank = if name == query {
+                    0
+                } else if name.starts_with(&query) {
+                    1
+                } else if name.contains(&query) {
+                    2
+                } else if path.to_lowercase().contains(&query) {
+                    3
+                } else {
+                    continue;
+                };
+                hits.insert((rank, name, path.into_owned()));
+                if hits.len() > limit.min(100) {
+                    hits.pop_last();
+                }
+                continue;
+            }
+            if depth >= self.depth || remaining == 0 || seen.len() >= MAX_DIRS {
+                continue;
+            }
+            let Ok(entries) = dir.read_dir() else {
+                continue;
+            };
+            for entry in entries.take(remaining) {
+                remaining -= 1;
+                if cancelled() {
+                    return Ok(vec![]);
+                }
+                if Instant::now() >= deadline || seen.len() >= MAX_DIRS {
+                    break;
+                }
+                let Ok(entry) = entry else { continue };
+                if !entry.file_name().to_str().is_some_and(included)
+                    || !entry.file_type().is_ok_and(|t| t.is_dir())
+                {
+                    continue;
+                }
+                let path = entry.path();
+                if path.to_str().is_some_and(valid_file_search_path) && seen.insert(path.clone()) {
+                    queue.push_back((path, depth + 1));
+                }
+            }
+        }
+        Ok(hits.into_iter().map(|(_, _, path)| row(path)).collect())
+    }
+
+    fn execute(
+        &self,
+        key: &StableCommandKey,
+        action: &str,
+        payload: &BTreeMap<String, String>,
+        _: Option<&str>,
+    ) -> PluginActionOutcome {
+        self.execute_cancellable(key, action, payload, None, &|| false)
+    }
+
+    fn execute_cancellable(
+        &self,
+        key: &StableCommandKey,
+        action: &str,
+        payload: &BTreeMap<String, String>,
+        _: Option<&str>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> PluginActionOutcome {
+        if cancelled() || key.as_str() != "builtin.repositories:search" {
+            return PluginActionOutcome::Error("Repository action unavailable".into());
+        }
+        if payload.is_empty()
+            && let Some(placeholder) = self.search_placeholder(key, action)
+        {
+            return PluginActionOutcome::PushSearch {
+                placeholder: placeholder.into(),
+            };
+        }
+        let Some(path) = payload
+            .get("path")
+            .filter(|s| valid_file_search_path(s) && self.allowed(Path::new(s), cancelled))
+        else {
+            return PluginActionOutcome::Error("Repository no longer available".into());
+        };
+        if cancelled() {
+            return PluginActionOutcome::Error("Cancelled".into());
+        }
+        match action {
+            "open" => PluginActionOutcome::OpenTarget {
+                target: path.clone(),
+                hide_overlay: true,
+            },
+            "copy_path" => PluginActionOutcome::CopyToClipboard {
+                text: path.clone(),
+                concealed: false,
+                hud: Some("Path copied".into()),
+                hide_overlay: true,
+            },
+            "editor" | "terminal" => launch(self.launcher(action, path)),
+            _ => PluginActionOutcome::Error("Unknown repository action".into()),
+        }
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_program(program: &str, safe_path: &OsStr) -> Result<PathBuf, String> {
+    if program.is_empty() {
+        return Err("Use an executable name or absolute path".into());
+    }
+    let path = Path::new(program);
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    let mut components = path.components();
+    let single_normal =
+        matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none();
+    if program.contains(['/', '\\']) || !single_normal {
+        return Err("Use an executable name or absolute path".into());
+    }
+    for dir in std::env::split_paths(safe_path).filter(|p| p.is_absolute()) {
+        let candidate = dir.join(program);
+        if is_executable_file(&candidate) {
+            return Ok(candidate);
+        }
+        #[cfg(windows)]
+        if path.extension().is_none() {
+            let pathext = std::env::var_os("PATHEXT")
+                .unwrap_or_else(|| OsString::from(".COM;.EXE;.BAT;.CMD"));
+            for ext in pathext.to_string_lossy().split(';') {
+                let ext = ext.trim();
+                if ext.starts_with('.') {
+                    let candidate = dir.join(format!("{program}{ext}"));
+                    if is_executable_file(&candidate) {
+                        return Ok(candidate);
+                    }
+                }
+            }
+        }
+    }
+    Err(format!(
+        "Could not launch {program}: executable not found in PATH"
+    ))
+}
+
+fn launch(cmd: Command) -> PluginActionOutcome {
+    // A terminal may stay alive for hours. Bound outstanding waiters and keep
+    // the action worker free after handoff.
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+    let Ok(slot) = SLOTS.try_acquire() else {
+        return PluginActionOutcome::Error("Too many running repository launchers".into());
+    };
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    // Never resolve a launcher relative to a repository's working directory.
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::env::split_paths(&path).filter(|p| p.is_absolute());
+    let safe_path = std::env::join_paths(dirs).unwrap_or_default();
+    let safe_path = if safe_path.is_empty() && cfg!(unix) {
+        OsString::from("/usr/bin:/bin")
+    } else {
+        safe_path
+    };
+    let resolved = match resolve_program(&program, &safe_path) {
+        Ok(path) => path,
+        Err(msg) => return PluginActionOutcome::Error(msg),
+    };
+    let mut spawn_cmd = Command::new(&resolved);
+    spawn_cmd.args(cmd.get_args());
+    if let Some(dir) = cmd.get_current_dir() {
+        spawn_cmd.current_dir(dir);
+    }
+    match spawn_cmd
+        .env("PATH", safe_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _slot = slot;
+                let _ = child.wait();
+            });
+            PluginActionOutcome::Done {
+                hide_overlay: true,
+                hud: None,
+                toast: None,
+            }
+        }
+        Err(e) => PluginActionOutcome::Error(format!("Could not launch {program}: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests;

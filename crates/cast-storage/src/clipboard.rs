@@ -1,5 +1,189 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardItemKind {
+    Text = 0,
+    Image = 1,
+    Link = 2,
+    Color = 3,
+    File = 4,
+}
+
+impl ClipboardItemKind {
+    pub fn from_i32(value: i32) -> Self {
+        match value {
+            1 => Self::Image,
+            2 => Self::Link,
+            3 => Self::Color,
+            4 => Self::File,
+            _ => Self::Text,
+        }
+    }
+}
+
+impl Zeroize for ClipboardItemKind {
+    fn zeroize(&mut self) {
+        *self = Self::Text;
+    }
+}
+
+/// Classifies captured clipboard text into a structured `ClipboardItemKind`.
+pub fn classify_clipboard_text(text: &str) -> ClipboardItemKind {
+    if text.starts_with("\0PNG ") {
+        return ClipboardItemKind::Image;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') || trimmed.contains('\0') {
+        return ClipboardItemKind::Text;
+    }
+    if is_color_string(trimmed) {
+        return ClipboardItemKind::Color;
+    }
+    if is_http_url(trimmed) {
+        return ClipboardItemKind::Link;
+    }
+    if is_absolute_file_path(trimmed) {
+        return ClipboardItemKind::File;
+    }
+    ClipboardItemKind::Text
+}
+
+fn is_color_string(s: &str) -> bool {
+    if let Some(hex) = s.strip_prefix('#') {
+        return matches!(hex.len(), 3 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(inner) = lower
+        .strip_prefix("rgb(")
+        .or_else(|| lower.strip_prefix("rgba("))
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return is_valid_rgb_args(inner);
+    }
+    if let Some(inner) = lower
+        .strip_prefix("hsl(")
+        .or_else(|| lower.strip_prefix("hsla("))
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return is_valid_hsl_args(inner);
+    }
+    false
+}
+
+fn split_color_args(inner: &str) -> Option<(Vec<&str>, Option<&str>)> {
+    let inner = inner.trim();
+    if inner.is_empty() || inner.contains('(') || inner.contains(')') {
+        return None;
+    }
+    if inner.contains(',') {
+        if inner.contains('/') {
+            return None;
+        }
+        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+        match parts.len() {
+            3 => Some((parts, None)),
+            4 => Some((parts[..3].to_vec(), Some(parts[3]))),
+            _ => None,
+        }
+    } else if let Some((channels, alpha)) = inner.split_once('/') {
+        if alpha.contains('/') {
+            return None;
+        }
+        let parts: Vec<&str> = channels.split_whitespace().collect();
+        let alpha = alpha.trim();
+        if parts.len() == 3 && !alpha.is_empty() {
+            Some((parts, Some(alpha)))
+        } else {
+            None
+        }
+    } else {
+        let parts: Vec<&str> = inner.split_whitespace().collect();
+        if parts.len() == 3 {
+            Some((parts, None))
+        } else {
+            None
+        }
+    }
+}
+
+fn is_valid_percent(tok: &str) -> bool {
+    tok.strip_suffix('%')
+        .and_then(|n| n.parse::<f64>().ok())
+        .is_some_and(|v| v.is_finite() && (0.0..=100.0).contains(&v))
+}
+
+fn is_valid_alpha(tok: &str) -> bool {
+    is_valid_percent(tok)
+        || tok
+            .parse::<f64>()
+            .ok()
+            .is_some_and(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+}
+
+fn is_valid_rgb_channel(tok: &str) -> bool {
+    is_valid_percent(tok)
+        || tok
+            .parse::<f64>()
+            .ok()
+            .is_some_and(|v| v.is_finite() && (0.0..=255.0).contains(&v))
+}
+
+fn is_valid_rgb_args(inner: &str) -> bool {
+    let Some((channels, alpha)) = split_color_args(inner) else {
+        return false;
+    };
+    channels.iter().all(|c| is_valid_rgb_channel(c))
+        && alpha.is_none_or(is_valid_alpha)
+}
+
+fn is_valid_hue(tok: &str) -> bool {
+    let num = tok
+        .strip_suffix("deg")
+        .or_else(|| tok.strip_suffix("grad"))
+        .or_else(|| tok.strip_suffix("rad"))
+        .or_else(|| tok.strip_suffix("turn"))
+        .unwrap_or(tok);
+    num.parse::<f64>().ok().is_some_and(f64::is_finite)
+}
+
+fn is_valid_hsl_args(inner: &str) -> bool {
+    let Some((channels, alpha)) = split_color_args(inner) else {
+        return false;
+    };
+    is_valid_hue(channels[0])
+        && is_valid_percent(channels[1])
+        && is_valid_percent(channels[2])
+        && alpha.is_none_or(is_valid_alpha)
+}
+
+fn is_http_url(s: &str) -> bool {
+    if s.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((scheme, rest)) = s.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !authority.is_empty()
+}
+
+fn is_absolute_file_path(s: &str) -> bool {
+    if s.starts_with('/') && !s.starts_with("//") && s.len() > 1 {
+        return true;
+    }
+    if s.starts_with("~/") && s.len() > 2 {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
 #[derive(Clone, Copy)]
 pub struct ClipboardLimits {
     pub items: usize,

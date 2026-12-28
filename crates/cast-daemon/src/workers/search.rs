@@ -1,6 +1,8 @@
 //! One active search and one replaceable pending job; keystrokes never wait for I/O.
 use super::*;
 use cast_core::QueryTicket;
+use cast_protocol::{EmptyState, FrameId, ItemId, ListItem, ListSection, ViewNode};
+use std::collections::BTreeMap;
 
 #[cfg(test)]
 impl Workers {
@@ -17,7 +19,7 @@ impl BrainHost {
 }
 
 pub(super) struct Lane {
-    active: Option<QueryTicket>,
+    active: Option<(QueryTicket, Option<String>)>,
     version: Arc<AtomicU64>,
     pending: Arc<Mutex<Option<Job>>>,
     wake: SyncSender<()>,
@@ -53,12 +55,31 @@ impl Lane {
 
 impl BrainHost {
     pub(crate) fn sync_search(&mut self) {
-        enum Target<'a> {
-            Pushed(QueryTicket, &'a PluginId, &'a str),
-            RootFiles(QueryTicket, &'a str, bool),
+        enum Target {
+            Pushed(QueryTicket, PluginId, String, Option<String>),
+            Grid(QueryTicket, PluginId, String, Option<String>, FrameId),
+            RootFiles(QueryTicket, String, bool),
         }
         let target = if let Some((ticket, owner, query)) = self.state.active_search() {
-            Some(Target::Pushed(ticket, owner, query))
+            let owner = owner.clone();
+            let query = query.to_owned();
+            let filter = match self.state.snapshot().active_view {
+                Some(ViewNode::List {
+                    filter: Some(f), ..
+                }) => Some(f.selected),
+                _ => None,
+            };
+            Some(Target::Pushed(ticket, owner, query, filter))
+        } else if let Some((ticket, owner, query, filter)) = self.state.active_grid_query() {
+            let owner = owner.clone();
+            let query = query.to_owned();
+            let filter = filter.map(str::to_owned);
+            match self.state.snapshot().active_view {
+                Some(ViewNode::Grid { frame_id, .. }) => {
+                    Some(Target::Grid(ticket, owner, query, filter, frame_id))
+                }
+                _ => None,
+            }
         } else if !self.state.is_scoped_root_query() {
             self.state.active_root_query().and_then(|(ticket, query)| {
                 let q = query.trim();
@@ -77,14 +98,17 @@ impl BrainHost {
                 {
                     return None;
                 }
-                Some(Target::RootFiles(ticket, query, is_path))
+                Some(Target::RootFiles(ticket, query.to_owned(), is_path))
             })
         } else {
             None
         };
 
         let current = target.as_ref().map(|t| match t {
-            Target::Pushed(ticket, ..) | Target::RootFiles(ticket, ..) => *ticket,
+            Target::Pushed(ticket, _, _, filter) | Target::Grid(ticket, _, _, filter, _) => {
+                (*ticket, filter.clone())
+            }
+            Target::RootFiles(ticket, ..) => (*ticket, None),
         });
         let lane = &mut self.workers.search;
         if current == lane.active {
@@ -98,16 +122,15 @@ impl BrainHost {
         };
 
         match target {
-            Target::Pushed(ticket, owner, query) => {
-                if query.trim().is_empty() {
-                    return;
-                }
-                let Some(plugin) = self.plugins.get(owner).cloned() else {
+            Target::Pushed(ticket, owner, query, filter) => {
+                let Some(plugin) = self.plugins.get(&owner).cloned() else {
                     self.state
                         .finish_search(ticket, Err("Provider unavailable".into()));
                     return;
                 };
-                let query = query.to_owned();
+                if query.trim().is_empty() && !plugin.search_on_empty() {
+                    return;
+                }
                 let stale = lane.cancellation();
                 let invalid = self.cancellation();
                 let cancelled = move || stale() || invalid();
@@ -118,7 +141,7 @@ impl BrainHost {
                     if cancelled() {
                         return;
                     }
-                    let rows = plugin.search(&query, 50, &cancelled);
+                    let rows = plugin.search_with_filter(&query, filter.as_deref(), 50, &cancelled);
                     if cancelled() {
                         return;
                     }
@@ -132,12 +155,121 @@ impl BrainHost {
                 *lane.pending.lock().unwrap() = Some(Box::new(job));
                 let _ = lane.wake.try_send(());
             }
+            Target::Grid(ticket, owner, query, filter, frame_id) => {
+                let Some(plugin) = self.plugins.get(&owner).cloned() else {
+                    self.state.set_grid_item_payloads(frame_id, HashMap::new());
+                    self.state.set_grid_sections(frame_id, Vec::new(), false);
+                    self.state.set_grid_empty_state(
+                        frame_id,
+                        Some(EmptyState {
+                            title: "Search failed".into(),
+                            description: "Provider unavailable".into(),
+                        }),
+                    );
+                    return;
+                };
+                if query.trim().is_empty() && !plugin.search_on_empty() {
+                    self.state.set_grid_sections(frame_id, Vec::new(), false);
+                    return;
+                }
+                let stale = lane.cancellation();
+                let invalid = self.cancellation();
+                let cancelled = move || stale() || invalid();
+                let sender = self.sender.clone();
+                let expected_filter = filter.clone();
+                let debounce_ms = if query.is_empty() { 0 } else { 40 };
+                let job = move || {
+                    if debounce_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(debounce_ms));
+                    }
+                    if cancelled() {
+                        return;
+                    }
+                    let rows =
+                        plugin.search_with_filter(&query, filter.as_deref(), 100, &cancelled);
+                    if cancelled() {
+                        return;
+                    }
+                    let _ = sender.tx.send(Box::new(move |brain| {
+                        if cancelled()
+                            || !brain.state.plugins().is_active(&owner)
+                            || brain
+                                .state
+                                .active_grid_query()
+                                .map(|(t, _, _, f)| (t, f.map(str::to_owned)))
+                                != Some((ticket, expected_filter))
+                        {
+                            return;
+                        }
+                        match rows {
+                            Ok(entries) => {
+                                let mut sections: Vec<ListSection> = Vec::new();
+                                let mut payloads: HashMap<ItemId, BTreeMap<String, String>> =
+                                    HashMap::new();
+                                for (idx, row) in entries.into_iter().take(100).enumerate() {
+                                    if row.plugin_id != owner
+                                        || row.stable_key.plugin_id() != Some(owner.as_str())
+                                        || row.actions.is_empty()
+                                        || row.actions[0].destructive
+                                        || row
+                                            .payload
+                                            .get("needs_confirmation")
+                                            .is_some_and(|v| v == "true")
+                                    {
+                                        continue;
+                                    }
+                                    let item_id = ItemId(format!("grid:{}:{idx}", frame_id.0));
+                                    payloads.insert(item_id.clone(), row.payload);
+                                    let item = ListItem {
+                                        id: item_id,
+                                        stable_key: row.stable_key,
+                                        title: row.title,
+                                        subtitle: row.subtitle,
+                                        icon: row.icon,
+                                        accessories: Vec::new(),
+                                        actions: row.actions,
+                                    };
+                                    let section_title =
+                                        (!row.category.is_empty()).then_some(row.category);
+                                    if let Some(last) =
+                                        sections.last_mut().filter(|s| s.title == section_title)
+                                    {
+                                        last.items.push(item);
+                                    } else {
+                                        sections.push(ListSection {
+                                            title: section_title,
+                                            items: vec![item],
+                                        });
+                                    }
+                                }
+                                brain.state.set_grid_item_payloads(frame_id, payloads);
+                                brain.state.set_grid_sections(frame_id, sections, false);
+                                brain.state.set_grid_empty_state(frame_id, None);
+                            }
+                            Err(err) => {
+                                brain.state.set_grid_item_payloads(frame_id, HashMap::new());
+                                brain.state.set_grid_sections(frame_id, Vec::new(), false);
+                                brain.state.set_grid_empty_state(
+                                    frame_id,
+                                    Some(EmptyState {
+                                        title: "Search failed".into(),
+                                        description: err,
+                                    }),
+                                );
+                            }
+                        }
+                        brain.publish_snapshot();
+                    }));
+                };
+                let lane = &self.workers.search;
+                *lane.pending.lock().unwrap() = Some(Box::new(job));
+                let _ = lane.wake.try_send(());
+            }
             Target::RootFiles(ticket, query, is_path) => {
                 let files_id = PluginId::new("builtin.files");
                 let Some(plugin) = self.plugins.get(&files_id).cloned() else {
                     return;
                 };
-                let query = query.to_owned();
                 let limit = if is_path { 50 } else { 12 };
                 let debounce_ms = if is_path { 0 } else { 80 };
                 let stale = lane.cancellation();

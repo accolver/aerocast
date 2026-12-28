@@ -1,0 +1,523 @@
+use super::*;
+
+fn fixture(events: &str) -> (tempfile::TempDir, Calendar) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agenda.ics");
+    std::fs::write(&path, format!("BEGIN:VCALENDAR\n{events}\nEND:VCALENDAR\n")).unwrap();
+    (
+        dir,
+        Calendar {
+            sources: vec![path],
+            feeds: vec![],
+            eventkit: EventKitMode::Off,
+            days: 30,
+            backend: Arc::new(cast_platform::MockPlatformBackend::default()),
+            cache: Mutex::default(),
+            feed_cache: Mutex::default(),
+            eventkit_cache: Mutex::default(),
+        },
+    )
+}
+
+fn rows(calendar: &Calendar, query: &str, limit: usize) -> Vec<CatalogEntry> {
+    calendar
+        .agenda(
+            query,
+            limit,
+            &|| false,
+            "2026-03-01T13:30:00Z".parse().unwrap(),
+            TimeZone::UTC,
+        )
+        .unwrap()
+}
+
+#[test]
+fn calendar_joins_folded_link_and_revalidates_payload() {
+    let (_dir, calendar) = fixture(
+        "BEGIN:VEVENT\r\nDTSTART:20260301T133000Z\r\nSUMMARY:Design\\, Review\r\nDESCRIPTION:Join https://meet.google.com/abc-\r\n defg-hij\r\nEND:VEVENT",
+    );
+    let row = rows(&calendar, "review design", 10).pop().unwrap();
+    assert_eq!(row.title, "Design, Review");
+    assert_eq!(row.actions[0].shortcut.as_deref(), Some("Enter"));
+    assert!(
+        matches!(calendar.execute(&row.stable_key,&row.actions[0].id.0,&row.payload,None),
+        PluginActionOutcome::OpenTarget { target, .. } if target == "https://meet.google.com/abc-defg-hij")
+    );
+    for url in [
+        "http://zoom.us/j/123",
+        "https://zoom.us.example.org/j/123",
+        "https://example.org@zoom.us/j/123",
+        "https://zoom.us:444/j/123",
+        "https://zoom.us/redirect",
+        "file:///tmp/a",
+        "javascript:alert(1)",
+        "https://zoom.us/j/123\n",
+    ] {
+        let payload = BTreeMap::from([("meeting".into(), url.into())]);
+        assert!(
+            matches!(
+                calendar.execute(&row.stable_key, "join", &payload, None),
+                PluginActionOutcome::Error(_)
+            ),
+            "{url}"
+        );
+    }
+    assert!(meeting("https://us02web.zoom.us/j/123456789?pwd=abc").is_some());
+    assert!(meeting("https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc/0").is_some());
+}
+
+#[test]
+fn calendar_expanded_conference_links_accept_valid_and_reject_invalid() {
+    for valid in [
+        "https://zoom.us/j/987654321",
+        "https://us06web.zoom.com/my/standup",
+        "https://meet.google.com/abc-defg-hij",
+        "https://teams.microsoft.com/l/meetup-join/19%3ameeting_xyz/0",
+        "https://teams.live.com/meet/93847291",
+        "https://acme.webex.com/meet/jdoe",
+        "https://acme.webex.com/join/room123",
+        "https://meet.jit.si/AeroCastWeekly",
+        "https://whereby.com/aerocast-design",
+        "https://app.slack.com/huddle/T12345/C67890",
+        "https://discord.gg/aerocast",
+        "https://discord.com/channels/123456789/987654321",
+        "https://facetime.apple.com/join#v=1&p=abc&k=def",
+    ] {
+        assert!(meeting(valid).is_some(), "expected valid meeting URL: {valid}");
+    }
+
+    for invalid in [
+        "https://whereby.com/",
+        "https://whereby.com/a/b",
+        "https://app.slack.com/client/T123/C456",
+        "https://app.slack.com/huddle/",
+        "https://discord.gg/",
+        "https://discord.com/login",
+        "https://discord.com/channels/",
+        "https://facetime.apple.com/",
+        "https://facetime.apple.com/other",
+        "https://evil-whereby.com/room",
+        "http://meet.jit.si/Room",
+    ] {
+        assert!(
+            meeting(invalid).is_none(),
+            "expected invalid meeting URL to be rejected: {invalid}"
+        );
+    }
+}
+
+#[test]
+fn calendar_relative_time_badges() {
+    let now: Timestamp = "2026-03-01T13:30:00Z".parse().unwrap();
+    let (_dir, calendar) = fixture(
+        "BEGIN:VEVENT
+DTSTART:20260301T131500Z
+DURATION:PT30M
+SUMMARY:Ongoing
+END:VEVENT
+BEGIN:VEVENT
+DTSTART:20260301T134200Z
+DURATION:PT30M
+SUMMARY:Soon
+END:VEVENT
+BEGIN:VEVENT
+DTSTART:20260301T153000Z
+DURATION:PT30M
+SUMMARY:LaterToday
+END:VEVENT
+BEGIN:VEVENT
+DTSTART:20260302T100000Z
+DURATION:PT30M
+SUMMARY:NextDay
+END:VEVENT
+BEGIN:VEVENT
+DTSTART:20260305T100000Z
+DURATION:PT30M
+SUMMARY:NextWeek
+END:VEVENT",
+    );
+
+    let results = calendar
+        .agenda("", 10, &|| false, now, TimeZone::UTC)
+        .unwrap();
+    assert_eq!(results.len(), 5);
+    assert_eq!(results[0].category, "Now");
+    assert!(results[0].subtitle.as_ref().unwrap().starts_with("Now · "));
+    assert_eq!(results[1].category, "In 12m");
+    assert!(results[1].subtitle.as_ref().unwrap().starts_with("In 12m · "));
+    assert_eq!(results[2].category, "In 2h");
+    assert!(results[2].subtitle.as_ref().unwrap().starts_with("In 2h · "));
+    assert_eq!(results[3].category, "Tomorrow");
+    assert!(results[3].subtitle.as_ref().unwrap().starts_with("Tomorrow · "));
+    assert_eq!(results[4].category, "In 4d");
+}
+
+#[test]
+fn calendar_create_event_push_form_and_submit_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("my-schedule.ics");
+    let backend = Arc::new(cast_platform::MockPlatformBackend::default());
+    let mut cfg = AeroCastConfig::default_for_profile(backend.profile());
+    cfg.calendar.sources = vec![path.display().to_string()];
+    cfg.calendar.eventkit = "off".into();
+
+    let cal = Calendar {
+        sources: vec![path.clone()],
+        feeds: vec![],
+        eventkit: EventKitMode::Off,
+        days: 30,
+        backend: backend.clone(),
+        cache: Mutex::default(),
+        feed_cache: Mutex::default(),
+        eventkit_cache: Mutex::default(),
+    };
+
+    let create_key = StableCommandKey::new(ID, "create");
+    let form = cal.execute(&create_key, "create", &BTreeMap::new(), None);
+    let PluginActionOutcome::PushForm { title, fields, .. } = form else {
+        panic!("expected PushForm for builtin.calendar:create");
+    };
+    assert_eq!(title, CREATE_TITLE);
+    let field_ids: Vec<&str> = fields.iter().map(|f| f.id.as_str()).collect();
+    assert_eq!(
+        field_ids,
+        vec!["title", "date", "time", "duration", "location", "notes"]
+    );
+    assert_eq!(fields[3].value, "30");
+
+    // Validation failures do not create the file.
+    for (bad_date, bad_time, bad_dur) in [
+        ("2026-13-40", "09:30", "30"),
+        ("2026-03-05", "25:99", "30"),
+        ("2026-03-05", "09:30", "0"),
+        ("2026-03-05", "09:30", "not-a-number"),
+    ] {
+        let bad = BTreeMap::from([
+            ("title".into(), "Broken".into()),
+            ("date".into(), bad_date.into()),
+            ("time".into(), bad_time.into()),
+            ("duration".into(), bad_dur.into()),
+        ]);
+        assert!(matches!(
+            cal.submit_form(&create_key, &bad, &|| false),
+            PluginActionOutcome::Error(_)
+        ));
+    }
+    assert!(!path.exists());
+
+    // Valid event creates the ICS file with proper escaping & folding and parses back cleanly.
+    let values = BTreeMap::from([
+        ("title".into(), "Architecture, Sync; Q2".into()),
+        ("date".into(), "2026-03-05".into()),
+        ("time".into(), "09:30".into()),
+        ("duration".into(), "45".into()),
+        ("location".into(), "https://whereby.com/aerocast-arch".into()),
+        (
+            "notes".into(),
+            "Line 1\nLine 2 with a very long agenda description that exceeds seventy-five octets to exercise RFC 5545 folding".into(),
+        ),
+    ]);
+    let outcome = cal.submit_form(&create_key, &values, &|| false);
+    assert!(matches!(
+        outcome,
+        PluginActionOutcome::Done {
+            hide_overlay: false,
+            hud: Some(ref msg),
+            toast: None,
+        } if msg == "Event created"
+    ));
+
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(raw.contains("BEGIN:VCALENDAR\r\n"));
+    assert!(raw.contains("BEGIN:VEVENT\r\n"));
+    assert!(raw.contains("UID:"));
+    assert!(raw.contains("SUMMARY:Architecture\\, Sync\\; Q2\r\n"));
+    assert!(raw.contains("\r\n "));
+    assert!(raw.contains("END:VCALENDAR\r\n"));
+
+    let listed = rows(&cal, "Architecture", 10);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].title, "Architecture, Sync; Q2");
+    assert!(listed[0].subtitle.as_ref().unwrap().contains("03-05 09:30–10:15"));
+    assert_eq!(
+        listed[0].payload.get("meeting").map(String::as_str),
+        Some("https://whereby.com/aerocast-arch")
+    );
+
+    // Appending a second event preserves the first event.
+    let second = BTreeMap::from([
+        ("title".into(), "Follow-up".into()),
+        ("date".into(), "2026-03-06".into()),
+        ("time".into(), "14:00".into()),
+        ("duration".into(), "60".into()),
+    ]);
+    assert!(matches!(
+        cal.submit_form(&create_key, &second, &|| false),
+        PluginActionOutcome::Done { .. }
+    ));
+    let all = rows(&cal, "", 10);
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].title, "Architecture, Sync; Q2");
+    assert_eq!(all[1].title, "Follow-up");
+
+    // Session lock blocks form submission.
+    *backend.locked.lock().unwrap() = true;
+    assert!(matches!(
+        cal.submit_form(&create_key, &second, &|| false),
+        PluginActionOutcome::Error(msg) if msg == "Session locked"
+    ));
+}
+
+#[test]
+fn calendar_merges_config_and_legacy_sources_and_validates_feeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.ics");
+    let b = dir.path().join("b.ics");
+    std::fs::write(
+        &a,
+        "BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART:20260302T090000Z\nSUMMARY:FromConfig\nEND:VEVENT\nEND:VCALENDAR\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &b,
+        "BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART:20260302T100000Z\nSUMMARY:FromLegacy\nEND:VEVENT\nEND:VCALENDAR\n",
+    )
+    .unwrap();
+
+    let backend = Arc::new(cast_platform::MockPlatformBackend::default());
+    let mut cfg = AeroCastConfig::default_for_profile(backend.profile());
+    cfg.calendar.sources = vec![a.display().to_string()];
+    cfg.calendar.eventkit = "off".into();
+    cfg.plugin_overrides
+        .entry(ID.into())
+        .or_default()
+        .preferences
+        .insert(
+            "sources".into(),
+            format!("{}\n{}", a.display(), b.display()),
+        );
+    let provider = plugin(&cfg, backend);
+    // Deduped to 2 sources total.
+    assert_eq!(provider.manifest().capabilities.filesystem_read.len(), 2);
+    assert_eq!(provider.root_items().len(), 2);
+
+    assert!(validate_feed_url("https://calendar.example.com/team.ics").is_ok());
+    assert!(validate_feed_url("http://calendar.example.com/team.ics").is_err());
+    assert!(validate_feed_url("https://user:pass@calendar.example.com/team.ics").is_err());
+    assert!(validate_feed_url("https://calendar.example.com/team.ics\n").is_err());
+
+    let ek_json = r#"[{"title":"Design Crit","start":1772372400000,"end":1772376000000,"all_day":false,"location":"https://discord.gg/aerocast","description":""}]"#;
+    let parsed = parse_eventkit_json(ek_json, &TimeZone::UTC).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].title, "Design Crit");
+    assert_eq!(
+        parsed[0].link.as_ref().map(Url::as_str),
+        Some("https://discord.gg/aerocast")
+    );
+}
+
+#[test]
+fn calendar_weekly_dst_exceptions_and_moved_events() {
+    let (_dir, calendar) = fixture(
+        "BEGIN:VEVENT
+UID:sync
+DTSTART;TZID=America/New_York:20260302T090000
+DURATION:PT1H
+SUMMARY:Sync
+RRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=6
+EXDATE;TZID=America/New_York:20260304T090000
+END:VEVENT
+BEGIN:VEVENT
+UID:sync
+RECURRENCE-ID:20260311T130000Z
+STATUS:CANCELLED
+END:VEVENT
+BEGIN:VEVENT
+UID:sync
+RECURRENCE-ID:20260316T130000Z
+DTSTART:20260316T160000Z
+SUMMARY:Moved
+END:VEVENT",
+    );
+    let results = rows(&calendar, "", 10);
+    assert_eq!(results.len(), 4);
+    for (row, time) in results.iter().zip([
+        "03-02 14:00–15:00",
+        "03-09 13:00–14:00",
+        "03-16 16:00",
+        "03-18 13:00",
+    ]) {
+        assert!(row.subtitle.as_ref().unwrap().contains(time));
+    }
+    assert_eq!(results[2].title, "Moved");
+}
+
+#[test]
+fn calendar_ongoing_filtered_and_limited_in_time_order() {
+    let (_dir, calendar) = fixture(
+        "BEGIN:VEVENT
+DTSTART:20260303T090000
+SUMMARY:Later
+LOCATION:Room B
+END:VEVENT
+BEGIN:VEVENT
+DTSTART:20260301T123000Z
+DTEND:20260301T133000Z
+SUMMARY:Finished
+END:VEVENT
+BEGIN:VEVENT
+DTSTART;VALUE=DATE:20260301
+SUMMARY:Offsite
+END:VEVENT
+BEGIN:VEVENT
+DTSTART:20260301T130000Z
+DURATION:PT1H
+SUMMARY:Current
+LOCATION:Room A
+RRULE:FREQ=DAILY;INTERVAL=2;UNTIL=20260303T130000Z
+END:VEVENT
+BEGIN:VEVENT
+DTSTART;TZID=Invalid/Zone:20260305T100000
+SUMMARY:Unknown
+END:VEVENT",
+    );
+    let results = rows(&calendar, "", 10);
+    assert_eq!(
+        results.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
+        ["Offsite", "Current", "Later", "Current"]
+    );
+    assert!(results[0].subtitle.as_ref().unwrap().contains("All day"));
+    assert_eq!(rows(&calendar, "ROOM", 1)[0].title, "Current");
+    assert!(calendar.search("", 10, &|| true).unwrap().is_empty());
+}
+
+#[test]
+fn calendar_config_and_empty_search() {
+    let (_dir, calendar) = fixture(
+        "BEGIN:VEVENT\nDTSTART:20000101T120000Z\nRRULE:FREQ=DAILY\nSUMMARY:Daily\nEND:VEVENT",
+    );
+    let backend = Arc::new(cast_platform::MockPlatformBackend::default());
+    let mut config = AeroCastConfig::default_for_profile(backend.profile());
+    let prefs = &mut config
+        .plugin_overrides
+        .entry(ID.into())
+        .or_default()
+        .preferences;
+    prefs.insert("sources".into(), calendar.sources[0].display().to_string());
+    prefs.insert("days".into(), "2".into());
+    let provider = plugin(&config, backend);
+    assert!(provider.search_on_empty());
+    assert!(
+        provider
+            .search_placeholder(&provider.root_items()[0].stable_key, "search")
+            .is_some()
+    );
+    let manifest = provider.manifest();
+    assert!(manifest.capabilities.clipboard_write);
+    assert_eq!(manifest.capabilities.filesystem_read.len(), 1);
+    assert!(!provider.search("", 5, &|| false).unwrap().is_empty());
+}
+
+#[test]
+fn calendar_date_only_until_windows_mozilla_tz_equal_all_day_and_exdate() {
+    let (_dir, calendar) = fixture(
+        "BEGIN:VEVENT
+DTSTART;X-NOTE=\"a;TZID=Bad\";TZID=\"Eastern Standard Time\":20260302T090000
+DURATION:PT1H
+SUMMARY:WindowsTZ
+RRULE:FREQ=DAILY;UNTIL=20260303
+EXDATE:NOT-A-DATE
+END:VEVENT
+BEGIN:VEVENT
+DTSTART;TZID=/mozilla.org/20050126_1/America/New_York:20260304T100000
+DURATION:PT30M
+SUMMARY:MozillaTZ
+END:VEVENT
+BEGIN:VEVENT
+DTSTART;VALUE=DATE:20260301
+DTEND;VALUE=DATE:20260301
+SUMMARY:SingleAllDay
+END:VEVENT",
+    );
+    let results = rows(&calendar, "", 10);
+    assert_eq!(
+        results.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
+        ["SingleAllDay", "WindowsTZ", "WindowsTZ", "MozillaTZ"]
+    );
+    // Date-only UNTIL=20260303 must include the 2026-03-03 09:00 EST (14:00 UTC) instance.
+    assert!(results[2].subtitle.as_ref().unwrap().contains("03-03 14:00"));
+    assert!(results[3].subtitle.as_ref().unwrap().contains("03-04 15:00"));
+}
+
+#[test]
+fn calendar_recurrence_bymonth_bymonthday_and_ordinal_byday() {
+    let (_dir, calendar) = fixture(
+        "BEGIN:VEVENT
+DTSTART:20260101T100000Z
+DURATION:PT30M
+SUMMARY:SecondTuesday
+RRULE:FREQ=MONTHLY;BYDAY=2TU
+END:VEVENT
+BEGIN:VEVENT
+DTSTART:20260101T110000Z
+DURATION:PT30M
+SUMMARY:LastFriday
+RRULE:FREQ=MONTHLY;BYDAY=-1FR
+END:VEVENT
+BEGIN:VEVENT
+DTSTART:20260101T120000Z
+DURATION:PT30M
+SUMMARY:MonthEnd
+RRULE:FREQ=MONTHLY;BYMONTHDAY=-1
+END:VEVENT
+BEGIN:VEVENT
+DTSTART:20250301T150000Z
+DURATION:PT30M
+SUMMARY:MarchIdes
+RRULE:FREQ=YEARLY;BYMONTH=3;BYMONTHDAY=15
+END:VEVENT",
+    );
+    // March 2026: 2nd Tuesday is Mar 10, Ides is Mar 15, last Friday is Mar 27, month end is Mar 31.
+    let results = rows(&calendar, "", 10);
+    assert_eq!(
+        results.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
+        ["SecondTuesday", "MarchIdes", "LastFriday", "MonthEnd"]
+    );
+    assert!(results[0].subtitle.as_ref().unwrap().contains("2026-03-10"));
+    assert!(results[1].subtitle.as_ref().unwrap().contains("2026-03-15"));
+    assert!(results[2].subtitle.as_ref().unwrap().contains("2026-03-27"));
+    assert!(results[3].subtitle.as_ref().unwrap().contains("2026-03-31"));
+}
+
+#[test]
+fn calendar_fails_closed_when_session_locked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agenda.ics");
+    std::fs::write(
+        &path,
+        "BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART:20260302T100000Z\nSUMMARY:Private\nEND:VEVENT\nEND:VCALENDAR\n",
+    )
+    .unwrap();
+    let backend = Arc::new(cast_platform::MockPlatformBackend::default());
+    let calendar = Calendar {
+        sources: vec![path],
+        feeds: vec![],
+        eventkit: EventKitMode::Off,
+        days: 30,
+        backend: backend.clone(),
+        cache: Mutex::default(),
+        feed_cache: Mutex::default(),
+        eventkit_cache: Mutex::default(),
+    };
+    let initial = rows(&calendar, "", 10);
+    assert_eq!(initial.len(), 1);
+    assert_eq!(calendar.cache.lock().unwrap().len(), 1);
+
+    *backend.locked.lock().unwrap() = true;
+    assert!(rows(&calendar, "", 10).is_empty());
+    assert!(calendar.cache.lock().unwrap().is_empty());
+    assert!(matches!(
+        calendar.execute(&initial[0].stable_key, "copy", &initial[0].payload, None),
+        PluginActionOutcome::Error(msg) if msg == "Session locked"
+    ));
+}

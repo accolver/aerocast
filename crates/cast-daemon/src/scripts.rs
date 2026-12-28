@@ -140,6 +140,7 @@ impl Form {
             title: self.meta.title.clone(),
             submit_label: "Run".into(),
             fields,
+            focused_index: self.focus,
             validation_errors: self
                 .error
                 .map(|e| (self.focus.to_string(), e.into()))
@@ -469,7 +470,7 @@ impl BrainHost {
                         .subtitles
                         .insert(key.0, subtitle(outcome));
                 } else {
-                    brain.complete(PluginId::new(ID), outcome);
+                    brain.complete(PluginId::new(ID), outcome, false);
                 }
                 brain.publish_snapshot();
             }));

@@ -1,7 +1,8 @@
 //! Resolve an activated template on workers, never during search or indexing.
 use super::*;
 use cast_platform::{ClipboardTextPolicy, PasteOutcome};
-use cast_plugins_builtin::snippets::{Expansion, expand_now};
+use cast_plugins_builtin::snippets::{Expansion, expand_template_rich};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 impl BrainHost {
@@ -59,6 +60,8 @@ impl BrainHost {
         } else {
             None
         };
+        let needs_selection = template.contains("{selection}");
+        let backend_sel = self.backend.clone();
         let cancelled = self.action_cancellation(true);
         let sender = self.sender.clone();
         let job = move || {
@@ -72,7 +75,21 @@ impl BrainHost {
             if cancelled() {
                 return;
             }
-            let result = expand_now(&template, clip.as_deref());
+            let selection = if needs_selection && !backend_sel.is_session_locked() {
+                backend_sel.selected_text().ok().filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            if cancelled() {
+                return;
+            }
+            let result = expand_template_rich(
+                &template,
+                clip.as_deref(),
+                selection.as_deref(),
+                &BTreeMap::new(),
+                jiff::Zoned::now().datetime(),
+            );
             let _ = sender.tx.send(Box::new(move |brain| {
                 if cancelled() || brain.state.active_root_query().map(|(t, _)| t) != Some(ticket) {
                     return;

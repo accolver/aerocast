@@ -1,8 +1,12 @@
 //! Closed set of host-resolved commands. No executable or target comes from
 //! a plugin payload, query, or the serialized plugin outcome protocol.
+use cast_platform::PlatformBackend;
 use cast_platform::system::{Direction, SystemAction};
+use cast_plugin_api::{CatalogEntry, PluginActionOutcome, PluginId};
+use cast_protocol::{ActionId, ActionNode, IconSpec, StableCommandKey};
+use std::collections::BTreeMap;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Perform(SystemAction),
     Devices(Direction),
@@ -37,6 +41,12 @@ pub(super) const COMMANDS: &[(&str, &str, &str, Command)] = &[
         Perform(SystemAction::Sleep),
     ),
     (
+        "sleep-display",
+        "Sleep Display",
+        "Put the display to sleep",
+        Perform(SystemAction::SleepDisplay),
+    ),
+    (
         "empty-trash",
         "Empty Trash",
         "Permanently delete all trashed files",
@@ -47,6 +57,42 @@ pub(super) const COMMANDS: &[(&str, &str, &str, Command)] = &[
         "Toggle Dark Mode",
         "Switch light and dark appearance",
         Perform(SystemAction::DarkMode),
+    ),
+    (
+        "toggle-hidden-files",
+        "Toggle Hidden Files",
+        "Show or hide hidden files",
+        Perform(SystemAction::ToggleHiddenFiles),
+    ),
+    (
+        "toggle-desktop-icons",
+        "Toggle Desktop Icons",
+        "Show or hide desktop icons",
+        Perform(SystemAction::ToggleDesktopIcons),
+    ),
+    (
+        "eject-all-disks",
+        "Eject All Disks",
+        "Eject all removable disks",
+        Perform(SystemAction::EjectAllDisks),
+    ),
+    (
+        "toggle-bluetooth",
+        "Toggle Bluetooth",
+        "Turn Bluetooth on or off",
+        Perform(SystemAction::ToggleBluetooth),
+    ),
+    (
+        "toggle-wifi",
+        "Toggle Wi-Fi",
+        "Turn Wi-Fi on or off",
+        Perform(SystemAction::ToggleWifi),
+    ),
+    (
+        "confetti",
+        "Confetti",
+        "Celebrate with a burst of confetti",
+        Perform(SystemAction::Confetti),
     ),
     (
         "audio-input",
@@ -102,4 +148,312 @@ pub fn command(id: &str) -> Option<Command> {
         .iter()
         .find(|row| row.0 == id)
         .map(|row| row.3.clone())
+}
+
+/// Query battery status from the platform system backend and format it as an in-place HUD outcome.
+pub fn battery_status_outcome(
+    backend: &dyn PlatformBackend,
+    cancelled: &dyn Fn() -> bool,
+) -> PluginActionOutcome {
+    if cancelled() {
+        return PluginActionOutcome::Error("Cancelled".into());
+    }
+    let Some(system) = backend.system() else {
+        return PluginActionOutcome::Error("System controls unavailable".into());
+    };
+    match system.battery_status(cancelled) {
+        Ok(status) => PluginActionOutcome::Done {
+            hide_overlay: false,
+            hud: Some(status),
+            toast: None,
+        },
+        Err(err) => PluginActionOutcome::Error(err),
+    }
+}
+
+/// Search ejectable disks exposed by the platform system backend.
+pub fn search_disks(
+    backend: &dyn PlatformBackend,
+    query: &str,
+    limit: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<CatalogEntry>, String> {
+    if cancelled() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let system = backend
+        .system()
+        .ok_or_else(|| "System controls unavailable".to_string())?;
+    let needle = query.trim().to_ascii_lowercase();
+    let disks = system.disks(cancelled)?;
+    if cancelled() {
+        return Ok(Vec::new());
+    }
+    Ok(disks
+        .into_iter()
+        .filter(|d| !d.trim().is_empty() && !d.starts_with('-') && !d.chars().any(char::is_control))
+        .filter(|d| needle.is_empty() || d.to_ascii_lowercase().contains(&needle))
+        .take(limit)
+        .enumerate()
+        .map(|(idx, disk)| {
+            let mut payload = BTreeMap::new();
+            payload.insert("disk".into(), disk.clone());
+            CatalogEntry {
+                stable_key: StableCommandKey::new("builtin.system", &format!("eject-disk-{idx}")),
+                plugin_id: PluginId::new("builtin.system"),
+                title: disk.clone(),
+                subtitle: Some("Eject removable disk".into()),
+                keywords: vec!["eject".into(), "disk".into(), "volume".into(), disk],
+                icon: IconSpec::Badge {
+                    text: "DK".into(),
+                    accent: "#F59E0B".into(),
+                },
+                category: "Disks".into(),
+                priority: 8,
+                actions: vec![ActionNode {
+                    id: ActionId("eject".into()),
+                    title: "Eject Disk".into(),
+                    shortcut: Some("Enter".into()),
+                    destructive: false,
+                    section: None,
+                }],
+                payload,
+            }
+        })
+        .collect())
+}
+
+/// Eject a specific removable disk via the platform system backend.
+pub fn eject_disk_outcome(
+    backend: &dyn PlatformBackend,
+    disk: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> PluginActionOutcome {
+    if cancelled() {
+        return PluginActionOutcome::Error("Cancelled".into());
+    }
+    if disk.trim().is_empty() || disk.starts_with('-') || disk.chars().any(char::is_control) {
+        return PluginActionOutcome::Error("Invalid disk name".into());
+    }
+    let Some(system) = backend.system() else {
+        return PluginActionOutcome::Error("System controls unavailable".into());
+    };
+    match system.perform(&SystemAction::EjectDisk(disk.into()), cancelled) {
+        Ok(()) => PluginActionOutcome::Done {
+            hide_overlay: true,
+            hud: Some(format!("Ejected {disk}")),
+            toast: None,
+        },
+        Err(err) => PluginActionOutcome::Error(err),
+    }
+}
+
+/// Celebrate with a confetti burst outcome.
+pub fn confetti_outcome() -> PluginActionOutcome {
+    PluginActionOutcome::Confetti {
+        hud: Some("Confetti!".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cast_config::AeroCastConfig;
+    use cast_platform::{
+        BackendCapabilities, FrontmostApp, InstalledApp, OsProfile, PasteOutcome, PlatformError,
+        system::{Process, SystemActionsBackend},
+    };
+    use std::sync::{Arc, Mutex};
+
+    struct FakeSystemBackend {
+        disks: Vec<String>,
+        battery: Result<String, String>,
+        performed: Mutex<Vec<SystemAction>>,
+    }
+
+    impl SystemActionsBackend for FakeSystemBackend {
+        fn devices(
+            &self,
+            _direction: Direction,
+            _cancelled: &dyn Fn() -> bool,
+        ) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+
+        fn processes(&self, _cancelled: &dyn Fn() -> bool) -> Result<Vec<Process>, String> {
+            Ok(Vec::new())
+        }
+
+        fn perform(
+            &self,
+            action: &SystemAction,
+            _cancelled: &dyn Fn() -> bool,
+        ) -> Result<(), String> {
+            self.performed.lock().unwrap().push(action.clone());
+            Ok(())
+        }
+
+        fn disks(&self, _cancelled: &dyn Fn() -> bool) -> Result<Vec<String>, String> {
+            Ok(self.disks.clone())
+        }
+
+        fn battery_status(&self, _cancelled: &dyn Fn() -> bool) -> Result<String, String> {
+            self.battery.clone()
+        }
+    }
+
+    impl PlatformBackend for FakeSystemBackend {
+        fn system(&self) -> Option<&dyn SystemActionsBackend> {
+            Some(self)
+        }
+        fn profile(&self) -> OsProfile {
+            OsProfile::Macos
+        }
+        fn capabilities(&self) -> BackendCapabilities {
+            BackendCapabilities::empty()
+        }
+        fn discover_apps(&self) -> Result<Vec<InstalledApp>, PlatformError> {
+            Ok(Vec::new())
+        }
+        fn launch_app(&self, _app: &InstalledApp) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn open_url_or_path(&self, _target: &str) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn frontmost_app(&self) -> Option<FrontmostApp> {
+            None
+        }
+        fn write_clipboard(
+            &self,
+            _text: &str,
+            _concealed: bool,
+            _echo_nonce: [u8; 16],
+        ) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn paste_to_origin_app(
+            &self,
+            _expected: &FrontmostApp,
+            _text: &str,
+            _echo_nonce: [u8; 16],
+        ) -> Result<PasteOutcome, PlatformError> {
+            Ok(PasteOutcome::Pasted)
+        }
+        fn is_session_locked(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn new_system_commands_are_registered_with_expected_actions_and_safety() {
+        let cases = [
+            ("sleep-display", SystemAction::SleepDisplay, false),
+            (
+                "toggle-hidden-files",
+                SystemAction::ToggleHiddenFiles,
+                false,
+            ),
+            (
+                "toggle-desktop-icons",
+                SystemAction::ToggleDesktopIcons,
+                false,
+            ),
+            ("eject-all-disks", SystemAction::EjectAllDisks, true),
+            ("toggle-bluetooth", SystemAction::ToggleBluetooth, false),
+            ("toggle-wifi", SystemAction::ToggleWifi, false),
+            ("confetti", SystemAction::Confetti, false),
+        ];
+        for (id, action, destructive) in &cases {
+            let cmd = command(id).unwrap_or_else(|| panic!("missing command {id}"));
+            assert_eq!(cmd, Command::Perform(action.clone()));
+            assert_eq!(cmd.destructive(), *destructive, "{id}");
+        }
+
+        let backend: Arc<dyn PlatformBackend> = Arc::new(FakeSystemBackend {
+            disks: Vec::new(),
+            battery: Ok("85% · Discharging".into()),
+            performed: Mutex::new(Vec::new()),
+        });
+        let plugin = super::super::default_builtin_plugins(
+            backend,
+            AeroCastConfig::default_for_profile(OsProfile::Macos),
+        )
+        .into_iter()
+        .find(|p| p.manifest().id.as_str() == "builtin.system")
+        .unwrap();
+        let items = plugin.root_items();
+        for (id, _, destructive) in &cases {
+            let item = items
+                .iter()
+                .find(|entry| entry.stable_key.command_id() == Some(*id))
+                .unwrap_or_else(|| panic!("missing root item {id}"));
+            assert_eq!(item.actions[0].destructive, *destructive, "{id}");
+        }
+    }
+
+    #[test]
+    fn confetti_and_battery_status_outcomes_work_and_respect_cancellation() {
+        assert_eq!(
+            confetti_outcome(),
+            PluginActionOutcome::Confetti {
+                hud: Some("Confetti!".into()),
+            }
+        );
+
+        let backend = FakeSystemBackend {
+            disks: Vec::new(),
+            battery: Ok("92% · Charging".into()),
+            performed: Mutex::new(Vec::new()),
+        };
+        assert_eq!(
+            battery_status_outcome(&backend, &|| false),
+            PluginActionOutcome::Done {
+                hide_overlay: false,
+                hud: Some("92% · Charging".into()),
+                toast: None,
+            }
+        );
+        assert!(matches!(
+            battery_status_outcome(&backend, &|| true),
+            PluginActionOutcome::Error(_)
+        ));
+    }
+
+    #[test]
+    fn eject_disks_search_filters_and_ejects_safely() {
+        let backend = FakeSystemBackend {
+            disks: vec![
+                "/Volumes/Backup".into(),
+                "/Volumes/USBDrive".into(),
+                "-bad-flag".into(),
+            ],
+            battery: Err("unavailable".into()),
+            performed: Mutex::new(Vec::new()),
+        };
+        let all = search_disks(&backend, "", 10, &|| false).unwrap();
+        assert_eq!(all.len(), 2);
+        let filtered = search_disks(&backend, "usb", 10, &|| false).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].title, "/Volumes/USBDrive");
+        assert_eq!(filtered[0].payload["disk"], "/Volumes/USBDrive");
+
+        let outcome = eject_disk_outcome(&backend, "/Volumes/USBDrive", &|| false);
+        assert_eq!(
+            outcome,
+            PluginActionOutcome::Done {
+                hide_overlay: true,
+                hud: Some("Ejected /Volumes/USBDrive".into()),
+                toast: None,
+            }
+        );
+        assert_eq!(
+            *backend.performed.lock().unwrap(),
+            vec![SystemAction::EjectDisk("/Volumes/USBDrive".into())]
+        );
+        assert!(matches!(
+            eject_disk_outcome(&backend, "-rf", &|| false),
+            PluginActionOutcome::Error(_)
+        ));
+    }
 }

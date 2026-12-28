@@ -6,12 +6,14 @@
 //! - `open` app / URL / path launching & `NSWorkspace::frontmostApplication()`
 
 use cast_platform::{
-    BackendCapabilities, FrontmostApp, InstalledApp, OsProfile, PasteOutcome, PlatformBackend,
-    PlatformError,
+    AppMenuItem, BackendCapabilities, FrontmostApp, InstalledApp, OsProfile, PasteOutcome,
+    PlatformBackend, PlatformError,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+pub mod capabilities;
 
 #[cfg(target_os = "macos")]
 mod system;
@@ -69,6 +71,7 @@ impl PlatformBackend for MacOsBackend {
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities::GLOBAL_HOTKEYS
             | BackendCapabilities::CLIPBOARD_WATCH
+            | BackendCapabilities::SYNTHETIC_PASTE
             | BackendCapabilities::DARK_MODE_TOGGLE
             | BackendCapabilities::FILE_SEARCH
     }
@@ -159,14 +162,93 @@ impl PlatformBackend for MacOsBackend {
 
     fn paste_to_origin_app(
         &self,
-        _expected: &FrontmostApp,
+        expected: &FrontmostApp,
         text: &str,
         echo_nonce: [u8; 16],
     ) -> Result<PasteOutcome, PlatformError> {
         self.write_clipboard(text, false, echo_nonce)?;
-        Ok(PasteOutcome::FallbackCopiedOnly {
-            reason: "Copied — press Cmd+V".into(),
-        })
+        #[cfg(target_os = "macos")]
+        {
+            Ok(capabilities::native::paste_to_origin_app(
+                self.frontmost_app(),
+                expected,
+            ))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = expected;
+            Ok(PasteOutcome::FallbackCopiedOnly {
+                reason: "Copied — press Cmd+V".into(),
+            })
+        }
+    }
+
+    fn selected_text(&self) -> Result<String, PlatformError> {
+        #[cfg(target_os = "macos")]
+        {
+            capabilities::native::selected_text()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(PlatformError::Unsupported("not macOS".into()))
+        }
+    }
+
+    fn selected_finder_items(&self) -> Result<Vec<PathBuf>, PlatformError> {
+        #[cfg(target_os = "macos")]
+        {
+            capabilities::native::selected_finder_items()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(PlatformError::Unsupported("not macOS".into()))
+        }
+    }
+
+    fn app_menu_items(&self) -> Result<Vec<AppMenuItem>, PlatformError> {
+        #[cfg(target_os = "macos")]
+        {
+            capabilities::native::app_menu_items()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(PlatformError::Unsupported("not macOS".into()))
+        }
+    }
+
+    fn invoke_app_menu_item(&self, path: &[String]) -> Result<(), PlatformError> {
+        #[cfg(target_os = "macos")]
+        {
+            capabilities::native::invoke_app_menu_item(path)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = path;
+            Err(PlatformError::Unsupported("not macOS".into()))
+        }
+    }
+
+    fn pick_screen_color(&self) -> Result<String, PlatformError> {
+        #[cfg(target_os = "macos")]
+        {
+            capabilities::native::pick_screen_color()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(PlatformError::Unsupported("not macOS".into()))
+        }
+    }
+
+    fn trash_paths(&self, paths: &[PathBuf]) -> Result<(), PlatformError> {
+        #[cfg(target_os = "macos")]
+        {
+            capabilities::native::trash_paths(paths)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = paths;
+            Err(PlatformError::Unsupported("not macOS".into()))
+        }
     }
 
     fn is_session_locked(&self) -> bool {
@@ -331,7 +413,7 @@ pub fn configure_accessory_app() {
 }
 
 /// Registers a global hotkey via Carbon `RegisterEventHotKey` (zero Accessibility prompt!).
-/// Returns `Ok(())` on macOS or a no-op `Ok(())` on non-macOS targets.
+/// Registration requires the macOS main thread.
 pub fn register_global_hotkey(
     hotkey_spec: &str,
     on_trigger: Box<dyn Fn() + Send + Sync + 'static>,
@@ -343,9 +425,12 @@ pub fn register_global_hotkey(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (hotkey_spec, on_trigger);
-        Ok(())
+        Err(PlatformError::Unsupported("Carbon requires macOS".into()))
     }
 }
+
+#[cfg(target_os = "macos")]
+pub use macos_native::replace_command_hotkeys;
 
 #[cfg(target_os = "macos")]
 mod macos_native {
@@ -357,9 +442,6 @@ mod macos_native {
     };
     use objc2_foundation::NSString;
     use std::ffi::c_void;
-    use std::sync::OnceLock;
-
-    static HOTKEY_CALLBACK: OnceLock<Box<dyn Fn() + Send + Sync + 'static>> = OnceLock::new();
 
     pub fn session_locked() -> Option<bool> {
         use core_foundation::{
@@ -401,6 +483,35 @@ mod macos_native {
         }
     }
 
+    fn process_start_time_us(pid: u32) -> u64 {
+        if pid == 0 {
+            return 0;
+        }
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+        let len = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        // SAFETY: PROC_PIDTBSDINFO expects a writable proc_bsdinfo of exactly len bytes.
+        let written = unsafe {
+            libc::proc_pidinfo(
+                pid as i32,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                len,
+            )
+        };
+        if written != len {
+            return 0;
+        }
+        // SAFETY: the kernel populated the full proc_bsdinfo structure.
+        let info = unsafe { info.assume_init() };
+        if info.pbi_pid != pid || info.pbi_start_tvsec == 0 || info.pbi_start_tvusec >= 1_000_000 {
+            return 0;
+        }
+        info.pbi_start_tvsec
+            .saturating_mul(1_000_000)
+            .saturating_add(info.pbi_start_tvusec)
+    }
+
     pub fn frontmost_app() -> Option<FrontmostApp> {
         let workspace = NSWorkspace::sharedWorkspace();
         let app = workspace.frontmostApplication()?;
@@ -415,7 +526,7 @@ mod macos_native {
             .unwrap_or_default();
         Some(FrontmostApp {
             pid,
-            process_start_time: 0,
+            process_start_time: process_start_time_us(pid),
             app_id,
             name,
         })
@@ -702,10 +813,6 @@ mod macos_native {
 
     const K_EVENT_CLASS_KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
     const K_EVENT_HOT_KEY_PRESSED: u32 = 5;
-    const CMD_KEY: u32 = 1 << 8;
-    const SHIFT_KEY: u32 = 1 << 9;
-    const OPTION_KEY: u32 = 1 << 11;
-    const CONTROL_KEY: u32 = 1 << 12;
 
     type EventHandlerProcPtr =
         extern "C" fn(EventHandlerCallRef, EventRef, *mut c_void) -> OSStatus;
@@ -713,10 +820,15 @@ mod macos_native {
     #[link(name = "Carbon", kind = "framework")]
     unsafe extern "C" {
         fn GetApplicationEventTarget() -> EventTargetRef;
+        fn GetEventParameter(
+            event: EventRef, name: u32, kind: u32, actual_kind: *mut u32,
+            size: usize, actual_size: *mut usize, result: *mut EventHotKeyID,
+        ) -> OSStatus;
+        fn UnregisterEventHotKey(reference: EventHotKeyRef) -> OSStatus;
         fn InstallEventHandler(
             in_target: EventTargetRef,
             in_handler: EventHandlerProcPtr,
-            in_num_types: u32,
+            in_num_types: usize,
             in_list: *const EventTypeSpec,
             in_user_data: *mut c_void,
             out_ref: *mut EventHandlerRef,
@@ -731,66 +843,7 @@ mod macos_native {
         ) -> OSStatus;
     }
 
-    extern "C" fn hotkey_trampoline(
-        _next_handler: EventHandlerCallRef,
-        _event: EventRef,
-        _user_data: *mut c_void,
-    ) -> OSStatus {
-        // SAFETY: catch_unwind + AssertUnwindSafe prevents Rust panics from unwinding across the Carbon C ABI.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if let Some(cb) = HOTKEY_CALLBACK.get() {
-                cb();
-            }
-        }));
-        0
-    }
-
-    fn parse_hotkey(spec: &str) -> (u32, u32) {
-        let mut mods = 0u32;
-        let mut keycode = 49u32; // Space default
-        for part in spec.split(['-', '+']).map(|p| p.trim().to_ascii_lowercase()) {
-            match part.as_str() {
-                "alt" | "opt" | "option" => mods |= OPTION_KEY,
-                "cmd" | "mod" | "super" | "command" => mods |= CMD_KEY,
-                "ctrl" | "control" => mods |= CONTROL_KEY,
-                "shift" => mods |= SHIFT_KEY,
-                "space" => keycode = 49,
-                "return" | "enter" => keycode = 36,
-                "tab" => keycode = 48,
-                "a" => keycode = 0,
-                "b" => keycode = 11,
-                "c" => keycode = 8,
-                "d" => keycode = 2,
-                "e" => keycode = 14,
-                "f" => keycode = 3,
-                "g" => keycode = 5,
-                "h" => keycode = 4,
-                "i" => keycode = 34,
-                "j" => keycode = 38,
-                "k" => keycode = 40,
-                "l" => keycode = 37,
-                "m" => keycode = 46,
-                "n" => keycode = 45,
-                "o" => keycode = 31,
-                "p" => keycode = 35,
-                "q" => keycode = 12,
-                "r" => keycode = 15,
-                "s" => keycode = 1,
-                "t" => keycode = 17,
-                "u" => keycode = 32,
-                "v" => keycode = 9,
-                "w" => keycode = 13,
-                "x" => keycode = 7,
-                "y" => keycode = 16,
-                "z" => keycode = 6,
-                _ => {}
-            }
-        }
-        if mods == 0 {
-            mods = OPTION_KEY;
-        }
-        (keycode, mods)
-    }
+    include!("hotkeys.rs");
 
     pub fn register_carbon_hotkey(
         hotkey_spec: &str,
@@ -801,8 +854,15 @@ mod macos_native {
                 "register_carbon_hotkey must be called on the macOS main thread".into(),
             ));
         }
-        let _ = HOTKEY_CALLBACK.set(on_trigger);
-        let (keycode, mods) = parse_hotkey(hotkey_spec);
+        install(hotkey_spec, false, on_trigger.into())
+    }
+
+    fn install(hotkey_spec: &str, command: bool, callback: Callback) -> Result<(), PlatformError> {
+        let Some((keycode, mods)) = capabilities::parse_carbon_hotkey_spec(hotkey_spec)? else {
+            // Double-tap modifier triggers (e.g. `double-shift`) are not Carbon key chords;
+            // skip RegisterEventHotKey gracefully without failing registration.
+            return Ok(());
+        };
 
         let event_type = EventTypeSpec {
             event_class: K_EVENT_CLASS_KEYBOARD,
@@ -810,7 +870,11 @@ mod macos_native {
         };
         let hotkey_id = EventHotKeyID {
             signature: u32::from_be_bytes(*b"ACST"),
-            id: 1,
+            id: NEXT_ID.with(|id| {
+                let next = id.get().checked_add(1)?;
+                id.set(next);
+                Some(next)
+            }).ok_or_else(|| PlatformError::Failed("Hotkey ids exhausted".into()))?,
         };
 
         let mut handler_ref: EventHandlerRef = std::ptr::null_mut();
@@ -819,18 +883,21 @@ mod macos_native {
         // SAFETY: Carbon Event Manager functions called on main thread with valid pointers.
         unsafe {
             let target = GetApplicationEventTarget();
-            let status1 = InstallEventHandler(
-                target,
-                hotkey_trampoline,
-                1,
-                &event_type,
-                std::ptr::null_mut(),
-                &mut handler_ref,
-            );
-            if status1 != 0 {
-                return Err(PlatformError::Failed(format!(
-                    "InstallEventHandler failed with OSStatus {status1}"
-                )));
+            if !INSTALLED.with(|flag| flag.get()) {
+                let status1 = InstallEventHandler(
+                    target,
+                    hotkey_trampoline,
+                    1,
+                    &event_type,
+                    std::ptr::null_mut(),
+                    &mut handler_ref,
+                );
+                if status1 != 0 {
+                    return Err(PlatformError::Failed(format!(
+                        "InstallEventHandler failed with OSStatus {status1}"
+                    )));
+                }
+                INSTALLED.with(|flag| flag.set(true));
             }
             let status2 = RegisterEventHotKey(
                 keycode,
@@ -846,6 +913,9 @@ mod macos_native {
                 )));
             }
         }
+        BINDINGS.with(|map| {
+            map.borrow_mut().insert(hotkey_id.id, Binding { reference: hotkey_ref, command, callback });
+        });
         Ok(())
     }
 }

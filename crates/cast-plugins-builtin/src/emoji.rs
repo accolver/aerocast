@@ -86,31 +86,179 @@ fn entry(row: &str) -> CatalogEntry {
     }
 }
 
+fn grid_entry(row: &str) -> CatalogEntry {
+    let mut fields = row.split('\t');
+    let glyph = fields.next().unwrap();
+    let name = fields.next().expect("generated CLDR row has a short name");
+    let (id, aliases) = identity(glyph);
+    let codes = glyph
+        .chars()
+        .map(|c| format!("U+{:04X}", c as u32))
+        .collect::<Vec<_>>();
+    let mut keywords: Vec<_> = fields
+        .chain(aliases.iter().copied())
+        .map(String::from)
+        .collect();
+    keywords.push(glyph.into());
+    keywords.push(name.to_lowercase());
+    keywords.extend(codes.iter().map(|c| c.to_ascii_lowercase()));
+    let sequence = codes.join(" ");
+    CatalogEntry {
+        stable_key: StableCommandKey::new(ID, &id),
+        plugin_id: PluginId::new(ID),
+        title: name.into(),
+        subtitle: Some(sequence),
+        keywords,
+        icon: IconSpec::Emoji(glyph.into()),
+        category: "Emoji".into(),
+        priority: 0,
+        actions: vec![action("copy", "Copy Emoji")],
+        payload: [("glyph".into(), glyph.into())].into(),
+    }
+}
+
+fn score_grid_row(row: &str, q_lower: &str, terms: &[&str]) -> Option<u32> {
+    let mut fields = row.split('\t');
+    let glyph = fields.next()?;
+    let name = fields.next()?;
+    if glyph == q_lower || (glyph.contains('\u{fe0f}') && glyph.replace('\u{fe0f}', "") == q_lower)
+    {
+        return Some(1000);
+    }
+    let (_, aliases) = identity(glyph);
+    let annotations: Vec<&str> = fields.chain(aliases.iter().copied()).collect();
+    let codes: Vec<String> = glyph
+        .chars()
+        .map(|c| format!("u+{:04x}", c as u32))
+        .collect();
+    let full_code = codes.join(" ");
+    if full_code == q_lower
+        || (glyph.contains('\u{fe0f}') && full_code.replace(" u+fe0f", "") == q_lower)
+    {
+        return Some(900);
+    }
+    let name_lower = name.to_lowercase();
+    if name_lower == q_lower {
+        return Some(500);
+    }
+    let mut total = 0u32;
+    for &term in terms {
+        if name_lower == term {
+            total += 10;
+        } else if annotations.iter().any(|a| a.eq_ignore_ascii_case(term))
+            || codes.iter().any(|c| c == term)
+            || glyph == term
+        {
+            total += 4;
+        } else if name_lower.contains(term)
+            || annotations.iter().any(|a| a.to_lowercase().contains(term))
+        {
+            total += 1;
+        } else {
+            return None;
+        }
+    }
+    Some(total)
+}
+
 impl BuiltinPlugin for EmojiPlugin {
     fn manifest(&self) -> PluginManifest {
         let mut manifest = builtin_manifest(
             ID,
             "Emoji & Symbols",
             "Offline emoji and Unicode symbol picker",
-            vec![CommandContribution {
-                id: "picker".into(),
-                title: "Emoji & Unicode Symbols".into(),
-                subtitle: Some("Search by name, keyword or U+ code".into()),
-                mode: CommandMode::RootItemProvider,
-                keywords: vec![
-                    "emoji".into(),
-                    "symbol".into(),
-                    "unicode".into(),
-                    "picker".into(),
-                ],
-                prefix: Some("emoji".into()),
-                interval_secs: None,
-                arguments: Vec::new(),
-                preferences: Vec::new(),
-            }],
+            vec![
+                CommandContribution {
+                    id: "picker".into(),
+                    title: "Emoji & Unicode Symbols".into(),
+                    subtitle: Some("Search by name, keyword or U+ code".into()),
+                    mode: CommandMode::RootItemProvider,
+                    keywords: vec![
+                        "emoji".into(),
+                        "symbol".into(),
+                        "unicode".into(),
+                        "picker".into(),
+                        "grid".into(),
+                    ],
+                    prefix: Some("emoji".into()),
+                    interval_secs: None,
+                    arguments: Vec::new(),
+                    preferences: Vec::new(),
+                },
+                CommandContribution {
+                    id: "grid".into(),
+                    title: "Browse Emoji Grid".into(),
+                    subtitle: Some("Browse emojis and symbols in a 2D grid".into()),
+                    mode: CommandMode::View,
+                    keywords: vec![
+                        "emoji".into(),
+                        "grid".into(),
+                        "browse".into(),
+                        "symbol".into(),
+                        "unicode".into(),
+                    ],
+                    prefix: None,
+                    interval_secs: None,
+                    arguments: Vec::new(),
+                    preferences: Vec::new(),
+                },
+            ],
         );
         manifest.capabilities.clipboard_write = true;
         manifest
+    }
+
+    fn search_on_empty(&self) -> bool {
+        true
+    }
+
+    fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<CatalogEntry>, String> {
+        if cancelled()
+            || limit == 0
+            || query.len() > 1024
+            || query.chars().any(char::is_control)
+        {
+            return Ok(Vec::new());
+        }
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            let mut out = Vec::with_capacity(limit.min(256));
+            for row in rows().take(limit) {
+                if cancelled() {
+                    return Ok(Vec::new());
+                }
+                out.push(grid_entry(row));
+            }
+            return Ok(out);
+        }
+        let q_lower = trimmed.to_lowercase();
+        let terms: Vec<&str> = q_lower.split_whitespace().collect();
+        if terms.is_empty() || terms.len() > 32 {
+            return Ok(Vec::new());
+        }
+        let mut hits: Vec<(u32, usize, &'static str)> = Vec::new();
+        for (idx, row) in rows().enumerate() {
+            if idx & 127 == 0 && cancelled() {
+                return Ok(Vec::new());
+            }
+            if let Some(score) = score_grid_row(row, &q_lower, &terms) {
+                hits.push((score, idx, row));
+            }
+        }
+        if cancelled() {
+            return Ok(Vec::new());
+        }
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        Ok(hits
+            .into_iter()
+            .take(limit)
+            .map(|(_, _, row)| grid_entry(row))
+            .collect())
     }
 
     fn root_items(&self) -> Vec<CatalogEntry> {
@@ -124,7 +272,16 @@ impl BuiltinPlugin for EmojiPlugin {
             icon: IconSpec::Emoji("😀".into()),
             category: "Picker".into(),
             priority: 0,
-            actions: vec![action("open", "Open Picker")],
+            actions: vec![
+                action("open", "Open Picker"),
+                ActionNode {
+                    id: ActionId("grid".into()),
+                    title: "Browse Emoji Grid".into(),
+                    shortcut: Some("Mod+Enter".into()),
+                    destructive: false,
+                    section: None,
+                },
+            ],
             payload: BTreeMap::new(),
         };
         std::iter::once(picker).chain(rows().map(entry)).collect()
@@ -137,6 +294,16 @@ impl BuiltinPlugin for EmojiPlugin {
         payload: &BTreeMap<String, String>,
         _fallback_text: Option<&str>,
     ) -> PluginActionOutcome {
+        if key.plugin_id() == Some(ID)
+            && ((key.command_id() == Some("grid")
+                && matches!(action_id, "open" | "grid" | "run"))
+                || (key.command_id() == Some("picker") && action_id == "grid"))
+        {
+            return PluginActionOutcome::PushGrid {
+                placeholder: "Search emojis…".into(),
+                columns: 6,
+            };
+        }
         // Resolve the canonical sequence from the bundle, not user-supplied text.
         let glyph = payload.get("glyph").and_then(|value| {
             rows()
@@ -145,7 +312,9 @@ impl BuiltinPlugin for EmojiPlugin {
                 .find(|g| g == value)
         });
         match glyph {
-            Some(g) if action_id == "copy" && *key == StableCommandKey::new(ID, &identity(g).0) => {
+            Some(g)
+                if action_id == "copy" && *key == StableCommandKey::new(ID, &identity(g).0) =>
+            {
                 PluginActionOutcome::CopyToClipboard {
                     text: g.into(),
                     concealed: false,
@@ -155,5 +324,77 @@ impl BuiltinPlugin for EmojiPlugin {
             }
             _ => PluginActionOutcome::Error("Invalid symbol or action".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_command_opens_six_column_grid() {
+        let manifest = EmojiPlugin.manifest();
+        assert!(manifest.commands.iter().any(|c| c.id == "grid"));
+        assert!(EmojiPlugin.search_on_empty());
+
+        let expected = PluginActionOutcome::PushGrid {
+            placeholder: "Search emojis…".into(),
+            columns: 6,
+        };
+        assert_eq!(
+            EmojiPlugin.execute(
+                &StableCommandKey::new(ID, "grid"),
+                "open",
+                &BTreeMap::new(),
+                None,
+            ),
+            expected
+        );
+        assert_eq!(
+            EmojiPlugin.execute(
+                &StableCommandKey::new(ID, "picker"),
+                "grid",
+                &BTreeMap::new(),
+                None,
+            ),
+            expected
+        );
+    }
+
+    #[test]
+    fn grid_search_and_copy_action_work_and_respect_cancellation() {
+        let initial = EmojiPlugin.search("", 24, &|| false).unwrap();
+        assert_eq!(initial.len(), 24);
+        assert!(
+            initial
+                .iter()
+                .all(|e| matches!(e.icon, IconSpec::Emoji(_))
+                    && e.actions[0].id.0 == "copy"
+                    && e.actions[0].title == "Copy Emoji")
+        );
+        assert!(EmojiPlugin.search("", 24, &|| true).unwrap().is_empty());
+
+        let hits = EmojiPlugin.search("rocket", 10, &|| false).unwrap();
+        let rocket = hits
+            .iter()
+            .find(|e| e.stable_key == StableCommandKey::new(ID, "rocket"))
+            .expect("rocket emoji should appear in grid search");
+        assert_eq!(hits[0].icon, IconSpec::Emoji("🚀".into()));
+        assert_eq!(rocket.icon, IconSpec::Emoji("🚀".into()));
+        assert_eq!(
+            EmojiPlugin.execute(&rocket.stable_key, "copy", &rocket.payload, None),
+            PluginActionOutcome::CopyToClipboard {
+                text: "🚀".into(),
+                concealed: false,
+                hud: Some("Copied 🚀".into()),
+                hide_overlay: true,
+            }
+        );
+
+        let by_code = EmojiPlugin.search("U+1F680", 5, &|| false).unwrap();
+        assert_eq!(by_code[0].icon, IconSpec::Emoji("🚀".into()));
+
+        let by_annotation = EmojiPlugin.search("cancer", 10, &|| false).unwrap();
+        assert!(by_annotation.iter().any(|e| e.icon == IconSpec::Emoji("🦀".into())));
     }
 }

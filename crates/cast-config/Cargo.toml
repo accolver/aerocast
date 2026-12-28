@@ -6,13 +6,10 @@ license.workspace = true
 
 [dependencies]
 cast-calc.workspace = true
-cast-cli-args.workspace = true
 cast-platform.workspace = true
-cast-plugin-api.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 toml.workspace = true
-toml_edit.workspace = true
 
 [lints]
 workspace = true

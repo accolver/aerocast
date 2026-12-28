@@ -99,6 +99,7 @@ fn snippets_revalidate_before_dequeued_side_effect() {
                             hud: None,
                             toast: None,
                         },
+                        false,
                     );
                 }
                 "query" => brain.handle_intent(UiIntent::QueryChanged {

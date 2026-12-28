@@ -9,14 +9,17 @@
 //! - Bazzite / Fedora Atomic (`ostree`) environment diagnostics for `aerocast doctor`
 
 use cast_platform::{
-    BackendCapabilities, FrontmostApp, InstalledApp, OsProfile, PasteOutcome, PlatformBackend,
-    PlatformError,
+    AppMenuItem, BackendCapabilities, FrontmostApp, InstalledApp, OsProfile, PasteOutcome,
+    PlatformBackend, PlatformError,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+pub mod capabilities;
+
 #[cfg(target_os = "linux")]
 mod clipboard;
 
@@ -208,13 +211,17 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn capabilities(&self) -> BackendCapabilities {
-        match self.profile {
+        let mut caps = match self.profile {
             OsProfile::LinuxWaylandLayerShell => {
                 BackendCapabilities::LAYER_SHELL | BackendCapabilities::FILE_SEARCH
             }
             OsProfile::LinuxWaylandGnome | OsProfile::LinuxX11 => BackendCapabilities::FILE_SEARCH,
             _ => BackendCapabilities::empty(),
+        };
+        if capabilities::has_synthetic_paste_tool(self.profile) {
+            caps |= BackendCapabilities::SYNTHETIC_PASTE;
         }
+        caps
     }
 
     fn discover_apps(&self) -> Result<Vec<InstalledApp>, PlatformError> {
@@ -378,14 +385,98 @@ impl PlatformBackend for LinuxBackend {
 
     fn paste_to_origin_app(
         &self,
-        _expected: &FrontmostApp,
+        expected: &FrontmostApp,
         text: &str,
         echo_nonce: [u8; 16],
     ) -> Result<PasteOutcome, PlatformError> {
         self.write_clipboard(text, false, echo_nonce)?;
-        Ok(PasteOutcome::FallbackCopiedOnly {
-            reason: "Copied — press Ctrl+V".into(),
-        })
+        #[cfg(target_os = "linux")]
+        {
+            Ok(capabilities::native::synthetic_paste(
+                self.profile,
+                self.frontmost_app(),
+                expected,
+            ))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = expected;
+            Ok(PasteOutcome::FallbackCopiedOnly {
+                reason: "Copied — press Ctrl+V".into(),
+            })
+        }
+    }
+
+    fn selected_text(&self) -> Result<String, PlatformError> {
+        #[cfg(target_os = "linux")]
+        {
+            capabilities::native::selected_text(self.profile)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(PlatformError::Unsupported("not Linux".into()))
+        }
+    }
+
+    fn selected_finder_items(&self) -> Result<Vec<PathBuf>, PlatformError> {
+        #[cfg(target_os = "linux")]
+        {
+            capabilities::native::selected_finder_items(self.profile)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(PlatformError::Unsupported("not Linux".into()))
+        }
+    }
+
+    fn app_menu_items(&self) -> Result<Vec<AppMenuItem>, PlatformError> {
+        #[cfg(target_os = "linux")]
+        {
+            capabilities::native::app_menu_items()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(PlatformError::Unsupported(
+                "App menu search requires macOS or a desktop exporting D-Bus AppMenu".into(),
+            ))
+        }
+    }
+
+    fn invoke_app_menu_item(&self, path: &[String]) -> Result<(), PlatformError> {
+        #[cfg(target_os = "linux")]
+        {
+            capabilities::native::invoke_app_menu_item(path)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = path;
+            Err(PlatformError::Unsupported(
+                "App menu search requires macOS or a desktop exporting D-Bus AppMenu".into(),
+            ))
+        }
+    }
+
+    fn pick_screen_color(&self) -> Result<String, PlatformError> {
+        #[cfg(target_os = "linux")]
+        {
+            capabilities::native::pick_screen_color(self.profile)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(PlatformError::Unsupported("not Linux".into()))
+        }
+    }
+
+    fn trash_paths(&self, paths: &[PathBuf]) -> Result<(), PlatformError> {
+        #[cfg(target_os = "linux")]
+        {
+            capabilities::native::trash_paths(paths)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = paths;
+            Err(PlatformError::Unsupported("not Linux".into()))
+        }
     }
 
     fn is_session_locked(&self) -> bool {

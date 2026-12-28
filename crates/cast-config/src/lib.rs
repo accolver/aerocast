@@ -7,6 +7,7 @@ use cast_platform::OsProfile;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
+mod shortcuts;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AeroCastConfig {
@@ -18,6 +19,9 @@ pub struct AeroCastConfig {
     pub clipboard: ClipboardConfig,
     pub scripts: ScriptsConfig,
     pub snippets: SnippetsConfig,
+    pub extensions: ExtensionsConfig,
+    pub calendar: CalendarConfig,
+    pub sync: SyncConfig,
     pub aerogrid: AeroGridConfig,
     pub plugins_runtime: PluginRuntimeConfig,
     pub plugin_overrides: BTreeMap<String, PluginOverrideConfig>,
@@ -29,6 +33,44 @@ pub struct AeroCastConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnippetsConfig {
     pub file: String,
+    pub auto_expand: bool,
+    pub expand_excluded_apps: Vec<String>,
+}
+
+impl SnippetsConfig {
+    /// Builds the effective snippet auto-expansion denylist for `profile`, always merging
+    /// built-in password manager exclusions with user-configured `expand_excluded_apps`.
+    pub fn effective_expand_excluded_apps(&self, profile: OsProfile) -> Vec<String> {
+        let mut merged = default_excluded_apps(profile);
+        for app in &self.expand_excluded_apps {
+            let norm = app.to_ascii_lowercase();
+            if !merged.contains(&norm) {
+                merged.push(norm);
+            }
+        }
+        merged
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionsConfig {
+    pub directories: Vec<String>,
+    pub node_path: Option<String>,
+    pub auto_reload: bool,
+    pub memory_limit_mb: usize,
+    pub timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarConfig {
+    pub sources: Vec<String>,
+    pub eventkit: String,
+    pub feeds: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncConfig {
+    pub include: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +85,7 @@ pub struct GeneralConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchConfig {
+    pub currency_refresh: String,
     pub default_currency: String,
     pub max_results: usize,
     pub show_calculator: bool,
@@ -151,6 +194,7 @@ impl AeroCastConfig {
                 clear_query_after_hide_secs: 30,
             },
             search: SearchConfig {
+                currency_refresh: "off".into(),
                 default_currency: "USD".into(),
                 max_results: 50,
                 show_calculator: true,
@@ -194,6 +238,28 @@ impl AeroCastConfig {
             hotkeys,
             snippets: SnippetsConfig {
                 file: "~/.config/aerocast/snippets.toml".into(),
+                auto_expand: false,
+                expand_excluded_apps: Vec::new(),
+            },
+            extensions: ExtensionsConfig {
+                directories: vec!["~/.config/aerocast/plugins".into()],
+                node_path: None,
+                auto_reload: false,
+                memory_limit_mb: 128,
+                timeout_secs: 30,
+            },
+            calendar: CalendarConfig {
+                sources: Vec::new(),
+                eventkit: "auto".into(),
+                feeds: Vec::new(),
+            },
+            sync: SyncConfig {
+                include: vec![
+                    "config".into(),
+                    "snippets".into(),
+                    "favorites".into(),
+                    "workspaces".into(),
+                ],
             },
             quicklinks: vec![
                 QuicklinkConfig {
@@ -299,6 +365,12 @@ impl AeroCastConfig {
         if !(16..=256).contains(&cfg.plugins_runtime.default_memory_limit_mb) {
             errors.push("plugins.runtime.default-memory-limit-mb must be within 16..=256".into());
         }
+        if !(16..=1024).contains(&cfg.extensions.memory_limit_mb) {
+            errors.push("extensions.memory-limit-mb must be within 16..=1024".into());
+        }
+        if !(1..=300).contains(&cfg.extensions.timeout_secs) {
+            errors.push("extensions.timeout-secs must be within 1..=300".into());
+        }
 
         let mut ids = std::collections::HashSet::new();
         for ql in &cfg.quicklinks {
@@ -319,6 +391,7 @@ impl AeroCastConfig {
             }
         }
 
+        shortcuts::validate(&cfg, &mut errors);
         if !errors.is_empty() {
             return Err(ConfigError::Validation(errors));
         }
@@ -335,8 +408,11 @@ impl AeroCastConfig {
 
 fn apply_layer(cfg: &mut AeroCastConfig, table: &toml::map::Map<String, toml::Value>, errors: &mut Vec<String>) {
     if let Some(general_tbl) = table.get("general").and_then(|v| v.as_table()) {
-        if let Some(s) = general_tbl.get("hotkey").and_then(|v| v.as_str()) {
-            cfg.general.hotkey = s.to_string();
+        if let Some(value) = general_tbl.get("hotkey") {
+            match value.as_str() {
+                Some(s) => cfg.general.hotkey = s.to_string(),
+                None => errors.push("general.hotkey must be a string".into()),
+            }
         }
         if let Some(s) = general_tbl.get("theme").and_then(|v| v.as_str()) {
             cfg.general.theme = s.to_string();
@@ -353,6 +429,12 @@ fn apply_layer(cfg: &mut AeroCastConfig, table: &toml::map::Map<String, toml::Va
     }
 
     if let Some(search) = table.get("search").and_then(|v| v.as_table()) {
+        if let Some(value) = search.get("currency-refresh") {
+            match value.as_str() {
+                Some(mode @ ("off" | "manual" | "daily")) => cfg.search.currency_refresh = mode.into(),
+                _ => errors.push("search.currency-refresh must be off, manual or daily".into()),
+            }
+        }
         if let Some(value) = search.get("default-currency") {
             match value.as_str().and_then(|s| cast_calc::currency::lookup(s.trim())) {
                 Some(currency) => cfg.search.default_currency = currency.code.into(),
@@ -457,17 +539,7 @@ fn apply_layer(cfg: &mut AeroCastConfig, table: &toml::map::Map<String, toml::Va
         }
     }
 
-    if let Some(aliases) = table.get("aliases").and_then(|v| v.as_table()) {
-        for (k, v) in aliases {
-            if let Some(val) = v.as_str() {
-                if val.is_empty() {
-                    cfg.aliases.remove(k);
-                } else {
-                    cfg.aliases.insert(k.clone(), val.to_string());
-                }
-            }
-        }
-    }
+    shortcuts::layer(cfg, table, errors);
 
     if let Some(plugins) = table.get("plugins").and_then(|v| v.as_table()) {
         for (plugin_id, val) in plugins {
@@ -525,6 +597,10 @@ fn apply_layer(cfg: &mut AeroCastConfig, table: &toml::map::Map<String, toml::Va
                             ));
                         } else if let Some(s) = pv.as_str() {
                             entry.preferences.insert(pk.clone(), s.to_string());
+                        } else {
+                            errors.push(format!(
+                                "plugins.\"{plugin_id}\".preferences.\"{pk}\" must be a string"
+                            ));
                         }
                     }
                 }
@@ -532,13 +608,206 @@ fn apply_layer(cfg: &mut AeroCastConfig, table: &toml::map::Map<String, toml::Va
         }
     }
 
-    if let Some(snippets) = table.get("snippets") {
-        match snippets.as_table().map(|t| t.get("file")) {
-            Some(None) => {}
-            Some(Some(toml::Value::String(path))) if !path.trim().is_empty() => {
-                cfg.snippets.file.clone_from(path);
+    if let Some(aerogrid) = table.get("aerogrid") {
+        let Some(ag) = aerogrid.as_table() else {
+            errors.push("aerogrid must be a table".into());
+            return;
+        };
+        if let Some(value) = ag.get("enabled") {
+            match value.as_str() {
+                Some(mode @ ("auto" | "always" | "off")) => cfg.aerogrid.enabled = mode.into(),
+                _ => errors.push("aerogrid.enabled must be auto, always or off".into()),
             }
-            _ => errors.push("snippets.file must be a nonempty path".into()),
+        }
+        if let Some(value) = ag.get("socket-path") {
+            match value.as_str() {
+                Some(path) if path.trim().is_empty() => cfg.aerogrid.socket_path = None,
+                Some(path) => cfg.aerogrid.socket_path = Some(path.to_string()),
+                None => errors.push("aerogrid.socket-path must be a string".into()),
+            }
+        }
+    }
+
+    if let Some(snippets) = table.get("snippets") {
+        if let Some(tbl) = snippets.as_table() {
+            if let Some(file_val) = tbl.get("file") {
+                match file_val.as_str() {
+                    Some(path) if !path.trim().is_empty() => cfg.snippets.file = path.to_string(),
+                    _ => errors.push("snippets.file must be a nonempty path".into()),
+                }
+            }
+            if let Some(auto_val) = tbl.get("auto-expand") {
+                match auto_val.as_bool() {
+                    Some(b) => cfg.snippets.auto_expand = b,
+                    None => errors.push("snippets.auto-expand must be a boolean".into()),
+                }
+            }
+            if let Some(excl_val) = tbl.get("expand-excluded-apps") {
+                match excl_val.as_array() {
+                    Some(items)
+                        if items.iter().all(|v| {
+                            v.as_str()
+                                .is_some_and(|s| !s.trim().is_empty() && s.trim() == s)
+                        }) =>
+                    {
+                        for s in items.iter().filter_map(|v| v.as_str()) {
+                            let norm = s.to_ascii_lowercase();
+                            if !cfg.snippets.expand_excluded_apps.contains(&norm) {
+                                cfg.snippets.expand_excluded_apps.push(norm);
+                            }
+                        }
+                    }
+                    _ => errors.push(
+                        "snippets.expand-excluded-apps must be an array of non-empty strings".into(),
+                    ),
+                }
+            }
+        } else {
+            errors.push("snippets must be a table".into());
+        }
+    }
+
+    if let Some(extensions) = table.get("extensions") {
+        if let Some(ext) = extensions.as_table() {
+            if let Some(dirs_val) = ext.get("directories") {
+                match dirs_val.as_array() {
+                    Some(items)
+                        if items.iter().all(|v| {
+                            v.as_str()
+                                .is_some_and(|s| !s.trim().is_empty() && s.trim() == s)
+                        }) =>
+                    {
+                        cfg.extensions.directories = items
+                            .iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect();
+                    }
+                    _ => errors.push(
+                        "extensions.directories must be an array of non-empty strings".into(),
+                    ),
+                }
+            }
+            if let Some(node_val) = ext.get("node-path") {
+                match node_val.as_str() {
+                    Some(path) if path.trim().is_empty() => cfg.extensions.node_path = None,
+                    Some(path) => cfg.extensions.node_path = Some(path.to_string()),
+                    None => errors.push("extensions.node-path must be a string".into()),
+                }
+            }
+            if let Some(reload_val) = ext.get("auto-reload") {
+                match reload_val.as_bool() {
+                    Some(b) => cfg.extensions.auto_reload = b,
+                    None => errors.push("extensions.auto-reload must be a boolean".into()),
+                }
+            }
+            if let Some(mem_val) = ext.get("memory-limit-mb") {
+                match mem_val.as_integer().and_then(|n| usize::try_from(n).ok()) {
+                    Some(n) => cfg.extensions.memory_limit_mb = n,
+                    None => {
+                        errors.push("extensions.memory-limit-mb must be a non-negative integer".into())
+                    }
+                }
+            }
+            if let Some(timeout_val) = ext.get("timeout-secs") {
+                match timeout_val.as_integer().and_then(|n| u64::try_from(n).ok()) {
+                    Some(n) => cfg.extensions.timeout_secs = n,
+                    None => {
+                        errors.push("extensions.timeout-secs must be a non-negative integer".into())
+                    }
+                }
+            }
+        } else {
+            errors.push("extensions must be a table".into());
+        }
+    }
+
+    if let Some(calendar) = table.get("calendar") {
+        if let Some(cal) = calendar.as_table() {
+            if let Some(sources_val) = cal.get("sources") {
+                match sources_val.as_array() {
+                    Some(items)
+                        if items.iter().all(|v| {
+                            v.as_str()
+                                .is_some_and(|s| !s.trim().is_empty() && s.trim() == s)
+                        }) =>
+                    {
+                        cfg.calendar.sources = items
+                            .iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect();
+                    }
+                    _ => errors.push("calendar.sources must be an array of non-empty strings".into()),
+                }
+            }
+            if let Some(ek_val) = cal.get("eventkit") {
+                match ek_val.as_str() {
+                    Some(mode @ ("auto" | "always" | "off")) => cfg.calendar.eventkit = mode.into(),
+                    _ => errors.push("calendar.eventkit must be auto, always or off".into()),
+                }
+            }
+            if let Some(feeds_val) = cal.get("feeds") {
+                match feeds_val.as_array() {
+                    Some(items)
+                        if items.iter().all(|v| {
+                            v.as_str().is_some_and(|s| {
+                                !s.trim().is_empty()
+                                    && s.trim() == s
+                                    && !s.chars().any(char::is_control)
+                            })
+                        }) =>
+                    {
+                        cfg.calendar.feeds = items
+                            .iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect();
+                    }
+                    _ => errors.push("calendar.feeds must be an array of non-empty strings".into()),
+                }
+            }
+        } else {
+            errors.push("calendar must be a table".into());
+        }
+    }
+
+    if let Some(sync) = table.get("sync") {
+        if let Some(sync_tbl) = sync.as_table() {
+            if let Some(inc_val) = sync_tbl.get("include") {
+                match inc_val.as_array() {
+                    Some(items) => {
+                        let mut parsed = Vec::new();
+                        let mut valid = true;
+                        for item in items {
+                            match item.as_str().map(|s| s.to_ascii_lowercase()) {
+                                Some(k)
+                                    if matches!(
+                                        k.as_str(),
+                                        "config" | "snippets" | "favorites" | "workspaces"
+                                    ) =>
+                                {
+                                    if !parsed.contains(&k) {
+                                        parsed.push(k);
+                                    }
+                                }
+                                _ => {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if valid {
+                            cfg.sync.include = parsed;
+                        } else {
+                            errors.push(
+                                "sync.include entries must be one of config, snippets, favorites, workspaces"
+                                    .into(),
+                            );
+                        }
+                    }
+                    None => errors.push("sync.include must be an array of strings".into()),
+                }
+            }
+        } else {
+            errors.push("sync must be a table".into());
         }
     }
 
@@ -652,5 +921,155 @@ excluded-apps = ["com.example.secretapp"]
 api-token = "ghp_should_be_rejected"
 "#;
         assert!(AeroCastConfig::parse_for_profile(src, OsProfile::Macos).is_err());
+    }
+
+    #[test]
+    fn aerogrid_config_is_parsed_validated_and_layered() {
+        let src = r#"
+[aerogrid]
+enabled = "always"
+socket-path = "/tmp/base.sock"
+[os.macos.aerogrid]
+enabled = "off"
+socket-path = ""
+"#;
+        let linux = AeroCastConfig::parse_for_profile(src, OsProfile::LinuxX11).unwrap();
+        assert_eq!(linux.aerogrid.enabled, "always");
+        assert_eq!(linux.aerogrid.socket_path.as_deref(), Some("/tmp/base.sock"));
+        let mac = AeroCastConfig::parse_for_profile(src, OsProfile::Macos).unwrap();
+        assert_eq!(mac.aerogrid.enabled, "off");
+        assert_eq!(mac.aerogrid.socket_path, None);
+        assert!(AeroCastConfig::parse_for_profile("[aerogrid]\nenabled='maybe'", OsProfile::Macos).is_err());
+        assert!(AeroCastConfig::parse_for_profile("[aerogrid]\nsocket-path=123", OsProfile::Macos).is_err());
+    }
+
+    #[test]
+    fn rejects_non_string_plugin_preferences() {
+        let src = r#"
+[plugins."builtin.ai".preferences]
+chat = true
+"#;
+        assert!(AeroCastConfig::parse_for_profile(src, OsProfile::Macos).is_err());
+    }
+
+    #[test]
+    fn snippets_extensions_calendar_and_sync_parse_and_layer_by_os() {
+        let defaults = AeroCastConfig::default_for_profile(OsProfile::Macos);
+        assert!(!defaults.snippets.auto_expand);
+        assert!(defaults.snippets.expand_excluded_apps.is_empty());
+        assert!(
+            defaults
+                .snippets
+                .effective_expand_excluded_apps(OsProfile::Macos)
+                .contains(&"com.1password.1password".into())
+        );
+        assert_eq!(defaults.extensions.memory_limit_mb, 128);
+        assert_eq!(defaults.extensions.timeout_secs, 30);
+        assert_eq!(defaults.calendar.eventkit, "auto");
+        assert_eq!(
+            defaults.sync.include,
+            vec!["config", "snippets", "favorites", "workspaces"]
+        );
+
+        let src = r#"
+[snippets]
+file = "~/my-snippets.toml"
+auto-expand = true
+expand-excluded-apps = ["com.example.vault"]
+
+[extensions]
+directories = ["~/.config/aerocast/plugins", "/opt/aerocast/ext"]
+node-path = "/usr/local/bin/node"
+auto-reload = true
+memory-limit-mb = 256
+timeout-secs = 45
+
+[calendar]
+sources = ["/tmp/work.ics"]
+eventkit = "always"
+feeds = ["https://calendar.example.com/feed.ics"]
+
+[sync]
+include = ["config", "snippets"]
+
+[os.linux.snippets]
+auto-expand = false
+expand-excluded-apps = ["org.gnome.Terminal"]
+
+[os.linux.extensions]
+node-path = ""
+memory-limit-mb = 64
+
+[os.linux.calendar]
+eventkit = "off"
+
+[os.linux.sync]
+include = ["config", "favorites", "workspaces"]
+"#;
+        let mac = AeroCastConfig::parse_for_profile(src, OsProfile::Macos).unwrap();
+        assert_eq!(mac.snippets.file, "~/my-snippets.toml");
+        assert!(mac.snippets.auto_expand);
+        assert_eq!(mac.snippets.expand_excluded_apps, vec!["com.example.vault"]);
+        let effective_mac = mac.snippets.effective_expand_excluded_apps(OsProfile::Macos);
+        assert!(effective_mac.contains(&"com.example.vault".into()));
+        assert!(effective_mac.contains(&"com.bitwarden.desktop".into()));
+        assert_eq!(mac.extensions.node_path.as_deref(), Some("/usr/local/bin/node"));
+        assert!(mac.extensions.auto_reload);
+        assert_eq!(mac.extensions.memory_limit_mb, 256);
+        assert_eq!(mac.extensions.timeout_secs, 45);
+        assert_eq!(mac.calendar.sources, vec!["/tmp/work.ics"]);
+        assert_eq!(mac.calendar.eventkit, "always");
+        assert_eq!(mac.calendar.feeds, vec!["https://calendar.example.com/feed.ics"]);
+        assert_eq!(mac.sync.include, vec!["config", "snippets"]);
+
+        let linux = AeroCastConfig::parse_for_profile(src, OsProfile::LinuxX11).unwrap();
+        assert!(!linux.snippets.auto_expand);
+        assert_eq!(
+            linux.snippets.expand_excluded_apps,
+            vec!["com.example.vault", "org.gnome.terminal"]
+        );
+        assert_eq!(linux.extensions.node_path, None);
+        assert_eq!(linux.extensions.memory_limit_mb, 64);
+        assert_eq!(linux.calendar.eventkit, "off");
+        assert_eq!(linux.sync.include, vec!["config", "favorites", "workspaces"]);
+
+        // Validation rejects bad values
+        assert!(AeroCastConfig::parse_for_profile("[calendar]\neventkit = 'nope'", OsProfile::Macos).is_err());
+        assert!(AeroCastConfig::parse_for_profile("[sync]\ninclude = ['clipboard']", OsProfile::Macos).is_err());
+        assert!(AeroCastConfig::parse_for_profile("[extensions]\nmemory-limit-mb = 8", OsProfile::Macos).is_err());
+        assert!(AeroCastConfig::parse_for_profile("[extensions]\ntimeout-secs = 0", OsProfile::Macos).is_err());
+        assert!(AeroCastConfig::parse_for_profile("[snippets]\nauto-expand = 'yes'", OsProfile::Macos).is_err());
+    }
+
+    #[test]
+    fn hyper_and_double_shift_hotkeys_validate_and_detect_conflicts() {
+        let ok = r#"
+[general]
+hotkey = "double-shift"
+
+[hotkeys]
+"builtin.files:search" = "hyper-k"
+"builtin.clipboard:history" = "mod-shift-v"
+"#;
+        let cfg = AeroCastConfig::parse_for_profile(ok, OsProfile::Macos).unwrap();
+        assert_eq!(cfg.general.hotkey, "double-shift");
+        assert_eq!(cfg.hotkeys["builtin.files:search"], "hyper-k");
+
+        // Conflict: hyper-k == mod-ctrl-alt-shift-k
+        let conflict = r#"
+[hotkeys]
+"builtin.files:search" = "hyper-k"
+"builtin.quicklinks:web-search" = "mod-ctrl-alt-shift-k"
+"#;
+        assert!(AeroCastConfig::parse_for_profile(conflict, OsProfile::Macos).is_err());
+
+        // Conflict: double-shift bound both globally and to a command
+        let double_conflict = r#"
+[general]
+hotkey = "double-shift"
+[hotkeys]
+"builtin.files:search" = "Double+Shift"
+"#;
+        assert!(AeroCastConfig::parse_for_profile(double_conflict, OsProfile::Macos).is_err());
     }
 }

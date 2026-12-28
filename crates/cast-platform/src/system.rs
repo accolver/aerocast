@@ -25,15 +25,26 @@ pub struct Process {
 pub enum SystemAction {
     Lock,
     Sleep,
+    SleepDisplay,
     EmptyTrash,
     DarkMode,
+    ToggleHiddenFiles,
+    ToggleDesktopIcons,
+    EjectDisk(String),
+    EjectAllDisks,
+    ToggleBluetooth,
+    ToggleWifi,
+    Confetti,
     Device(Direction, String),
     Volume(u8),
     Signal(ProcessId, Signal),
 }
 impl SystemAction {
     pub fn destructive(&self) -> bool {
-        matches!(self, Self::Sleep | Self::EmptyTrash | Self::Signal(..))
+        matches!(
+            self,
+            Self::Sleep | Self::EmptyTrash | Self::EjectAllDisks | Self::Signal(..)
+        )
     }
 }
 pub trait SystemActionsBackend: Send + Sync {
@@ -44,6 +55,12 @@ pub trait SystemActionsBackend: Send + Sync {
     ) -> Result<Vec<String>, String>;
     fn processes(&self, cancelled: &dyn Fn() -> bool) -> Result<Vec<Process>, String>;
     fn perform(&self, action: &SystemAction, cancelled: &dyn Fn() -> bool) -> Result<(), String>;
+    fn disks(&self, _cancelled: &dyn Fn() -> bool) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+    fn battery_status(&self, _cancelled: &dyn Fn() -> bool) -> Result<String, String> {
+        Err("Battery status unavailable".into())
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Desktop {
@@ -137,11 +154,115 @@ pub fn apply(r: &impl Runner, os: Desktop, action: &SystemAction) -> Result<(), 
     let output = match (os, action) {
         (Desktop::Mac, Lock) => script(LOCK),
         (Desktop::Mac, Sleep) => r.run("/usr/bin/pmset", &["sleepnow"]),
+        (Desktop::Mac, SleepDisplay) => r.run("/usr/bin/pmset", &["displaysleepnow"]),
         (Desktop::Mac, EmptyTrash) => script(r#"tell application "Finder" to empty trash"#),
         (Desktop::Mac, DarkMode) => script(TOGGLE),
+        (Desktop::Mac, ToggleHiddenFiles) => {
+            let cur = r
+                .run(
+                    "/usr/bin/defaults",
+                    &["read", "com.apple.finder", "AppleShowAllFiles"],
+                )
+                .unwrap_or_default();
+            let next = if matches!(cur.trim(), "1" | "TRUE" | "true" | "YES") {
+                "FALSE"
+            } else {
+                "TRUE"
+            };
+            r.run(
+                "/usr/bin/defaults",
+                &["write", "com.apple.finder", "AppleShowAllFiles", "-bool", next],
+            )?;
+            r.run("/usr/bin/killall", &["Finder"])
+        }
+        (Desktop::Mac, ToggleDesktopIcons) => {
+            let cur = r
+                .run(
+                    "/usr/bin/defaults",
+                    &["read", "com.apple.finder", "CreateDesktop"],
+                )
+                .unwrap_or_else(|_| "1".into());
+            let next = if matches!(cur.trim(), "0" | "FALSE" | "false" | "NO") {
+                "TRUE"
+            } else {
+                "FALSE"
+            };
+            r.run(
+                "/usr/bin/defaults",
+                &["write", "com.apple.finder", "CreateDesktop", "-bool", next],
+            )?;
+            r.run("/usr/bin/killall", &["Finder"])
+        }
+        (Desktop::Mac, EjectDisk(disk)) => {
+            if disk.trim().is_empty() || disk.starts_with('-') || disk.chars().any(char::is_control)
+            {
+                return Err("Invalid disk name".into());
+            }
+            r.run("/usr/sbin/diskutil", &["eject", disk])
+        }
+        (Desktop::Mac, EjectAllDisks) => {
+            script(r#"tell application "Finder" to eject (every disk whose ejectable is true)"#)
+        }
+        (Desktop::Mac, ToggleBluetooth) => {
+            let cur = r.run("blueutil", &["--power"]).unwrap_or_default();
+            let next = if cur.trim() == "1" { "0" } else { "1" };
+            r.run("blueutil", &["--power", next])
+        }
+        (Desktop::Mac, ToggleWifi) => {
+            let cur = r
+                .run("/usr/sbin/networksetup", &["-getairportpower", "en0"])
+                .unwrap_or_default();
+            let next = if cur.to_ascii_lowercase().contains("on") {
+                "off"
+            } else {
+                "on"
+            };
+            r.run("/usr/sbin/networksetup", &["-setairportpower", "en0", next])
+        }
+        (_, Confetti) => Ok(String::new()),
         (_, Lock) => return Err("Lock requires resolved login session".into()),
         (_, Sleep) => r.run("systemctl", &["suspend"]),
+        (_, SleepDisplay) => r
+            .run("xset", &["dpms", "force", "off"])
+            .or_else(|_| r.run("busctl", &["--user", "call", "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig", "org.freedesktop.DBus.Properties", "Set", "ssv", "org.gnome.Mutter.DisplayConfig", "PowerSaveMode", "i", "1"])),
         (_, EmptyTrash) => r.run("gio", &["trash", "--empty"]),
+        (Desktop::Gnome, ToggleHiddenFiles) => {
+            let schema = "org.gtk.Settings.FileChooser";
+            let cur = r.run("gsettings", &["get", schema, "show-hidden"]).unwrap_or_default();
+            let next = if cur.trim() == "true" { "false" } else { "true" };
+            r.run("gsettings", &["set", schema, "show-hidden", next])
+        }
+        (_, ToggleHiddenFiles) => Err("Toggle hidden files unavailable on this desktop".into()),
+        (Desktop::Gnome, ToggleDesktopIcons) => {
+            let schema = "org.gnome.desktop.background";
+            let cur = r.run("gsettings", &["get", schema, "show-desktop-icons"]).unwrap_or_default();
+            let next = if cur.trim() == "true" { "false" } else { "true" };
+            r.run("gsettings", &["set", schema, "show-desktop-icons", next])
+        }
+        (_, ToggleDesktopIcons) => Err("Toggle desktop icons unavailable on this desktop".into()),
+        (_, EjectDisk(disk)) => {
+            if disk.trim().is_empty() || disk.starts_with('-') || disk.chars().any(char::is_control)
+            {
+                return Err("Invalid disk path".into());
+            }
+            r.run("udisksctl", &["unmount", "-b", disk])
+                .or_else(|_| r.run("gio", &["mount", "-e", disk]))
+        }
+        (_, EjectAllDisks) => Err("Specify a removable volume to eject on Linux".into()),
+        (_, ToggleBluetooth) => {
+            let status = r.run("bluetoothctl", &["show"]).unwrap_or_default();
+            let next = if status.contains("Powered: yes") { "off" } else { "on" };
+            r.run("bluetoothctl", &["power", next])
+        }
+        (_, ToggleWifi) => {
+            let status = r.run("nmcli", &["radio", "wifi"]).unwrap_or_default();
+            let next = if status.trim().eq_ignore_ascii_case("enabled") {
+                "off"
+            } else {
+                "on"
+            };
+            r.run("nmcli", &["radio", "wifi", next])
+        }
         (Desktop::Gnome, DarkMode) => {
             let schema = "org.gnome.desktop.interface";
             let old = r.run("gsettings", &["get", schema, "color-scheme"])?;

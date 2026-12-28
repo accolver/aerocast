@@ -30,7 +30,7 @@ pub fn eval(input: &str, _wall_now: SimWallTime) -> Option<CalcResult> {
 
 pub fn eval_with_currency(input: &str, _wall_now: SimWallTime, currency: &str) -> Option<CalcResult> {
     let trimmed = input.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_INPUT_LEN {
+    if trimmed.is_empty() || trimmed.len() > MAX_INPUT_LEN || is_iso_date(trimmed) {
         return None;
     }
 
@@ -72,6 +72,16 @@ pub fn eval_with_currency(input: &str, _wall_now: SimWallTime, currency: &str) -
         copy_value: formatted,
         category: "Calculator".to_string(),
     })
+}
+
+fn is_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
 }
 
 fn eval_programmer_base(input: &str) -> Option<CalcResult> {
@@ -375,5 +385,15 @@ mod tests {
         assert!(eval("2^99999999", SimWallTime(0)).is_none());
         let deep = format!("{}1{}", "(".repeat(50), ")".repeat(50));
         assert!(eval(&deep, SimWallTime(0)).is_none());
+    }
+
+    #[test]
+    fn rejects_iso_dates() {
+        assert!(eval("2024-01-01", SimWallTime(0)).is_none());
+        assert!(eval(" 2026-12-31 ", SimWallTime(0)).is_none());
+        assert_eq!(
+            eval("2024 - 01 - 01", SimWallTime(0)).unwrap().formatted,
+            "2022"
+        );
     }
 }

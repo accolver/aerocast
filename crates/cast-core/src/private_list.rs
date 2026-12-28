@@ -101,6 +101,47 @@ impl Drop for ViewFrame {
                 for item in rendered_items {
                     item.title.zeroize();
                     item.subtitle.zeroize();
+                    zeroize_icon(&mut item.icon);
+                }
+            }
+            FrameKind::List {
+                query,
+                sections,
+                detail_pane,
+                ..
+            } => {
+                query.zeroize();
+                for item in sections.iter_mut().flat_map(|s| &mut s.items) {
+                    item.title.zeroize();
+                    item.subtitle.zeroize();
+                    zeroize_icon(&mut item.icon);
+                }
+                if let Some(pane) = detail_pane {
+                    pane.markdown.zeroize();
+                    for entry in &mut pane.metadata {
+                        entry.value.zeroize();
+                    }
+                }
+            }
+            FrameKind::Grid {
+                query,
+                all_sections,
+                sections,
+                payloads,
+                ..
+            } => {
+                query.zeroize();
+                for item in all_sections
+                    .iter_mut()
+                    .chain(sections.iter_mut())
+                    .flat_map(|s| &mut s.items)
+                {
+                    item.title.zeroize();
+                    item.subtitle.zeroize();
+                    zeroize_icon(&mut item.icon);
+                }
+                for val in payloads.values_mut().flat_map(|m| m.values_mut()) {
+                    val.zeroize();
                 }
             }
             FrameKind::Detail {
@@ -110,6 +151,21 @@ impl Drop for ViewFrame {
                 for entry in metadata {
                     entry.value.zeroize();
                 }
+            }
+            FrameKind::Form {
+                title,
+                fields,
+                validation_errors,
+                ..
+            } => {
+                title.zeroize();
+                for field in fields {
+                    field.value.zeroize();
+                }
+                for err in validation_errors.values_mut() {
+                    err.zeroize();
+                }
+                validation_errors.clear();
             }
             _ => {}
         }
@@ -260,6 +316,7 @@ impl LauncherState {
         } else {
             let filter = (owner.as_str() == "builtin.clipboard").then_some(ClipboardFilter::All);
             stack.push(ViewFrame {
+                is_extension: false,
                 search: None,
                 private: Some(rows),
                 filter,

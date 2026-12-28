@@ -14,9 +14,11 @@ linux-wayland = ["cast-ui/linux-wayland"]
 linux-x11 = ["cast-ui/linux-x11"]
 
 [dependencies]
+base64 = "0.22"
 cast-cli-args.workspace = true
 cast-config.workspace = true
 cast-core.workspace = true
+cast-ext-host.workspace = true
 cast-ipc = { workspace = true, features = ["server"] }
 cast-platform.workspace = true
 cast-plugin-api.workspace = true
@@ -27,6 +29,7 @@ cast-storage.workspace = true
 cast-ui = { workspace = true, default-features = false }
 dirs.workspace = true
 getrandom.workspace = true
+jiff = "0.2"
 serde_json.workspace = true
 shlex = "2"
 tokio.workspace = true

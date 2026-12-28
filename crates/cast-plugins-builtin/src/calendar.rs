@@ -1,0 +1,1297 @@
+use super::*;
+use cast_platform::OsProfile;
+use cast_protocol::{FormField, FormFieldKind};
+use jiff::{
+    Timestamp, ToSpan,
+    civil::{Date, Time},
+    tz::TimeZone,
+};
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use url::Url;
+
+mod ics;
+#[cfg(test)]
+mod tests;
+
+const ID: &str = "builtin.calendar";
+const TITLE: &str = "Upcoming Calendar Events";
+const CREATE_TITLE: &str = "Create Calendar Event";
+const MAX_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_FEED_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(target_os = "macos")]
+const MAX_EVENTKIT_BYTES: usize = 2 * 1024 * 1024;
+const FEED_CACHE_TTL: Duration = Duration::from_secs(300);
+const EVENTKIT_CACHE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EventKitMode {
+    Off,
+    Auto,
+    Always,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    ino: u64,
+}
+
+fn file_stamp(meta: &std::fs::Metadata) -> FileStamp {
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0;
+    FileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        ino,
+    }
+}
+
+struct CachedCalendar {
+    stamp: FileStamp,
+    local: TimeZone,
+    events: Arc<Vec<ics::Event>>,
+}
+
+struct CachedFeed {
+    fetched_at: Instant,
+    local: TimeZone,
+    events: Arc<Vec<ics::Event>>,
+}
+
+struct CachedEventKit {
+    fetched_at: Instant,
+    local: TimeZone,
+    events: Arc<Vec<ics::Event>>,
+}
+
+struct Calendar {
+    sources: Vec<PathBuf>,
+    feeds: Vec<String>,
+    eventkit: EventKitMode,
+    days: i64,
+    backend: Arc<dyn PlatformBackend>,
+    cache: Mutex<HashMap<PathBuf, CachedCalendar>>,
+    feed_cache: Mutex<HashMap<String, CachedFeed>>,
+    eventkit_cache: Mutex<Option<CachedEventKit>>,
+}
+
+fn expand_source_path(raw: &str) -> PathBuf {
+    raw.strip_prefix("~/")
+        .and_then(|p| dirs::home_dir().map(|h| h.join(p)))
+        .unwrap_or_else(|| PathBuf::from(raw))
+}
+
+pub(super) fn plugin(
+    config: &AeroCastConfig,
+    backend: Arc<dyn PlatformBackend>,
+) -> Box<dyn BuiltinPlugin> {
+    let pref = |name: &str| config.plugin_overrides.get(ID)?.preferences.get(name);
+    let mut sources = Vec::new();
+    for raw in config.calendar.sources.iter().map(String::as_str).chain(
+        pref("sources")
+            .into_iter()
+            .flat_map(|s| s.lines()),
+    ) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = expand_source_path(trimmed);
+        if !sources.contains(&path) {
+            sources.push(path);
+        }
+    }
+    let feeds = config
+        .calendar
+        .feeds
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let eventkit = match config.calendar.eventkit.as_str() {
+        "always" => EventKitMode::Always,
+        "off" => EventKitMode::Off,
+        _ => EventKitMode::Auto,
+    };
+    let days = pref("days")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(30)
+        .clamp(1, 365);
+    Box::new(Calendar {
+        sources,
+        feeds,
+        eventkit,
+        days,
+        backend,
+        cache: Mutex::default(),
+        feed_cache: Mutex::default(),
+        eventkit_cache: Mutex::default(),
+    })
+}
+
+fn action(id: &str, title: &str) -> ActionNode {
+    ActionNode {
+        id: ActionId(id.into()),
+        title: title.into(),
+        shortcut: Some("Enter".into()),
+        destructive: false,
+        section: None,
+    }
+}
+
+fn command() -> CatalogEntry {
+    CatalogEntry {
+        plugin_id: PluginId::new(ID),
+        stable_key: StableCommandKey::new(ID, "search"),
+        title: TITLE.into(),
+        subtitle: Some("Search events and join meetings".into()),
+        keywords: vec![
+            "agenda".into(),
+            "schedule".into(),
+            "meeting".into(),
+            "join".into(),
+        ],
+        category: "Command".into(),
+        priority: 10,
+        icon: IconSpec::Symbol("calendar".into()),
+        actions: vec![action("search", TITLE)],
+        payload: BTreeMap::new(),
+    }
+}
+
+fn create_command() -> CatalogEntry {
+    CatalogEntry {
+        plugin_id: PluginId::new(ID),
+        stable_key: StableCommandKey::new(ID, "create"),
+        title: CREATE_TITLE.into(),
+        subtitle: Some("Add a new event to your local calendar".into()),
+        keywords: vec![
+            "calendar".into(),
+            "event".into(),
+            "schedule".into(),
+            "new".into(),
+            "create".into(),
+            "meeting".into(),
+        ],
+        category: "Command".into(),
+        priority: 9,
+        icon: IconSpec::Symbol("calendar".into()),
+        actions: vec![action("create", CREATE_TITLE)],
+        payload: BTreeMap::new(),
+    }
+}
+
+fn create_event_form(today: &str) -> PluginActionOutcome {
+    PluginActionOutcome::PushForm {
+        title: CREATE_TITLE.into(),
+        submit_label: "Create Event".into(),
+        fields: vec![
+            FormField {
+                id: "title".into(),
+                label: "Title".into(),
+                placeholder: "Team standup".into(),
+                kind: FormFieldKind::Text,
+                value: String::new(),
+                required: true,
+            },
+            FormField {
+                id: "date".into(),
+                label: "Date".into(),
+                placeholder: "YYYY-MM-DD".into(),
+                kind: FormFieldKind::DatePicker,
+                value: today.to_string(),
+                required: true,
+            },
+            FormField {
+                id: "time".into(),
+                label: "Start Time".into(),
+                placeholder: "09:30".into(),
+                kind: FormFieldKind::Text,
+                value: String::new(),
+                required: true,
+            },
+            FormField {
+                id: "duration".into(),
+                label: "Duration".into(),
+                placeholder: "30".into(),
+                kind: FormFieldKind::Dropdown {
+                    options: vec![
+                        ("15".into(), "15 min".into()),
+                        ("30".into(), "30 min".into()),
+                        ("45".into(), "45 min".into()),
+                        ("60".into(), "60 min".into()),
+                        ("90".into(), "90 min".into()),
+                        ("120".into(), "120 min".into()),
+                    ],
+                },
+                value: "30".into(),
+                required: true,
+            },
+            FormField {
+                id: "location".into(),
+                label: "Location".into(),
+                placeholder: "Conference room or meeting link".into(),
+                kind: FormFieldKind::Text,
+                value: String::new(),
+                required: false,
+            },
+            FormField {
+                id: "notes".into(),
+                label: "Notes".into(),
+                placeholder: "Agenda or notes".into(),
+                kind: FormFieldKind::TextArea,
+                value: String::new(),
+                required: false,
+            },
+        ],
+    }
+}
+
+// Invitations can contain arbitrary links, including unrelated links to provider sites.
+fn meeting(raw: &str) -> Option<Url> {
+    if raw.len() > 4096
+        || raw.contains('\\')
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let (scheme, rest) = raw.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if !scheme.eq_ignore_ascii_case("https") || authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return None;
+    }
+    let host = url.domain()?;
+    let path = url.path();
+    let valid = match host {
+        "meet.google.com" => {
+            path.trim_matches('/')
+                .split('-')
+                .map(str::len)
+                .eq([3, 4, 3])
+                && path
+                    .trim_matches('/')
+                    .bytes()
+                    .all(|b| b.is_ascii_alphabetic() || b == b'-')
+        }
+        "teams.microsoft.com" | "teams.live.com" => {
+            path.starts_with("/l/meetup-join/") || path.starts_with("/meet/")
+        }
+        h if h == "zoom.us"
+            || h.ends_with(".zoom.us")
+            || h == "zoom.com"
+            || h.ends_with(".zoom.com") =>
+        {
+            path.strip_prefix("/j/")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                || path.starts_with("/my/")
+        }
+        h if h.ends_with(".webex.com") => {
+            path.starts_with("/meet/")
+                || path.starts_with("/join/")
+                || path.starts_with("/e/")
+                || path.starts_with("/wbxmjs/joinservice/")
+        }
+        "meet.jit.si" => path.len() > 1 && !path[1..].contains('/'),
+        "whereby.com" => {
+            let trimmed = path.trim_matches('/');
+            !trimmed.is_empty() && !trimmed.contains('/')
+        }
+        "app.slack.com" => {
+            path.strip_prefix("/huddle/")
+                .is_some_and(|rest| !rest.trim_matches('/').is_empty())
+        }
+        "discord.gg" => {
+            let trimmed = path.trim_matches('/');
+            !trimmed.is_empty() && !trimmed.contains('/')
+        }
+        "discord.com" => {
+            path.strip_prefix("/channels/")
+                .is_some_and(|rest| !rest.trim_matches('/').is_empty())
+        }
+        "facetime.apple.com" => path == "/join" || path.starts_with("/join/"),
+        _ => false,
+    };
+    valid.then_some(url)
+}
+
+fn validate_feed_url(raw: &str) -> Result<Url, String> {
+    if raw.is_empty()
+        || raw.len() > 4096
+        || raw.contains('\\')
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("Invalid HTTPS calendar feed URL".into());
+    }
+    let (scheme, rest) = raw
+        .split_once("://")
+        .ok_or_else(|| "Calendar feeds must use https://".to_string())?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if !scheme.eq_ignore_ascii_case("https") || authority.is_empty() || authority.contains('@') {
+        return Err("Calendar feeds must use https:// without embedded credentials".into());
+    }
+    let url = Url::parse(raw).map_err(|_| "Invalid HTTPS calendar feed URL".to_string())?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !url.has_host()
+    {
+        return Err("Calendar feeds must use https:// without embedded credentials".into());
+    }
+    Ok(url)
+}
+
+fn relative_time_badge(now: Timestamp, start: Timestamp, local: &TimeZone) -> String {
+    if start <= now {
+        return "Now".into();
+    }
+    let secs = start.as_second().saturating_sub(now.as_second());
+    if secs < 3600 {
+        let mins = (secs / 60).max(1);
+        return format!("In {mins}m");
+    }
+    let now_date = now.to_zoned(local.clone()).date();
+    let start_date = start.to_zoned(local.clone()).date();
+    if start_date == now_date {
+        return format!("In {}h", secs / 3600);
+    }
+    if now_date.tomorrow().ok() == Some(start_date) {
+        if secs < 6 * 3600 {
+            return format!("In {}h", secs / 3600);
+        }
+        return "Tomorrow".into();
+    }
+    let days = (start_date.duration_since(now_date).as_secs() / 86400).max(1);
+    format!("In {days}d")
+}
+
+fn bounded_read(reader: impl Read, max: usize, label: &str) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err(io::Error::other(format!("{label} exceeds size limit")));
+    }
+    Ok(bytes)
+}
+
+fn fetch_feed_ics(raw_url: &str, cancelled: &dyn Fn() -> bool) -> Result<String, String> {
+    if cancelled() {
+        return Err("Cancelled".into());
+    }
+    let url = validate_feed_url(raw_url)?;
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-q",
+        "--silent",
+        "--fail",
+        "--proto",
+        "=https",
+        "--connect-timeout",
+        "3",
+        "--max-time",
+        "5",
+        "--globoff",
+        "--max-filesize",
+        &MAX_FEED_BYTES.to_string(),
+        "--",
+        url.as_str(),
+    ])
+    .stdin(Stdio::null())
+    .stderr(Stdio::null())
+    .stdout(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|_| "Install curl to subscribe to HTTPS calendar feeds".to_string())?;
+    #[cfg(unix)]
+    let group = rustix::process::Pid::from_raw(child.id() as i32);
+    let stdout = child.stdout.take().expect("piped stdout");
+    let reader = std::thread::spawn(move || bounded_read(stdout, MAX_FEED_BYTES, "Calendar feed"));
+    let start = Instant::now();
+    let failure = "HTTPS calendar feed download failed (5 s, 4 MiB max)";
+    let wait_result = loop {
+        if cancelled() {
+            break Err("Cancelled".to_string());
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            break Err(failure.to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => break Err(failure.to_string()),
+        }
+    };
+    let status = match wait_result {
+        Ok(status) => status,
+        Err(error) => {
+            #[cfg(unix)]
+            if let Some(group) = group {
+                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            return Err(error);
+        }
+    };
+    let read_result = reader.join().map_err(|_| failure.to_string())?;
+    if !status.success() {
+        return Err(failure.into());
+    }
+    let bytes = read_result.map_err(|e| e.to_string())?;
+    String::from_utf8(bytes).map_err(|_| "Calendar feed is not valid UTF-8".into())
+}
+
+#[cfg(target_os = "macos")]
+const EVENTKIT_JXA: &str = r#"
+function run(argv) {
+  var nowMs = Number(argv[0]);
+  var untilMs = Number(argv[1]);
+  if (!isFinite(nowMs) || !isFinite(untilMs) || untilMs <= nowMs) {
+    return "[]";
+  }
+  var app = Application("Calendar");
+  var startDate = new Date(nowMs);
+  var endDate = new Date(untilMs);
+  var out = [];
+  var cals = app.calendars();
+  for (var i = 0; i < cals.length && out.length < 500; i++) {
+    try {
+      var evs = cals[i].events.whose({
+        _and: [
+          { endDate: { _greaterThan: startDate } },
+          { startDate: { _lessThan: endDate } }
+        ]
+      })();
+      for (var j = 0; j < evs.length && out.length < 500; j++) {
+        var e = evs[j];
+        var s = e.startDate();
+        var d = e.endDate();
+        if (!s || !d) continue;
+        out.push({
+          title: String(e.summary() || ""),
+          start: s.getTime(),
+          end: d.getTime(),
+          all_day: Boolean(e.alldayEvent()),
+          location: String(e.location() || ""),
+          description: String(e.description() || "")
+        });
+      }
+    } catch (_) {}
+  }
+  return JSON.stringify(out);
+}
+"#;
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(serde::Deserialize)]
+struct RawEventKitEvent {
+    #[serde(default)]
+    title: String,
+    start: i64,
+    end: i64,
+    #[serde(default)]
+    all_day: bool,
+    #[serde(default)]
+    location: String,
+    #[serde(default)]
+    description: String,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_eventkit_json(raw: &str, local: &TimeZone) -> Result<Vec<ics::Event>, String> {
+    let parsed: Vec<RawEventKitEvent> =
+        serde_json::from_str(raw).map_err(|_| "Invalid Calendar.app event response".to_string())?;
+    let mut events = Vec::new();
+    for item in parsed.into_iter().take(500) {
+        let Ok(start_ts) = Timestamp::from_millisecond(item.start) else {
+            continue;
+        };
+        let Ok(end_ts) = Timestamp::from_millisecond(item.end) else {
+            continue;
+        };
+        let start = start_ts.to_zoned(local.clone());
+        let end = end_ts.to_zoned(local.clone());
+        if let Some(event) = ics::Event::from_external(
+            item.title,
+            item.location,
+            item.description,
+            item.all_day,
+            start,
+            end,
+        ) {
+            events.push(event);
+        }
+    }
+    Ok(events)
+}
+
+#[cfg(target_os = "macos")]
+fn fetch_eventkit_events(
+    now: Timestamp,
+    until: Timestamp,
+    local: &TimeZone,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<ics::Event>, String> {
+    if cancelled() {
+        return Err("Cancelled".into());
+    }
+    let now_ms = now.as_millisecond().to_string();
+    let until_ms = until.as_millisecond().to_string();
+    let mut cmd = Command::new("osascript");
+    cmd.args(["-l", "JavaScript", "-e", EVENTKIT_JXA, "--", &now_ms, &until_ms])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped());
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|_| "Cannot query macOS Calendar.app via osascript".to_string())?;
+    let group = rustix::process::Pid::from_raw(child.id() as i32);
+    let stdout = child.stdout.take().expect("piped stdout");
+    let reader = std::thread::spawn(move || bounded_read(stdout, MAX_EVENTKIT_BYTES, "EventKit"));
+    let start = Instant::now();
+    let failure = "macOS Calendar query failed or timed out";
+    let wait_result = loop {
+        if cancelled() {
+            break Err("Cancelled".to_string());
+        }
+        if start.elapsed() > Duration::from_secs(2) {
+            break Err(failure.to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => break Err(failure.to_string()),
+        }
+    };
+    let status = match wait_result {
+        Ok(status) => status,
+        Err(error) => {
+            if let Some(group) = group {
+                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            return Err(error);
+        }
+    };
+    let read_result = reader.join().map_err(|_| failure.to_string())?;
+    if !status.success() {
+        return Err(failure.into());
+    }
+    let bytes = read_result.map_err(|e| e.to_string())?;
+    let text = String::from_utf8(bytes).map_err(|_| failure.to_string())?;
+    parse_eventkit_json(&text, local)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn fetch_eventkit_events(
+    _now: Timestamp,
+    _until: Timestamp,
+    _local: &TimeZone,
+    _cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<ics::Event>, String> {
+    Err("EventKit requires macOS".into())
+}
+
+fn default_calendar_file() -> Result<PathBuf, String> {
+    dirs::home_dir()
+        .map(|h| h.join(".local/share/aerocast/calendar.ics"))
+        .ok_or_else(|| "Cannot determine home directory for local calendar".into())
+}
+
+fn read_existing_calendar_file(path: &Path) -> Result<Option<String>, String> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        match open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => std::fs::File::from(fd),
+            Err(e) if e == rustix::io::Errno::NOENT => return Ok(None),
+            Err(e) if e == rustix::io::Errno::LOOP => {
+                return Err("Refusing to modify symlink calendar file".into());
+            }
+            Err(e) => return Err(format!("Cannot read calendar file: {}", io::Error::from(e))),
+        }
+    };
+    #[cfg(not(unix))]
+    let file = {
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+                return Err("Refusing to modify symlink or non-regular calendar file".into());
+            }
+            Ok(_) => fs::File::open(path).map_err(|e| format!("Cannot read calendar file: {e}"))?,
+            Err(e) => return Err(format!("Cannot read calendar file: {e}")),
+        }
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Cannot stat calendar file: {e}"))?;
+    if !meta.is_file() {
+        return Err("Calendar target must be a regular file".into());
+    }
+    let mut text = String::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("Cannot read calendar file: {e}"))?;
+    if text.len() as u64 > MAX_BYTES {
+        return Err("Calendar exceeds 8 MiB".into());
+    }
+    Ok(Some(text))
+}
+
+fn write_calendar_atomic(path: &Path, content: &str) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("Calendar target path must be absolute".into());
+    }
+    if let Ok(meta) = path.symlink_metadata()
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err("Refusing to overwrite symlink or non-regular calendar file".into());
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Invalid calendar file path".to_string())?;
+    let mut dir_builder = fs::DirBuilder::new();
+    dir_builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dir_builder.mode(0o700);
+    }
+    dir_builder
+        .create(parent)
+        .map_err(|e| format!("Cannot create calendar directory: {e}"))?;
+
+    let mut rand = [0u8; 8];
+    getrandom::fill(&mut rand).map_err(|e| format!("Cannot allocate temp file: {e}"))?;
+    let mut suffix = String::with_capacity(16);
+    for b in rand {
+        let _ = write!(&mut suffix, "{b:02x}");
+    }
+    let tmp = parent.join(format!(".aerocast-cal-{suffix}.tmp"));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags((OFlags::NOFOLLOW | OFlags::CLOEXEC).bits() as i32);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("Cannot create temporary calendar file: {e}"))?;
+    if let Err(e) = file.write_all(content.as_bytes()).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Cannot write calendar file: {e}"));
+    }
+    drop(file);
+    if let Ok(meta) = path.symlink_metadata()
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err("Refusing to overwrite symlink calendar file".into());
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Cannot save calendar file: {e}"));
+    }
+    Ok(())
+}
+
+impl BuiltinPlugin for Calendar {
+    fn manifest(&self) -> PluginManifest {
+        let mut manifest = builtin_manifest(
+            ID,
+            "Calendar",
+            "Search local calendars, subscribe to feeds, create events, and join meetings",
+            vec![
+                CommandContribution {
+                    id: "search".into(),
+                    title: TITLE.into(),
+                    subtitle: None,
+                    mode: CommandMode::View,
+                    keywords: command().keywords,
+                    prefix: None,
+                    interval_secs: None,
+                    arguments: vec![],
+                    preferences: vec![],
+                },
+                CommandContribution {
+                    id: "create".into(),
+                    title: CREATE_TITLE.into(),
+                    subtitle: Some("Add a new event to your local calendar".into()),
+                    mode: CommandMode::View,
+                    keywords: create_command().keywords,
+                    prefix: None,
+                    interval_secs: None,
+                    arguments: vec![],
+                    preferences: vec![],
+                },
+            ],
+        );
+        manifest.capabilities.clipboard_write = true;
+        manifest.capabilities.filesystem_read = self
+            .sources
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        manifest.capabilities.network_domains = self
+            .feeds
+            .iter()
+            .filter_map(|raw| validate_feed_url(raw).ok()?.domain().map(str::to_owned))
+            .collect();
+        manifest
+    }
+
+    fn root_items(&self) -> Vec<CatalogEntry> {
+        vec![command(), create_command()]
+    }
+
+    fn search_on_empty(&self) -> bool {
+        true
+    }
+
+    fn clear_session(&self) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.clear();
+        }
+        if let Ok(mut feeds) = self.feed_cache.lock() {
+            feeds.clear();
+        }
+        if let Ok(mut ek) = self.eventkit_cache.lock() {
+            *ek = None;
+        }
+    }
+
+    fn search_placeholder(&self, key: &StableCommandKey, action: &str) -> Option<&'static str> {
+        (key.as_str() == "builtin.calendar:search" && action == "search")
+            .then_some("Search upcoming events…")
+    }
+
+    fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<CatalogEntry>, String> {
+        if self.backend.is_session_locked() {
+            self.clear_session();
+            return Ok(vec![]);
+        }
+        self.agenda(
+            query,
+            limit,
+            cancelled,
+            Timestamp::now(),
+            TimeZone::system(),
+        )
+    }
+
+    fn execute(
+        &self,
+        key: &StableCommandKey,
+        action: &str,
+        payload: &BTreeMap<String, String>,
+        _: Option<&str>,
+    ) -> PluginActionOutcome {
+        if self.backend.is_session_locked() {
+            self.clear_session();
+            return PluginActionOutcome::Error("Session locked".into());
+        }
+        if key.as_str() == "builtin.calendar:create" && action == "create" {
+            let today = jiff::Zoned::now().strftime("%Y-%m-%d").to_string();
+            return create_event_form(&today);
+        }
+        if let Some(placeholder) = self.search_placeholder(key, action) {
+            return PluginActionOutcome::PushSearch {
+                placeholder: placeholder.into(),
+            };
+        }
+        if key.as_str() == "builtin.calendar:search" {
+            match action {
+                "join" => {
+                    if let Some(url) = payload.get("meeting").and_then(|s| meeting(s)) {
+                        return PluginActionOutcome::OpenTarget {
+                            target: url.to_string(),
+                            hide_overlay: true,
+                        };
+                    }
+                }
+                "copy" => {
+                    if let Some(text) = payload.get("event") {
+                        return PluginActionOutcome::CopyToClipboard {
+                            text: text.clone(),
+                            concealed: false,
+                            hud: Some("Copied event".into()),
+                            hide_overlay: true,
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+        PluginActionOutcome::Error("Invalid calendar action or meeting link".into())
+    }
+
+    fn submit_form(
+        &self,
+        stable_key: &StableCommandKey,
+        values: &BTreeMap<String, String>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> PluginActionOutcome {
+        if self.backend.is_session_locked() {
+            self.clear_session();
+            return PluginActionOutcome::Error("Session locked".into());
+        }
+        if cancelled() {
+            return PluginActionOutcome::Error("Cancelled".into());
+        }
+        if stable_key.as_str() != "builtin.calendar:create" {
+            return PluginActionOutcome::Error("Unknown calendar form".into());
+        }
+        match self.create_event_from_form(values, Timestamp::now(), cancelled) {
+            Ok(()) => PluginActionOutcome::Done {
+                hide_overlay: false,
+                hud: Some("Event created".into()),
+                toast: None,
+            },
+            Err(err) => PluginActionOutcome::Error(err),
+        }
+    }
+}
+
+impl Calendar {
+    fn eventkit_active(&self) -> bool {
+        cfg!(target_os = "macos")
+            && self.backend.profile() == OsProfile::Macos
+            && !matches!(self.eventkit, EventKitMode::Off)
+    }
+
+    fn target_write_path(&self) -> Result<PathBuf, String> {
+        if let Some(first) = self.sources.first() {
+            if !first.is_absolute() {
+                return Err("First calendar source must be an absolute path".into());
+            }
+            return Ok(first.clone());
+        }
+        default_calendar_file()
+    }
+
+    fn create_event_from_form(
+        &self,
+        values: &BTreeMap<String, String>,
+        stamp: Timestamp,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        if self.backend.is_session_locked() {
+            self.clear_session();
+            return Err("Session locked".into());
+        }
+        if cancelled() {
+            return Err("Cancelled".into());
+        }
+        let title = values.get("title").map(String::as_str).unwrap_or("").trim();
+        if title.is_empty() || title.chars().count() > 512 || title.chars().any(char::is_control) {
+            return Err("Enter an event title (1–512 characters, no control characters)".into());
+        }
+        let date_str = values.get("date").map(String::as_str).unwrap_or("").trim();
+        if date_str.len() != 10 || !date_str.is_ascii() {
+            return Err("Date must use YYYY-MM-DD format".into());
+        }
+        let date = Date::strptime("%Y-%m-%d", date_str)
+            .map_err(|_| "Date must use YYYY-MM-DD format".to_string())?;
+        if date.strftime("%Y-%m-%d").to_string() != date_str {
+            return Err("Date must use YYYY-MM-DD format".into());
+        }
+
+        let time_str = values.get("time").map(String::as_str).unwrap_or("").trim();
+        if time_str.len() != 5 || !time_str.is_ascii() {
+            return Err("Time must use 24-hour HH:MM format".into());
+        }
+        let time = Time::strptime("%H:%M", time_str)
+            .map_err(|_| "Time must use 24-hour HH:MM format".to_string())?;
+        if time.strftime("%H:%M").to_string() != time_str {
+            return Err("Time must use 24-hour HH:MM format".into());
+        }
+
+        let duration_str = values
+            .get("duration")
+            .map(String::as_str)
+            .unwrap_or("30")
+            .trim();
+        let duration_mins: i64 = duration_str
+            .parse()
+            .map_err(|_| "Duration must be a number of minutes (15, 30, 45, 60, 90, 120)".to_string())?;
+        if !(1..=1440).contains(&duration_mins) {
+            return Err("Duration must be between 1 and 1440 minutes".into());
+        }
+
+        let location = values
+            .get("location")
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim();
+        if location.chars().count() > 4096 || location.chars().any(char::is_control) {
+            return Err("Location is too long or contains control characters".into());
+        }
+        let notes = values.get("notes").map(String::as_str).unwrap_or("");
+        if notes.chars().count() > 16384
+            || notes
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        {
+            return Err("Notes are too long or contain invalid control characters".into());
+        }
+
+        let vevent = ics::format_vevent(
+            &ics::NewEvent {
+                title,
+                date,
+                time,
+                duration_mins,
+                location,
+                notes,
+            },
+            stamp,
+        )?;
+        if cancelled() || self.backend.is_session_locked() {
+            self.clear_session();
+            return Err("Cancelled".into());
+        }
+
+        let target = self.target_write_path()?;
+        let existing = read_existing_calendar_file(&target)?;
+        let updated = ics::append_vevent(existing.as_deref(), &vevent)?;
+        if updated.len() as u64 > MAX_BYTES {
+            return Err("Calendar exceeds 8 MiB".into());
+        }
+        // Validate the resulting ICS parses cleanly before persisting.
+        ics::parse(&updated, &TimeZone::UTC, cancelled)?;
+        if cancelled() || self.backend.is_session_locked() {
+            self.clear_session();
+            return Err("Cancelled".into());
+        }
+        write_calendar_atomic(&target, &updated)?;
+        self.clear_session();
+        Ok(())
+    }
+
+    fn load_feed(
+        &self,
+        feed_url: &str,
+        local: &TimeZone,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Arc<Vec<ics::Event>>, String> {
+        validate_feed_url(feed_url)?;
+        if let Ok(guard) = self.feed_cache.lock()
+            && let Some(cached) = guard.get(feed_url)
+            && cached.fetched_at.elapsed() < FEED_CACHE_TTL
+            && cached.local == *local
+        {
+            return Ok(Arc::clone(&cached.events));
+        }
+        let text = fetch_feed_ics(feed_url, cancelled)?;
+        if cancelled() {
+            return Ok(Arc::new(vec![]));
+        }
+        let parsed = Arc::new(ics::parse(&text, local, cancelled)?);
+        if cancelled() || self.backend.is_session_locked() {
+            self.clear_session();
+            return Ok(Arc::new(vec![]));
+        }
+        if let Ok(mut guard) = self.feed_cache.lock() {
+            guard.insert(
+                feed_url.to_string(),
+                CachedFeed {
+                    fetched_at: Instant::now(),
+                    local: local.clone(),
+                    events: Arc::clone(&parsed),
+                },
+            );
+        }
+        Ok(parsed)
+    }
+
+    fn load_eventkit(
+        &self,
+        now: Timestamp,
+        until: Timestamp,
+        local: &TimeZone,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Arc<Vec<ics::Event>>, String> {
+        if let Ok(guard) = self.eventkit_cache.lock()
+            && let Some(cached) = guard.as_ref()
+            && cached.fetched_at.elapsed() < EVENTKIT_CACHE_TTL
+            && cached.local == *local
+        {
+            return Ok(Arc::clone(&cached.events));
+        }
+        let events = Arc::new(fetch_eventkit_events(now, until, local, cancelled)?);
+        if cancelled() || self.backend.is_session_locked() {
+            self.clear_session();
+            return Ok(Arc::new(vec![]));
+        }
+        if let Ok(mut guard) = self.eventkit_cache.lock() {
+            *guard = Some(CachedEventKit {
+                fetched_at: Instant::now(),
+                local: local.clone(),
+                events: Arc::clone(&events),
+            });
+        }
+        Ok(events)
+    }
+
+    fn agenda(
+        &self,
+        query: &str,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+        now: Timestamp,
+        local: TimeZone,
+    ) -> Result<Vec<CatalogEntry>, String> {
+        if self.backend.is_session_locked() {
+            self.clear_session();
+            return Ok(vec![]);
+        }
+        let ek_active = self.eventkit_active();
+        if self.sources.is_empty() && self.feeds.is_empty() && !ek_active {
+            return Err("Configure calendar.sources, calendar.feeds, or plugins.\"builtin.calendar\".preferences.sources in ~/.aerocast.toml".into());
+        }
+        if self.sources.len() + self.feeds.len() > 16 {
+            return Err("Configure at most 16 calendars".into());
+        }
+        let limit = limit.min(100);
+        if limit == 0 || cancelled() {
+            return Ok(vec![]);
+        }
+        let until = now
+            .to_zoned(local.clone())
+            .checked_add(self.days.days())
+            .map_err(|e| e.to_string())?
+            .timestamp();
+        if query.len() > cast_platform::MAX_SEARCH_QUERY_BYTES {
+            return Err("Enter a shorter calendar search".into());
+        }
+        let words: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
+        let mut rows = BTreeMap::new();
+        let mut budget = 1_000_000;
+        let mut source_batches: Vec<Arc<Vec<ics::Event>>> = Vec::new();
+
+        for (index, path) in self.sources.iter().enumerate() {
+            if self.backend.is_session_locked() {
+                self.clear_session();
+                return Ok(vec![]);
+            }
+            if cancelled() {
+                return Ok(vec![]);
+            }
+            let error = || {
+                format!(
+                    "Cannot read calendar {}. Check the local file path and permissions.",
+                    index + 1
+                )
+            };
+            if !path.is_absolute() {
+                return Err(error());
+            }
+            #[cfg(unix)]
+            let file = {
+                use rustix::fs::{Mode, OFlags, open};
+                std::fs::File::from(
+                    open(
+                        path,
+                        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map_err(|_| error())?,
+                )
+            };
+            #[cfg(not(unix))]
+            let file = {
+                if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    return Err(error());
+                }
+                std::fs::File::open(path).map_err(|_| error())?
+            };
+            let meta = file.metadata().map_err(|_| error())?;
+            if !meta.is_file() {
+                return Err(error());
+            }
+            let stamp = file_stamp(&meta);
+            let cached = self
+                .cache
+                .lock()
+                .unwrap()
+                .get(path)
+                .filter(|c| c.stamp == stamp && c.local == local)
+                .map(|c| Arc::clone(&c.events));
+            let events = if let Some(events) = cached {
+                events
+            } else {
+                let mut text = String::new();
+                file.take(MAX_BYTES + 1)
+                    .read_to_string(&mut text)
+                    .map_err(|_| error())?;
+                if text.len() as u64 > MAX_BYTES {
+                    return Err("Calendar exceeds 8 MiB".into());
+                }
+                let parsed = Arc::new(ics::parse(&text, &local, cancelled)?);
+                if cancelled() {
+                    return Ok(vec![]);
+                }
+                self.cache.lock().unwrap().insert(
+                    path.clone(),
+                    CachedCalendar {
+                        stamp,
+                        local: local.clone(),
+                        events: Arc::clone(&parsed),
+                    },
+                );
+                parsed
+            };
+            source_batches.push(events);
+        }
+
+        for feed in &self.feeds {
+            if self.backend.is_session_locked() {
+                self.clear_session();
+                return Ok(vec![]);
+            }
+            if cancelled() {
+                return Ok(vec![]);
+            }
+            let events = self.load_feed(feed, &local, cancelled)?;
+            source_batches.push(events);
+        }
+
+        if ek_active {
+            if self.backend.is_session_locked() {
+                self.clear_session();
+                return Ok(vec![]);
+            }
+            if cancelled() {
+                return Ok(vec![]);
+            }
+            match self.load_eventkit(now, until, &local, cancelled) {
+                Ok(events) => source_batches.push(events),
+                Err(err) => {
+                    if self.eventkit == EventKitMode::Always
+                        || (self.sources.is_empty() && self.feeds.is_empty())
+                    {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        for (index, events) in source_batches.iter().enumerate() {
+            for (number, event) in events.iter().enumerate() {
+                if cancelled() {
+                    return Ok(vec![]);
+                }
+                let haystack = format!("{} {} {}", event.title, event.location, event.description)
+                    .to_lowercase();
+                if !words.iter().all(|w| haystack.contains(w)) {
+                    continue;
+                }
+                event.visit(now, until, cancelled, &mut budget, |start, end| {
+                    let key = (start, index, number);
+                    if rows.len() == limit
+                        && rows.last_key_value().is_some_and(|(last, _)| key >= *last)
+                    {
+                        return;
+                    }
+                    let date = start.to_zoned(local.clone());
+                    let badge = relative_time_badge(now, start, &local);
+                    let mut label = if event.all_day {
+                        format!("{} · All day", date.strftime("%a %Y-%m-%d"))
+                    } else {
+                        let end = end.to_zoned(local.clone());
+                        let mut label = date.strftime("%a %Y-%m-%d %H:%M").to_string();
+                        if end.timestamp() > start {
+                            let fmt = if date.date() == end.date() {
+                                "%H:%M"
+                            } else {
+                                "%Y-%m-%d %H:%M"
+                            };
+                            label.push_str(&format!("–{}", end.strftime(fmt)));
+                        }
+                        label
+                    };
+                    label = format!("{badge} · {label}");
+                    let (action, payload) = if let Some(url) = &event.link {
+                        label.push_str(&format!(" · Join {}", url.host_str().unwrap_or_default()));
+                        (
+                            action("join", "Join Meeting"),
+                            ("meeting".into(), url.to_string()),
+                        )
+                    } else {
+                        (
+                            action("copy", "Copy Event"),
+                            (
+                                "event".into(),
+                                format!("{}\n{label}\n{}", event.title, event.location),
+                            ),
+                        )
+                    };
+                    if !event.location.is_empty() && !event.location.to_lowercase().contains("://")
+                    {
+                        label.push_str(&format!(" · {}", event.location));
+                    }
+                    rows.insert(
+                        key,
+                        CatalogEntry {
+                            title: event.title.clone(),
+                            subtitle: Some(label),
+                            category: badge,
+                            actions: vec![action],
+                            payload: BTreeMap::from([payload]),
+                            ..command()
+                        },
+                    );
+                    if rows.len() > limit {
+                        rows.pop_last();
+                    }
+                })?;
+            }
+        }
+        Ok(rows.into_values().collect())
+    }
+}

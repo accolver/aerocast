@@ -109,6 +109,10 @@ pub enum ViewNode {
         is_loading: bool,
         sections: Vec<ListSection>,
         selected_index: Option<usize>,
+        #[serde(default)]
+        empty_state: Option<EmptyState>,
+        #[serde(default)]
+        filter: Option<ListFilter>,
     },
     Detail {
         frame_id: FrameId,
@@ -125,6 +129,8 @@ pub enum ViewNode {
         title: String,
         submit_label: String,
         fields: Vec<FormField>,
+        #[serde(default)]
+        focused_index: usize,
         validation_errors: BTreeMap<String, String>,
     },
 }
@@ -275,8 +281,11 @@ pub struct FormField {
 pub enum FormFieldKind {
     Text,
     Password,
+    TextArea,
     Checkbox,
+    DatePicker,
     Dropdown { options: Vec<(String, String)> },
+    TagPicker { options: Vec<(String, String)> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,6 +405,36 @@ pub enum UiIntent {
         session_id: SessionId,
         confirm_gen: u64,
     },
+    /// Focus a specific field in an active `ViewNode::Form`.
+    FormFocusField {
+        session_id: SessionId,
+        frame_id: FrameId,
+        index: usize,
+    },
+    /// Move focus forward (`+1`, `Tab`) or backward (`-1`, `Shift+Tab`) in a `ViewNode::Form`.
+    FormMoveFocus {
+        session_id: SessionId,
+        frame_id: FrameId,
+        delta: i32,
+    },
+    /// Replace the value of a field in an active `ViewNode::Form`.
+    FormEditField {
+        session_id: SessionId,
+        frame_id: FrameId,
+        field_id: String,
+        value: String,
+    },
+    /// Toggle a checkbox or cycle dropdown/tag option in an active `ViewNode::Form`.
+    FormToggleField {
+        session_id: SessionId,
+        frame_id: FrameId,
+        field_id: String,
+    },
+    /// Submit an active `ViewNode::Form` (`Mod+Enter`).
+    FormSubmit {
+        session_id: SessionId,
+        frame_id: FrameId,
+    },
     Escape {
         session_id: SessionId,
     },
@@ -415,6 +454,10 @@ pub enum BrainToUi {
         lock_epoch: u64,
         text: String,
     },
+    /// Trigger celebratory confetti particle overlay in GPUI.
+    Confetti {
+        lock_epoch: u64,
+    },
 }
 
 /// CLI / Daemon IPC v1 requests.
@@ -428,6 +471,8 @@ pub enum IpcRequest {
     Doctor,
     ReloadConfig,
     PluginList,
+    PluginGrant { plugin_id: String },
+    PluginRevoke { plugin_id: String },
     OpenDeeplink { url: String },
     RunCommand { stable_key: String, args: Vec<String> },
 }
@@ -454,12 +499,20 @@ pub enum PluginRpcToGuest {
         plugin_id: String,
         preferences: BTreeMap<String, String>,
         capabilities: Vec<String>,
+        #[serde(default)]
+        support_path: String,
+        #[serde(default)]
+        assets_path: String,
+        #[serde(default)]
+        appearance: String,
     },
     InvokeCommand {
         session_id: SessionId,
         command_id: String,
         arguments: BTreeMap<String, String>,
         fallback_text: Option<String>,
+        #[serde(default)]
+        launch_context: Option<serde_json::Value>,
     },
     QueryChanged {
         session_id: SessionId,
@@ -467,8 +520,36 @@ pub enum PluginRpcToGuest {
         query_gen: QueryGen,
         query: String,
     },
+    FilterChanged {
+        session_id: SessionId,
+        frame_id: FrameId,
+        filter_id: String,
+    },
+    ExecuteAction {
+        session_id: SessionId,
+        frame_id: FrameId,
+        target_item_id: Option<ItemId>,
+        action_id: ActionId,
+    },
+    SubmitForm {
+        session_id: SessionId,
+        frame_id: FrameId,
+        values: BTreeMap<String, String>,
+    },
+    PopView {
+        session_id: SessionId,
+        frame_id: FrameId,
+    },
     UiIntent {
         intent: UiIntent,
+    },
+    HostResponse {
+        request_id: u64,
+        ok: bool,
+        #[serde(default)]
+        result: Option<serde_json::Value>,
+        #[serde(default)]
+        error: Option<String>,
     },
     IndexRefresh,
     Shutdown,
@@ -482,8 +563,32 @@ pub enum PluginRpcToHost {
         frame_id: FrameId,
         view: ViewNode,
     },
+    PushView {
+        session_id: SessionId,
+        frame_id: FrameId,
+        view: ViewNode,
+    },
+    PopView {
+        session_id: SessionId,
+    },
+    PopToRoot {
+        session_id: SessionId,
+        #[serde(default)]
+        clear_search_bar: bool,
+    },
+    CloseMainWindow {
+        session_id: SessionId,
+        #[serde(default)]
+        clear_root_search: bool,
+    },
     ShowToast(ToastModel),
     ShowHud(HudModel),
+    HostRequest {
+        request_id: u64,
+        op: String,
+        #[serde(default)]
+        params: serde_json::Value,
+    },
     CommandComplete,
     Error {
         message: String,

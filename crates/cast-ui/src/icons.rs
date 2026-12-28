@@ -4,10 +4,12 @@
 use cast_protocol::IconSpec;
 use gpui::{RenderImage, Window};
 use std::collections::{HashMap, VecDeque};
+#[cfg(target_os = "macos")]
 use std::path::Path;
 use std::sync::Arc;
 use zeroize::Zeroize;
 
+#[cfg(target_os = "macos")]
 const MAX_CACHED_ICONS: usize = 256;
 
 #[derive(Default)]
@@ -29,6 +31,7 @@ impl Drop for IconCache {
 }
 
 impl IconCache {
+    #[cfg(not(target_os = "linux"))]
     pub(crate) fn purge(&mut self, window: &mut Window) {
         for (mut key, img) in self.entries.drain() {
             key.zeroize();
@@ -84,6 +87,7 @@ impl IconCache {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn cache_key_for(icon: &IconSpec) -> Option<(String, &str)> {
     match icon {
         IconSpec::AppPath(path) if !path.is_empty() => Some((format!("app:{path}"), path.as_str())),

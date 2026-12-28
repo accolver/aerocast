@@ -1,0 +1,1643 @@
+//! Out-of-process Extension Host supervisor, capability guard, sanitized worker launcher,
+//! bounded JSON-RPC transport, and process-group lifecycle manager.
+
+use crate::discovery::{DiscoveredExtension, DiscoveryError};
+use crate::oauth::{
+    DEFAULT_OAUTH_TIMEOUT, LoopbackOAuthServer, generate_pkce, load_tokens, remove_tokens,
+    store_tokens,
+};
+use cast_plugin_api::{
+    CapabilitySet, CommandMode, PluginId, PluginManifest, PluginRuntimeHost, PluginRuntimeKind,
+};
+use cast_protocol::{
+    ActionId, FrameId, HudModel, ItemId, PluginRpcToGuest, PluginRpcToHost, QueryGen, SessionId,
+    ToastModel, UiIntent, ViewNode,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use thiserror::Error;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tracing::{debug, warn};
+use url::Url;
+
+const SHIM_MJS: &str = include_str!("../runtime/shim.mjs");
+const JSX_MJS: &str = include_str!("../runtime/jsx.mjs");
+const LOADER_MJS: &str = include_str!("../runtime/loader.mjs");
+
+/// Maximum single JSON-RPC line length accepted from an extension worker (4 MiB).
+pub const MAX_RPC_LINE: usize = 4 * 1024 * 1024;
+
+/// Bounded capacity for host -> guest stdin channel.
+const STDIN_CHANNEL_CAP: usize = 128;
+
+/// Bounded capacity for guest -> host event channel.
+const EVENT_CHANNEL_CAP: usize = 256;
+
+/// Application metadata returned by `HostBridge` for Raycast's `Application` API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppInfo {
+    pub name: String,
+    pub path: String,
+    #[serde(default, rename = "bundleId")]
+    pub bundle_id: Option<String>,
+}
+
+/// Cross-command or intra-extension command launch request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchCommandRequest {
+    pub plugin_id: PluginId,
+    pub target_extension: Option<String>,
+    pub command_name: String,
+    pub arguments: BTreeMap<String, String>,
+    pub context: Option<serde_json::Value>,
+    pub fallback_text: Option<String>,
+}
+
+/// Confirmation dialog prompt request from an extension (`confirmAlert`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmAlertRequest {
+    pub title: String,
+    pub message: Option<String>,
+    pub primary_action: Option<String>,
+    pub dismiss_action: Option<String>,
+    pub destructive: bool,
+}
+
+/// Bridge implemented by `cast-daemon` (and mocked in tests) providing privileged OS
+/// and storage primitives after `ExtensionHost` enforces default-deny `CapabilitySet` checks.
+pub trait HostBridge: Send + Sync {
+    fn clipboard_read(&self) -> Result<Option<String>, String>;
+    fn clipboard_write(&self, text: &str, concealed: bool) -> Result<(), String>;
+    fn clipboard_paste(&self, text: &str) -> Result<(), String>;
+
+    fn storage_get(&self, plugin_id: &PluginId, key: &str) -> Result<Option<String>, String>;
+    fn storage_set(
+        &self,
+        plugin_id: &PluginId,
+        key: &str,
+        value: &str,
+        is_secret: bool,
+    ) -> Result<(), String>;
+    fn storage_remove(&self, plugin_id: &PluginId, key: &str) -> Result<(), String>;
+    fn storage_clear(&self, plugin_id: &PluginId) -> Result<(), String>;
+    fn storage_all(&self, plugin_id: &PluginId) -> Result<BTreeMap<String, String>, String>;
+
+    fn open_target(&self, target: &str, application: Option<&str>) -> Result<(), String>;
+    fn trash_paths(&self, paths: &[PathBuf]) -> Result<(), String>;
+
+    fn selected_text(&self) -> Result<String, String>;
+    fn selected_finder_items(&self) -> Result<Vec<PathBuf>, String>;
+    fn frontmost_app(&self) -> Result<Option<AppInfo>, String>;
+    fn applications(&self) -> Result<Vec<AppInfo>, String>;
+
+    fn launch_command(&self, req: LaunchCommandRequest) -> Result<(), String>;
+    fn confirm_alert(&self, req: ConfirmAlertRequest) -> Result<bool, String>;
+}
+
+/// Extracted runtime script paths inside the content-addressed private cache directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimePaths {
+    pub dir: PathBuf,
+    pub loader: PathBuf,
+    pub shim: PathBuf,
+    pub jsx: PathBuf,
+}
+
+/// Configuration for `ExtensionHost`.
+#[derive(Debug, Clone)]
+pub struct ExtensionHostConfig {
+    pub runtime_cache_dir: PathBuf,
+    pub support_base_dir: PathBuf,
+    pub node_path: Option<PathBuf>,
+    pub bun_path: Option<PathBuf>,
+    pub prefer_bun: bool,
+    pub appearance: String,
+    pub max_idle: Duration,
+}
+
+impl ExtensionHostConfig {
+    pub fn new(runtime_cache_dir: PathBuf, support_base_dir: PathBuf) -> Self {
+        Self {
+            runtime_cache_dir,
+            support_base_dir,
+            node_path: None,
+            bun_path: None,
+            prefer_bun: false,
+            appearance: "dark".to_string(),
+            max_idle: Duration::from_secs(300),
+        }
+    }
+}
+
+/// Events emitted by running extension workers toward `cast-daemon` / UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtensionEvent {
+    RenderTree {
+        plugin_id: PluginId,
+        session_id: SessionId,
+        frame_id: FrameId,
+        view: ViewNode,
+    },
+    PushView {
+        plugin_id: PluginId,
+        session_id: SessionId,
+        frame_id: FrameId,
+        view: ViewNode,
+    },
+    PopView {
+        plugin_id: PluginId,
+        session_id: SessionId,
+    },
+    PopToRoot {
+        plugin_id: PluginId,
+        session_id: SessionId,
+        clear_search_bar: bool,
+    },
+    CloseMainWindow {
+        plugin_id: PluginId,
+        session_id: SessionId,
+        clear_root_search: bool,
+    },
+    ShowToast {
+        plugin_id: PluginId,
+        toast: ToastModel,
+    },
+    ShowHud {
+        plugin_id: PluginId,
+        hud: HudModel,
+    },
+    CommandComplete {
+        plugin_id: PluginId,
+    },
+    Error {
+        plugin_id: PluginId,
+        message: String,
+    },
+    Exited {
+        plugin_id: PluginId,
+        code: Option<i32>,
+    },
+}
+
+#[derive(Debug, Error)]
+pub enum HostError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("discovery error: {0}")]
+    Discovery(#[from] DiscoveryError),
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("unsupported runtime kind: {0:?}")]
+    UnsupportedRuntime(PluginRuntimeKind),
+    #[error("no JS runtime (node or bun) available")]
+    JsRuntimeUnavailable,
+    #[error("extension '{0}' is not running")]
+    NotRunning(String),
+    #[error("failed to send RPC message to extension '{0}'")]
+    ChannelClosed(String),
+}
+
+struct RunningExtension {
+    #[allow(dead_code)]
+    plugin_id: PluginId,
+    #[allow(dead_code)]
+    manifest: PluginManifest,
+    pid: Option<u32>,
+    #[cfg(unix)]
+    pgid: Option<rustix::process::Pid>,
+    stdin_tx: mpsc::Sender<PluginRpcToGuest>,
+    last_activity: Arc<Mutex<Instant>>,
+    reader_task: JoinHandle<()>,
+    writer_task: JoinHandle<()>,
+    waiter_task: JoinHandle<()>,
+}
+
+impl RunningExtension {
+    fn touch(&self) {
+        if let Ok(mut guard) = self.last_activity.lock() {
+            *guard = Instant::now();
+        }
+    }
+
+    fn idle_duration(&self) -> Duration {
+        self.last_activity
+            .lock()
+            .map(|t| t.elapsed())
+            .unwrap_or(Duration::ZERO)
+    }
+
+    fn is_alive(&self) -> bool {
+        !self.waiter_task.is_finished() && !self.stdin_tx.is_closed()
+    }
+
+    fn kill_now(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+        }
+        self.reader_task.abort();
+        self.writer_task.abort();
+        self.waiter_task.abort();
+    }
+}
+
+/// Out-of-process extension supervisor managing Node, Bun, and Stdio workers.
+pub struct ExtensionHost {
+    config: ExtensionHostConfig,
+    bridge: Arc<dyn HostBridge>,
+    event_tx: mpsc::Sender<ExtensionEvent>,
+    workers: HashMap<PluginId, RunningExtension>,
+}
+
+impl ExtensionHost {
+    /// Creates a new `ExtensionHost` and returns the event receiver for daemon consumption.
+    pub fn new(
+        config: ExtensionHostConfig,
+        bridge: Arc<dyn HostBridge>,
+    ) -> (Self, mpsc::Receiver<ExtensionEvent>) {
+        let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAP);
+        (
+            Self {
+                config,
+                bridge,
+                event_tx,
+                workers: HashMap::new(),
+            },
+            event_rx,
+        )
+    }
+
+    /// Extracts embedded JS runtime scripts atomically into a content-hashed directory.
+    pub fn ensure_runtime_extracted(&self) -> Result<RuntimePaths, HostError> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(SHIM_MJS.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(JSX_MJS.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(LOADER_MJS.as_bytes());
+        let hash_hex = hasher.finalize().to_hex();
+        let dir_name = format!("aerocast-rt-{}", &hash_hex[..16]);
+
+        fs::create_dir_all(&self.config.runtime_cache_dir)?;
+        set_private_dir_perms(&self.config.runtime_cache_dir);
+
+        let target_dir = self.config.runtime_cache_dir.join(dir_name);
+        let paths = RuntimePaths {
+            loader: target_dir.join("loader.mjs"),
+            shim: target_dir.join("shim.mjs"),
+            jsx: target_dir.join("jsx.mjs"),
+            dir: target_dir.clone(),
+        };
+
+        if paths.loader.is_file() && paths.shim.is_file() && paths.jsx.is_file() {
+            return Ok(paths);
+        }
+
+        let mut rand_bytes = [0u8; 8];
+        let _ = getrandom::fill(&mut rand_bytes);
+        let nonce: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let staging_dir = self
+            .config
+            .runtime_cache_dir
+            .join(format!(".staging-{}-{nonce}", std::process::id()));
+
+        fs::create_dir_all(&staging_dir)?;
+        set_private_dir_perms(&staging_dir);
+
+        write_private_file(&staging_dir.join("shim.mjs"), SHIM_MJS)?;
+        write_private_file(&staging_dir.join("jsx.mjs"), JSX_MJS)?;
+        write_private_file(&staging_dir.join("loader.mjs"), LOADER_MJS)?;
+
+        match fs::rename(&staging_dir, &target_dir) {
+            Ok(()) => Ok(paths),
+            Err(err) => {
+                // Another task/process may have populated the identical content-hashed dir concurrently.
+                let _ = fs::remove_dir_all(&staging_dir);
+                if paths.loader.is_file() && paths.shim.is_file() && paths.jsx.is_file() {
+                    Ok(paths)
+                } else {
+                    Err(HostError::Io(err))
+                }
+            }
+        }
+    }
+
+    /// Spawns (or reuses) a sandboxed worker process for `ext` and sends `PluginRpcToGuest::Init`.
+    pub async fn spawn_extension(
+        &mut self,
+        ext: &DiscoveredExtension,
+        preferences: BTreeMap<String, String>,
+        granted_capabilities: CapabilitySet,
+    ) -> Result<(), HostError> {
+        let plugin_id = ext.manifest.id.clone();
+        if let Some(existing) = self.workers.get(&plugin_id)
+            && existing.is_alive()
+        {
+            existing.touch();
+            return Ok(());
+        }
+        // Clean up any dead stale entry
+        if let Some(mut stale) = self.workers.remove(&plugin_id) {
+            stale.kill_now();
+        }
+
+        let support_dir = self.ensure_support_dir(&plugin_id)?;
+        let assets_dir = ext
+            .resolve_assets_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        // Pre-resolve every declared command entrypoint strictly inside `ext.root_dir`
+        let mut entrypoints_map: BTreeMap<String, String> = BTreeMap::new();
+        let mut modes_map: BTreeMap<String, String> = BTreeMap::new();
+        for cmd_spec in &ext.manifest.commands {
+            if let Ok(resolved) = ext.resolve_command_entrypoint(&cmd_spec.id) {
+                entrypoints_map.insert(
+                    cmd_spec.id.clone(),
+                    resolved.to_string_lossy().into_owned(),
+                );
+            }
+            let mode_str = match cmd_spec.mode {
+                CommandMode::NoView => "no-view",
+                CommandMode::View => "view",
+                CommandMode::RootItemProvider => "root-item-provider",
+                CommandMode::InlineProvider => "inline-provider",
+                CommandMode::Fallback => "fallback",
+                CommandMode::BackgroundRefresh => "background-refresh",
+            };
+            modes_map.insert(cmd_spec.id.clone(), mode_str.to_string());
+        }
+
+        let (mut cmd, runtime_dir) = match ext.manifest.runtime {
+            PluginRuntimeKind::NodeCompat | PluginRuntimeKind::QuickJs => {
+                let runtime_paths = self.ensure_runtime_extracted()?;
+                let (bin, args) = self.select_js_runtime(&runtime_paths.loader)?;
+                let mut c = Command::new(bin);
+                c.args(args);
+                (c, Some(runtime_paths.dir))
+            }
+            PluginRuntimeKind::Stdio => {
+                let first_cmd = ext
+                    .manifest
+                    .commands
+                    .first()
+                    .map(|c| c.id.as_str())
+                    .unwrap_or("main");
+                let exec_path = ext.resolve_command_entrypoint(first_cmd)?;
+                (Command::new(exec_path), None)
+            }
+            other => return Err(HostError::UnsupportedRuntime(other)),
+        };
+
+        // Strict environment filtering: clear ALL parent env vars so parent secrets
+        // (e.g. AEROCAST_AI_KEY, cloud tokens, SSH agents) never leak into extensions.
+        cmd.env_clear();
+        apply_sanitized_env(
+            &mut cmd,
+            &plugin_id,
+            &ext.root_dir,
+            runtime_dir.as_deref(),
+            &support_dir,
+            &assets_dir,
+            &self.config.appearance,
+            &entrypoints_map,
+            &modes_map,
+        )?;
+
+        cmd.current_dir(&ext.root_dir);
+        cmd.stdin(Stdio::piped());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::null());
+        cmd.kill_on_drop(true);
+
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let mut child = cmd.spawn()?;
+        let pid = child.id();
+        #[cfg(unix)]
+        let pgid = pid.and_then(|id| rustix::process::Pid::from_raw(id as i32));
+
+        let mut child_stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| HostError::Io(std::io::Error::other("missing child stdin")))?;
+        let child_stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| HostError::Io(std::io::Error::other("missing child stdout")))?;
+
+        let (stdin_tx, mut stdin_rx) = mpsc::channel::<PluginRpcToGuest>(STDIN_CHANNEL_CAP);
+        let last_activity = Arc::new(Mutex::new(Instant::now()));
+
+        // Writer task: serializes PluginRpcToGuest messages as newline-delimited JSON
+        let writer_plugin = plugin_id.clone();
+        let writer_task = tokio::spawn(async move {
+            while let Some(msg) = stdin_rx.recv().await {
+                match serde_json::to_string(&msg) {
+                    Ok(mut line) => {
+                        line.push('\n');
+                        if child_stdin.write_all(line.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if child_stdin.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            plugin = %writer_plugin.as_str(),
+                            error = %err,
+                            "failed to serialize PluginRpcToGuest"
+                        );
+                    }
+                }
+            }
+        });
+
+        // Reader task: reads bounded JSON-RPC lines from child stdout
+        let reader_plugin = plugin_id.clone();
+        let reader_event_tx = self.event_tx.clone();
+        let reader_stdin_tx = stdin_tx.clone();
+        let reader_bridge = Arc::clone(&self.bridge);
+        let reader_caps = granted_capabilities.clone();
+        let reader_support = support_dir.clone();
+        let reader_activity = Arc::clone(&last_activity);
+        #[cfg(unix)]
+        let reader_pgid = pgid;
+
+        let reader_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(child_stdout);
+            let mut line_buf = Vec::with_capacity(4096);
+
+            loop {
+                line_buf.clear();
+                match read_bounded_line(&mut reader, &mut line_buf, MAX_RPC_LINE).await {
+                    Ok(0) => break, // EOF
+                    Ok(_) => {
+                        if let Ok(mut guard) = reader_activity.lock() {
+                            *guard = Instant::now();
+                        }
+                        let line_str = match std::str::from_utf8(&line_buf) {
+                            Ok(s) => s.trim(),
+                            Err(err) => {
+                                let _ = reader_event_tx
+                                    .send(ExtensionEvent::Error {
+                                        plugin_id: reader_plugin.clone(),
+                                        message: format!("invalid UTF-8 from extension: {err}"),
+                                    })
+                                    .await;
+                                continue;
+                            }
+                        };
+                        if line_str.is_empty() {
+                            continue;
+                        }
+                        match serde_json::from_str::<PluginRpcToHost>(line_str) {
+                            Ok(PluginRpcToHost::HostRequest {
+                                request_id,
+                                op,
+                                params,
+                            }) => {
+                                let bridge = Arc::clone(&reader_bridge);
+                                let caps = reader_caps.clone();
+                                let pid_clone = reader_plugin.clone();
+                                let support_clone = reader_support.clone();
+                                let reply_tx = reader_stdin_tx.clone();
+                                tokio::spawn(async move {
+                                    let response = dispatch_host_request(
+                                        bridge,
+                                        &pid_clone,
+                                        &caps,
+                                        &support_clone,
+                                        request_id,
+                                        &op,
+                                        params,
+                                    )
+                                    .await;
+                                    let _ = reply_tx.send(response).await;
+                                });
+                            }
+                            Ok(msg) => {
+                                if let Some(evt) =
+                                    rpc_to_extension_event(reader_plugin.clone(), msg)
+                                    && reader_event_tx.send(evt).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                debug!(
+                                    plugin = %reader_plugin.as_str(),
+                                    error = %err,
+                                    "ignoring malformed JSON-RPC frame from extension"
+                                );
+                                let _ = reader_event_tx
+                                    .send(ExtensionEvent::Error {
+                                        plugin_id: reader_plugin.clone(),
+                                        message: format!("invalid JSON-RPC frame: {err}"),
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                    Err(LineReadError::TooLong) => {
+                        warn!(
+                            plugin = %reader_plugin.as_str(),
+                            limit = MAX_RPC_LINE,
+                            "extension exceeded MAX_RPC_LINE; terminating process group"
+                        );
+                        #[cfg(unix)]
+                        if let Some(group) = reader_pgid {
+                            let _ = rustix::process::kill_process_group(
+                                group,
+                                rustix::process::Signal::KILL,
+                            );
+                        }
+                        let _ = reader_event_tx
+                            .send(ExtensionEvent::Error {
+                                plugin_id: reader_plugin.clone(),
+                                message: format!(
+                                    "extension exceeded {MAX_RPC_LINE}-byte RPC line limit"
+                                ),
+                            })
+                            .await;
+                        break;
+                    }
+                    Err(LineReadError::Io(err)) => {
+                        debug!(
+                            plugin = %reader_plugin.as_str(),
+                            error = %err,
+                            "extension stdout read error"
+                        );
+                        break;
+                    }
+                }
+            }
+        });
+
+        // Waiter task: reaps child exit and emits ExtensionEvent::Exited
+        let waiter_plugin = plugin_id.clone();
+        let waiter_event_tx = self.event_tx.clone();
+        #[cfg(unix)]
+        let waiter_pgid = pgid;
+        let waiter_task = tokio::spawn(async move {
+            let code = match child.wait().await {
+                Ok(status) => status.code(),
+                Err(_) => None,
+            };
+            #[cfg(unix)]
+            if let Some(group) = waiter_pgid {
+                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+            }
+            let _ = waiter_event_tx
+                .send(ExtensionEvent::Exited {
+                    plugin_id: waiter_plugin,
+                    code,
+                })
+                .await;
+        });
+
+        let cap_labels = capability_summary_labels(&granted_capabilities);
+        let init_msg = PluginRpcToGuest::Init {
+            plugin_id: plugin_id.as_str().to_string(),
+            preferences,
+            capabilities: cap_labels,
+            support_path: support_dir.to_string_lossy().into_owned(),
+            assets_path: assets_dir,
+            appearance: self.config.appearance.clone(),
+        };
+
+        stdin_tx
+            .send(init_msg)
+            .await
+            .map_err(|_| HostError::ChannelClosed(plugin_id.as_str().to_string()))?;
+
+        self.workers.insert(
+            plugin_id.clone(),
+            RunningExtension {
+                plugin_id,
+                manifest: ext.manifest.clone(),
+                pid,
+                #[cfg(unix)]
+                pgid,
+                stdin_tx,
+                last_activity,
+                reader_task,
+                writer_task,
+                waiter_task,
+            },
+        );
+
+        Ok(())
+    }
+
+    /// Invokes a command on an extension (spawning the worker on demand if not yet running).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn invoke_command(
+        &mut self,
+        ext: &DiscoveredExtension,
+        session_id: SessionId,
+        command_id: &str,
+        arguments: BTreeMap<String, String>,
+        fallback_text: Option<String>,
+        launch_context: Option<serde_json::Value>,
+        preferences: BTreeMap<String, String>,
+        granted_capabilities: CapabilitySet,
+    ) -> Result<(), HostError> {
+        // Validate entrypoint exists strictly inside `ext.root_dir` BEFORE spawning.
+        let _ = ext.resolve_command_entrypoint(command_id)?;
+
+        self.spawn_extension(ext, preferences, granted_capabilities)
+            .await?;
+
+        self.send_rpc(
+            &ext.manifest.id,
+            PluginRpcToGuest::InvokeCommand {
+                session_id,
+                command_id: command_id.to_string(),
+                arguments,
+                fallback_text,
+                launch_context,
+            },
+        )
+        .await
+    }
+
+    /// Sends any `PluginRpcToGuest` message to a running extension worker.
+    pub async fn send_rpc(
+        &self,
+        plugin_id: &PluginId,
+        msg: PluginRpcToGuest,
+    ) -> Result<(), HostError> {
+        let worker = self
+            .workers
+            .get(plugin_id)
+            .ok_or_else(|| HostError::NotRunning(plugin_id.as_str().to_string()))?;
+        worker.touch();
+        worker
+            .stdin_tx
+            .send(msg)
+            .await
+            .map_err(|_| HostError::ChannelClosed(plugin_id.as_str().to_string()))
+    }
+
+    pub async fn query_changed(
+        &self,
+        plugin_id: &PluginId,
+        session_id: SessionId,
+        frame_id: FrameId,
+        query_gen: QueryGen,
+        query: String,
+    ) -> Result<(), HostError> {
+        self.send_rpc(
+            plugin_id,
+            PluginRpcToGuest::QueryChanged {
+                session_id,
+                frame_id,
+                query_gen,
+                query,
+            },
+        )
+        .await
+    }
+
+    pub async fn filter_changed(
+        &self,
+        plugin_id: &PluginId,
+        session_id: SessionId,
+        frame_id: FrameId,
+        filter_id: String,
+    ) -> Result<(), HostError> {
+        self.send_rpc(
+            plugin_id,
+            PluginRpcToGuest::FilterChanged {
+                session_id,
+                frame_id,
+                filter_id,
+            },
+        )
+        .await
+    }
+
+    pub async fn execute_action(
+        &self,
+        plugin_id: &PluginId,
+        session_id: SessionId,
+        frame_id: FrameId,
+        target_item_id: Option<ItemId>,
+        action_id: ActionId,
+    ) -> Result<(), HostError> {
+        self.send_rpc(
+            plugin_id,
+            PluginRpcToGuest::ExecuteAction {
+                session_id,
+                frame_id,
+                target_item_id,
+                action_id,
+            },
+        )
+        .await
+    }
+
+    pub async fn submit_form(
+        &self,
+        plugin_id: &PluginId,
+        session_id: SessionId,
+        frame_id: FrameId,
+        values: BTreeMap<String, String>,
+    ) -> Result<(), HostError> {
+        self.send_rpc(
+            plugin_id,
+            PluginRpcToGuest::SubmitForm {
+                session_id,
+                frame_id,
+                values,
+            },
+        )
+        .await
+    }
+
+    pub async fn pop_view(
+        &self,
+        plugin_id: &PluginId,
+        session_id: SessionId,
+        frame_id: FrameId,
+    ) -> Result<(), HostError> {
+        self.send_rpc(
+            plugin_id,
+            PluginRpcToGuest::PopView {
+                session_id,
+                frame_id,
+            },
+        )
+        .await
+    }
+
+    pub async fn send_ui_intent(
+        &self,
+        plugin_id: &PluginId,
+        intent: UiIntent,
+    ) -> Result<(), HostError> {
+        self.send_rpc(plugin_id, PluginRpcToGuest::UiIntent { intent })
+            .await
+    }
+
+    /// Terminates a single extension worker and its entire Unix process group immediately.
+    pub fn terminate(&mut self, plugin_id: &PluginId) -> bool {
+        if let Some(mut worker) = self.workers.remove(plugin_id) {
+            worker.kill_now();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Immediately kills all running extension process groups (called on session lock,
+    /// sleep, config reload, or `Drop`).
+    pub fn terminate_all(&mut self) {
+        for (_, mut worker) in self.workers.drain() {
+            worker.kill_now();
+        }
+    }
+
+    /// Reaps any worker whose last RPC activity exceeded `max_idle`, returning their IDs.
+    pub fn reap_idle(&mut self, max_idle: Duration) -> Vec<PluginId> {
+        let to_reap: Vec<PluginId> = self
+            .workers
+            .iter()
+            .filter(|(_, w)| !w.is_alive() || w.idle_duration() >= max_idle)
+            .map(|(id, _)| id.clone())
+            .collect();
+
+        for id in &to_reap {
+            if let Some(mut worker) = self.workers.remove(id) {
+                worker.kill_now();
+            }
+        }
+        to_reap
+    }
+
+    /// Lists currently tracked plugin IDs.
+    pub fn running_plugins(&self) -> Vec<PluginId> {
+        self.workers.keys().cloned().collect()
+    }
+
+    /// Returns the OS process ID of a running extension worker, if alive.
+    pub fn worker_pid(&self, plugin_id: &PluginId) -> Option<u32> {
+        self.workers.get(plugin_id).and_then(|w| w.pid)
+    }
+
+    fn ensure_support_dir(&self, plugin_id: &PluginId) -> Result<PathBuf, HostError> {
+        let safe_id: String = plugin_id
+            .as_str()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let dir = self.config.support_base_dir.join(safe_id);
+        fs::create_dir_all(&dir)?;
+        set_private_dir_perms(&dir);
+        Ok(dir)
+    }
+
+    fn select_js_runtime(&self, loader_path: &Path) -> Result<(PathBuf, Vec<String>), HostError> {
+        let loader_str = loader_path.to_string_lossy().into_owned();
+        let node_candidate = self
+            .config
+            .node_path
+            .clone()
+            .or_else(|| find_binary_on_path("node"));
+        let bun_candidate = self
+            .config
+            .bun_path
+            .clone()
+            .or_else(|| find_binary_on_path("bun"));
+
+        if self.config.prefer_bun {
+            if let Some(bun) = bun_candidate {
+                return Ok((bun, vec!["--no-install".into(), loader_str]));
+            }
+            if let Some(node) = node_candidate {
+                return Ok((node, vec!["--no-warnings".into(), loader_str]));
+            }
+        } else {
+            if let Some(node) = node_candidate {
+                return Ok((node, vec!["--no-warnings".into(), loader_str]));
+            }
+            if let Some(bun) = bun_candidate {
+                return Ok((bun, vec!["--no-install".into(), loader_str]));
+            }
+        }
+
+        Err(HostError::JsRuntimeUnavailable)
+    }
+}
+
+impl Drop for ExtensionHost {
+    fn drop(&mut self) {
+        self.terminate_all();
+    }
+}
+
+// ============================================================================
+// PluginRuntimeHost trait adapters (`cast-plugin-api`)
+// ============================================================================
+
+/// Availability probe for Node/Bun `NodeCompat` runtime host.
+#[derive(Debug, Default, Clone)]
+pub struct NodeCompatRuntimeHost {
+    pub node_path: Option<PathBuf>,
+    pub bun_path: Option<PathBuf>,
+}
+
+impl PluginRuntimeHost for NodeCompatRuntimeHost {
+    fn runtime_kind(&self) -> PluginRuntimeKind {
+        PluginRuntimeKind::NodeCompat
+    }
+
+    fn is_available(&self) -> bool {
+        self.node_path
+            .as_ref()
+            .is_some_and(|p| p.is_file())
+            || self.bun_path.as_ref().is_some_and(|p| p.is_file())
+            || find_binary_on_path("node").is_some()
+            || find_binary_on_path("bun").is_some()
+    }
+}
+
+/// Availability probe for native `Stdio` JSON-RPC plugin runtime host.
+#[derive(Debug, Default, Clone)]
+pub struct StdioRuntimeHost;
+
+impl PluginRuntimeHost for StdioRuntimeHost {
+    fn runtime_kind(&self) -> PluginRuntimeKind {
+        PluginRuntimeKind::Stdio
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+}
+
+// ============================================================================
+// Capability Guard & HostRequest Dispatcher
+// ============================================================================
+
+async fn dispatch_host_request(
+    bridge: Arc<dyn HostBridge>,
+    plugin_id: &PluginId,
+    caps: &CapabilitySet,
+    support_dir: &Path,
+    request_id: u64,
+    op: &str,
+    params: serde_json::Value,
+) -> PluginRpcToGuest {
+    match handle_host_request(bridge, plugin_id, caps, support_dir, op, params).await {
+        Ok(result) => PluginRpcToGuest::HostResponse {
+            request_id,
+            ok: true,
+            result: Some(result),
+            error: None,
+        },
+        Err(err) => PluginRpcToGuest::HostResponse {
+            request_id,
+            ok: false,
+            result: None,
+            error: Some(err),
+        },
+    }
+}
+
+async fn handle_host_request(
+    bridge: Arc<dyn HostBridge>,
+    plugin_id: &PluginId,
+    caps: &CapabilitySet,
+    support_dir: &Path,
+    op: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    match op {
+        // ---- Clipboard ----
+        "clipboard.read" | "clipboard.read_text" => {
+            if !caps.clipboard_read {
+                return Err(format!(
+                    "capability denied: '{}' lacks clipboard_read permission",
+                    plugin_id.as_str()
+                ));
+            }
+            let text = bridge.clipboard_read()?;
+            Ok(serde_json::json!({ "text": text }))
+        }
+        "clipboard.copy" => {
+            if !caps.clipboard_write {
+                return Err(format!(
+                    "capability denied: '{}' lacks clipboard_write permission",
+                    plugin_id.as_str()
+                ));
+            }
+            let text = params
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let concealed = params
+                .get("concealed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            bridge.clipboard_write(text, concealed)?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        "clipboard.clear" => {
+            if !caps.clipboard_write {
+                return Err(format!(
+                    "capability denied: '{}' lacks clipboard_write permission",
+                    plugin_id.as_str()
+                ));
+            }
+            bridge.clipboard_write("", false)?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        "clipboard.paste" => {
+            if !caps.clipboard_paste {
+                return Err(format!(
+                    "capability denied: '{}' lacks clipboard_paste permission",
+                    plugin_id.as_str()
+                ));
+            }
+            let text = params
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            bridge.clipboard_paste(text)?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+
+        // ---- LocalStorage (isolated strictly per plugin_id) ----
+        "storage.get" => {
+            let key = params
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing storage key".to_string())?;
+            if key.starts_with("__oauth__:") {
+                return Err("reserved storage key prefix".to_string());
+            }
+            let val = bridge.storage_get(plugin_id, key)?;
+            Ok(serde_json::json!({ "value": val }))
+        }
+        "storage.set" => {
+            let key = params
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing storage key".to_string())?;
+            if key.starts_with("__oauth__:") {
+                return Err("reserved storage key prefix".to_string());
+            }
+            let value = params
+                .get("value")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let is_secret = params
+                .get("is_secret")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            bridge.storage_set(plugin_id, key, value, is_secret)?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        "storage.remove" => {
+            let key = params
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing storage key".to_string())?;
+            if key.starts_with("__oauth__:") {
+                return Err("reserved storage key prefix".to_string());
+            }
+            bridge.storage_remove(plugin_id, key)?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        "storage.clear" => {
+            bridge.storage_clear(plugin_id)?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        "storage.all" => {
+            let items = bridge.storage_all(plugin_id)?;
+            Ok(serde_json::json!({ "items": items }))
+        }
+
+        // ---- System / Files / Applications ----
+        "system.open" => {
+            let target = params
+                .get("target")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing open target".to_string())?;
+            let app = params.get("application").and_then(|v| v.as_str());
+            if target.starts_with("http://") || target.starts_with("https://") {
+                let parsed = Url::parse(target).map_err(|e| format!("invalid URL: {e}"))?;
+                let host = parsed
+                    .host_str()
+                    .ok_or_else(|| "URL missing host".to_string())?;
+                if !host_matches_allowlist(&caps.network_domains, host) {
+                    return Err(format!(
+                        "capability denied: '{}' cannot open network domain '{host}'",
+                        plugin_id.as_str()
+                    ));
+                }
+            } else {
+                let target_path = Path::new(target);
+                if !path_matches_allowlist(&caps.filesystem_read, target_path, Some(support_dir)) {
+                    return Err(format!(
+                        "capability denied: '{}' lacks filesystem_read for '{target}'",
+                        plugin_id.as_str()
+                    ));
+                }
+            }
+            bridge.open_target(target, app)?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        "system.show_in_finder" => {
+            let path = params
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing path".to_string())?;
+            if !path_matches_allowlist(&caps.filesystem_read, Path::new(path), Some(support_dir)) {
+                return Err(format!(
+                    "capability denied: '{}' lacks filesystem_read for '{path}'",
+                    plugin_id.as_str()
+                ));
+            }
+            bridge.open_target(path, Some("__reveal__"))?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        "system.trash" => {
+            let paths: Vec<PathBuf> = params
+                .get("paths")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(PathBuf::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if paths.is_empty() {
+                return Err("missing paths to trash".to_string());
+            }
+            for p in &paths {
+                if !path_matches_allowlist(&caps.filesystem_write, p, None) {
+                    return Err(format!(
+                        "capability denied: '{}' lacks filesystem_write for '{}'",
+                        plugin_id.as_str(),
+                        p.display()
+                    ));
+                }
+            }
+            bridge.trash_paths(&paths)?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        "system.selected_text" => {
+            if !caps.clipboard_read {
+                return Err(format!(
+                    "capability denied: '{}' lacks clipboard_read permission for selected text",
+                    plugin_id.as_str()
+                ));
+            }
+            let text = bridge.selected_text()?;
+            Ok(serde_json::json!({ "text": text }))
+        }
+        "system.selected_finder_items" => {
+            if caps.filesystem_read.is_empty() {
+                return Err(format!(
+                    "capability denied: '{}' lacks filesystem_read permission",
+                    plugin_id.as_str()
+                ));
+            }
+            let items = bridge.selected_finder_items()?;
+            let serialized: Vec<serde_json::Value> = items
+                .into_iter()
+                .map(|p| serde_json::json!({ "path": p.to_string_lossy() }))
+                .collect();
+            Ok(serde_json::json!({ "items": serialized }))
+        }
+        "system.frontmost_app" => {
+            let app = bridge.frontmost_app()?;
+            Ok(serde_json::to_value(app).unwrap_or(serde_json::Value::Null))
+        }
+        "system.applications" => {
+            let apps = bridge.applications()?;
+            Ok(serde_json::json!({ "applications": apps }))
+        }
+        "system.default_application" => {
+            let apps = bridge.applications()?;
+            Ok(serde_json::json!({ "application": apps.into_iter().next() }))
+        }
+        "system.launch_command" => {
+            let command_name = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing command name".to_string())?
+                .to_string();
+            let target_extension = params
+                .get("extensionName")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+
+            // Cross-plugin launch requires explicit `cross_plugin` grant
+            if let Some(ref target_ext) = target_extension {
+                let own_short = plugin_id
+                    .as_str()
+                    .strip_prefix("ext.")
+                    .unwrap_or(plugin_id.as_str());
+                if target_ext != own_short && target_ext != plugin_id.as_str() {
+                    let allowed = caps.cross_plugin.iter().any(|p| {
+                        p == "*"
+                            || p == target_ext
+                            || p == &format!("ext.{target_ext}")
+                    });
+                    if !allowed {
+                        return Err(format!(
+                            "capability denied: '{}' lacks cross_plugin grant for '{target_ext}'",
+                            plugin_id.as_str()
+                        ));
+                    }
+                }
+            }
+
+            let arguments: BTreeMap<String, String> = params
+                .get("arguments")
+                .and_then(|v| v.as_object())
+                .map(|obj| {
+                    obj.iter()
+                        .map(|(k, v)| {
+                            let s = v
+                                .as_str()
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| v.to_string());
+                            (k.clone(), s)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let context = params.get("context").cloned().filter(|v| !v.is_null());
+            let fallback_text = params
+                .get("fallbackText")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+
+            bridge.launch_command(LaunchCommandRequest {
+                plugin_id: plugin_id.clone(),
+                target_extension,
+                command_name,
+                arguments,
+                context,
+                fallback_text,
+            })?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        "system.confirm_alert" => {
+            let req = ConfirmAlertRequest {
+                title: params
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Confirm")
+                    .to_string(),
+                message: params
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                primary_action: params
+                    .get("primaryAction")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                dismiss_action: params
+                    .get("dismissAction")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                destructive: params
+                    .get("destructive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            };
+            let confirmed = bridge.confirm_alert(req)?;
+            Ok(serde_json::json!({ "confirmed": confirmed }))
+        }
+        "system.open_preferences" => Ok(serde_json::json!({ "ok": true })),
+
+        // ---- OAuth 2.0 PKCE ----
+        "oauth.pkce_create" => {
+            if caps.oauth_hosts.is_empty() {
+                return Err(format!(
+                    "capability denied: '{}' lacks oauth_hosts permission",
+                    plugin_id.as_str()
+                ));
+            }
+            let pkce = generate_pkce().map_err(|e| e.to_string())?;
+            serde_json::to_value(pkce).map_err(|e| e.to_string())
+        }
+        "oauth.authorize" => {
+            let raw_url = params
+                .get("url")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing OAuth authorization URL".to_string())?;
+            let state = params
+                .get("state")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let timeout_secs = params
+                .get("timeoutSecs")
+                .and_then(|v| v.as_u64())
+                .map(|s| Duration::from_secs(s.clamp(1, 300)))
+                .unwrap_or(DEFAULT_OAUTH_TIMEOUT);
+
+            let mut parsed = Url::parse(raw_url).map_err(|e| format!("invalid OAuth URL: {e}"))?;
+            let host = parsed
+                .host_str()
+                .ok_or_else(|| "OAuth URL missing host".to_string())?
+                .to_string();
+            let is_loopback = host == "127.0.0.1" || host == "localhost";
+            if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback) {
+                return Err("OAuth authorization URL must use https".to_string());
+            }
+            if !host_matches_allowlist(&caps.oauth_hosts, &host) {
+                return Err(format!(
+                    "capability denied: '{}' lacks oauth_hosts grant for '{host}'",
+                    plugin_id.as_str()
+                ));
+            }
+
+            let server = LoopbackOAuthServer::bind()
+                .await
+                .map_err(|e| e.to_string())?;
+            let redirect_uri = server.redirect_uri();
+
+            // Rewrite redirect_uri to our ephemeral loopback callback listener
+            let existing_pairs: Vec<(String, String)> = parsed
+                .query_pairs()
+                .filter(|(k, _)| k != "redirect_uri")
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            {
+                let mut qp = parsed.query_pairs_mut();
+                qp.clear();
+                for (k, v) in existing_pairs {
+                    qp.append_pair(&k, &v);
+                }
+                qp.append_pair("redirect_uri", &redirect_uri);
+            }
+
+            bridge.open_target(parsed.as_str(), None)?;
+            let cb = server
+                .wait_for_callback(&state, timeout_secs)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            Ok(serde_json::json!({
+                "authorizationCode": cb.authorization_code,
+                "state": cb.state,
+            }))
+        }
+        "oauth.set_tokens" => {
+            if caps.oauth_hosts.is_empty() {
+                return Err(format!(
+                    "capability denied: '{}' lacks oauth_hosts permission",
+                    plugin_id.as_str()
+                ));
+            }
+            let provider_id = params
+                .get("providerId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing providerId".to_string())?;
+            let tokens = params
+                .get("tokens")
+                .ok_or_else(|| "missing tokens payload".to_string())?;
+            store_tokens(bridge.as_ref(), plugin_id, provider_id, tokens)
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        "oauth.get_tokens" => {
+            if caps.oauth_hosts.is_empty() {
+                return Err(format!(
+                    "capability denied: '{}' lacks oauth_hosts permission",
+                    plugin_id.as_str()
+                ));
+            }
+            let provider_id = params
+                .get("providerId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing providerId".to_string())?;
+            let tokens = load_tokens(bridge.as_ref(), plugin_id, provider_id)
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::json!({ "tokens": tokens }))
+        }
+        "oauth.remove_tokens" => {
+            if caps.oauth_hosts.is_empty() {
+                return Err(format!(
+                    "capability denied: '{}' lacks oauth_hosts permission",
+                    plugin_id.as_str()
+                ));
+            }
+            let provider_id = params
+                .get("providerId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing providerId".to_string())?;
+            remove_tokens(bridge.as_ref(), plugin_id, provider_id).map_err(|e| e.to_string())?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+
+        _ => Err(format!("unknown host request op '{op}'")),
+    }
+}
+
+fn rpc_to_extension_event(plugin_id: PluginId, msg: PluginRpcToHost) -> Option<ExtensionEvent> {
+    match msg {
+        PluginRpcToHost::RenderTree {
+            session_id,
+            frame_id,
+            view,
+        } => Some(ExtensionEvent::RenderTree {
+            plugin_id,
+            session_id,
+            frame_id,
+            view,
+        }),
+        PluginRpcToHost::PushView {
+            session_id,
+            frame_id,
+            view,
+        } => Some(ExtensionEvent::PushView {
+            plugin_id,
+            session_id,
+            frame_id,
+            view,
+        }),
+        PluginRpcToHost::PopView { session_id } => Some(ExtensionEvent::PopView {
+            plugin_id,
+            session_id,
+        }),
+        PluginRpcToHost::PopToRoot {
+            session_id,
+            clear_search_bar,
+        } => Some(ExtensionEvent::PopToRoot {
+            plugin_id,
+            session_id,
+            clear_search_bar,
+        }),
+        PluginRpcToHost::CloseMainWindow {
+            session_id,
+            clear_root_search,
+        } => Some(ExtensionEvent::CloseMainWindow {
+            plugin_id,
+            session_id,
+            clear_root_search,
+        }),
+        PluginRpcToHost::ShowToast(toast) => Some(ExtensionEvent::ShowToast { plugin_id, toast }),
+        PluginRpcToHost::ShowHud(hud) => Some(ExtensionEvent::ShowHud { plugin_id, hud }),
+        PluginRpcToHost::CommandComplete => Some(ExtensionEvent::CommandComplete { plugin_id }),
+        PluginRpcToHost::Error { message } => Some(ExtensionEvent::Error { plugin_id, message }),
+        PluginRpcToHost::HostRequest { .. } => None,
+    }
+}
+
+// ============================================================================
+// Helpers: Bounded Line Reader, Capability Matching, Sanitized Env, Perms
+// ============================================================================
+
+enum LineReadError {
+    TooLong,
+    Io(std::io::Error),
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_len: usize,
+) -> Result<usize, LineReadError> {
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf().await.map_err(LineReadError::Io)?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if total.saturating_add(take) > max_len {
+                reader.consume(take);
+                return Err(LineReadError::TooLong);
+            }
+            out.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            total += take;
+            return Ok(total);
+        }
+        let len = available.len();
+        if total.saturating_add(len) > max_len {
+            reader.consume(len);
+            return Err(LineReadError::TooLong);
+        }
+        out.extend_from_slice(available);
+        reader.consume(len);
+        total += len;
+    }
+}
+
+fn host_matches_allowlist(allowlist: &[String], host: &str) -> bool {
+    let host_low = host.to_ascii_lowercase();
+    allowlist.iter().any(|entry| {
+        let pat = entry.trim().to_ascii_lowercase();
+        if pat == "*" {
+            return true;
+        }
+        if let Some(suffix) = pat.strip_prefix("*.") {
+            return host_low == suffix || host_low.ends_with(&format!(".{suffix}"));
+        }
+        host_low == pat
+    })
+}
+
+fn path_matches_allowlist(
+    allowlist: &[String],
+    target: &Path,
+    support_dir: Option<&Path>,
+) -> bool {
+    let resolved_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    if let Some(sup) = support_dir {
+        let resolved_sup = fs::canonicalize(sup).unwrap_or_else(|_| sup.to_path_buf());
+        if resolved_target.starts_with(&resolved_sup) {
+            return true;
+        }
+    }
+    allowlist.iter().any(|entry| {
+        if entry == "*" {
+            return true;
+        }
+        let root = fs::canonicalize(entry).unwrap_or_else(|_| PathBuf::from(entry));
+        resolved_target.starts_with(&root)
+    })
+}
+
+fn capability_summary_labels(caps: &CapabilitySet) -> Vec<String> {
+    let mut out = Vec::new();
+    if caps.clipboard_read {
+        out.push("clipboard_read".into());
+    }
+    if caps.clipboard_write {
+        out.push("clipboard_write".into());
+    }
+    if caps.clipboard_paste {
+        out.push("clipboard_paste".into());
+    }
+    if !caps.network_domains.is_empty() {
+        out.push("network".into());
+    }
+    if !caps.filesystem_read.is_empty() {
+        out.push("filesystem_read".into());
+    }
+    if !caps.filesystem_write.is_empty() {
+        out.push("filesystem_write".into());
+    }
+    if !caps.oauth_hosts.is_empty() {
+        out.push("oauth".into());
+    }
+    if !caps.cross_plugin.is_empty() {
+        out.push("cross_plugin".into());
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_sanitized_env(
+    cmd: &mut Command,
+    plugin_id: &PluginId,
+    ext_root: &Path,
+    runtime_dir: Option<&Path>,
+    support_dir: &Path,
+    assets_dir: &str,
+    appearance: &str,
+    entrypoints_map: &BTreeMap<String, String>,
+    modes_map: &BTreeMap<String, String>,
+) -> Result<(), HostError> {
+    let path_env =
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string());
+    cmd.env("PATH", path_env);
+
+    if let Ok(home) = std::env::var("HOME") {
+        cmd.env("HOME", home);
+    }
+    let tmp_dir = support_dir.join("tmp");
+    fs::create_dir_all(&tmp_dir)?;
+    set_private_dir_perms(&tmp_dir);
+    cmd.env("TMPDIR", &tmp_dir);
+
+    for safe_locale in ["LANG", "LC_ALL", "TZ"] {
+        if let Ok(val) = std::env::var(safe_locale) {
+            cmd.env(safe_locale, val);
+        }
+    }
+
+    cmd.env("NODE_NO_WARNINGS", "1");
+    cmd.env("AEROCAST_EXT_ID", plugin_id.as_str());
+    cmd.env("AEROCAST_EXT_ROOT", ext_root);
+    if let Some(rt_dir) = runtime_dir {
+        cmd.env("AEROCAST_RUNTIME_DIR", rt_dir);
+    }
+    cmd.env("AEROCAST_SUPPORT_PATH", support_dir);
+    cmd.env("AEROCAST_ASSETS_PATH", assets_dir);
+    cmd.env("AEROCAST_APPEARANCE", appearance);
+    cmd.env(
+        "AEROCAST_COMMAND_ENTRYPOINTS",
+        serde_json::to_string(entrypoints_map)?,
+    );
+    cmd.env("AEROCAST_COMMAND_MODES", serde_json::to_string(modes_map)?);
+    Ok(())
+}
+
+fn find_binary_on_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{name}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+fn set_private_dir_perms(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn write_private_file(path: &Path, content: &str) -> std::io::Result<()> {
+    fs::write(path, content)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}

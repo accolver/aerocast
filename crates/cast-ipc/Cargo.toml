@@ -9,7 +9,6 @@ default = []
 server = ["dep:tokio"]
 
 [dependencies]
-cast-cli-args.workspace = true
 cast-protocol.workspace = true
 dirs.workspace = true
 serde.workspace = true

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/cast-protocol",
     "crates/cast-plugin-api",
+    "crates/cast-ext-host",
     "crates/cast-platform",
     "crates/cast-cli-args",
     "crates/cast-config",
@@ -31,6 +32,7 @@ license = "MIT OR Apache-2.0"
 # Internal crates
 cast-protocol = { path = "crates/cast-protocol" }
 cast-plugin-api = { path = "crates/cast-plugin-api" }
+cast-ext-host = { path = "crates/cast-ext-host" }
 cast-platform = { path = "crates/cast-platform" }
 cast-cli-args = { path = "crates/cast-cli-args" }
 cast-config = { path = "crates/cast-config" }

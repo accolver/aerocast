@@ -11,11 +11,13 @@ use cast_platform::{
 };
 use cast_plugin_api::{CatalogEntry, InlineProviderResult, PluginId, PluginManifest};
 use cast_protocol::{
-    ActionId, ActionNode, ActionPanelModel, ConfirmFocus, ConfirmationDialogModel, EmptyState,
-    FrameId, HudModel, ItemId, ListItem, ListSection, MetadataEntry, QueryGen, SessionId,
-    StableCommandKey, ToastModel, ToastStyle, UiIntent, UiSnapshot, ViewGen, ViewNode,
+    ActionId, ActionNode, ActionPanelModel, ConfirmFocus, ConfirmationDialogModel, DetailPane,
+    EmptyState, FormField, FormFieldKind, FrameId, HudModel, ItemId, ListFilter, ListItem,
+    ListSection, MetadataEntry, QueryGen, SessionId, StableCommandKey, ToastModel, ToastStyle,
+    UiIntent, UiSnapshot, ViewGen, ViewNode,
 };
 use slotmap::{new_key_type, Key, SlotMap};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use thiserror::Error;
 use url::Url;
@@ -23,6 +25,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod catalog;
 mod clipboard;
+mod favorites;
 mod private_list;
 pub use private_list::PrivateRow;
 mod registry;
@@ -51,6 +54,8 @@ pub struct FrecencyRecord {
 
 #[derive(Debug, Clone)]
 pub enum CoreEffect {
+    RecordCalculation { expression: String, value: String },
+    SaveFavorites(Vec<String>),
     System(cast_platform::system::SystemAction),
     ExecutePluginAction {
         plugin_id: PluginId,
@@ -77,6 +82,39 @@ pub enum CoreEffect {
         source_app_id: Option<String>,
         wall_now_secs: i64,
     },
+    SubmitPluginForm {
+        plugin_id: PluginId,
+        stable_key: StableCommandKey,
+        frame_id: FrameId,
+        values: BTreeMap<String, String>,
+    },
+    ExtensionQueryChanged {
+        plugin_id: PluginId,
+        frame_id: FrameId,
+        query_gen: QueryGen,
+        query: String,
+    },
+    ExtensionFilterChanged {
+        plugin_id: PluginId,
+        frame_id: FrameId,
+        filter_id: String,
+    },
+    ExtensionActivate {
+        plugin_id: PluginId,
+        frame_id: FrameId,
+        target_item_id: Option<ItemId>,
+        action_id: ActionId,
+    },
+    ExtensionFormSubmit {
+        plugin_id: PluginId,
+        frame_id: FrameId,
+        values: BTreeMap<String, String>,
+    },
+    ExtensionPopView {
+        plugin_id: PluginId,
+        frame_id: FrameId,
+    },
+    TriggerConfetti,
     TerminateAllExternalPlugins,
 }
 
@@ -102,16 +140,46 @@ enum FrameKind {
         query: String,
         rendered_items: Vec<ListItem>,
     },
+    List {
+        search_placeholder: String,
+        query: String,
+        is_loading: bool,
+        sections: Vec<ListSection>,
+        detail_pane: Option<DetailPane>,
+        empty_state: Option<EmptyState>,
+        filter: Option<ListFilter>,
+    },
+    Grid {
+        search_placeholder: String,
+        query: String,
+        columns: u8,
+        is_loading: bool,
+        all_sections: Vec<ListSection>,
+        sections: Vec<ListSection>,
+        empty_state: Option<EmptyState>,
+        filter: Option<ListFilter>,
+        payloads: HashMap<ItemId, BTreeMap<String, String>>,
+    },
     Detail {
         title: String,
         markdown: String,
         metadata: Vec<MetadataEntry>,
+        is_loading: bool,
         actions: Vec<ActionNode>,
+    },
+    Form {
+        stable_key: Option<StableCommandKey>,
+        title: String,
+        submit_label: String,
+        fields: Vec<FormField>,
+        focused_index: usize,
+        validation_errors: BTreeMap<String, String>,
     },
 }
 
 #[derive(Debug, Clone)]
 struct ViewFrame {
+    is_extension: bool,
     search: Option<search_view::Search>,
     private: Option<Vec<PrivateRow>>,
     filter: Option<private_list::ClipboardFilter>,
@@ -220,12 +288,15 @@ pub struct LauncherState {
     inline_results: BTreeMap<PluginId, (QueryGen, InlineProviderResult)>,
     root_file_results: Vec<RootFileRow>,
     frecency: HashMap<StableCommandKey, FrecencyRecord>,
+    favorites: Vec<StableCommandKey>,
     clipboard_index: VecDeque<ClipboardSearchEntry>,
     paste_echo: VecDeque<PasteEchoGuard>,
     echo_key: Zeroizing<[u8; 32]>,
     overlay: OverlayState,
     toast: Option<ToastModel>,
     hud: Option<HudModel>,
+    pending_hud: Option<String>,
+    pending_toast: Option<(ToastStyle, String)>,
     lock_epoch: u64,
     session_locked: bool,
     next_session_id: u64,
@@ -233,6 +304,7 @@ pub struct LauncherState {
     next_view_gen: u64,
     next_query_gen: u64,
     next_confirm_gen: u64,
+    last_wall_now: SimWallTime,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -277,6 +349,7 @@ impl LauncherState {
             inline_results: BTreeMap::new(),
             root_file_results: Vec::new(),
             frecency: HashMap::new(),
+            favorites: Vec::new(),
             clipboard_index: VecDeque::new(),
             paste_echo: VecDeque::new(),
             echo_key: Zeroizing::default(),
@@ -285,6 +358,8 @@ impl LauncherState {
             },
             toast: None,
             hud: None,
+            pending_hud: None,
+            pending_toast: None,
             lock_epoch: 0,
             session_locked: false,
             next_session_id: 1,
@@ -292,6 +367,7 @@ impl LauncherState {
             next_view_gen: 1,
             next_query_gen: 1,
             next_confirm_gen: 1,
+            last_wall_now: SimWallTime(0),
         }
     }
 
@@ -301,6 +377,22 @@ impl LauncherState {
 
     pub fn lock_epoch(&self) -> u64 {
         self.lock_epoch
+    }
+
+    pub fn queue_hidden_feedback(
+        &mut self,
+        hud: Option<String>,
+        toast: Option<(ToastStyle, String)>,
+    ) {
+        if self.session_locked {
+            return;
+        }
+        if let Some(hud) = hud {
+            self.pending_hud = Some(hud);
+        }
+        if let Some(toast) = toast {
+            self.pending_toast = Some(toast);
+        }
     }
 
     pub fn load_frecency(&mut self, records: HashMap<StableCommandKey, FrecencyRecord>) {
@@ -340,11 +432,19 @@ impl LauncherState {
         self.purge_root_files();
         self.clear_toast();
         self.hud = None;
+        if let Some(hud) = self.pending_hud.take() {
+            self.show_hud(hud);
+        }
+        if let Some((style, msg)) = self.pending_toast.take() {
+            self.show_toast(style, msg, None);
+        }
 
+        self.last_wall_now = wall_now;
         self.overlay = OverlayState::Visible {
             session_id,
             origin_app,
             stack: vec![ViewFrame {
+                is_extension: false,
                 search: None,
                 private: None,
                 filter: None,
@@ -432,6 +532,47 @@ impl LauncherState {
                             zeroize_icon(&mut item.icon);
                         }
                     }
+                    FrameKind::List {
+                        query,
+                        sections,
+                        detail_pane,
+                        ..
+                    } => {
+                        query.zeroize();
+                        for item in sections.iter_mut().flat_map(|s| &mut s.items) {
+                            item.title.zeroize();
+                            item.subtitle.zeroize();
+                            zeroize_icon(&mut item.icon);
+                        }
+                        if let Some(pane) = detail_pane {
+                            pane.markdown.zeroize();
+                            for entry in &mut pane.metadata {
+                                entry.value.zeroize();
+                            }
+                        }
+                    }
+                    FrameKind::Grid {
+                        query,
+                        all_sections,
+                        sections,
+                        payloads,
+                        ..
+                    } => {
+                        query.zeroize();
+                        for item in all_sections
+                            .iter_mut()
+                            .chain(sections.iter_mut())
+                            .flat_map(|s| &mut s.items)
+                        {
+                            item.title.zeroize();
+                            item.subtitle.zeroize();
+                            zeroize_icon(&mut item.icon);
+                        }
+                        for val in payloads.values_mut().flat_map(|m| m.values_mut()) {
+                            val.zeroize();
+                        }
+                        payloads.clear();
+                    }
                     FrameKind::Detail {
                         markdown, metadata, ..
                     } => {
@@ -439,6 +580,21 @@ impl LauncherState {
                         for entry in metadata {
                             entry.value.zeroize();
                         }
+                    }
+                    FrameKind::Form {
+                        title,
+                        fields,
+                        validation_errors,
+                        ..
+                    } => {
+                        title.zeroize();
+                        for field in fields {
+                            field.value.zeroize();
+                        }
+                        for err in validation_errors.values_mut() {
+                            err.zeroize();
+                        }
+                        validation_errors.clear();
                     }
                 }
             }
@@ -470,6 +626,13 @@ impl LauncherState {
                     CoreEffect::CopyToClipboard { text, .. }
                     | CoreEffect::PersistClipboard { text, .. }
                     | CoreEffect::PasteToOriginApp { text, .. } => text.zeroize(),
+                    CoreEffect::SubmitPluginForm { values, .. }
+                    | CoreEffect::ExtensionFormSubmit { values, .. } => {
+                        for val in values.values_mut() {
+                            val.zeroize();
+                        }
+                    }
+                    CoreEffect::ExtensionQueryChanged { query, .. } => query.zeroize(),
                     _ => {}
                 }
             }
@@ -485,6 +648,14 @@ impl LauncherState {
         if let Some(hud) = &mut self.hud {
             hud.message.zeroize();
         }
+        if let Some(hud) = &mut self.pending_hud {
+            hud.zeroize();
+        }
+        if let Some((_, msg)) = &mut self.pending_toast {
+            msg.zeroize();
+        }
+        self.pending_hud = None;
+        self.pending_toast = None;
         self.ranked.clear();
         self.session_locked = true;
         self.lock_epoch += 1;
@@ -538,6 +709,15 @@ impl LauncherState {
         });
     }
 
+    fn can_push_for_plugin(&self, plugin_id: &PluginId) -> bool {
+        if self.session_locked {
+            return false;
+        }
+        self.plugins
+            .get(plugin_id)
+            .is_none_or(|_| self.plugins.is_active(plugin_id))
+    }
+
     pub fn push_detail(&mut self, owner: PluginId, title: String, markdown: String, metadata: Vec<(String, String)>) {
         if let OverlayState::Visible { stack, .. } = &mut self.overlay {
             let frame_id = FrameId(self.next_frame_id);
@@ -546,6 +726,7 @@ impl LauncherState {
             self.next_view_gen += 1;
             let query_gen = allocate_query(&mut self.next_query_gen);
             stack.push(ViewFrame {
+                is_extension: false,
                 search: None,
                 private: None,
                 filter: None,
@@ -560,6 +741,7 @@ impl LauncherState {
                         .into_iter()
                         .map(|(label, value)| MetadataEntry { label, value })
                         .collect(),
+                    is_loading: false,
                     actions: vec![ActionNode {
                         id: ActionId("copy".into()),
                         title: "Copy Content".into(),
@@ -573,6 +755,454 @@ impl LauncherState {
             });
         }
         debug_assert!(self.assert_invariants().is_ok());
+    }
+
+    /// Push a built-in `Grid` view onto the navigation stack.
+    pub fn push_grid_view(
+        &mut self,
+        plugin_id: PluginId,
+        placeholder: String,
+        columns: u8,
+        initial_search: String,
+        filter: Option<ListFilter>,
+    ) -> Option<FrameId> {
+        if !self.can_push_for_plugin(&plugin_id) {
+            return None;
+        }
+        let OverlayState::Visible {
+            stack,
+            action_panel,
+            confirmation: None,
+            ..
+        } = &mut self.overlay
+        else {
+            return None;
+        };
+        *action_panel = None;
+        let frame_id = FrameId(self.next_frame_id);
+        self.next_frame_id += 1;
+        let view_gen = ViewGen(self.next_view_gen);
+        self.next_view_gen += 1;
+        let query_gen = allocate_query(&mut self.next_query_gen);
+        stack.push(ViewFrame {
+            is_extension: false,
+            search: None,
+            private: None,
+            filter: None,
+            frame_id,
+            view_gen,
+            query_gen,
+            owner_plugin: plugin_id,
+            kind: FrameKind::Grid {
+                search_placeholder: placeholder,
+                query: initial_search,
+                columns: columns.clamp(2, 8),
+                is_loading: false,
+                all_sections: Vec::new(),
+                sections: Vec::new(),
+                empty_state: None,
+                filter,
+                payloads: HashMap::new(),
+            },
+            selected_index: None,
+            completed_dir_path: None,
+        });
+        debug_assert!(self.assert_invariants().is_ok());
+        Some(frame_id)
+    }
+
+    /// Populate or update the sections of a built-in `Grid` frame, applying active query/filter.
+    pub fn set_grid_sections(
+        &mut self,
+        frame_id: FrameId,
+        sections: Vec<ListSection>,
+        is_loading: bool,
+    ) -> bool {
+        let OverlayState::Visible { stack, .. } = &mut self.overlay else {
+            return false;
+        };
+        let Some(frame) = stack
+            .iter_mut()
+            .rev()
+            .find(|f| f.frame_id == frame_id && !f.is_extension)
+        else {
+            return false;
+        };
+        let FrameKind::Grid {
+            query,
+            is_loading: loading,
+            all_sections,
+            sections: rendered,
+            filter,
+            ..
+        } = &mut frame.kind
+        else {
+            return false;
+        };
+        let prev_selected = frame
+            .selected_index
+            .and_then(|i| section_item_at(rendered, i))
+            .map(|it| it.id.clone());
+        *loading = is_loading;
+        *all_sections = sections;
+        *rendered = filter_grid_sections(all_sections, query, filter.as_ref());
+        let total = section_item_count(rendered);
+        frame.selected_index = if total == 0 {
+            None
+        } else {
+            prev_selected
+                .and_then(|id| section_item_index(rendered, &id))
+                .or(Some(0))
+        };
+        self.next_view_gen += 1;
+        frame.view_gen = ViewGen(self.next_view_gen);
+        debug_assert!(self.assert_invariants().is_ok());
+        true
+    }
+
+    /// Attach optional per-item action payloads to a built-in `Grid` frame.
+    pub fn set_grid_item_payloads(
+        &mut self,
+        frame_id: FrameId,
+        new_payloads: HashMap<ItemId, BTreeMap<String, String>>,
+    ) -> bool {
+        let OverlayState::Visible { stack, .. } = &mut self.overlay else {
+            return false;
+        };
+        let Some(frame) = stack
+            .iter_mut()
+            .rev()
+            .find(|f| f.frame_id == frame_id && !f.is_extension)
+        else {
+            return false;
+        };
+        if let FrameKind::Grid { payloads, .. } = &mut frame.kind {
+            *payloads = new_payloads;
+            return true;
+        }
+        false
+    }
+
+    /// Set custom empty state on a built-in `Grid` frame.
+    pub fn set_grid_empty_state(
+        &mut self,
+        frame_id: FrameId,
+        empty_state: Option<EmptyState>,
+    ) -> bool {
+        let OverlayState::Visible { stack, .. } = &mut self.overlay else {
+            return false;
+        };
+        let Some(frame) = stack
+            .iter_mut()
+            .rev()
+            .find(|f| f.frame_id == frame_id && !f.is_extension)
+        else {
+            return false;
+        };
+        if let FrameKind::Grid {
+            empty_state: slot, ..
+        } = &mut frame.kind
+        {
+            *slot = empty_state;
+            self.next_view_gen += 1;
+            frame.view_gen = ViewGen(self.next_view_gen);
+            return true;
+        }
+        false
+    }
+
+    /// Returns the active built-in `Grid` query ticket, owner, query, and selected filter ID.
+    pub fn active_grid_query(&self) -> Option<(QueryTicket, &PluginId, &str, Option<&str>)> {
+        let OverlayState::Visible {
+            session_id, stack, ..
+        } = &self.overlay
+        else {
+            return None;
+        };
+        let f = stack.last()?;
+        if f.is_extension {
+            return None;
+        }
+        let FrameKind::Grid { query, filter, .. } = &f.kind else {
+            return None;
+        };
+        Some((
+            QueryTicket {
+                session: *session_id,
+                frame: f.frame_id,
+                generation: f.query_gen,
+                epoch: self.lock_epoch,
+            },
+            &f.owner_plugin,
+            query.as_str(),
+            filter.as_ref().map(|lf| lf.selected.as_str()),
+        ))
+    }
+
+    /// Push a built-in `Form` view onto the navigation stack.
+    pub fn push_form_view(
+        &mut self,
+        plugin_id: PluginId,
+        stable_key: StableCommandKey,
+        title: String,
+        submit_label: String,
+        fields: Vec<FormField>,
+    ) -> Option<FrameId> {
+        if !self.can_push_for_plugin(&plugin_id) {
+            return None;
+        }
+        let OverlayState::Visible {
+            stack,
+            action_panel,
+            confirmation: None,
+            ..
+        } = &mut self.overlay
+        else {
+            return None;
+        };
+        *action_panel = None;
+        let frame_id = FrameId(self.next_frame_id);
+        self.next_frame_id += 1;
+        let view_gen = ViewGen(self.next_view_gen);
+        self.next_view_gen += 1;
+        let query_gen = allocate_query(&mut self.next_query_gen);
+        stack.push(ViewFrame {
+            is_extension: false,
+            search: None,
+            private: None,
+            filter: None,
+            frame_id,
+            view_gen,
+            query_gen,
+            owner_plugin: plugin_id,
+            kind: FrameKind::Form {
+                stable_key: Some(stable_key),
+                title,
+                submit_label,
+                fields,
+                focused_index: 0,
+                validation_errors: BTreeMap::new(),
+            },
+            selected_index: None,
+            completed_dir_path: None,
+        });
+        debug_assert!(self.assert_invariants().is_ok());
+        Some(frame_id)
+    }
+
+    /// Push an external extension-owned view frame (`List`, `Grid`, `Detail`, or `Form`).
+    pub fn push_extension_view(&mut self, plugin_id: PluginId, view: ViewNode) -> Option<FrameId> {
+        if !self.can_push_for_plugin(&plugin_id) {
+            return None;
+        }
+        let OverlayState::Visible {
+            stack,
+            action_panel,
+            confirmation: None,
+            ..
+        } = &mut self.overlay
+        else {
+            return None;
+        };
+        *action_panel = None;
+        let frame_id = FrameId(self.next_frame_id);
+        self.next_frame_id += 1;
+        let view_gen = ViewGen(self.next_view_gen);
+        self.next_view_gen += 1;
+        let query_gen = allocate_query(&mut self.next_query_gen);
+        let (kind, selected_index) = view_node_to_frame(view);
+        stack.push(ViewFrame {
+            is_extension: true,
+            search: None,
+            private: None,
+            filter: None,
+            frame_id,
+            view_gen,
+            query_gen,
+            owner_plugin: plugin_id,
+            kind,
+            selected_index,
+            completed_dir_path: None,
+        });
+        debug_assert!(self.assert_invariants().is_ok());
+        Some(frame_id)
+    }
+
+    /// Update an existing external extension-owned view frame in place.
+    pub fn update_extension_view(
+        &mut self,
+        plugin_id: impl Borrow<PluginId>,
+        frame_id: FrameId,
+        view: ViewNode,
+    ) -> bool {
+        let plugin_id = plugin_id.borrow();
+        if !self.can_push_for_plugin(plugin_id) {
+            return false;
+        }
+        let OverlayState::Visible { stack, .. } = &mut self.overlay else {
+            return false;
+        };
+        let Some(frame) = stack
+            .iter_mut()
+            .rev()
+            .find(|f| f.is_extension && &f.owner_plugin == plugin_id && f.frame_id == frame_id)
+        else {
+            return false;
+        };
+
+        let prev_query = match &frame.kind {
+            FrameKind::List { query, .. } | FrameKind::Grid { query, .. } => Some(query.clone()),
+            _ => None,
+        };
+        let prev_selected_id = match &frame.kind {
+            FrameKind::List { sections, .. } | FrameKind::Grid { sections, .. } => frame
+                .selected_index
+                .and_then(|i| section_item_at(sections, i))
+                .map(|it| it.id.clone()),
+            _ => None,
+        };
+        let prev_filter_sel = match &frame.kind {
+            FrameKind::List {
+                filter: Some(f), ..
+            }
+            | FrameKind::Grid {
+                filter: Some(f), ..
+            } => Some(f.selected.clone()),
+            _ => None,
+        };
+        let prev_form_focus = match &frame.kind {
+            FrameKind::Form { focused_index, .. } => Some(*focused_index),
+            _ => None,
+        };
+
+        let (mut next_kind, mut next_sel) = view_node_to_frame(view);
+        match &mut next_kind {
+            FrameKind::List {
+                query,
+                sections,
+                filter,
+                ..
+            }
+            | FrameKind::Grid {
+                query,
+                sections,
+                filter,
+                ..
+            } => {
+                if query.is_empty() {
+                    if let Some(prev_q) = prev_query {
+                        *query = prev_q;
+                    }
+                }
+                if let Some(lf) = filter.as_mut() {
+                    if lf.selected.is_empty() {
+                        if let Some(prev_sel) = prev_filter_sel {
+                            if lf.options.iter().any(|o| o.id == prev_sel) {
+                                lf.selected = prev_sel;
+                            }
+                        }
+                    }
+                }
+                let total = section_item_count(sections);
+                next_sel = if total == 0 {
+                    None
+                } else {
+                    prev_selected_id
+                        .and_then(|id| section_item_index(sections, &id))
+                        .or(next_sel)
+                        .map(|i| i.min(total - 1))
+                        .or(Some(0))
+                };
+            }
+            FrameKind::Form {
+                fields,
+                focused_index,
+                ..
+            } => {
+                if let Some(prev_idx) = prev_form_focus {
+                    if *focused_index == 0 && !fields.is_empty() {
+                        *focused_index = prev_idx.min(fields.len() - 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        frame.kind = next_kind;
+        frame.selected_index = next_sel;
+        self.next_view_gen += 1;
+        frame.view_gen = ViewGen(self.next_view_gen);
+        debug_assert!(self.assert_invariants().is_ok());
+        true
+    }
+
+    /// Pop the top view frame if stack depth > 1 (never violates `I1`).
+    pub fn pop_view(&mut self) -> bool {
+        let mut popped_to_root = false;
+        let popped = if let OverlayState::Visible {
+            stack,
+            action_panel,
+            confirmation,
+            ..
+        } = &mut self.overlay
+        {
+            if stack.len() <= 1 {
+                false
+            } else {
+                *action_panel = None;
+                *confirmation = None;
+                stack.pop();
+                popped_to_root = stack.len() == 1;
+                true
+            }
+        } else {
+            false
+        };
+        if popped_to_root {
+            self.clear_toast();
+        }
+        debug_assert!(self.assert_invariants().is_ok());
+        popped
+    }
+
+    /// Pop all pushed frames back to root search, optionally clearing the root search query.
+    pub fn pop_to_root(&mut self, clear_query: bool) -> bool {
+        let mut popped = false;
+        let mut need_recompute = false;
+        if let OverlayState::Visible {
+            stack,
+            action_panel,
+            confirmation,
+            ..
+        } = &mut self.overlay
+        {
+            popped = stack.len() > 1;
+            *action_panel = None;
+            *confirmation = None;
+            stack.truncate(1);
+            if clear_query {
+                if let Some(root) = stack.first_mut() {
+                    root.completed_dir_path = None;
+                    if let FrameKind::RootSearch { query, .. } = &mut root.kind {
+                        if !query.is_empty() {
+                            query.zeroize();
+                            root.query_gen = allocate_query(&mut self.next_query_gen);
+                            need_recompute = true;
+                        }
+                    }
+                }
+            }
+        }
+        if popped {
+            self.clear_toast();
+        }
+        if need_recompute {
+            self.inline_results.clear();
+            self.purge_root_files();
+            self.recompute_root_items(self.last_wall_now);
+        }
+        debug_assert!(self.assert_invariants().is_ok());
+        popped || need_recompute
     }
 
     /// Opens a fail-closed `ConfirmationState` (`Cancel` default focus + `500 ms` dwell guard, `I6`).
@@ -609,6 +1239,7 @@ impl LauncherState {
         wall_now: SimWallTime,
     ) -> Vec<CoreEffect> {
         let mut effects = Vec::new();
+        self.last_wall_now = wall_now;
         if self.session_locked {
             return effects;
         }
@@ -632,64 +1263,78 @@ impl LauncherState {
                     let Some(frame) = stack.last() else {
                         return effects;
                     };
-                    let FrameKind::RootSearch {
-                        query,
-                        rendered_items,
-                    } = &frame.kind
-                    else {
-                        return effects;
-                    };
                     if *active != session_id
                         || frame.frame_id != frame_id
                         || frame.view_gen != view_gen
-                        || frame
-                            .selected_index
-                            .and_then(|i| rendered_items.get(i))
-                            .is_none_or(|item| item.id != target_item_id)
                     {
                         return effects;
                     }
-                    let mut open_completed = None;
-                    let mut dir_autocomplete = None;
-                    if action_id.0 == "open"
-                        && action_panel.is_none()
-                        && confirmation.is_none()
-                        && frame.private.is_none()
-                    {
-                        if let Some((cq, abs_path, _)) = &frame.completed_dir_path {
-                            if cq.as_str() == query.as_str() {
-                                open_completed = Some(abs_path.clone());
+                    match &frame.kind {
+                        FrameKind::List { sections, .. } | FrameKind::Grid { sections, .. } => {
+                            if frame
+                                .selected_index
+                                .and_then(|i| section_item_at(sections, i))
+                                .is_none_or(|item| item.id != target_item_id)
+                            {
+                                return effects;
                             }
+                            (None, None)
                         }
-                        if open_completed.is_none() && is_path_query(query) {
-                            let files_pid = PluginId::new("builtin.files");
-                            if self.plugins.is_active(&files_pid) {
-                                if let Some(item) = frame
-                                    .selected_index
-                                    .and_then(|i| rendered_items.get(i))
-                                {
-                                    if item.stable_key.plugin_id() == Some("builtin.files") {
-                                        if let cast_protocol::IconSpec::FilePath { path, is_dir: true } =
-                                            &item.icon
+                        FrameKind::RootSearch {
+                            query,
+                            rendered_items,
+                        } => {
+                            if frame
+                                .selected_index
+                                .and_then(|i| rendered_items.get(i))
+                                .is_none_or(|item| item.id != target_item_id)
+                            {
+                                return effects;
+                            }
+                            let mut open_completed = None;
+                            let mut dir_autocomplete = None;
+                            if action_id.0 == "open"
+                                && action_panel.is_none()
+                                && confirmation.is_none()
+                                && frame.private.is_none()
+                            {
+                                if let Some((cq, abs_path, _)) = &frame.completed_dir_path {
+                                    if cq.as_str() == query.as_str() {
+                                        open_completed = Some(abs_path.clone());
+                                    }
+                                }
+                                if open_completed.is_none() && is_path_query(query) {
+                                    let files_pid = PluginId::new("builtin.files");
+                                    if self.plugins.is_active(&files_pid) {
+                                        if let Some(item) = frame
+                                            .selected_index
+                                            .and_then(|i| rendered_items.get(i))
                                         {
-                                            if !path.to_ascii_lowercase().ends_with(".app")
-                                                && cast_platform::valid_file_search_path(path)
-                                            {
-                                                let completed = format_dir_autocomplete(
-                                                    path,
-                                                    item.subtitle.as_deref(),
-                                                );
-                                                if completed != *query {
-                                                    dir_autocomplete = Some((completed, path.clone()));
+                                            if item.stable_key.plugin_id() == Some("builtin.files") {
+                                                if let cast_protocol::IconSpec::FilePath { path, is_dir: true } =
+                                                    &item.icon
+                                                {
+                                                    if !path.to_ascii_lowercase().ends_with(".app")
+                                                        && cast_platform::valid_file_search_path(path)
+                                                    {
+                                                        let completed = format_dir_autocomplete(
+                                                            path,
+                                                            item.subtitle.as_deref(),
+                                                        );
+                                                        if completed != *query {
+                                                            dir_autocomplete = Some((completed, path.clone()));
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 }
                             }
+                            (dir_autocomplete, open_completed)
                         }
+                        _ => return effects,
                     }
-                    (dir_autocomplete, open_completed)
                 };
 
                 if let Some(abs_path) = open_completed_dir {
@@ -762,7 +1407,9 @@ impl LauncherState {
                 let mut query = match action_panel {
                     Some(ap) => ap.filter_query.clone(),
                     None => match &frame.kind {
-                        FrameKind::RootSearch { query, .. } => query.clone(),
+                        FrameKind::RootSearch { query, .. }
+                        | FrameKind::List { query, .. }
+                        | FrameKind::Grid { query, .. } => query.clone(),
                         _ => return effects,
                     },
                 };
@@ -793,7 +1440,9 @@ impl LauncherState {
                 let mut query = match action_panel {
                     Some(ap) => ap.filter_query.clone(),
                     None => match &frame.kind {
-                        FrameKind::RootSearch { query, .. } => query.clone(),
+                        FrameKind::RootSearch { query, .. }
+                        | FrameKind::List { query, .. }
+                        | FrameKind::Grid { query, .. } => query.clone(),
                         _ => return effects,
                     },
                 };
@@ -949,14 +1598,180 @@ impl LauncherState {
                 session_id,
                 frame_id,
             } => {
-                self.cycle_list_filter(session_id, frame_id);
+                if !self.cycle_list_filter(session_id, frame_id) {
+                    if let OverlayState::Visible {
+                        session_id: active,
+                        stack,
+                        action_panel: None,
+                        confirmation: None,
+                        ..
+                    } = &mut self.overlay
+                    {
+                        if *active == session_id {
+                            if let Some(frame) = stack.last_mut() {
+                                if frame.frame_id == frame_id {
+                                    let next_filter_id = match &mut frame.kind {
+                                        FrameKind::List {
+                                            filter: Some(lf), ..
+                                        } => {
+                                            if !lf.options.is_empty() {
+                                                let cur = lf
+                                                    .options
+                                                    .iter()
+                                                    .position(|o| o.id == lf.selected)
+                                                    .unwrap_or(0);
+                                                let next = (cur + 1) % lf.options.len();
+                                                lf.selected = lf.options[next].id.clone();
+                                                Some(lf.selected.clone())
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                        FrameKind::Grid {
+                                            query,
+                                            all_sections,
+                                            sections,
+                                            filter: Some(lf),
+                                            ..
+                                        } => {
+                                            if !lf.options.is_empty() {
+                                                let cur = lf
+                                                    .options
+                                                    .iter()
+                                                    .position(|o| o.id == lf.selected)
+                                                    .unwrap_or(0);
+                                                let next = (cur + 1) % lf.options.len();
+                                                lf.selected = lf.options[next].id.clone();
+                                                if !frame.is_extension {
+                                                    let prev_id = frame
+                                                        .selected_index
+                                                        .and_then(|i| section_item_at(sections, i))
+                                                        .map(|it| it.id.clone());
+                                                    *sections = filter_grid_sections(
+                                                        all_sections,
+                                                        query,
+                                                        Some(lf),
+                                                    );
+                                                    let total = section_item_count(sections);
+                                                    frame.selected_index = if total == 0 {
+                                                        None
+                                                    } else {
+                                                        prev_id
+                                                            .and_then(|id| {
+                                                                section_item_index(sections, &id)
+                                                            })
+                                                            .or(Some(0))
+                                                    };
+                                                }
+                                                Some(lf.selected.clone())
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some(fid) = next_filter_id {
+                                        self.next_view_gen += 1;
+                                        frame.view_gen = ViewGen(self.next_view_gen);
+                                        if frame.is_extension {
+                                            effects.push(CoreEffect::ExtensionFilterChanged {
+                                                plugin_id: frame.owner_plugin.clone(),
+                                                frame_id: frame.frame_id,
+                                                filter_id: fid,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             UiIntent::SetListFilter {
                 session_id,
                 frame_id,
                 filter_id,
             } => {
-                self.set_list_filter(session_id, frame_id, &filter_id);
+                if !self.set_list_filter(session_id, frame_id, &filter_id) {
+                    if let OverlayState::Visible {
+                        session_id: active,
+                        stack,
+                        action_panel: None,
+                        confirmation: None,
+                        ..
+                    } = &mut self.overlay
+                    {
+                        if *active == session_id {
+                            if let Some(frame) = stack.last_mut() {
+                                if frame.frame_id == frame_id {
+                                    let updated = match &mut frame.kind {
+                                        FrameKind::List {
+                                            filter: Some(lf), ..
+                                        } => {
+                                            if lf.selected != filter_id
+                                                && lf.options.iter().any(|o| o.id == filter_id)
+                                            {
+                                                lf.selected = filter_id.clone();
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                        FrameKind::Grid {
+                                            query,
+                                            all_sections,
+                                            sections,
+                                            filter: Some(lf),
+                                            ..
+                                        } => {
+                                            if lf.selected != filter_id
+                                                && lf.options.iter().any(|o| o.id == filter_id)
+                                            {
+                                                lf.selected = filter_id.clone();
+                                                if !frame.is_extension {
+                                                    let prev_id = frame
+                                                        .selected_index
+                                                        .and_then(|i| section_item_at(sections, i))
+                                                        .map(|it| it.id.clone());
+                                                    *sections = filter_grid_sections(
+                                                        all_sections,
+                                                        query,
+                                                        Some(lf),
+                                                    );
+                                                    let total = section_item_count(sections);
+                                                    frame.selected_index = if total == 0 {
+                                                        None
+                                                    } else {
+                                                        prev_id
+                                                            .and_then(|id| {
+                                                                section_item_index(sections, &id)
+                                                            })
+                                                            .or(Some(0))
+                                                    };
+                                                }
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                        _ => false,
+                                    };
+                                    if updated {
+                                        self.next_view_gen += 1;
+                                        frame.view_gen = ViewGen(self.next_view_gen);
+                                        if frame.is_extension {
+                                            effects.push(CoreEffect::ExtensionFilterChanged {
+                                                plugin_id: frame.owner_plugin.clone(),
+                                                frame_id: frame.frame_id,
+                                                filter_id,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             UiIntent::BlurHide => {
                 if self.config.general.dismiss_on_blur && self.is_visible() {
@@ -983,30 +1798,99 @@ impl LauncherState {
                         *confirmation = None;
                     } else if action_panel.is_some() {
                         *action_panel = None;
-                    } else if let Some(ViewFrame {
-                        kind: FrameKind::RootSearch { query, .. },
-                        query_gen,
-                        completed_dir_path,
-                        ..
-                    }) = stack.last_mut()
-                    {
-                        *completed_dir_path = None;
-                        if !query.is_empty() {
-                            query.clear();
-                            *query_gen = allocate_query(&mut self.next_query_gen);
-                            need_recompute = true;
-                        } else if stack.len() > 1 {
-                            stack.pop();
-                            if stack.len() == 1 {
-                                popped_to_root = true;
+                    } else if let Some(frame) = stack.last_mut() {
+                        let cleared_query = match &mut frame.kind {
+                            FrameKind::RootSearch { query, .. } => {
+                                frame.completed_dir_path = None;
+                                if !query.is_empty() {
+                                    query.zeroize();
+                                    frame.query_gen = allocate_query(&mut self.next_query_gen);
+                                    need_recompute = true;
+                                    true
+                                } else {
+                                    false
+                                }
                             }
-                        } else {
-                            should_hide = true;
-                        }
-                    } else if stack.len() > 1 {
-                        stack.pop();
-                        if stack.len() == 1 {
-                            popped_to_root = true;
+                            FrameKind::List { query, .. } => {
+                                if !query.is_empty() {
+                                    query.zeroize();
+                                    frame.query_gen = allocate_query(&mut self.next_query_gen);
+                                    self.next_view_gen += 1;
+                                    frame.view_gen = ViewGen(self.next_view_gen);
+                                    if frame.is_extension {
+                                        effects.push(CoreEffect::ExtensionQueryChanged {
+                                            plugin_id: frame.owner_plugin.clone(),
+                                            frame_id: frame.frame_id,
+                                            query_gen: frame.query_gen,
+                                            query: String::new(),
+                                        });
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            FrameKind::Grid {
+                                query,
+                                all_sections,
+                                sections,
+                                filter,
+                                ..
+                            } => {
+                                if !query.is_empty() {
+                                    query.zeroize();
+                                    frame.query_gen = allocate_query(&mut self.next_query_gen);
+                                    self.next_view_gen += 1;
+                                    frame.view_gen = ViewGen(self.next_view_gen);
+                                    if frame.is_extension {
+                                        effects.push(CoreEffect::ExtensionQueryChanged {
+                                            plugin_id: frame.owner_plugin.clone(),
+                                            frame_id: frame.frame_id,
+                                            query_gen: frame.query_gen,
+                                            query: String::new(),
+                                        });
+                                    } else {
+                                        let prev_id = frame
+                                            .selected_index
+                                            .and_then(|i| section_item_at(sections, i))
+                                            .map(|it| it.id.clone());
+                                        *sections = filter_grid_sections(
+                                            all_sections,
+                                            query,
+                                            filter.as_ref(),
+                                        );
+                                        let total = section_item_count(sections);
+                                        frame.selected_index = if total == 0 {
+                                            None
+                                        } else {
+                                            prev_id
+                                                .and_then(|id| section_item_index(sections, &id))
+                                                .or(Some(0))
+                                        };
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            FrameKind::Detail { .. } | FrameKind::Form { .. } => false,
+                        };
+                        if !cleared_query {
+                            if stack.len() > 1 {
+                                if let Some(popped) = stack.pop() {
+                                    if popped.is_extension {
+                                        effects.push(CoreEffect::ExtensionPopView {
+                                            plugin_id: popped.owner_plugin.clone(),
+                                            frame_id: popped.frame_id,
+                                        });
+                                    }
+                                }
+                                if stack.len() == 1 {
+                                    popped_to_root = true;
+                                }
+                            } else {
+                                should_hide = true;
+                            }
                         }
                     } else {
                         should_hide = true;
@@ -1093,7 +1977,7 @@ impl LauncherState {
                 frame_id,
                 query,
             } => {
-                let mut changed = false;
+                let mut root_changed = false;
                 if let OverlayState::Visible {
                     session_id: cur_sid,
                     stack,
@@ -1108,19 +1992,73 @@ impl LauncherState {
                     if let Some(frame) = stack.last_mut() {
                         if frame.frame_id == frame_id {
                             frame.completed_dir_path = None;
-                            if let FrameKind::RootSearch {
-                                query: ref mut q, ..
-                            } = frame.kind
-                            {
-                                q.zeroize();
-                                *q = query;
-                                frame.query_gen = allocate_query(&mut self.next_query_gen);
-                                changed = true;
+                            match &mut frame.kind {
+                                FrameKind::RootSearch { query: q, .. } => {
+                                    q.zeroize();
+                                    *q = query;
+                                    frame.query_gen = allocate_query(&mut self.next_query_gen);
+                                    root_changed = true;
+                                }
+                                FrameKind::List { query: q, .. } => {
+                                    q.zeroize();
+                                    *q = query.clone();
+                                    frame.query_gen = allocate_query(&mut self.next_query_gen);
+                                    self.next_view_gen += 1;
+                                    frame.view_gen = ViewGen(self.next_view_gen);
+                                    if frame.is_extension {
+                                        effects.push(CoreEffect::ExtensionQueryChanged {
+                                            plugin_id: frame.owner_plugin.clone(),
+                                            frame_id: frame.frame_id,
+                                            query_gen: frame.query_gen,
+                                            query,
+                                        });
+                                    }
+                                }
+                                FrameKind::Grid {
+                                    query: q,
+                                    all_sections,
+                                    sections,
+                                    filter,
+                                    ..
+                                } => {
+                                    q.zeroize();
+                                    *q = query.clone();
+                                    frame.query_gen = allocate_query(&mut self.next_query_gen);
+                                    self.next_view_gen += 1;
+                                    frame.view_gen = ViewGen(self.next_view_gen);
+                                    if frame.is_extension {
+                                        effects.push(CoreEffect::ExtensionQueryChanged {
+                                            plugin_id: frame.owner_plugin.clone(),
+                                            frame_id: frame.frame_id,
+                                            query_gen: frame.query_gen,
+                                            query,
+                                        });
+                                    } else {
+                                        let prev_id = frame
+                                            .selected_index
+                                            .and_then(|i| section_item_at(sections, i))
+                                            .map(|it| it.id.clone());
+                                        *sections = filter_grid_sections(
+                                            all_sections,
+                                            q,
+                                            filter.as_ref(),
+                                        );
+                                        let total = section_item_count(sections);
+                                        frame.selected_index = if total == 0 {
+                                            None
+                                        } else {
+                                            prev_id
+                                                .and_then(|id| section_item_index(sections, &id))
+                                                .or(Some(0))
+                                        };
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
                 }
-                if changed && !self.filter_private_list() {
+                if root_changed && !self.filter_private_list() {
                     self.inline_results.clear();
                     self.purge_root_files();
                     self.recompute_root_items(wall_now);
@@ -1146,9 +2084,25 @@ impl LauncherState {
                     if let Some(frame) = stack.last_mut() {
                         if frame.frame_id == frame_id && frame.view_gen == view_gen {
                             frame.completed_dir_path = None;
-                            if let FrameKind::RootSearch { rendered_items, .. } = &frame.kind {
-                                frame.selected_index =
-                                    move_bounded_index(frame.selected_index, rendered_items.len(), delta);
+                            match &frame.kind {
+                                FrameKind::RootSearch { rendered_items, .. } => {
+                                    frame.selected_index = move_bounded_index(
+                                        frame.selected_index,
+                                        rendered_items.len(),
+                                        delta,
+                                    );
+                                }
+                                FrameKind::List { sections, .. } => {
+                                    let len = section_item_count(sections);
+                                    frame.selected_index =
+                                        move_bounded_index(frame.selected_index, len, delta);
+                                }
+                                FrameKind::Grid { sections, .. } => {
+                                    let len = section_item_count(sections);
+                                    frame.selected_index =
+                                        move_grid_index(frame.selected_index, len, delta);
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -1174,10 +2128,16 @@ impl LauncherState {
                     if let Some(frame) = stack.last_mut() {
                         if frame.frame_id == frame_id && frame.view_gen == view_gen {
                             frame.completed_dir_path = None;
-                            if let FrameKind::RootSearch { rendered_items, .. } = &frame.kind {
-                                if index < rendered_items.len() {
-                                    frame.selected_index = Some(index);
+                            let len = match &frame.kind {
+                                FrameKind::RootSearch { rendered_items, .. } => {
+                                    rendered_items.len()
                                 }
+                                FrameKind::List { sections, .. }
+                                | FrameKind::Grid { sections, .. } => section_item_count(sections),
+                                _ => 0,
+                            };
+                            if index < len {
+                                frame.selected_index = Some(index);
                             }
                         }
                     }
@@ -1208,9 +2168,16 @@ impl LauncherState {
                                     .and_then(|i| rendered_items.get(i))
                                     .map(|item| (Some(item.id.clone()), item.actions.clone()))
                                     .unwrap_or((None, Vec::new())),
+                                FrameKind::List { sections, .. }
+                                | FrameKind::Grid { sections, .. } => frame
+                                    .selected_index
+                                    .and_then(|i| section_item_at(sections, i))
+                                    .map(|item| (Some(item.id.clone()), item.actions.clone()))
+                                    .unwrap_or((None, Vec::new())),
                                 FrameKind::Detail { actions, .. } => {
                                     (Some(ItemId("detail".into())), actions.clone())
                                 }
+                                FrameKind::Form { .. } => (None, Vec::new()),
                             };
                             if !actions.is_empty() {
                                 self.next_view_gen += 1;
@@ -1223,6 +2190,7 @@ impl LauncherState {
                                     selected_index: Some(0),
                                     target_item_id: target_id,
                                 });
+                                self.append_favorite_actions();
                             }
                         }
                     }
@@ -1308,6 +2276,9 @@ impl LauncherState {
                     None
                 };
                 if let Some((frame_id, item_id, action_id)) = target {
+                    if let Some(effect) = self.run_favorite_action(&item_id, &action_id, wall_now) {
+                        return vec![effect];
+                    }
                     return self.handle_intent(
                         UiIntent::Activate {
                             session_id,
@@ -1336,14 +2307,21 @@ impl LauncherState {
                             if f.frame_id != frame_id {
                                 return None;
                             }
-                            if let FrameKind::RootSearch { rendered_items, .. } = &f.kind {
-                                rendered_items
+                            match &f.kind {
+                                FrameKind::RootSearch { rendered_items, .. } => rendered_items
                                     .iter()
                                     .find(|it| it.id == target_item_id)
                                     .and_then(|it| it.actions.get(1).or_else(|| it.actions.first()))
-                                    .map(|a| a.id.clone())
-                            } else {
-                                None
+                                    .map(|a| a.id.clone()),
+                                FrameKind::List { sections, .. }
+                                | FrameKind::Grid { sections, .. } => {
+                                    find_section_item(sections, &target_item_id)
+                                        .and_then(|it| {
+                                            it.actions.get(1).or_else(|| it.actions.first())
+                                        })
+                                        .map(|a| a.id.clone())
+                                }
+                                _ => None,
                             }
                         })
                     } else {
@@ -1372,7 +2350,14 @@ impl LauncherState {
                 action_id,
             } => {
                 // I6: validate (session_id, frame_id, target_item_id, action_id) & modal isolation
-                let detail_copy = if let OverlayState::Visible {
+                enum NonRootActivation {
+                    DetailCopy(String),
+                    Direct {
+                        effect: CoreEffect,
+                        confirm: Option<(String, String)>,
+                    },
+                }
+                let non_root = if let OverlayState::Visible {
                     session_id: cur_sid,
                     stack,
                     action_panel: None,
@@ -1382,20 +2367,106 @@ impl LauncherState {
                 {
                     if *cur_sid == session_id {
                         stack.last().and_then(|frame| {
-                            if frame.frame_id == frame_id {
-                                if let FrameKind::Detail {
-                                    markdown, actions, ..
-                                } = &frame.kind
-                                {
-                                    if target_item_id.0 == "detail"
-                                        && action_id.0 == "copy"
-                                        && actions.iter().any(|a| a.id == action_id)
+                            if frame.frame_id != frame_id {
+                                return None;
+                            }
+                            match &frame.kind {
+                                FrameKind::Detail {
+                                    title,
+                                    markdown,
+                                    actions,
+                                    ..
+                                } => {
+                                    let action = actions.iter().find(|a| a.id == action_id)?;
+                                    if frame.is_extension {
+                                        let effect = CoreEffect::ExtensionActivate {
+                                            plugin_id: frame.owner_plugin.clone(),
+                                            frame_id: frame.frame_id,
+                                            target_item_id: None,
+                                            action_id: action_id.clone(),
+                                        };
+                                        let confirm = action.destructive.then(|| {
+                                            (
+                                                format!("Confirm: {}", action.title),
+                                                format!("Execute `{}` on {}?", action.title, title),
+                                            )
+                                        });
+                                        Some(NonRootActivation::Direct { effect, confirm })
+                                    } else if target_item_id.0 == "detail" && action_id.0 == "copy"
                                     {
-                                        return Some(markdown.clone());
+                                        Some(NonRootActivation::DetailCopy(markdown.clone()))
+                                    } else {
+                                        None
                                     }
                                 }
+                                FrameKind::List { sections, .. } => {
+                                    let item = find_section_item(sections, &target_item_id)?;
+                                    let action = item.actions.iter().find(|a| a.id == action_id)?;
+                                    let effect = if frame.is_extension {
+                                        CoreEffect::ExtensionActivate {
+                                            plugin_id: frame.owner_plugin.clone(),
+                                            frame_id: frame.frame_id,
+                                            target_item_id: Some(target_item_id.clone()),
+                                            action_id: action_id.clone(),
+                                        }
+                                    } else {
+                                        CoreEffect::ExecutePluginAction {
+                                            plugin_id: frame.owner_plugin.clone(),
+                                            stable_key: item.stable_key.clone(),
+                                            action_id: action_id.clone(),
+                                            payload: BTreeMap::new(),
+                                            fallback_text: None,
+                                        }
+                                    };
+                                    let confirm = action.destructive.then(|| {
+                                        (
+                                            format!("Confirm: {}", item.title),
+                                            format!("Execute `{}`?", action.title),
+                                        )
+                                    });
+                                    Some(NonRootActivation::Direct { effect, confirm })
+                                }
+                                FrameKind::Grid {
+                                    query,
+                                    sections,
+                                    payloads,
+                                    ..
+                                } => {
+                                    let item = find_section_item(sections, &target_item_id)?;
+                                    let action = item.actions.iter().find(|a| a.id == action_id)?;
+                                    let effect = if frame.is_extension {
+                                        CoreEffect::ExtensionActivate {
+                                            plugin_id: frame.owner_plugin.clone(),
+                                            frame_id: frame.frame_id,
+                                            target_item_id: Some(target_item_id.clone()),
+                                            action_id: action_id.clone(),
+                                        }
+                                    } else {
+                                        CoreEffect::ExecutePluginAction {
+                                            plugin_id: frame.owner_plugin.clone(),
+                                            stable_key: item.stable_key.clone(),
+                                            action_id: action_id.clone(),
+                                            payload: payloads
+                                                .get(&item.id)
+                                                .cloned()
+                                                .unwrap_or_default(),
+                                            fallback_text: if query.is_empty() {
+                                                None
+                                            } else {
+                                                Some(query.clone())
+                                            },
+                                        }
+                                    };
+                                    let confirm = action.destructive.then(|| {
+                                        (
+                                            format!("Confirm: {}", item.title),
+                                            format!("Execute `{}`?", action.title),
+                                        )
+                                    });
+                                    Some(NonRootActivation::Direct { effect, confirm })
+                                }
+                                _ => None,
                             }
-                            None
                         })
                     } else {
                         None
@@ -1403,13 +2474,32 @@ impl LauncherState {
                 } else {
                     None
                 };
-                if let Some(md) = detail_copy {
-                    effects.push(CoreEffect::CopyToClipboard {
-                        text: md,
-                        concealed: false,
-                    });
-                    if !self.private_detail() {
-                        self.show_hud("Copied Detail Content");
+
+                if let Some(activation) = non_root {
+                    match activation {
+                        NonRootActivation::DetailCopy(md) => {
+                            effects.push(CoreEffect::CopyToClipboard {
+                                text: md,
+                                concealed: false,
+                            });
+                            if !self.private_detail() {
+                                self.show_hud("Copied Detail Content");
+                            }
+                        }
+                        NonRootActivation::Direct { effect, confirm } => {
+                            if let Some((title, msg)) = confirm {
+                                self.request_confirmation(
+                                    title,
+                                    msg,
+                                    "Run".into(),
+                                    true,
+                                    effect,
+                                    now,
+                                );
+                            } else {
+                                effects.push(effect);
+                            }
+                        }
                     }
                     debug_assert!(self.assert_invariants().is_ok());
                     return effects;
@@ -1449,7 +2539,18 @@ impl LauncherState {
 
                 if let Some((stable_key, item_title, is_destructive, query)) = resolved {
                     if let Some(effect) = self.search_action(&target_item_id, &action_id) {
-                        effects.push(effect);
+                        if is_destructive {
+                            self.request_confirmation(
+                                format!("Confirm {item_title}?"),
+                                format!("Are you sure you want to run this action on {item_title}?"),
+                                "Confirm".into(),
+                                true,
+                                effect,
+                                now,
+                            );
+                        } else {
+                            effects.push(effect);
+                        }
                         return effects;
                     }
                     if let Some(row) = self
@@ -1458,16 +2559,31 @@ impl LauncherState {
                         .find(|r| r.item.id == target_item_id)
                         .filter(|r| self.plugins.is_active(&r.plugin_id))
                     {
-                        effects.push(CoreEffect::ExecutePluginAction {
+                        let effect = CoreEffect::ExecutePluginAction {
                             plugin_id: row.plugin_id.clone(),
                             stable_key: row.item.stable_key.clone(),
                             action_id: action_id.clone(),
                             payload: row.payload.clone(),
                             fallback_text: None,
-                        });
+                        };
+                        if is_destructive {
+                            self.request_confirmation(
+                                format!("Confirm {item_title}?"),
+                                format!("Are you sure you want to run this action on {item_title}?"),
+                                "Confirm".into(),
+                                true,
+                                effect,
+                                now,
+                            );
+                        } else {
+                            effects.push(effect);
+                        }
                         return effects;
                     }
-                    if action_id.0 == "open" && !is_destructive {
+                    if !target_item_id.0.starts_with("fallback:")
+                        && action_id.0 == "open"
+                        && !is_destructive
+                    {
                         if let Some(prefix) = self.catalog_prefix(&stable_key) {
                             return self.handle_intent(
                                 UiIntent::QueryChanged {
@@ -1514,6 +2630,15 @@ impl LauncherState {
                         .find(|(_, r)| r.item.stable_key == stable_key)
                     {
                         let copy_val = inline.copy_value.clone();
+                        if matches!(inline.plugin_id.as_str(), "builtin.calc" | "builtin.math" | "builtin.calc-history")
+                            && self.plugins.is_active(&PluginId::new("builtin.calc-history"))
+                            && let Some((_, expression)) = self.active_root_query()
+                        {
+                            effects.push(CoreEffect::RecordCalculation {
+                                expression: expression.to_owned(),
+                                value: copy_val.clone(),
+                            });
+                        }
                         if action_id.0 == "paste" {
                             if let OverlayState::Visible {
                                 origin_app: Some(origin),
@@ -1588,6 +2713,294 @@ impl LauncherState {
                     }
                 }
             }
+            UiIntent::FormFocusField {
+                session_id,
+                frame_id,
+                index,
+            } => {
+                if let OverlayState::Visible {
+                    session_id: cur_sid,
+                    stack,
+                    action_panel: None,
+                    confirmation: None,
+                    ..
+                } = &mut self.overlay
+                {
+                    if *cur_sid == session_id {
+                        if let Some(frame) = stack.last_mut() {
+                            if frame.frame_id == frame_id {
+                                if let FrameKind::Form {
+                                    fields,
+                                    focused_index,
+                                    ..
+                                } = &mut frame.kind
+                                {
+                                    if index < fields.len() {
+                                        *focused_index = index;
+                                        self.next_view_gen += 1;
+                                        frame.view_gen = ViewGen(self.next_view_gen);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            UiIntent::FormMoveFocus {
+                session_id,
+                frame_id,
+                delta,
+            } => {
+                if let OverlayState::Visible {
+                    session_id: cur_sid,
+                    stack,
+                    action_panel: None,
+                    confirmation: None,
+                    ..
+                } = &mut self.overlay
+                {
+                    if *cur_sid == session_id {
+                        if let Some(frame) = stack.last_mut() {
+                            if frame.frame_id == frame_id {
+                                if let FrameKind::Form {
+                                    fields,
+                                    focused_index,
+                                    ..
+                                } = &mut frame.kind
+                                {
+                                    if !fields.is_empty() {
+                                        let len = fields.len() as isize;
+                                        *focused_index = ((*focused_index as isize)
+                                            + (delta as isize))
+                                            .rem_euclid(len)
+                                            as usize;
+                                        self.next_view_gen += 1;
+                                        frame.view_gen = ViewGen(self.next_view_gen);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            UiIntent::FormEditField {
+                session_id,
+                frame_id,
+                field_id,
+                value,
+            } => {
+                if let OverlayState::Visible {
+                    session_id: cur_sid,
+                    stack,
+                    action_panel: None,
+                    confirmation: None,
+                    ..
+                } = &mut self.overlay
+                {
+                    if *cur_sid == session_id {
+                        if let Some(frame) = stack.last_mut() {
+                            if frame.frame_id == frame_id {
+                                if let FrameKind::Form {
+                                    fields,
+                                    validation_errors,
+                                    ..
+                                } = &mut frame.kind
+                                {
+                                    if let Some(field) =
+                                        fields.iter_mut().find(|f| f.id == field_id)
+                                    {
+                                        field.value.zeroize();
+                                        field.value = value;
+                                        if let Some(mut err) = validation_errors.remove(&field_id) {
+                                            err.zeroize();
+                                        }
+                                        self.next_view_gen += 1;
+                                        frame.view_gen = ViewGen(self.next_view_gen);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            UiIntent::FormToggleField {
+                session_id,
+                frame_id,
+                field_id,
+            } => {
+                if let OverlayState::Visible {
+                    session_id: cur_sid,
+                    stack,
+                    action_panel: None,
+                    confirmation: None,
+                    ..
+                } = &mut self.overlay
+                {
+                    if *cur_sid == session_id {
+                        if let Some(frame) = stack.last_mut() {
+                            if frame.frame_id == frame_id {
+                                if let FrameKind::Form {
+                                    fields,
+                                    validation_errors,
+                                    ..
+                                } = &mut frame.kind
+                                {
+                                    if let Some(field) =
+                                        fields.iter_mut().find(|f| f.id == field_id)
+                                    {
+                                        let toggled = match &field.kind {
+                                            FormFieldKind::Checkbox => {
+                                                let next = if field
+                                                    .value
+                                                    .eq_ignore_ascii_case("true")
+                                                {
+                                                    "false"
+                                                } else {
+                                                    "true"
+                                                };
+                                                field.value.zeroize();
+                                                field.value = next.into();
+                                                true
+                                            }
+                                            FormFieldKind::Dropdown { options } => {
+                                                if !options.is_empty() {
+                                                    let cur = options
+                                                        .iter()
+                                                        .position(|(val, _)| val == &field.value);
+                                                    let next = cur
+                                                        .map(|i| (i + 1) % options.len())
+                                                        .unwrap_or(0);
+                                                    field.value.zeroize();
+                                                    field.value = options[next].0.clone();
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            }
+                                            FormFieldKind::TagPicker { options } => {
+                                                if !options.is_empty() {
+                                                    let mut selected: Vec<String> = field
+                                                        .value
+                                                        .split(',')
+                                                        .map(str::trim)
+                                                        .filter(|s| !s.is_empty())
+                                                        .map(str::to_owned)
+                                                        .collect();
+                                                    if let Some((next_val, _)) = options
+                                                        .iter()
+                                                        .find(|(v, _)| !selected.contains(v))
+                                                    {
+                                                        selected.push(next_val.clone());
+                                                    } else {
+                                                        selected.clear();
+                                                    }
+                                                    field.value.zeroize();
+                                                    field.value = selected.join(",");
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            }
+                                            _ => false,
+                                        };
+                                        if toggled {
+                                            if let Some(mut err) =
+                                                validation_errors.remove(&field_id)
+                                            {
+                                                err.zeroize();
+                                            }
+                                            self.next_view_gen += 1;
+                                            frame.view_gen = ViewGen(self.next_view_gen);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            UiIntent::FormSubmit {
+                session_id,
+                frame_id,
+            } => {
+                if let OverlayState::Visible {
+                    session_id: cur_sid,
+                    stack,
+                    action_panel: None,
+                    confirmation: None,
+                    ..
+                } = &mut self.overlay
+                {
+                    if *cur_sid == session_id {
+                        if let Some(frame) = stack.last_mut() {
+                            if frame.frame_id == frame_id {
+                                let is_ext = frame.is_extension;
+                                let owner = frame.owner_plugin.clone();
+                                if let FrameKind::Form {
+                                    stable_key,
+                                    fields,
+                                    focused_index,
+                                    validation_errors,
+                                    ..
+                                } = &mut frame.kind
+                                {
+                                    for err in validation_errors.values_mut() {
+                                        err.zeroize();
+                                    }
+                                    validation_errors.clear();
+                                    let mut first_invalid = None;
+                                    for (idx, field) in fields.iter().enumerate() {
+                                        if field.required {
+                                            let missing = match field.kind {
+                                                FormFieldKind::Checkbox => {
+                                                    !field.value.eq_ignore_ascii_case("true")
+                                                }
+                                                _ => field.value.trim().is_empty(),
+                                            };
+                                            if missing {
+                                                validation_errors.insert(
+                                                    field.id.clone(),
+                                                    "This field is required".into(),
+                                                );
+                                                if first_invalid.is_none() {
+                                                    first_invalid = Some(idx);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    self.next_view_gen += 1;
+                                    frame.view_gen = ViewGen(self.next_view_gen);
+                                    if let Some(bad_idx) = first_invalid {
+                                        *focused_index = bad_idx;
+                                    } else {
+                                        let values: BTreeMap<String, String> = fields
+                                            .iter()
+                                            .map(|f| (f.id.clone(), f.value.clone()))
+                                            .collect();
+                                        if is_ext {
+                                            effects.push(CoreEffect::ExtensionFormSubmit {
+                                                plugin_id: owner,
+                                                frame_id: frame.frame_id,
+                                                values,
+                                            });
+                                        } else {
+                                            let key = stable_key.clone().unwrap_or_else(|| {
+                                                StableCommandKey::new(owner.as_str(), "form")
+                                            });
+                                            effects.push(CoreEffect::SubmitPluginForm {
+                                                plugin_id: owner,
+                                                stable_key: key,
+                                                frame_id: frame.frame_id,
+                                                values,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         debug_assert!(self.assert_invariants().is_ok());
@@ -1630,15 +3043,27 @@ impl LauncherState {
                         } else if f.private.is_none() && f.search.is_none() {
                             let mut sections: Vec<ListSection> = Vec::new();
                             let mut seen_files = false;
+                            let mut seen_favorites = false;
+                            let favorites = self.favorite_ranks(query);
                             for item in rendered_items {
                                 let is_file = item.id.0.starts_with("root_file:");
+                                let is_fallback = item.id.0.starts_with("fallback:");
                                 if is_file {
                                     seen_files = true;
                                 }
-                                let title = if is_file {
+                                let title = if is_fallback {
+                                    Some(format!("Use \"{}\" with…", query.trim()))
+                                } else if item.id.0.starts_with("catalog:")
+                                    && favorites.contains_key(&item.stable_key)
+                                {
+                                    seen_favorites = true;
+                                    Some("Favorites".to_string())
+                                } else if is_file {
                                     Some("Files".to_string())
                                 } else if seen_files {
                                     Some("Commands".to_string())
+                                } else if seen_favorites {
+                                    Some("Apps and Commands".to_string())
                                 } else {
                                     None
                                 };
@@ -1672,10 +3097,57 @@ impl LauncherState {
                         }),
                         filter: f.list_filter(),
                     },
+                    FrameKind::List {
+                        search_placeholder,
+                        query,
+                        is_loading,
+                        sections,
+                        detail_pane,
+                        empty_state,
+                        filter,
+                    } => ViewNode::List {
+                        frame_id: f.frame_id,
+                        view_gen: f.view_gen,
+                        search_placeholder: search_placeholder.clone(),
+                        query: query.clone(),
+                        is_loading: *is_loading,
+                        sections: sections.clone(),
+                        selected_index: f.selected_index,
+                        detail_pane: detail_pane.clone(),
+                        empty_state: empty_state.clone(),
+                        filter: filter.clone(),
+                    },
+                    FrameKind::Grid {
+                        search_placeholder,
+                        query,
+                        columns,
+                        is_loading,
+                        sections,
+                        empty_state,
+                        filter,
+                        ..
+                    } => ViewNode::Grid {
+                        frame_id: f.frame_id,
+                        view_gen: f.view_gen,
+                        search_placeholder: search_placeholder.clone(),
+                        query: query.clone(),
+                        columns: *columns,
+                        is_loading: *is_loading,
+                        sections: sections.clone(),
+                        selected_index: f.selected_index,
+                        empty_state: empty_state.clone().or_else(|| {
+                            Some(EmptyState {
+                                title: "No Results".into(),
+                                description: "Try a different query or filter.".into(),
+                            })
+                        }),
+                        filter: filter.clone(),
+                    },
                     FrameKind::Detail {
                         title,
                         markdown,
                         metadata,
+                        is_loading,
                         actions,
                     } => ViewNode::Detail {
                         frame_id: f.frame_id,
@@ -1683,8 +3155,24 @@ impl LauncherState {
                         title: title.clone(),
                         markdown: markdown.clone(),
                         metadata: metadata.clone(),
-                        is_loading: false,
+                        is_loading: *is_loading,
                         actions: actions.clone(),
+                    },
+                    FrameKind::Form {
+                        title,
+                        submit_label,
+                        fields,
+                        focused_index,
+                        validation_errors,
+                        ..
+                    } => ViewNode::Form {
+                        frame_id: f.frame_id,
+                        view_gen: f.view_gen,
+                        title: title.clone(),
+                        submit_label: submit_label.clone(),
+                        fields: fields.clone(),
+                        focused_index: *focused_index,
+                        validation_errors: validation_errors.clone(),
                     },
                 });
 
@@ -1731,15 +3219,42 @@ impl LauncherState {
                 return Err(InvariantError::EmptyViewStack);
             }
             for frame in stack {
-                if let FrameKind::RootSearch { rendered_items, .. } = &frame.kind {
-                    match (rendered_items.is_empty(), frame.selected_index) {
-                        (true, Some(_)) => return Err(InvariantError::SelectionOutOfBounds),
-                        (false, None) => return Err(InvariantError::SelectionOutOfBounds),
-                        (false, Some(i)) if i >= rendered_items.len() => {
-                            return Err(InvariantError::SelectionOutOfBounds)
+                match &frame.kind {
+                    FrameKind::RootSearch { rendered_items, .. } => {
+                        match (rendered_items.is_empty(), frame.selected_index) {
+                            (true, Some(_)) => return Err(InvariantError::SelectionOutOfBounds),
+                            (false, None) => return Err(InvariantError::SelectionOutOfBounds),
+                            (false, Some(i)) if i >= rendered_items.len() => {
+                                return Err(InvariantError::SelectionOutOfBounds)
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
+                    FrameKind::List { sections, .. } | FrameKind::Grid { sections, .. } => {
+                        let total = section_item_count(sections);
+                        match (total == 0, frame.selected_index) {
+                            (true, Some(_)) => return Err(InvariantError::SelectionOutOfBounds),
+                            (false, None) => return Err(InvariantError::SelectionOutOfBounds),
+                            (false, Some(i)) if i >= total => {
+                                return Err(InvariantError::SelectionOutOfBounds)
+                            }
+                            _ => {}
+                        }
+                    }
+                    FrameKind::Form {
+                        fields,
+                        focused_index,
+                        ..
+                    } => {
+                        if fields.is_empty() {
+                            if *focused_index != 0 {
+                                return Err(InvariantError::SelectionOutOfBounds);
+                            }
+                        } else if *focused_index >= fields.len() {
+                            return Err(InvariantError::SelectionOutOfBounds);
+                        }
+                    }
+                    FrameKind::Detail { .. } => {}
                 }
             }
             if let Some(ap) = action_panel {
@@ -1789,6 +3304,240 @@ fn move_bounded_index(current: Option<usize>, len: usize, delta: i32) -> Option<
     let cur = current.unwrap_or(0) as isize;
     let next = (cur + delta as isize).rem_euclid(len as isize) as usize;
     Some(next)
+}
+
+fn move_grid_index(current: Option<usize>, len: usize, delta: i32) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    if delta.abs() <= 1 {
+        return move_bounded_index(current, len, delta);
+    }
+    let cur = current.unwrap_or(0) as isize;
+    let next = (cur + delta as isize).clamp(0, (len - 1) as isize) as usize;
+    Some(next)
+}
+
+fn section_item_count(sections: &[ListSection]) -> usize {
+    sections.iter().map(|s| s.items.len()).sum()
+}
+
+fn section_item_at(sections: &[ListSection], index: usize) -> Option<&ListItem> {
+    sections.iter().flat_map(|s| s.items.iter()).nth(index)
+}
+
+fn find_section_item<'a>(sections: &'a [ListSection], id: &ItemId) -> Option<&'a ListItem> {
+    sections
+        .iter()
+        .flat_map(|s| s.items.iter())
+        .find(|it| &it.id == id)
+}
+
+fn section_item_index(sections: &[ListSection], id: &ItemId) -> Option<usize> {
+    sections
+        .iter()
+        .flat_map(|s| s.items.iter())
+        .position(|it| &it.id == id)
+}
+
+fn filter_grid_sections(
+    all_sections: &[ListSection],
+    query: &str,
+    filter: Option<&ListFilter>,
+) -> Vec<ListSection> {
+    let q_lower = query.trim().to_ascii_lowercase();
+    let local_filter_applies = filter.is_some_and(|f| {
+        f.options.iter().any(|opt| {
+            !opt.id.eq_ignore_ascii_case("all")
+                && all_sections.iter().any(|sec| {
+                    sec.title.as_deref().is_some_and(|t| {
+                        t.eq_ignore_ascii_case(&opt.id) || t.eq_ignore_ascii_case(&opt.label)
+                    }) || sec.items.iter().any(|it| {
+                        it.accessories.iter().any(|a| {
+                            a.text.eq_ignore_ascii_case(&opt.id)
+                                || a.text.eq_ignore_ascii_case(&opt.label)
+                        })
+                    })
+                })
+        })
+    });
+    let active_filter = if local_filter_applies {
+        filter
+            .filter(|f| !f.selected.is_empty() && !f.selected.eq_ignore_ascii_case("all"))
+            .map(|f| {
+                let id = f.selected.clone();
+                let label = f
+                    .options
+                    .iter()
+                    .find(|o| o.id == f.selected)
+                    .map(|o| o.label.clone());
+                (id, label)
+            })
+    } else {
+        None
+    };
+
+    let mut out = Vec::new();
+    for sec in all_sections {
+        let sec_matches_filter = match &active_filter {
+            None => true,
+            Some((id, label)) => sec.title.as_deref().is_some_and(|t| {
+                t.eq_ignore_ascii_case(id)
+                    || label.as_deref().is_some_and(|l| t.eq_ignore_ascii_case(l))
+            }),
+        };
+        let items: Vec<ListItem> = sec
+            .items
+            .iter()
+            .filter(|item| {
+                let filter_ok = match &active_filter {
+                    None => true,
+                    Some((id, label)) => {
+                        sec_matches_filter
+                            || item.accessories.iter().any(|a| {
+                                a.text.eq_ignore_ascii_case(id)
+                                    || label
+                                        .as_deref()
+                                        .is_some_and(|l| a.text.eq_ignore_ascii_case(l))
+                            })
+                    }
+                };
+                if !filter_ok {
+                    return false;
+                }
+                if q_lower.is_empty() {
+                    return true;
+                }
+                item.title.to_ascii_lowercase().contains(&q_lower)
+                    || fuzzy_score(&q_lower, &item.title).is_some()
+                    || item
+                        .subtitle
+                        .as_deref()
+                        .is_some_and(|s| s.to_ascii_lowercase().contains(&q_lower))
+                    || item
+                        .accessories
+                        .iter()
+                        .any(|a| a.text.to_ascii_lowercase().contains(&q_lower))
+            })
+            .cloned()
+            .collect();
+        if !items.is_empty() {
+            out.push(ListSection {
+                title: sec.title.clone(),
+                items,
+            });
+        }
+    }
+    out
+}
+
+fn view_node_to_frame(view: ViewNode) -> (FrameKind, Option<usize>) {
+    match view {
+        ViewNode::List {
+            search_placeholder,
+            query,
+            is_loading,
+            sections,
+            selected_index,
+            detail_pane,
+            empty_state,
+            filter,
+            ..
+        } => {
+            let total = section_item_count(&sections);
+            let sel = if total == 0 {
+                None
+            } else {
+                Some(selected_index.unwrap_or(0).min(total - 1))
+            };
+            (
+                FrameKind::List {
+                    search_placeholder,
+                    query,
+                    is_loading,
+                    sections,
+                    detail_pane,
+                    empty_state,
+                    filter,
+                },
+                sel,
+            )
+        }
+        ViewNode::Grid {
+            search_placeholder,
+            query,
+            columns,
+            is_loading,
+            sections,
+            selected_index,
+            empty_state,
+            filter,
+            ..
+        } => {
+            let total = section_item_count(&sections);
+            let sel = if total == 0 {
+                None
+            } else {
+                Some(selected_index.unwrap_or(0).min(total - 1))
+            };
+            (
+                FrameKind::Grid {
+                    search_placeholder,
+                    query,
+                    columns: columns.clamp(2, 8),
+                    is_loading,
+                    all_sections: Vec::new(),
+                    sections,
+                    empty_state,
+                    filter,
+                    payloads: HashMap::new(),
+                },
+                sel,
+            )
+        }
+        ViewNode::Detail {
+            title,
+            markdown,
+            metadata,
+            is_loading,
+            actions,
+            ..
+        } => (
+            FrameKind::Detail {
+                title,
+                markdown,
+                metadata,
+                is_loading,
+                actions,
+            },
+            None,
+        ),
+        ViewNode::Form {
+            title,
+            submit_label,
+            fields,
+            focused_index,
+            validation_errors,
+            ..
+        } => {
+            let clamped = if fields.is_empty() {
+                0
+            } else {
+                focused_index.min(fields.len() - 1)
+            };
+            (
+                FrameKind::Form {
+                    stable_key: None,
+                    title,
+                    submit_label,
+                    fields,
+                    focused_index: clamped,
+                    validation_errors,
+                },
+                None,
+            )
+        }
+    }
 }
 
 /// Strips/escapes Unicode BiDi overrides/marks, zero-width chars, and ASCII/C1 control bytes (`I6`).
@@ -1958,7 +3707,7 @@ mod tests {
     use cast_protocol::IconSpec;
     use proptest::prelude::*;
 
-    fn test_manifest(id: &str) -> PluginManifest {
+    pub(super) fn test_manifest(id: &str) -> PluginManifest {
         PluginManifest {
             id: PluginId::new(id),
             name: id.into(),
@@ -3103,6 +4852,786 @@ mod tests {
             state.snapshot().toast.is_none(),
             "leaving Clipboard History to root must clear toast"
         );
+        assert!(state.assert_invariants().is_ok());
+    }
+
+    #[test]
+    fn grid_view_navigation_filtering_activation_and_escape() {
+        use cast_protocol::FilterOption;
+        let mut state = LauncherState::new(
+            AeroCastConfig::default_for_profile(OsProfile::Macos),
+            BackendCapabilities::GLOBAL_HOTKEYS,
+        );
+        let pid = PluginId::new("builtin.emoji");
+        state
+            .plugins
+            .register(test_manifest("builtin.emoji"), true, 10)
+            .unwrap();
+        assert!(state.show(None, SimInstant(1), SimWallTime(1000)));
+        let sid = state.snapshot().session_id.unwrap();
+
+        let filter = ListFilter {
+            options: vec![
+                FilterOption {
+                    id: "all".into(),
+                    label: "All".into(),
+                },
+                FilterOption {
+                    id: "smileys".into(),
+                    label: "Smileys".into(),
+                },
+                FilterOption {
+                    id: "objects".into(),
+                    label: "Objects".into(),
+                },
+            ],
+            selected: "all".into(),
+        };
+        let fid = state
+            .push_grid_view(
+                pid.clone(),
+                "Search emojis…".into(),
+                4,
+                String::new(),
+                Some(filter),
+            )
+            .expect("grid frame pushed");
+
+        let mk_item = |id: &str, title: &str, emoji: &str| ListItem {
+            id: ItemId(id.into()),
+            stable_key: StableCommandKey::new("builtin.emoji", id),
+            title: title.into(),
+            subtitle: None,
+            icon: IconSpec::Emoji(emoji.into()),
+            accessories: vec![],
+            actions: vec![
+                ActionNode {
+                    id: ActionId("copy".into()),
+                    title: "Copy".into(),
+                    shortcut: Some("Enter".into()),
+                    destructive: false,
+                    section: None,
+                },
+                ActionNode {
+                    id: ActionId("paste".into()),
+                    title: "Paste".into(),
+                    shortcut: Some("Mod+Enter".into()),
+                    destructive: false,
+                    section: None,
+                },
+            ],
+        };
+
+        assert!(state.set_grid_sections(
+            fid,
+            vec![
+                ListSection {
+                    title: Some("Smileys".into()),
+                    items: vec![
+                        mk_item("g0", "Grin", "😀"),
+                        mk_item("g1", "Joy", "😂"),
+                        mk_item("g2", "Wink", "😉"),
+                        mk_item("g3", "Cool", "😎"),
+                    ],
+                },
+                ListSection {
+                    title: Some("Objects".into()),
+                    items: vec![mk_item("g4", "Rocket", "🚀"), mk_item("g5", "Fire", "🔥")],
+                },
+            ],
+            false,
+        ));
+        assert!(state.assert_invariants().is_ok());
+
+        let vgen = match state.snapshot().active_view.unwrap() {
+            ViewNode::Grid {
+                columns,
+                selected_index,
+                view_gen,
+                ..
+            } => {
+                assert_eq!(columns, 4);
+                assert_eq!(selected_index, Some(0));
+                view_gen
+            }
+            _ => panic!("expected grid"),
+        };
+
+        // Right (+1) -> 1, Down (+4) -> 5, Left (-1) -> 4, Up (-4) -> 0
+        state.handle_intent(
+            UiIntent::MoveSelection {
+                session_id: sid,
+                frame_id: fid,
+                view_gen: vgen,
+                delta: 1,
+            },
+            SimInstant(2),
+            SimWallTime(1000),
+        );
+        state.handle_intent(
+            UiIntent::MoveSelection {
+                session_id: sid,
+                frame_id: fid,
+                view_gen: vgen,
+                delta: 4,
+            },
+            SimInstant(3),
+            SimWallTime(1000),
+        );
+        assert!(matches!(
+            state.snapshot().active_view,
+            Some(ViewNode::Grid {
+                selected_index: Some(5),
+                ..
+            })
+        ));
+        // Secondary activation (Mod+Enter) emits paste on item g5
+        let fx = state.handle_intent(
+            UiIntent::ActivateSecondary {
+                session_id: sid,
+                frame_id: fid,
+                target_item_id: ItemId("g5".into()),
+            },
+            SimInstant(4),
+            SimWallTime(1000),
+        );
+        assert!(matches!(
+            fx.as_slice(),
+            [CoreEffect::ExecutePluginAction {
+                stable_key,
+                action_id,
+                ..
+            }] if stable_key.as_str() == "builtin.emoji:g5" && action_id.0 == "paste"
+        ));
+
+        // Cycle filter -> Smileys (4 items), then query "wink" -> 1 item
+        state.handle_intent(
+            UiIntent::CycleListFilter {
+                session_id: sid,
+                frame_id: fid,
+            },
+            SimInstant(5),
+            SimWallTime(1000),
+        );
+        match state.snapshot().active_view.unwrap() {
+            ViewNode::Grid {
+                filter, sections, ..
+            } => {
+                assert_eq!(filter.unwrap().selected, "smileys");
+                assert_eq!(section_item_count(&sections), 4);
+            }
+            _ => panic!("expected grid"),
+        }
+        state.handle_intent(
+            UiIntent::EditQuery {
+                session_id: sid,
+                frame_id: fid,
+                panel: false,
+                insert: Some("wink".into()),
+            },
+            SimInstant(6),
+            SimWallTime(1000),
+        );
+        match state.snapshot().active_view.unwrap() {
+            ViewNode::Grid {
+                query, sections, ..
+            } => {
+                assert_eq!(query, "wink");
+                assert_eq!(section_item_count(&sections), 1);
+            }
+            _ => panic!("expected grid"),
+        }
+
+        // First Escape clears query; second Escape pops grid back to root
+        state.handle_intent(
+            UiIntent::Escape { session_id: sid },
+            SimInstant(7),
+            SimWallTime(1000),
+        );
+        assert!(matches!(
+            state.snapshot().active_view,
+            Some(ViewNode::Grid { ref query, .. }) if query.is_empty()
+        ));
+        state.handle_intent(
+            UiIntent::Escape { session_id: sid },
+            SimInstant(8),
+            SimWallTime(1000),
+        );
+        assert!(matches!(
+            state.snapshot().active_view,
+            Some(ViewNode::List { .. })
+        ));
+        assert!(state.assert_invariants().is_ok());
+    }
+
+    #[test]
+    fn form_view_focus_validation_submission_and_lock_zeroization() {
+        let mut state = LauncherState::new(
+            AeroCastConfig::default_for_profile(OsProfile::Macos),
+            BackendCapabilities::GLOBAL_HOTKEYS,
+        );
+        let pid = PluginId::new("builtin.snippets");
+        state
+            .plugins
+            .register(test_manifest("builtin.snippets"), true, 10)
+            .unwrap();
+        assert!(state.show(None, SimInstant(1), SimWallTime(1000)));
+        let sid = state.snapshot().session_id.unwrap();
+
+        let fields = vec![
+            FormField {
+                id: "name".into(),
+                label: "Name".into(),
+                placeholder: "Enter name".into(),
+                kind: FormFieldKind::Text,
+                value: String::new(),
+                required: true,
+            },
+            FormField {
+                id: "secret".into(),
+                label: "API Token".into(),
+                placeholder: "Secret".into(),
+                kind: FormFieldKind::Password,
+                value: String::new(),
+                required: true,
+            },
+            FormField {
+                id: "enabled".into(),
+                label: "Enabled".into(),
+                placeholder: String::new(),
+                kind: FormFieldKind::Checkbox,
+                value: "false".into(),
+                required: false,
+            },
+            FormField {
+                id: "role".into(),
+                label: "Role".into(),
+                placeholder: String::new(),
+                kind: FormFieldKind::Dropdown {
+                    options: vec![("dev".into(), "Developer".into()), ("ops".into(), "Ops".into())],
+                },
+                value: "dev".into(),
+                required: false,
+            },
+            FormField {
+                id: "tags".into(),
+                label: "Tags".into(),
+                placeholder: String::new(),
+                kind: FormFieldKind::TagPicker {
+                    options: vec![("rust".into(), "Rust".into()), ("ui".into(), "UI".into())],
+                },
+                value: String::new(),
+                required: false,
+            },
+        ];
+
+        let fid = state
+            .push_form_view(
+                pid.clone(),
+                StableCommandKey::new("builtin.snippets", "create"),
+                "Create Token".into(),
+                "Save".into(),
+                fields,
+            )
+            .expect("form pushed");
+        assert!(state.assert_invariants().is_ok());
+
+        // Move focus backward wraps around to last field (index 4)
+        state.handle_intent(
+            UiIntent::FormMoveFocus {
+                session_id: sid,
+                frame_id: fid,
+                delta: -1,
+            },
+            SimInstant(2),
+            SimWallTime(1000),
+        );
+        assert!(matches!(
+            state.snapshot().active_view,
+            Some(ViewNode::Form {
+                focused_index: 4, ..
+            })
+        ));
+
+        // Submit with empty required fields populates validation_errors and emits no effects
+        let empty_fx = state.handle_intent(
+            UiIntent::FormSubmit {
+                session_id: sid,
+                frame_id: fid,
+            },
+            SimInstant(3),
+            SimWallTime(1000),
+        );
+        assert!(empty_fx.is_empty());
+        match state.snapshot().active_view.unwrap() {
+            ViewNode::Form {
+                validation_errors,
+                focused_index,
+                ..
+            } => {
+                assert!(validation_errors.contains_key("name"));
+                assert!(validation_errors.contains_key("secret"));
+                assert_eq!(focused_index, 0);
+            }
+            _ => panic!("expected form"),
+        }
+
+        // Editing "name" clears its validation error; toggling checkbox/dropdown/tagpicker works
+        state.handle_intent(
+            UiIntent::FormEditField {
+                session_id: sid,
+                frame_id: fid,
+                field_id: "name".into(),
+                value: "deploy-key".into(),
+            },
+            SimInstant(4),
+            SimWallTime(1000),
+        );
+        state.handle_intent(
+            UiIntent::FormEditField {
+                session_id: sid,
+                frame_id: fid,
+                field_id: "secret".into(),
+                value: "super-secret-token".into(),
+            },
+            SimInstant(5),
+            SimWallTime(1000),
+        );
+        state.handle_intent(
+            UiIntent::FormToggleField {
+                session_id: sid,
+                frame_id: fid,
+                field_id: "enabled".into(),
+            },
+            SimInstant(6),
+            SimWallTime(1000),
+        );
+        state.handle_intent(
+            UiIntent::FormToggleField {
+                session_id: sid,
+                frame_id: fid,
+                field_id: "role".into(),
+            },
+            SimInstant(7),
+            SimWallTime(1000),
+        );
+        state.handle_intent(
+            UiIntent::FormToggleField {
+                session_id: sid,
+                frame_id: fid,
+                field_id: "tags".into(),
+            },
+            SimInstant(8),
+            SimWallTime(1000),
+        );
+        state.handle_intent(
+            UiIntent::FormToggleField {
+                session_id: sid,
+                frame_id: fid,
+                field_id: "tags".into(),
+            },
+            SimInstant(9),
+            SimWallTime(1000),
+        );
+
+        let fx = state.handle_intent(
+            UiIntent::FormSubmit {
+                session_id: sid,
+                frame_id: fid,
+            },
+            SimInstant(10),
+            SimWallTime(1000),
+        );
+        match fx.as_slice() {
+            [CoreEffect::SubmitPluginForm {
+                plugin_id,
+                stable_key,
+                frame_id,
+                values,
+            }] => {
+                assert_eq!(plugin_id, &pid);
+                assert_eq!(stable_key.as_str(), "builtin.snippets:create");
+                assert_eq!(*frame_id, fid);
+                assert_eq!(values.get("name").map(String::as_str), Some("deploy-key"));
+                assert_eq!(
+                    values.get("secret").map(String::as_str),
+                    Some("super-secret-token")
+                );
+                assert_eq!(values.get("enabled").map(String::as_str), Some("true"));
+                assert_eq!(values.get("role").map(String::as_str), Some("ops"));
+                assert_eq!(values.get("tags").map(String::as_str), Some("rust,ui"));
+            }
+            other => panic!("unexpected form effects: {other:?}"),
+        }
+
+        // Session lock purges overlay and terminates external plugins cleanly
+        let lock_fx = state.on_session_locked();
+        assert!(matches!(
+            lock_fx.as_slice(),
+            [CoreEffect::TerminateAllExternalPlugins]
+        ));
+        assert!(!state.is_visible());
+        assert!(state.assert_invariants().is_ok());
+    }
+
+    #[test]
+    fn extension_view_frames_emit_extension_effects_and_pop_to_root() {
+        use cast_protocol::FilterOption;
+        let mut state = LauncherState::new(
+            AeroCastConfig::default_for_profile(OsProfile::Macos),
+            BackendCapabilities::GLOBAL_HOTKEYS,
+        );
+        assert!(state.show(None, SimInstant(1), SimWallTime(1000)));
+        let sid = state.snapshot().session_id.unwrap();
+        let ext_pid = PluginId::new("ext.github");
+
+        let ext_grid = ViewNode::Grid {
+            frame_id: FrameId(0),
+            view_gen: ViewGen(0),
+            search_placeholder: "Search repos…".into(),
+            query: String::new(),
+            columns: 3,
+            is_loading: false,
+            sections: vec![ListSection {
+                title: Some("Repos".into()),
+                items: vec![ListItem {
+                    id: ItemId("repo-1".into()),
+                    stable_key: StableCommandKey::new("ext.github", "repo-1"),
+                    title: "aerocast".into(),
+                    subtitle: Some("Rust".into()),
+                    icon: IconSpec::Symbol("GH".into()),
+                    accessories: vec![],
+                    actions: vec![ActionNode {
+                        id: ActionId("open-pr".into()),
+                        title: "Open PR".into(),
+                        shortcut: Some("Enter".into()),
+                        destructive: false,
+                        section: None,
+                    }],
+                }],
+            }],
+            selected_index: Some(0),
+            empty_state: None,
+            filter: Some(ListFilter {
+                options: vec![
+                    FilterOption {
+                        id: "all".into(),
+                        label: "All".into(),
+                    },
+                    FilterOption {
+                        id: "mine".into(),
+                        label: "Mine".into(),
+                    },
+                ],
+                selected: "all".into(),
+            }),
+        };
+
+        let fid = state
+            .push_extension_view(ext_pid.clone(), ext_grid)
+            .expect("extension grid pushed");
+
+        // Query change emits ExtensionQueryChanged
+        let q_fx = state.handle_intent(
+            UiIntent::QueryChanged {
+                session_id: sid,
+                frame_id: fid,
+                query: "aero".into(),
+            },
+            SimInstant(2),
+            SimWallTime(1000),
+        );
+        assert!(matches!(
+            q_fx.as_slice(),
+            [CoreEffect::ExtensionQueryChanged {
+                plugin_id,
+                frame_id,
+                query,
+                ..
+            }] if plugin_id == &ext_pid && *frame_id == fid && query == "aero"
+        ));
+
+        // Filter cycle emits ExtensionFilterChanged
+        let f_fx = state.handle_intent(
+            UiIntent::CycleListFilter {
+                session_id: sid,
+                frame_id: fid,
+            },
+            SimInstant(3),
+            SimWallTime(1000),
+        );
+        assert!(matches!(
+            f_fx.as_slice(),
+            [CoreEffect::ExtensionFilterChanged {
+                plugin_id,
+                frame_id,
+                filter_id,
+            }] if plugin_id == &ext_pid && *frame_id == fid && filter_id == "mine"
+        ));
+
+        // Activate emits ExtensionActivate
+        let a_fx = state.handle_intent(
+            UiIntent::Activate {
+                session_id: sid,
+                frame_id: fid,
+                target_item_id: ItemId("repo-1".into()),
+                action_id: ActionId("open-pr".into()),
+            },
+            SimInstant(4),
+            SimWallTime(1000),
+        );
+        assert!(matches!(
+            a_fx.as_slice(),
+            [CoreEffect::ExtensionActivate {
+                plugin_id,
+                frame_id,
+                target_item_id: Some(item),
+                action_id,
+            }] if plugin_id == &ext_pid && *frame_id == fid && item.0 == "repo-1" && action_id.0 == "open-pr"
+        ));
+
+        // Push extension Form on top, submit emits ExtensionFormSubmit, Escape emits ExtensionPopView
+        let form_fid = state
+            .push_extension_view(
+                ext_pid.clone(),
+                ViewNode::Form {
+                    frame_id: FrameId(0),
+                    view_gen: ViewGen(0),
+                    title: "New Issue".into(),
+                    submit_label: "Create".into(),
+                    fields: vec![FormField {
+                        id: "title".into(),
+                        label: "Title".into(),
+                        placeholder: String::new(),
+                        kind: FormFieldKind::Text,
+                        value: "Fix bug".into(),
+                        required: true,
+                    }],
+                    focused_index: 0,
+                    validation_errors: BTreeMap::new(),
+                },
+            )
+            .expect("extension form pushed");
+        let sub_fx = state.handle_intent(
+            UiIntent::FormSubmit {
+                session_id: sid,
+                frame_id: form_fid,
+            },
+            SimInstant(5),
+            SimWallTime(1000),
+        );
+        assert!(matches!(
+            sub_fx.as_slice(),
+            [CoreEffect::ExtensionFormSubmit {
+                plugin_id,
+                frame_id,
+                values,
+            }] if plugin_id == &ext_pid && *frame_id == form_fid && values.get("title").map(String::as_str) == Some("Fix bug")
+        ));
+        let esc_fx = state.handle_intent(
+            UiIntent::Escape { session_id: sid },
+            SimInstant(6),
+            SimWallTime(1000),
+        );
+        assert!(matches!(
+            esc_fx.as_slice(),
+            [CoreEffect::ExtensionPopView {
+                plugin_id,
+                frame_id,
+            }] if plugin_id == &ext_pid && *frame_id == form_fid
+        ));
+
+        // pop_to_root(true) returns to root and clears root query
+        assert!(state.pop_to_root(true));
+        assert!(matches!(
+            state.snapshot().active_view,
+            Some(ViewNode::List { .. })
+        ));
+        assert!(state.assert_invariants().is_ok());
+    }
+
+    #[test]
+    fn multi_fallback_commands_preserve_order_and_pass_fallback_text() {
+        let mut cfg = AeroCastConfig::default_for_profile(OsProfile::Macos);
+        cfg.search.fallback_commands = vec![
+            "builtin.quicklinks:google".into(),
+            "builtin.quicklinks:github".into(),
+            "builtin.quicklinks:docs".into(),
+        ];
+        let mut state = LauncherState::new(cfg, BackendCapabilities::GLOBAL_HOTKEYS);
+        let apps_pid = PluginId::new("builtin.apps");
+        let ql_pid = PluginId::new("builtin.quicklinks");
+        state
+            .configure_plugins(
+                [test_manifest("builtin.apps"), test_manifest("builtin.quicklinks")],
+                &HashMap::new(),
+            )
+            .unwrap();
+        state
+            .set_plugin_entries(
+                &apps_pid,
+                vec![CatalogEntry {
+                    plugin_id: apps_pid.clone(),
+                    stable_key: StableCommandKey::new("builtin.apps", "safari"),
+                    title: "Safari".into(),
+                    subtitle: None,
+                    keywords: vec![],
+                    category: "Application".into(),
+                    priority: 100,
+                    icon: IconSpec::AppPath("/Applications/Safari.app".into()),
+                    actions: vec![ActionNode {
+                        id: ActionId("open".into()),
+                        title: "Open".into(),
+                        shortcut: Some("Enter".into()),
+                        destructive: false,
+                        section: None,
+                    }],
+                    payload: BTreeMap::new(),
+                }],
+                SimWallTime(1000),
+            )
+            .unwrap();
+        state
+            .set_plugin_entries(
+                &ql_pid,
+                vec![
+                    CatalogEntry {
+                        plugin_id: ql_pid.clone(),
+                        stable_key: StableCommandKey::new("builtin.quicklinks", "docs"),
+                        title: "Search Docs".into(),
+                        subtitle: None,
+                        keywords: vec![],
+                        category: "Quicklink".into(),
+                        priority: 10,
+                        icon: IconSpec::Symbol("DOC".into()),
+                        actions: vec![ActionNode {
+                            id: ActionId("open".into()),
+                            title: "Open".into(),
+                            shortcut: Some("Enter".into()),
+                            destructive: false,
+                            section: None,
+                        }],
+                        payload: BTreeMap::new(),
+                    },
+                    CatalogEntry {
+                        plugin_id: ql_pid.clone(),
+                        stable_key: StableCommandKey::new("builtin.quicklinks", "google"),
+                        title: "Search Google".into(),
+                        subtitle: None,
+                        keywords: vec![],
+                        category: "Quicklink".into(),
+                        priority: 10,
+                        icon: IconSpec::Symbol("G".into()),
+                        actions: vec![ActionNode {
+                            id: ActionId("open".into()),
+                            title: "Open".into(),
+                            shortcut: Some("Enter".into()),
+                            destructive: false,
+                            section: None,
+                        }],
+                        payload: BTreeMap::new(),
+                    },
+                    CatalogEntry {
+                        plugin_id: ql_pid.clone(),
+                        stable_key: StableCommandKey::new("builtin.quicklinks", "github"),
+                        title: "Search GitHub".into(),
+                        subtitle: None,
+                        keywords: vec![],
+                        category: "Quicklink".into(),
+                        priority: 10,
+                        icon: IconSpec::Symbol("GH".into()),
+                        actions: vec![ActionNode {
+                            id: ActionId("open".into()),
+                            title: "Open".into(),
+                            shortcut: Some("Enter".into()),
+                            destructive: false,
+                            section: None,
+                        }],
+                        payload: BTreeMap::new(),
+                    },
+                ],
+                SimWallTime(1000),
+            )
+            .unwrap();
+
+        assert!(state.show(None, SimInstant(1), SimWallTime(1000)));
+        let sid = state.snapshot().session_id.unwrap();
+        let fid = match state.snapshot().active_view.unwrap() {
+            ViewNode::List { frame_id, .. } => frame_id,
+            _ => panic!("expected list"),
+        };
+
+        // 1. With local match ("saf" -> Safari), fallback section still appears at bottom in configured order
+        state.handle_intent(
+            UiIntent::QueryChanged {
+                session_id: sid,
+                frame_id: fid,
+                query: "saf".into(),
+            },
+            SimInstant(2),
+            SimWallTime(1000),
+        );
+        match state.snapshot().active_view.unwrap() {
+            ViewNode::List { sections, .. } => {
+                assert_eq!(sections.len(), 2);
+                assert_eq!(sections[0].items[0].title, "Safari");
+                assert_eq!(sections[1].title.as_deref(), Some("Use \"saf\" with…"));
+                let keys: Vec<&str> = sections[1]
+                    .items
+                    .iter()
+                    .map(|i| i.stable_key.as_str())
+                    .collect();
+                assert_eq!(
+                    keys,
+                    vec![
+                        "builtin.quicklinks:google",
+                        "builtin.quicklinks:github",
+                        "builtin.quicklinks:docs",
+                    ]
+                );
+            }
+            _ => panic!("expected list"),
+        }
+
+        // 2. With no local match ("rust gpui"), fallback section is the primary section and passes fallback_text
+        state.handle_intent(
+            UiIntent::QueryChanged {
+                session_id: sid,
+                frame_id: fid,
+                query: "rust gpui".into(),
+            },
+            SimInstant(3),
+            SimWallTime(1000),
+        );
+        let github_fb_id = match state.snapshot().active_view.unwrap() {
+            ViewNode::List { sections, .. } => {
+                assert_eq!(sections.len(), 1);
+                assert_eq!(
+                    sections[0].title.as_deref(),
+                    Some("Use \"rust gpui\" with…")
+                );
+                sections[0].items[1].id.clone()
+            }
+            _ => panic!("expected list"),
+        };
+        let fx = state.handle_intent(
+            UiIntent::Activate {
+                session_id: sid,
+                frame_id: fid,
+                target_item_id: github_fb_id,
+                action_id: ActionId("open".into()),
+            },
+            SimInstant(4),
+            SimWallTime(1000),
+        );
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            CoreEffect::ExecutePluginAction {
+                stable_key,
+                fallback_text: Some(text),
+                ..
+            } if stable_key.as_str() == "builtin.quicklinks:github" && text == "rust gpui"
+        )));
         assert!(state.assert_invariants().is_ok());
     }
 

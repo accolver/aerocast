@@ -1,0 +1,935 @@
+#![forbid(unsafe_code)]
+
+//! End-to-end integration tests running real `.tsx` Raycast extensions through `ExtensionHost`
+//! over Node/Bun with a mocked `HostBridge`.
+
+use cast_ext_host::{
+    AppInfo, ConfirmAlertRequest, DiscoveredExtension, ExtensionEvent, ExtensionHost,
+    ExtensionHostConfig, HostBridge, LaunchCommandRequest, NodeCompatRuntimeHost,
+    discover_extensions,
+};
+use cast_platform::OsProfile;
+use cast_plugin_api::{CapabilitySet, PluginId, PluginRuntimeHost};
+use cast_protocol::{FrameId, QueryGen, SessionId, ToastStyle, ViewNode};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::sync::mpsc;
+
+#[derive(Default)]
+struct MockBridgeState {
+    clipboard: Option<String>,
+    clipboard_concealed: bool,
+    pasted: Vec<String>,
+    storage: BTreeMap<(String, String), (String, bool)>,
+    opened: Vec<(String, Option<String>)>,
+    trashed: Vec<PathBuf>,
+    launched: Vec<LaunchCommandRequest>,
+    confirm_result: bool,
+}
+
+#[derive(Default)]
+struct MockBridge {
+    state: Mutex<MockBridgeState>,
+}
+
+impl MockBridge {
+    fn clipboard(&self) -> Option<String> {
+        self.state.lock().unwrap().clipboard.clone()
+    }
+
+    fn storage_value(&self, plugin_id: &str, key: &str) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .storage
+            .get(&(plugin_id.to_string(), key.to_string()))
+            .map(|(v, _)| v.clone())
+    }
+}
+
+impl HostBridge for MockBridge {
+    fn clipboard_read(&self) -> Result<Option<String>, String> {
+        Ok(self.state.lock().unwrap().clipboard.clone())
+    }
+
+    fn clipboard_write(&self, text: &str, concealed: bool) -> Result<(), String> {
+        let mut s = self.state.lock().unwrap();
+        s.clipboard = Some(text.to_string());
+        s.clipboard_concealed = concealed;
+        Ok(())
+    }
+
+    fn clipboard_paste(&self, text: &str) -> Result<(), String> {
+        self.state.lock().unwrap().pasted.push(text.to_string());
+        Ok(())
+    }
+
+    fn storage_get(&self, plugin_id: &PluginId, key: &str) -> Result<Option<String>, String> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .storage
+            .get(&(plugin_id.as_str().to_string(), key.to_string()))
+            .map(|(v, _)| v.clone()))
+    }
+
+    fn storage_set(
+        &self,
+        plugin_id: &PluginId,
+        key: &str,
+        value: &str,
+        is_secret: bool,
+    ) -> Result<(), String> {
+        self.state.lock().unwrap().storage.insert(
+            (plugin_id.as_str().to_string(), key.to_string()),
+            (value.to_string(), is_secret),
+        );
+        Ok(())
+    }
+
+    fn storage_remove(&self, plugin_id: &PluginId, key: &str) -> Result<(), String> {
+        self.state
+            .lock()
+            .unwrap()
+            .storage
+            .remove(&(plugin_id.as_str().to_string(), key.to_string()));
+        Ok(())
+    }
+
+    fn storage_clear(&self, plugin_id: &PluginId) -> Result<(), String> {
+        self.state
+            .lock()
+            .unwrap()
+            .storage
+            .retain(|(p, _), _| p != plugin_id.as_str());
+        Ok(())
+    }
+
+    fn storage_all(&self, plugin_id: &PluginId) -> Result<BTreeMap<String, String>, String> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .storage
+            .iter()
+            .filter(|((p, _), _)| p == plugin_id.as_str())
+            .map(|((_, k), (v, _))| (k.clone(), v.clone()))
+            .collect())
+    }
+
+    fn open_target(&self, target: &str, application: Option<&str>) -> Result<(), String> {
+        self.state
+            .lock()
+            .unwrap()
+            .opened
+            .push((target.to_string(), application.map(ToString::to_string)));
+        Ok(())
+    }
+
+    fn trash_paths(&self, paths: &[PathBuf]) -> Result<(), String> {
+        self.state.lock().unwrap().trashed.extend_from_slice(paths);
+        Ok(())
+    }
+
+    fn selected_text(&self) -> Result<String, String> {
+        Ok("selected".to_string())
+    }
+
+    fn selected_finder_items(&self) -> Result<Vec<PathBuf>, String> {
+        Ok(vec![PathBuf::from("/tmp/sample.txt")])
+    }
+
+    fn frontmost_app(&self) -> Result<Option<AppInfo>, String> {
+        Ok(Some(AppInfo {
+            name: "Terminal".to_string(),
+            path: "/usr/bin/terminal".to_string(),
+            bundle_id: None,
+        }))
+    }
+
+    fn applications(&self) -> Result<Vec<AppInfo>, String> {
+        Ok(vec![AppInfo {
+            name: "Terminal".to_string(),
+            path: "/usr/bin/terminal".to_string(),
+            bundle_id: None,
+        }])
+    }
+
+    fn launch_command(&self, req: LaunchCommandRequest) -> Result<(), String> {
+        self.state.lock().unwrap().launched.push(req);
+        Ok(())
+    }
+
+    fn confirm_alert(&self, _req: ConfirmAlertRequest) -> Result<bool, String> {
+        Ok(self.state.lock().unwrap().confirm_result)
+    }
+}
+
+fn write_raycast_ext(
+    base: &std::path::Path,
+    name: &str,
+    cmd_id: &str,
+    mode: &str,
+    tsx: &str,
+) -> DiscoveredExtension {
+    let ext_dir = base.join(name);
+    fs::create_dir_all(ext_dir.join("src")).unwrap();
+    fs::write(
+        ext_dir.join("package.json"),
+        serde_json::json!({
+            "name": name,
+            "title": name,
+            "version": "1.0.0",
+            "commands": [{ "name": cmd_id, "title": cmd_id, "mode": mode }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(ext_dir.join(format!("src/{cmd_id}.tsx")), tsx).unwrap();
+
+    let mut exts = discover_extensions(&[base.to_path_buf()], OsProfile::current_default());
+    exts.retain(|e| e.manifest.id.as_str() == format!("ext.{name}"));
+    exts.pop().expect("extension should be discovered")
+}
+
+async fn recv_matching<F>(
+    rx: &mut mpsc::Receiver<ExtensionEvent>,
+    mut predicate: F,
+) -> ExtensionEvent
+where
+    F: FnMut(&ExtensionEvent) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut seen = Vec::new();
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            panic!("timed out waiting for expected ExtensionEvent; seen: {seen:?}");
+        }
+        match tokio::time::timeout(rem, rx.recv()).await {
+            Ok(Some(evt)) => {
+                if predicate(&evt) {
+                    return evt;
+                }
+                seen.push(evt);
+            }
+            Ok(None) => panic!("event channel closed unexpectedly; seen: {seen:?}"),
+            Err(_) => panic!("timed out waiting for expected ExtensionEvent; seen: {seen:?}"),
+        }
+    }
+}
+
+fn make_host(tmp: &TempDir) -> (ExtensionHost, mpsc::Receiver<ExtensionEvent>, Arc<MockBridge>) {
+    let bridge = Arc::new(MockBridge::default());
+    let cfg = ExtensionHostConfig::new(
+        tmp.path().join("runtime-cache"),
+        tmp.path().join("support"),
+    );
+    let (host, rx) = ExtensionHost::new(cfg, Arc::clone(&bridge) as Arc<dyn HostBridge>);
+    (host, rx, bridge)
+}
+
+#[tokio::test]
+async fn list_filtering_detail_and_copy_to_clipboard() {
+    if !NodeCompatRuntimeHost::default().is_available() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let ext = write_raycast_ext(
+        &tmp.path().join("exts"),
+        "list-demo",
+        "search",
+        "view",
+        r##"
+        import { List, ActionPanel, Action } from "@raycast/api";
+
+        export default function Command() {
+          return (
+            <List isShowingDetail searchBarPlaceholder="Search languages">
+              <List.Item
+                id="rust"
+                title="Rust"
+                subtitle="Systems"
+                detail={
+                  <List.Item.Detail
+                    markdown="# Rust"
+                    metadata={
+                      <List.Item.Detail.Metadata>
+                        <List.Item.Detail.Metadata.Label title="Typing" text="Static" />
+                      </List.Item.Detail.Metadata>
+                    }
+                  />
+                }
+                actions={
+                  <ActionPanel>
+                    <Action.CopyToClipboard title="Copy Lang" content="rust-lang" />
+                  </ActionPanel>
+                }
+              />
+              <List.Item
+                id="python"
+                title="Python"
+                subtitle="Scripting"
+                detail={<List.Item.Detail markdown="# Python" />}
+                actions={
+                  <ActionPanel>
+                    <Action.CopyToClipboard title="Copy Lang" content="python-lang" />
+                  </ActionPanel>
+                }
+              />
+            </List>
+          );
+        }
+        "##,
+    );
+
+    let (mut host, mut rx, bridge) = make_host(&tmp);
+    let caps = CapabilitySet {
+        clipboard_write: true,
+        ..Default::default()
+    };
+
+    host.invoke_command(
+        &ext,
+        SessionId(1),
+        "search",
+        BTreeMap::new(),
+        None,
+        None,
+        BTreeMap::new(),
+        caps,
+    )
+    .await
+    .unwrap();
+
+    let first = recv_matching(&mut rx, |e| matches!(e, ExtensionEvent::RenderTree { .. })).await;
+    let frame_id = match first {
+        ExtensionEvent::RenderTree {
+            frame_id,
+            view:
+                ViewNode::List {
+                    sections,
+                    detail_pane,
+                    ..
+                },
+            ..
+        } => {
+            assert_eq!(sections[0].items.len(), 2);
+            let detail = detail_pane.expect("detail pane should be populated");
+            assert_eq!(detail.markdown, "# Rust");
+            assert_eq!(detail.metadata.len(), 1);
+            assert_eq!(detail.metadata[0].value, "Static");
+            frame_id
+        }
+        other => panic!("expected RenderTree(List), got {other:?}"),
+    };
+
+    // Filter down to Python
+    host.query_changed(
+        &ext.manifest.id,
+        SessionId(1),
+        frame_id,
+        QueryGen(1),
+        "pyth".to_string(),
+    )
+    .await
+    .unwrap();
+
+    let filtered = recv_matching(&mut rx, |e| matches!(e, ExtensionEvent::RenderTree { .. })).await;
+    let (item_id, action_id) = match filtered {
+        ExtensionEvent::RenderTree {
+            view:
+                ViewNode::List {
+                    sections,
+                    detail_pane,
+                    ..
+                },
+            ..
+        } => {
+            assert_eq!(sections[0].items.len(), 1);
+            let item = &sections[0].items[0];
+            assert_eq!(item.title, "Python");
+            assert_eq!(detail_pane.unwrap().markdown, "# Python");
+            (item.id.clone(), item.actions[0].id.clone())
+        }
+        other => panic!("expected filtered RenderTree(List), got {other:?}"),
+    };
+
+    // Execute CopyToClipboard action
+    host.execute_action(
+        &ext.manifest.id,
+        SessionId(1),
+        frame_id,
+        Some(item_id),
+        action_id,
+    )
+    .await
+    .unwrap();
+
+    let hud = recv_matching(&mut rx, |e| matches!(e, ExtensionEvent::ShowHud { .. })).await;
+    assert!(matches!(
+        hud,
+        ExtensionEvent::ShowHud { ref hud, .. } if hud.message == "Copied to Clipboard"
+    ));
+    assert_eq!(bridge.clipboard().as_deref(), Some("python-lang"));
+}
+
+#[tokio::test]
+async fn grid_renders_columns_and_items() {
+    if !NodeCompatRuntimeHost::default().is_available() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let ext = write_raycast_ext(
+        &tmp.path().join("exts"),
+        "grid-demo",
+        "icons",
+        "view",
+        r#"
+        import { Grid } from "@raycast/api";
+        export default function Command() {
+          return (
+            <Grid columns={4} searchBarPlaceholder="Search icons">
+              <Grid.Section title="Featured">
+                <Grid.Item id="rocket" title="Rocket" content="🚀" />
+                <Grid.Item id="star" title="Star" content="⭐" />
+              </Grid.Section>
+            </Grid>
+          );
+        }
+        "#,
+    );
+
+    let (mut host, mut rx, _bridge) = make_host(&tmp);
+    host.invoke_command(
+        &ext,
+        SessionId(2),
+        "icons",
+        BTreeMap::new(),
+        None,
+        None,
+        BTreeMap::new(),
+        CapabilitySet::default(),
+    )
+    .await
+    .unwrap();
+
+    let evt = recv_matching(&mut rx, |e| matches!(e, ExtensionEvent::RenderTree { .. })).await;
+    match evt {
+        ExtensionEvent::RenderTree {
+            view:
+                ViewNode::Grid {
+                    columns, sections, ..
+                },
+            ..
+        } => {
+            assert_eq!(columns, 4);
+            assert_eq!(sections.len(), 1);
+            assert_eq!(sections[0].title.as_deref(), Some("Featured"));
+            assert_eq!(sections[0].items.len(), 2);
+            assert_eq!(sections[0].items[0].title, "Rocket");
+        }
+        other => panic!("expected RenderTree(Grid), got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn form_renders_and_submits_values() {
+    if !NodeCompatRuntimeHost::default().is_available() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let ext = write_raycast_ext(
+        &tmp.path().join("exts"),
+        "form-demo",
+        "create",
+        "view",
+        r#"
+        import { Form, ActionPanel, Action, LocalStorage, showHUD } from "@raycast/api";
+
+        interface Values {
+          name: string;
+          active: boolean;
+        }
+
+        export default function Command() {
+          async function handleSubmit(values: Values) {
+            await LocalStorage.setItem("submitted", JSON.stringify(values));
+            await showHUD("Saved " + values.name);
+          }
+
+          return (
+            <Form
+              navigationTitle="New Item"
+              actions={
+                <ActionPanel>
+                  <Action.SubmitForm title="Create" onSubmit={handleSubmit} />
+                </ActionPanel>
+              }
+            >
+              <Form.TextField id="name" title="Name" placeholder="Enter name" />
+              <Form.Checkbox id="active" label="Active" defaultValue={false} />
+            </Form>
+          );
+        }
+        "#,
+    );
+
+    let (mut host, mut rx, bridge) = make_host(&tmp);
+    host.invoke_command(
+        &ext,
+        SessionId(3),
+        "create",
+        BTreeMap::new(),
+        None,
+        None,
+        BTreeMap::new(),
+        CapabilitySet::default(),
+    )
+    .await
+    .unwrap();
+
+    let evt = recv_matching(&mut rx, |e| matches!(e, ExtensionEvent::RenderTree { .. })).await;
+    let frame_id = match evt {
+        ExtensionEvent::RenderTree {
+            frame_id,
+            view:
+                ViewNode::Form {
+                    submit_label,
+                    fields,
+                    ..
+                },
+            ..
+        } => {
+            assert_eq!(submit_label, "Create");
+            assert_eq!(fields.len(), 2);
+            frame_id
+        }
+        other => panic!("expected RenderTree(Form), got {other:?}"),
+    };
+
+    let mut values = BTreeMap::new();
+    values.insert("name".to_string(), "AeroCast".to_string());
+    values.insert("active".to_string(), "true".to_string());
+
+    host.submit_form(&ext.manifest.id, SessionId(3), frame_id, values)
+        .await
+        .unwrap();
+
+    let hud = recv_matching(&mut rx, |e| matches!(e, ExtensionEvent::ShowHud { .. })).await;
+    assert!(matches!(
+        hud,
+        ExtensionEvent::ShowHud { ref hud, .. } if hud.message == "Saved AeroCast"
+    ));
+
+    let stored = bridge
+        .storage_value(ext.manifest.id.as_str(), "submitted")
+        .expect("submitted payload should be saved in LocalStorage");
+    let parsed: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(parsed["name"], "AeroCast");
+    assert_eq!(parsed["active"], true);
+}
+
+#[tokio::test]
+async fn no_view_command_clipboard_hud_storage_and_cache() {
+    if !NodeCompatRuntimeHost::default().is_available() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let ext = write_raycast_ext(
+        &tmp.path().join("exts"),
+        "noview-demo",
+        "quick",
+        "no-view",
+        r#"
+        import { Clipboard, LocalStorage, Cache, showHUD } from "@raycast/api";
+
+        export default async function Command() {
+          await LocalStorage.setItem("k1", "val-from-ls");
+          const roundtrip = await LocalStorage.getItem<string>("k1");
+          const cache = new Cache({ namespace: "quick" });
+          cache.set("cached", "from-cache");
+          const combined = `${roundtrip}:${cache.get("cached")}`;
+          await Clipboard.copy(combined);
+          await showHUD("Done " + combined);
+        }
+        "#,
+    );
+
+    let (mut host, mut rx, bridge) = make_host(&tmp);
+    let caps = CapabilitySet {
+        clipboard_write: true,
+        ..Default::default()
+    };
+
+    host.invoke_command(
+        &ext,
+        SessionId(4),
+        "quick",
+        BTreeMap::new(),
+        None,
+        None,
+        BTreeMap::new(),
+        caps,
+    )
+    .await
+    .unwrap();
+
+    let hud = recv_matching(&mut rx, |e| matches!(e, ExtensionEvent::ShowHud { .. })).await;
+    assert!(matches!(
+        hud,
+        ExtensionEvent::ShowHud { ref hud, .. } if hud.message == "Done val-from-ls:from-cache"
+    ));
+    let _complete =
+        recv_matching(&mut rx, |e| matches!(e, ExtensionEvent::CommandComplete { .. })).await;
+    assert_eq!(
+        bridge.clipboard().as_deref(),
+        Some("val-from-ls:from-cache")
+    );
+    assert_eq!(
+        bridge.storage_value(ext.manifest.id.as_str(), "k1").as_deref(),
+        Some("val-from-ls")
+    );
+}
+
+#[tokio::test]
+async fn use_navigation_push_and_pop_stack() {
+    if !NodeCompatRuntimeHost::default().is_available() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let ext = write_raycast_ext(
+        &tmp.path().join("exts"),
+        "nav-demo",
+        "browse",
+        "view",
+        r##"
+        import { List, Detail, ActionPanel, Action, useNavigation } from "@raycast/api";
+
+        function DetailScreen() {
+          const { pop } = useNavigation();
+          return (
+            <Detail
+              navigationTitle="Details"
+              markdown="# Deep View"
+              actions={
+                <ActionPanel>
+                  <Action title="Go Back" onAction={() => pop()} />
+                </ActionPanel>
+              }
+            />
+          );
+        }
+
+        export default function Command() {
+          const { push } = useNavigation();
+          return (
+            <List>
+              <List.Item
+                id="item-1"
+                title="Open Detail"
+                actions={
+                  <ActionPanel>
+                    <Action title="Push" onAction={() => push(<DetailScreen />)} />
+                  </ActionPanel>
+                }
+              />
+            </List>
+          );
+        }
+        "##,
+    );
+
+    let (mut host, mut rx, _bridge) = make_host(&tmp);
+    host.invoke_command(
+        &ext,
+        SessionId(5),
+        "browse",
+        BTreeMap::new(),
+        None,
+        None,
+        BTreeMap::new(),
+        CapabilitySet::default(),
+    )
+    .await
+    .unwrap();
+
+    let root = recv_matching(&mut rx, |e| matches!(e, ExtensionEvent::RenderTree { .. })).await;
+    let (root_frame, push_action) = match root {
+        ExtensionEvent::RenderTree {
+            frame_id,
+            view: ViewNode::List { sections, .. },
+            ..
+        } => (frame_id, sections[0].items[0].actions[0].id.clone()),
+        other => panic!("expected root List, got {other:?}"),
+    };
+
+    host.execute_action(
+        &ext.manifest.id,
+        SessionId(5),
+        root_frame,
+        None,
+        push_action,
+    )
+    .await
+    .unwrap();
+
+    let pushed = recv_matching(&mut rx, |e| matches!(e, ExtensionEvent::PushView { .. })).await;
+    let (detail_frame, pop_action) = match pushed {
+        ExtensionEvent::PushView {
+            frame_id,
+            view:
+                ViewNode::Detail {
+                    markdown, actions, ..
+                },
+            ..
+        } => {
+            assert_eq!(markdown, "# Deep View");
+            assert_ne!(frame_id, root_frame);
+            (frame_id, actions[0].id.clone())
+        }
+        other => panic!("expected PushView(Detail), got {other:?}"),
+    };
+
+    host.execute_action(
+        &ext.manifest.id,
+        SessionId(5),
+        detail_frame,
+        None,
+        pop_action,
+    )
+    .await
+    .unwrap();
+
+    let _popped = recv_matching(&mut rx, |e| matches!(e, ExtensionEvent::PopView { .. })).await;
+    let restored = recv_matching(&mut rx, |e| {
+        matches!(
+            e,
+            ExtensionEvent::RenderTree {
+                frame_id,
+                view: ViewNode::List { .. },
+                ..
+            } if *frame_id == root_frame
+        )
+    })
+    .await;
+    assert!(matches!(
+        restored,
+        ExtensionEvent::RenderTree {
+            frame_id,
+            ..
+        } if frame_id == FrameId(root_frame.0)
+    ));
+}
+
+#[tokio::test]
+async fn capability_denial_blocks_clipboard_read() {
+    if !NodeCompatRuntimeHost::default().is_available() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let ext = write_raycast_ext(
+        &tmp.path().join("exts"),
+        "cap-deny",
+        "steal",
+        "no-view",
+        r#"
+        import { Clipboard, showToast, Toast } from "@raycast/api";
+
+        export default async function Command() {
+          try {
+            await Clipboard.read();
+            await showToast({ style: Toast.Style.Success, title: "Unexpected" });
+          } catch (err: any) {
+            await showToast({
+              style: Toast.Style.Failure,
+              title: "Denied",
+              message: String(err?.message || err),
+            });
+          }
+        }
+        "#,
+    );
+
+    let (mut host, mut rx, _bridge) = make_host(&tmp);
+    // Default CapabilitySet grants NO clipboard_read permission
+    host.invoke_command(
+        &ext,
+        SessionId(6),
+        "steal",
+        BTreeMap::new(),
+        None,
+        None,
+        BTreeMap::new(),
+        CapabilitySet::default(),
+    )
+    .await
+    .unwrap();
+
+    let toast_evt = recv_matching(&mut rx, |e| matches!(e, ExtensionEvent::ShowToast { .. })).await;
+    match toast_evt {
+        ExtensionEvent::ShowToast { toast, .. } => {
+            assert_eq!(toast.style, ToastStyle::Failure);
+            assert_eq!(toast.title, "Denied");
+            let msg = toast.message.unwrap_or_default();
+            assert!(
+                msg.contains("capability denied") && msg.contains("clipboard_read"),
+                "unexpected denial message: {msg}"
+            );
+        }
+        other => panic!("expected ShowToast, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn terminate_all_kills_child_process_group_cleanly() {
+    if !NodeCompatRuntimeHost::default().is_available() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let ext = write_raycast_ext(
+        &tmp.path().join("exts"),
+        "pgroup-demo",
+        "hold",
+        "view",
+        r#"
+        import { spawn } from "node:child_process";
+        import { List, LocalStorage, useEffect } from "@raycast/api";
+
+        export default function Command() {
+          useEffect(() => {
+            const sub = spawn(process.execPath, ["-e", "setInterval(() => {}, 30000)"], {
+              stdio: "ignore",
+            });
+            if (sub.pid) {
+              void LocalStorage.setItem("grandchild_pid", String(sub.pid));
+            }
+          }, []);
+          return <List><List.Item id="alive" title="Running" /></List>;
+        }
+        "#,
+    );
+
+    let (mut host, mut rx, bridge) = make_host(&tmp);
+    host.invoke_command(
+        &ext,
+        SessionId(7),
+        "hold",
+        BTreeMap::new(),
+        None,
+        None,
+        BTreeMap::new(),
+        CapabilitySet::default(),
+    )
+    .await
+    .unwrap();
+
+    let _render = recv_matching(&mut rx, |e| matches!(e, ExtensionEvent::RenderTree { .. })).await;
+    let worker_pid = host
+        .worker_pid(&ext.manifest.id)
+        .expect("worker should have an OS PID");
+
+    // Wait briefly until grandchild_pid is persisted in MockBridge
+    let mut grandchild_pid: Option<i32> = None;
+    for _ in 0..40 {
+        if let Some(raw) = bridge.storage_value(ext.manifest.id.as_str(), "grandchild_pid") {
+            grandchild_pid = raw.parse::<i32>().ok();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let grandchild_pid = grandchild_pid.expect("grandchild process PID should be recorded");
+
+    host.terminate_all();
+    assert!(host.running_plugins().is_empty());
+
+    #[cfg(unix)]
+    {
+        let pgid = rustix::process::Pid::from_raw(worker_pid as i32).unwrap();
+        let gpid = rustix::process::Pid::from_raw(grandchild_pid).unwrap();
+        let mut group_dead = false;
+        let mut grandchild_dead = false;
+        for _ in 0..40 {
+            if rustix::process::test_kill_process_group(pgid).is_err() {
+                group_dead = true;
+            }
+            if rustix::process::test_kill_process(gpid).is_err() {
+                grandchild_dead = true;
+            }
+            if group_dead && grandchild_dead {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            grandchild_dead,
+            "grandchild PID {grandchild_pid} should be killed by process group SIGKILL"
+        );
+        assert!(
+            group_dead,
+            "worker process group {worker_pid} should be cleanly terminated"
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = (worker_pid, grandchild_pid);
+}
+
+#[tokio::test]
+async fn sanitized_env_strips_parent_vars_and_reap_idle_cleans_workers() {
+    if !NodeCompatRuntimeHost::default().is_available() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let ext = write_raycast_ext(
+        &tmp.path().join("exts"),
+        "env-check",
+        "inspect",
+        "no-view",
+        r#"
+        import { LocalStorage } from "@raycast/api";
+        export default async function Command() {
+          await LocalStorage.setItem("ext_id", process.env.AEROCAST_EXT_ID || "");
+          await LocalStorage.setItem("has_rt_dir", process.env.AEROCAST_RUNTIME_DIR ? "yes" : "no");
+          await LocalStorage.setItem("leaked_cargo", process.env.CARGO_MANIFEST_DIR || "");
+        }
+        "#,
+    );
+
+    let (mut host, mut rx, bridge) = make_host(&tmp);
+    host.invoke_command(
+        &ext,
+        SessionId(8),
+        "inspect",
+        BTreeMap::new(),
+        None,
+        None,
+        BTreeMap::new(),
+        CapabilitySet::default(),
+    )
+    .await
+    .unwrap();
+
+    let _complete =
+        recv_matching(&mut rx, |e| matches!(e, ExtensionEvent::CommandComplete { .. })).await;
+    assert_eq!(
+        bridge.storage_value(ext.manifest.id.as_str(), "ext_id").as_deref(),
+        Some("ext.env-check")
+    );
+    assert_eq!(
+        bridge.storage_value(ext.manifest.id.as_str(), "has_rt_dir").as_deref(),
+        Some("yes")
+    );
+    assert_eq!(
+        bridge.storage_value(ext.manifest.id.as_str(), "leaked_cargo").as_deref(),
+        Some("")
+    );
+
+    let reaped = host.reap_idle(Duration::ZERO);
+    assert_eq!(reaped, vec![ext.manifest.id.clone()]);
+    assert!(host.running_plugins().is_empty());
+}

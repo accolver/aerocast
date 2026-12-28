@@ -21,17 +21,48 @@ use cast_plugin_api::{
 use cast_protocol::{
     Accessory, ActionId, ActionNode, IconSpec, ItemId, ListItem, StableCommandKey,
 };
-use cast_script::{parse_script_header, ScriptMode};
+use cast_script::{ScriptMode, parse_script_header};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 pub mod clipboard;
 
+mod config_edit;
 #[cfg(test)]
 mod file_tests;
 mod files;
 mod markets;
+use config_edit::edit_config;
+
+mod ai;
+mod browser;
+mod calc_history;
+mod calendar;
+mod camera;
+mod contacts;
+mod datetime;
+mod dev;
+mod dictionary;
+mod favorites;
+mod focus;
+mod math;
+mod menu_items;
+mod notes;
+mod numbers;
+mod pipelines;
+mod raycast;
+mod repositories;
+pub mod screenshots;
+mod settings;
+mod shortcuts;
+mod store;
+mod sync;
+mod themes;
+mod translate;
+mod uninstaller;
+mod windows;
+mod workspaces;
 
 pub mod snippets;
 pub use snippets::SnippetsPlugin;
@@ -54,13 +85,10 @@ pub fn builtins_with_snippets(
     config: AeroCastConfig,
     snippets: SnippetsPlugin,
 ) -> Vec<Box<dyn BuiltinPlugin>> {
-    vec![
+    let mut providers: Vec<Box<dyn BuiltinPlugin>> = vec![
         Box::new(AppsPlugin {
             backend: Arc::clone(&backend),
         }),
-        Box::new(CalcPlugin(config.search.default_currency.clone())),
-        Box::new(markets::Market::Currencies(config.search.default_currency.clone())),
-        Box::new(markets::Market::Stocks(config.search.default_currency.clone())),
         Box::new(files::FilesPlugin(backend.clone())),
         Box::new(clipboard::Clipboard(config.clipboard.enabled)),
         Box::new(QuicklinksPlugin {
@@ -71,9 +99,52 @@ pub fn builtins_with_snippets(
         }),
         Box::new(snippets),
         Box::new(EmojiPlugin),
-        Box::new(AeroGridPlugin { config }),
-        Box::new(SystemPlugin { backend }),
-    ]
+        Box::new(AeroGridPlugin {
+            config: config.clone(),
+        }),
+        Box::new(SystemPlugin {
+            backend: backend.clone(),
+        }),
+    ];
+    let rates = markets::rates(&config);
+    providers.extend(markets::plugins_with_rates(&config, rates.clone()));
+    providers.push(calc_history::plugin_with_rates(
+        &config,
+        backend.clone(),
+        rates,
+    ));
+    for factory in [
+        ai::plugin,
+        browser::plugin,
+        calendar::plugin,
+        camera::plugin,
+        contacts::plugin,
+        datetime::plugin,
+        dev::plugin,
+        dictionary::plugin,
+        favorites::plugin,
+        focus::plugin,
+        math::plugin,
+        menu_items::plugin,
+        notes::plugin,
+        numbers::plugin,
+        pipelines::plugin,
+        raycast::plugin,
+        repositories::plugin,
+        screenshots::plugin,
+        shortcuts::plugin,
+        store::plugin,
+        sync::plugin,
+        themes::plugin,
+        translate::plugin,
+        uninstaller::plugin,
+        windows::plugin,
+        workspaces::plugin,
+    ] {
+        providers.push(factory(&config, backend.clone()));
+    }
+    providers.push(settings::plugin(&config, backend, &providers));
+    providers
 }
 
 fn builtin_manifest(
@@ -239,7 +310,7 @@ impl BuiltinPlugin for AppsPlugin {
 }
 
 /// Tier-0 Plugin: `builtin.calc`
-pub struct CalcPlugin(pub String);
+pub struct CalcPlugin(pub String, pub markets::Rates);
 
 impl BuiltinPlugin for CalcPlugin {
     fn manifest(&self) -> PluginManifest {
@@ -262,42 +333,64 @@ impl BuiltinPlugin for CalcPlugin {
     }
 
     fn inline_query(&self, query: &str, wall_now: SimWallTime) -> Option<InlineProviderResult> {
-        let res = cast_calc::eval_with_currency(query, wall_now, &self.0)?;
-        let key = StableCommandKey::new("builtin.calc", "inline");
-        Some(InlineProviderResult {
-            plugin_id: PluginId::new("builtin.calc"),
-            item: ListItem {
-                id: ItemId("inline:builtin.calc".into()),
-                stable_key: key,
-                title: format!("= {}", res.formatted),
-                subtitle: Some(res.expression),
-                icon: IconSpec::Badge {
-                    text: "=".into(),
-                    accent: "#6366F1".into(),
-                },
-                accessories: vec![Accessory {
-                    text: res.category,
-                    tag: true,
-                }],
-                actions: vec![
-                    ActionNode {
-                        id: ActionId("copy".into()),
-                        title: "Copy Answer".into(),
-                        shortcut: Some("Enter".into()),
-                        destructive: false,
-                        section: None,
-                    },
-                    ActionNode {
-                        id: ActionId("paste".into()),
-                        title: "Paste Answer".into(),
-                        shortcut: Some("Mod+Enter".into()),
-                        destructive: false,
-                        section: None,
-                    },
-                ],
+        let res = self.1.eval(query, wall_now, &self.0)?;
+        Some(inline_answer("builtin.calc", res))
+    }
+}
+
+/// Apply the display preference without changing the canonical answer used
+/// by copy, paste, or a later `ans` expression.
+pub fn format_answer(config: &AeroCastConfig, answer: &mut InlineProviderResult) {
+    if let Some(value) = answer.item.title.strip_prefix("= ")
+        && let Some(display) = numbers::format_result(
+            config,
+            value,
+            &answer.copy_value,
+            answer
+                .item
+                .accessories
+                .first()
+                .map_or("", |a| a.text.as_str()),
+        )
+    {
+        answer.item.title = format!("= {display}");
+    }
+}
+
+fn inline_answer(id: &str, res: cast_calc::CalcResult) -> InlineProviderResult {
+    InlineProviderResult {
+        plugin_id: PluginId::new(id),
+        item: ListItem {
+            id: ItemId(format!("inline:{id}")),
+            stable_key: StableCommandKey::new(id, "inline"),
+            title: format!("= {}", res.formatted),
+            subtitle: Some(res.expression),
+            icon: IconSpec::Badge {
+                text: "=".into(),
+                accent: "#6366F1".into(),
             },
-            copy_value: res.copy_value,
-        })
+            accessories: vec![Accessory {
+                text: res.category,
+                tag: true,
+            }],
+            actions: vec![
+                ActionNode {
+                    id: ActionId("copy".into()),
+                    title: "Copy Answer".into(),
+                    shortcut: Some("Enter".into()),
+                    destructive: false,
+                    section: None,
+                },
+                ActionNode {
+                    id: ActionId("paste".into()),
+                    title: "Paste Answer".into(),
+                    shortcut: Some("Mod+Enter".into()),
+                    destructive: false,
+                    section: None,
+                },
+            ],
+        },
+        copy_value: res.copy_value,
     }
 }
 
@@ -488,10 +581,26 @@ impl BuiltinPlugin for AeroGridPlugin {
         }
 
         let cmds = [
-            ("switch-window", "AeroGrid: Switch Window", "Fuzzy search managed windows"),
-            ("switch-workspace", "AeroGrid: Switch Workspace", "Jump to an AeroGrid workspace"),
-            ("balance-sizes", "AeroGrid: Balance Window Sizes", "Equalize splits in current workspace"),
-            ("reload-config", "AeroGrid: Reload Config", "Reload ~/.aerogrid.toml"),
+            (
+                "switch-window",
+                "AeroGrid: Switch Window",
+                "Fuzzy search managed windows",
+            ),
+            (
+                "switch-workspace",
+                "AeroGrid: Switch Workspace",
+                "Jump to an AeroGrid workspace",
+            ),
+            (
+                "balance-sizes",
+                "AeroGrid: Balance Window Sizes",
+                "Equalize splits in current workspace",
+            ),
+            (
+                "reload-config",
+                "AeroGrid: Reload Config",
+                "Reload ~/.aerogrid.toml",
+            ),
         ];
 
         cmds.into_iter()
@@ -547,7 +656,15 @@ const MACOS_SETTINGS_PANES: &[SettingsPane] = &[
     SettingsPane {
         id: "settings-software-update",
         title: "Software Update",
-        keywords: &["update", "upgrade", "macos", "os", "patch", "version", "system settings"],
+        keywords: &[
+            "update",
+            "upgrade",
+            "macos",
+            "os",
+            "patch",
+            "version",
+            "system settings",
+        ],
         url: "x-apple.systempreferences:com.apple.Software-Update-Settings.extension",
     },
     SettingsPane {
@@ -571,13 +688,28 @@ const MACOS_SETTINGS_PANES: &[SettingsPane] = &[
     SettingsPane {
         id: "settings-sound",
         title: "Sound",
-        keywords: &["audio", "volume", "microphone", "mic", "speakers", "output", "input"],
+        keywords: &[
+            "audio",
+            "volume",
+            "microphone",
+            "mic",
+            "speakers",
+            "output",
+            "input",
+        ],
         url: "x-apple.systempreferences:com.apple.Sound-Settings.extension",
     },
     SettingsPane {
         id: "settings-displays",
         title: "Displays",
-        keywords: &["monitor", "screen", "resolution", "brightness", "night shift", "refresh rate"],
+        keywords: &[
+            "monitor",
+            "screen",
+            "resolution",
+            "brightness",
+            "night shift",
+            "refresh rate",
+        ],
         url: "x-apple.systempreferences:com.apple.Displays-Settings.extension",
     },
     SettingsPane {
@@ -595,7 +727,13 @@ const MACOS_SETTINGS_PANES: &[SettingsPane] = &[
     SettingsPane {
         id: "settings-keyboard",
         title: "Keyboard",
-        keywords: &["shortcuts", "hotkeys", "keybindings", "input sources", "dictation"],
+        keywords: &[
+            "shortcuts",
+            "hotkeys",
+            "keybindings",
+            "input sources",
+            "dictation",
+        ],
         url: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension",
     },
     SettingsPane {
@@ -619,7 +757,15 @@ const MACOS_SETTINGS_PANES: &[SettingsPane] = &[
     SettingsPane {
         id: "settings-privacy",
         title: "Privacy & Security",
-        keywords: &["permissions", "accessibility", "screen recording", "camera", "microphone", "filevault", "gatekeeper"],
+        keywords: &[
+            "permissions",
+            "accessibility",
+            "screen recording",
+            "camera",
+            "microphone",
+            "filevault",
+            "gatekeeper",
+        ],
         url: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension",
     },
     SettingsPane {
@@ -655,7 +801,14 @@ const MACOS_SETTINGS_PANES: &[SettingsPane] = &[
     SettingsPane {
         id: "settings-desktop-dock",
         title: "Desktop & Dock",
-        keywords: &["dock", "stage manager", "hot corners", "mission control", "spaces", "menubar"],
+        keywords: &[
+            "dock",
+            "stage manager",
+            "hot corners",
+            "mission control",
+            "spaces",
+            "menubar",
+        ],
         url: "x-apple.systempreferences:com.apple.Desktop-Settings.extension",
     },
     SettingsPane {
@@ -705,18 +858,45 @@ impl BuiltinPlugin for SystemPlugin {
 
     fn root_items(&self) -> Vec<CatalogEntry> {
         let items = [
-            ("doctor", "AeroCast Doctor", "Inspect platform capabilities, plugins, and IPC health"),
-            ("plugins", "Installed Plugins", "View loaded Tier 0–3 plugins and capabilities"),
+            (
+                "doctor",
+                "AeroCast Doctor",
+                "Inspect platform capabilities, plugins, and IPC health",
+            ),
+            (
+                "plugins",
+                "Installed Plugins",
+                "View loaded Tier 0–3 plugins and capabilities",
+            ),
+            (
+                "battery-status",
+                "Battery Status",
+                "Show current battery charge and power state",
+            ),
+            (
+                "eject-disks",
+                "Eject Disks",
+                "Choose a removable volume to unmount and eject",
+            ),
         ];
         let mut entries: Vec<CatalogEntry> = items
             .into_iter()
-            .chain(system::COMMANDS.iter().map(|&(id, title, subtitle, _)| (id, title, subtitle)))
+            .chain(
+                system::COMMANDS
+                    .iter()
+                    .map(|&(id, title, subtitle, _)| (id, title, subtitle)),
+            )
             .map(|(id, title, subtitle)| CatalogEntry {
                 stable_key: StableCommandKey::new("builtin.system", id),
                 plugin_id: PluginId::new("builtin.system"),
                 title: title.into(),
                 subtitle: Some(subtitle.into()),
-                keywords: vec!["aerocast".into(), "settings".into(), id.into(), subtitle.into()],
+                keywords: vec![
+                    "aerocast".into(),
+                    "settings".into(),
+                    id.into(),
+                    subtitle.into(),
+                ],
                 icon: IconSpec::Badge {
                     text: "AC".into(),
                     accent: "#F59E0B".into(),
@@ -758,15 +938,48 @@ impl BuiltinPlugin for SystemPlugin {
         entries
     }
 
+    fn search_on_empty(&self) -> bool {
+        true
+    }
+
+    fn search_placeholder(&self, key: &StableCommandKey, action: &str) -> Option<&'static str> {
+        (key.as_str() == "builtin.system:eject-disks" && action == "run")
+            .then_some("Choose a removable disk to eject…")
+    }
+
+    fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<CatalogEntry>, String> {
+        system::search_disks(self.backend.as_ref(), query, limit, cancelled)
+    }
+
     fn execute(
         &self,
         stable_key: &StableCommandKey,
         action_id: &str,
-        _payload: &BTreeMap<String, String>,
+        payload: &BTreeMap<String, String>,
+        fallback_text: Option<&str>,
+    ) -> PluginActionOutcome {
+        self.execute_cancellable(stable_key, action_id, payload, fallback_text, &|| false)
+    }
+
+    fn execute_cancellable(
+        &self,
+        stable_key: &StableCommandKey,
+        action_id: &str,
+        payload: &BTreeMap<String, String>,
         _fallback_text: Option<&str>,
+        cancelled: &dyn Fn() -> bool,
     ) -> PluginActionOutcome {
         if stable_key.plugin_id() != Some("builtin.system") {
             return PluginActionOutcome::Error("unknown system command".into());
+        }
+        if action_id == "eject-disk" {
+            let disk = payload.get("disk").map(String::as_str).unwrap_or("");
+            return system::eject_disk_outcome(self.backend.as_ref(), disk, cancelled);
         }
         match stable_key.command_id() {
             Some("doctor") => PluginActionOutcome::PushDetail {
@@ -782,14 +995,13 @@ impl BuiltinPlugin for SystemPlugin {
                     ("Version".into(), env!("CARGO_PKG_VERSION").into()),
                 ],
             },
-            Some("plugins") => PluginActionOutcome::PushDetail {
-                title: "Loaded Plugins".into(),
-                markdown: "# Registered Plugins\n\n- `builtin.apps` (Tier 0 — Applications)\n- `builtin.calc` (Tier 0 — Calculator & Units)\n- `builtin.quicklinks` (Tier 0 — Quicklinks)\n- `builtin.aerogrid` (Tier 0 — AeroGrid IPC)\n- `builtin.system` (Tier 0 — System & Diagnostics)\n\nExternal plugins in `~/.config/aerocast/plugins/` are indexed statically at boot and activated lazily on demand.\n".into(),
-                metadata: vec![
-                    ("Protocol".into(), "aerocast-plugin-v1".into()),
-                    ("Zero-Boot".into(), "Active (I11)".into()),
-                ],
+            Some("battery-status") => {
+                system::battery_status_outcome(self.backend.as_ref(), cancelled)
+            }
+            Some("eject-disks") => PluginActionOutcome::PushSearch {
+                placeholder: "Choose a removable disk to eject…".into(),
             },
+            Some("confetti") => system::confetti_outcome(),
             Some(id)
                 if self.backend.profile() == cast_platform::OsProfile::Macos
                     && action_id == "open" =>
@@ -808,7 +1020,6 @@ impl BuiltinPlugin for SystemPlugin {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -822,12 +1033,21 @@ mod tests {
         for name in ["alpha", "bravo"] {
             let dir = root.path().join(name);
             std::fs::create_dir(&dir).unwrap();
-            std::fs::write(dir.join("run.sh"),
-                format!("# @raycast.schemaVersion 1\n# @raycast.title {name}\n# @raycast.mode compact\n")).unwrap();
+            std::fs::write(
+                dir.join("run.sh"),
+                format!(
+                    "# @raycast.schemaVersion 1\n# @raycast.title {name}\n# @raycast.mode compact\n"
+                ),
+            )
+            .unwrap();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(dir.join("run.sh"),std::fs::Permissions::from_mode(0o700)).unwrap();
+                std::fs::set_permissions(
+                    dir.join("run.sh"),
+                    std::fs::Permissions::from_mode(0o700),
+                )
+                .unwrap();
             }
             config
                 .scripts
@@ -882,7 +1102,10 @@ mod tests {
             assert!(p.manifest().validate().is_ok());
             assert!(p.manifest().id.is_builtin());
         }
-        let calc = plugins.iter().find(|p| p.manifest().id.as_str() == "builtin.calc").unwrap();
+        let calc = plugins
+            .iter()
+            .find(|p| p.manifest().id.as_str() == "builtin.calc")
+            .unwrap();
         let res = calc.inline_query("120 lb to kg", SimWallTime(0)).unwrap();
         assert!(res.item.title.contains("54.4311"));
     }
@@ -894,14 +1117,24 @@ mod tests {
         let mut payload = BTreeMap::new();
         payload.insert("url".into(), "javascript:alert(1)".into());
         assert!(matches!(
-            ql.execute(&StableCommandKey::new("builtin.quicklinks", "bad"), "open", &payload, Some("x")),
+            ql.execute(
+                &StableCommandKey::new("builtin.quicklinks", "bad"),
+                "open",
+                &payload,
+                Some("x")
+            ),
             PluginActionOutcome::Error(_)
         ));
 
         let mut path_payload = BTreeMap::new();
         path_payload.insert("path".into(), "~/dev/{argument name=\"query\"}".into());
         assert!(matches!(
-            ql.execute(&StableCommandKey::new("builtin.quicklinks", "p"), "open", &path_payload, Some("../../etc/passwd")),
+            ql.execute(
+                &StableCommandKey::new("builtin.quicklinks", "p"),
+                "open",
+                &path_payload,
+                Some("../../etc/passwd")
+            ),
             PluginActionOutcome::Error(_)
         ));
     }
@@ -952,12 +1185,11 @@ mod tests {
         let linux_plugin = SystemPlugin {
             backend: linux_backend,
         };
-        assert!(
-            !linux_plugin
-                .root_items()
-                .iter()
-                .any(|item| item.stable_key.command_id().is_some_and(|id| id.starts_with("settings-")))
-        );
+        assert!(!linux_plugin.root_items().iter().any(|item| {
+            item.stable_key
+                .command_id()
+                .is_some_and(|id| id.starts_with("settings-"))
+        }));
         assert!(matches!(
             linux_plugin.execute(&key, "open", &BTreeMap::new(), None),
             PluginActionOutcome::Error(_)

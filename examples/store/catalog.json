@@ -1,0 +1,14 @@
+[
+  {
+    "id": "utc",
+    "version": 1,
+    "blake3": "71d3333da49ac0b9e2f11c8e6531f982a99a16552dee739b1e3f5091d0c41774",
+    "source": "#!/bin/sh\n# @raycast.schemaVersion 1\n# @raycast.title Show UTC Timestamp\n# @raycast.mode compact\n# @raycast.needsConfirmation true\ndate -u '+%Y-%m-%dT%H:%M:%SZ'\n"
+  },
+  {
+    "id": "disk",
+    "version": 1,
+    "blake3": "338c990abc28855576d5de03f06c689f9e1d57c993cd1d596808f24b0a935215",
+    "source": "#!/bin/sh\n# @raycast.schemaVersion 1\n# @raycast.title Home Disk Usage\n# @raycast.mode fullOutput\n# @raycast.needsConfirmation true\ndf -h \"$HOME\"\n"
+  }
+]

@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use zeroize::Zeroizing;
 pub mod clipboard;
+pub mod hotkey;
 
 pub mod system;
 
@@ -167,6 +168,15 @@ pub struct InstalledApp {
     pub keywords: Vec<String>,
 }
 
+/// One menu item from the currently active application's menu bar hierarchy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppMenuItem {
+    pub path: Vec<String>,
+    pub title: String,
+    pub shortcut: Option<String>,
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClipboardSensitivity {
@@ -305,6 +315,42 @@ pub trait PlatformBackend: Send + Sync {
         text: &str,
         echo_nonce: [u8; 16],
     ) -> Result<PasteOutcome, PlatformError>;
+    /// Read currently selected text from the frontmost application (AX/primary selection).
+    fn selected_text(&self) -> Result<String, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "selected text is unavailable on this backend".into(),
+        ))
+    }
+    /// Read currently selected file paths from Finder or the active file manager.
+    fn selected_finder_items(&self) -> Result<Vec<PathBuf>, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "file manager selection is unavailable on this backend".into(),
+        ))
+    }
+    /// Enumerate menu bar items of the frontmost application.
+    fn app_menu_items(&self) -> Result<Vec<AppMenuItem>, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "application menu search is unavailable on this backend".into(),
+        ))
+    }
+    /// Invoke a menu bar item by its breadcrumb path on the frontmost application.
+    fn invoke_app_menu_item(&self, _path: &[String]) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported(
+            "application menu invocation is unavailable on this backend".into(),
+        ))
+    }
+    /// Sample a pixel color from the screen via a native eyedropper (`#RRGGBB`).
+    fn pick_screen_color(&self) -> Result<String, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "screen eyedropper is unavailable on this backend".into(),
+        ))
+    }
+    /// Safely move user-owned paths to the OS Trash (never `rm -rf`).
+    fn trash_paths(&self, _paths: &[PathBuf]) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported(
+            "trash operation is unavailable on this backend".into(),
+        ))
+    }
     fn is_session_locked(&self) -> bool;
 
     /// None means unavailable: purge the session, but never claim a verified lock.
@@ -341,6 +387,12 @@ pub struct MockPlatformBackend {
     pub clipboard_write_unavailable: bool,
     pub fail_clipboard_write: Mutex<bool>,
     pub locked: Mutex<bool>,
+    pub selected_text: Mutex<Option<String>>,
+    pub selected_finder_items: Mutex<Vec<PathBuf>>,
+    pub menu_items: Mutex<Vec<AppMenuItem>>,
+    pub invoked_menu_items: Mutex<Vec<Vec<String>>>,
+    pub picked_color: Mutex<Option<String>>,
+    pub trashed_paths: Mutex<Vec<PathBuf>>,
 }
 
 impl MockPlatformBackend {
@@ -437,6 +489,46 @@ impl PlatformBackend for MockPlatformBackend {
                 reason: "synthetic paste unavailable".into(),
             })
         }
+    }
+
+    fn selected_text(&self) -> Result<String, PlatformError> {
+        self.selected_text
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| PlatformError::Failed("no text selected".into()))
+    }
+
+    fn selected_finder_items(&self) -> Result<Vec<PathBuf>, PlatformError> {
+        Ok(self.selected_finder_items.lock().unwrap().clone())
+    }
+
+    fn app_menu_items(&self) -> Result<Vec<AppMenuItem>, PlatformError> {
+        Ok(self.menu_items.lock().unwrap().clone())
+    }
+
+    fn invoke_app_menu_item(&self, path: &[String]) -> Result<(), PlatformError> {
+        self.invoked_menu_items
+            .lock()
+            .unwrap()
+            .push(path.to_vec());
+        Ok(())
+    }
+
+    fn pick_screen_color(&self) -> Result<String, PlatformError> {
+        self.picked_color
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| PlatformError::Failed("color picker cancelled".into()))
+    }
+
+    fn trash_paths(&self, paths: &[PathBuf]) -> Result<(), PlatformError> {
+        self.trashed_paths
+            .lock()
+            .unwrap()
+            .extend(paths.iter().cloned());
+        Ok(())
     }
 
     fn is_session_locked(&self) -> bool {

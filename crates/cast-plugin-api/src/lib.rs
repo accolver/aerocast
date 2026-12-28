@@ -226,24 +226,21 @@ impl PluginManifest {
     /// Imports a Raycast-compatible `package.json` manifest into AeroCast's universal contract.
     pub fn from_raycast_package_json(src: &str) -> Result<Self, ManifestError> {
         #[derive(Deserialize)]
-        struct RaycastPkg {
-            name: String,
-            title: Option<String>,
-            description: Option<String>,
-            version: Option<String>,
-            #[serde(default)]
-            commands: Vec<RaycastCmd>,
-            #[serde(default)]
-            preferences: Vec<RaycastPref>,
+        struct RaycastOption {
+            title: String,
+            value: String,
         }
         #[derive(Deserialize)]
-        struct RaycastCmd {
+        struct RaycastArg {
             name: String,
-            title: String,
-            subtitle: Option<String>,
-            mode: Option<String>,
             #[serde(default)]
-            keywords: Vec<String>,
+            placeholder: String,
+            #[serde(rename = "type", default)]
+            arg_type: String,
+            #[serde(default)]
+            required: bool,
+            #[serde(default)]
+            data: Vec<RaycastOption>,
         }
         #[derive(Deserialize)]
         struct RaycastPref {
@@ -254,12 +251,87 @@ impl PluginManifest {
             #[serde(default)]
             required: bool,
             description: Option<String>,
+            #[serde(default)]
+            default: Option<serde_json::Value>,
+            #[serde(default)]
+            data: Vec<RaycastOption>,
+        }
+        #[derive(Deserialize)]
+        struct RaycastCmd {
+            name: String,
+            title: String,
+            subtitle: Option<String>,
+            mode: Option<String>,
+            #[serde(default)]
+            keywords: Vec<String>,
+            #[serde(default)]
+            arguments: Vec<RaycastArg>,
+            #[serde(default)]
+            preferences: Vec<RaycastPref>,
+            #[serde(default)]
+            interval: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct RaycastPkg {
+            name: String,
+            title: Option<String>,
+            description: Option<String>,
+            version: Option<String>,
+            #[serde(default)]
+            platforms: Vec<String>,
+            #[serde(default)]
+            commands: Vec<RaycastCmd>,
+            #[serde(default)]
+            preferences: Vec<RaycastPref>,
+        }
+
+        fn map_pref(p: RaycastPref) -> PreferenceSpec {
+            let default_value = p.default.and_then(|v| match v {
+                serde_json::Value::String(s) => Some(s),
+                serde_json::Value::Bool(b) => Some(b.to_string()),
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            });
+            PreferenceSpec {
+                name: p.name,
+                title: p.title,
+                description: p.description.unwrap_or_default(),
+                kind: match p.pref_type.as_str() {
+                    "password" => PreferenceKind::Password,
+                    "checkbox" => PreferenceKind::Checkbox,
+                    "dropdown" => PreferenceKind::Dropdown {
+                        options: p.data.into_iter().map(|o| (o.value, o.title)).collect(),
+                    },
+                    "file" => PreferenceKind::File,
+                    "directory" => PreferenceKind::Directory,
+                    _ => PreferenceKind::Text,
+                },
+                required: p.required,
+                default_value,
+            }
+        }
+
+        fn parse_interval(raw: &str) -> Option<u64> {
+            let s = raw.trim();
+            let (digits, mult) = if let Some(n) = s.strip_suffix('s') {
+                (n, 1u64)
+            } else if let Some(n) = s.strip_suffix('m') {
+                (n, 60u64)
+            } else if let Some(n) = s.strip_suffix('h') {
+                (n, 3600u64)
+            } else if let Some(n) = s.strip_suffix('d') {
+                (n, 86400u64)
+            } else {
+                return None;
+            };
+            digits.parse::<u64>().ok()?.checked_mul(mult)
         }
 
         let pkg: RaycastPkg = serde_json::from_str(src)?;
         let commands = pkg
             .commands
             .into_iter()
+            .filter(|c| c.mode.as_deref() != Some("menu-bar"))
             .map(|c| CommandContribution {
                 id: c.name,
                 title: c.title,
@@ -270,27 +342,40 @@ impl PluginManifest {
                 },
                 keywords: c.keywords,
                 prefix: None,
-                interval_secs: None,
-                arguments: Vec::new(),
-                preferences: Vec::new(),
+                interval_secs: c
+                    .interval
+                    .as_deref()
+                    .and_then(parse_interval)
+                    .filter(|&secs| secs >= 60),
+                arguments: c
+                    .arguments
+                    .into_iter()
+                    .take(3)
+                    .map(|a| CommandArgumentSpec {
+                        name: a.name,
+                        placeholder: a.placeholder,
+                        kind: match a.arg_type.as_str() {
+                            "password" => ArgumentKind::Password,
+                            "dropdown" => ArgumentKind::Dropdown {
+                                options: a.data.into_iter().map(|o| (o.value, o.title)).collect(),
+                            },
+                            _ => ArgumentKind::Text,
+                        },
+                        optional: !a.required,
+                    })
+                    .collect(),
+                preferences: c.preferences.into_iter().map(map_pref).collect(),
             })
             .collect();
-        let preferences = pkg
-            .preferences
+        let preferences = pkg.preferences.into_iter().map(map_pref).collect();
+        let platforms = pkg
+            .platforms
             .into_iter()
-            .map(|p| PreferenceSpec {
-                name: p.name,
-                title: p.title,
-                description: p.description.unwrap_or_default(),
-                kind: match p.pref_type.as_str() {
-                    "password" => PreferenceKind::Password,
-                    "checkbox" => PreferenceKind::Checkbox,
-                    "file" => PreferenceKind::File,
-                    "directory" => PreferenceKind::Directory,
-                    _ => PreferenceKind::Text,
-                },
-                required: p.required,
-                default_value: None,
+            .filter_map(|p| match p.to_ascii_lowercase().as_str() {
+                "macos" | "darwin" => Some("macos".into()),
+                "linux" => Some("linux".into()),
+                "windows" | "win32" => Some("windows".into()),
+                _ => None,
             })
             .collect();
 
@@ -299,9 +384,9 @@ impl PluginManifest {
             name: pkg.title.unwrap_or(pkg.name),
             version: pkg.version.unwrap_or_else(|| "0.1.0".into()),
             api_version: 1,
-            runtime: PluginRuntimeKind::QuickJs,
+            runtime: PluginRuntimeKind::NodeCompat,
             description: pkg.description.unwrap_or_default(),
-            platforms: Vec::new(),
+            platforms,
             replaces: None,
             commands,
             tools: Vec::new(),
@@ -404,8 +489,19 @@ pub struct InlineProviderResult {
 /// Execution outcome returned by a plugin command or action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PluginActionOutcome {
+    /// A trusted provider has saved a change. Re-stage the catalog on a worker.
+    ReloadConfig,
     PushSearch {
         placeholder: String,
+    },
+    PushGrid {
+        placeholder: String,
+        columns: u8,
+    },
+    PushForm {
+        title: String,
+        submit_label: String,
+        fields: Vec<cast_protocol::FormField>,
     },
     /// Resolve placeholders only after validating a live launcher activation.
     InsertTemplate { template: String },
@@ -419,6 +515,14 @@ pub enum PluginActionOutcome {
         concealed: bool,
         hud: Option<String>,
         hide_overlay: bool,
+    },
+    PasteToOrigin {
+        text: String,
+        hud: Option<String>,
+        hide_overlay: bool,
+    },
+    Confetti {
+        hud: Option<String>,
     },
     OpenTarget {
         target: String,
@@ -436,9 +540,61 @@ pub enum PluginActionOutcome {
 pub trait BuiltinPlugin: Send + Sync {
     fn manifest(&self) -> PluginManifest;
 
+    /// Optional shortcut editor index, populated after the active catalog is staged.
+    /// Only identifiers and titles are shared, never action payloads.
+    fn set_shortcut_targets(&mut self, _targets: &mut dyn Iterator<Item = (&StableCommandKey, &str)>) {}
+
+    /// List initial choices without requiring a keystroke. Never implicitly
+    /// enable this for providers which forward the query to another service.
+    fn search_on_empty(&self) -> bool {
+        false
+    }
+
+    /// Called on the brain thread; implementations must not block or do I/O.
+    fn clear_session(&self) {}
+
+    /// Only the calculation history provider receives committed calculations.
+    fn record_calculation(&self, _expression: &str, _value: &str) {}
+
+    /// Capture commands need the launcher unmapped before the worker starts.
+    fn dismiss_before_execute(
+        &self,
+        _key: &StableCommandKey,
+        _action: &str,
+        _payload: &BTreeMap<String, String>,
+    ) -> bool {
+        false
+    }
+
     /// Pure navigation metadata. Only the subsequent search may perform I/O.
     fn search_placeholder(&self, _key: &StableCommandKey, _action: &str) -> Option<&'static str> {
         None
+    }
+
+    /// Optional list/grid filter dropdown exposed in the view header (`Cmd+P`/`Alt+P`).
+    fn search_filter(&self) -> Option<cast_protocol::ListFilter> {
+        None
+    }
+
+    /// Dedicated list/grid results filtered by optional filter dropdown ID.
+    fn search_with_filter(
+        &self,
+        query: &str,
+        _filter: Option<&str>,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<CatalogEntry>, String> {
+        self.search(query, limit, cancelled)
+    }
+
+    /// Submit values from a `PushForm` view owned by this plugin.
+    fn submit_form(
+        &self,
+        _stable_key: &StableCommandKey,
+        _values: &BTreeMap<String, String>,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> PluginActionOutcome {
+        PluginActionOutcome::Error("form submission unsupported".into())
     }
 
     /// Dedicated list results are ephemeral and run on a cancellable worker.

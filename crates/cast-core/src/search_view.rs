@@ -5,6 +5,7 @@ use super::*;
 #[derive(Debug, Clone)]
 pub(super) struct Search {
     pub placeholder: String,
+    search_on_empty: bool,
     pub loading: bool,
     error: Option<String>,
     payloads: Vec<BTreeMap<String, String>>,
@@ -37,6 +38,10 @@ impl Search {
 
 impl LauncherState {
     pub fn push_search(&mut self, owner: PluginId, placeholder: String) {
+        self.push_search_view(owner, placeholder, false);
+    }
+
+    pub fn push_search_view(&mut self, owner: PluginId, placeholder: String, search_on_empty: bool) {
         let OverlayState::Visible {
             stack,
             confirmation: None,
@@ -50,6 +55,7 @@ impl LauncherState {
             return;
         }
         stack.push(ViewFrame {
+            is_extension: false,
             frame_id: FrameId(self.next_frame_id),
             view_gen: ViewGen(self.next_view_gen),
             query_gen: allocate_query(&mut self.next_query_gen),
@@ -64,7 +70,8 @@ impl LauncherState {
             filter: None,
             search: Some(Search {
                 placeholder,
-                loading: false,
+                search_on_empty,
+                loading: search_on_empty,
                 error: None,
                 payloads: vec![],
             }),
@@ -160,7 +167,7 @@ impl LauncherState {
         f.view_gen = ViewGen(self.next_view_gen);
         self.next_view_gen += 1;
         search.purge();
-        search.loading = !query.trim().is_empty();
+        search.loading = error.is_none() && (search.search_on_empty || !query.trim().is_empty());
         search.error = error;
         rendered_items.clear();
         f.selected_index = None;
@@ -197,7 +204,7 @@ impl LauncherState {
                     if row.plugin_id != f.owner_plugin
                         || row.stable_key.plugin_id() != Some(f.owner_plugin.as_str())
                         || row.actions.is_empty()
-                        || row.actions.iter().any(|a| a.destructive)
+                        || row.actions[0].destructive
                         || row
                             .payload
                             .get("needs_confirmation")

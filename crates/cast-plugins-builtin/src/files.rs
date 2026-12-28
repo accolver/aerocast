@@ -1,19 +1,30 @@
 use super::*;
-use cast_platform::{MAX_SEARCH_QUERY_BYTES, valid_file_search_path as valid};
+use cast_platform::{MAX_SEARCH_QUERY_BYTES, OsProfile, valid_file_search_path as valid};
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 const ID: &str = "builtin.files";
 const TITLE: &str = "Search Files";
+const MAX_PREVIEW_BYTES: usize = 64 * 1024;
+const MAX_COPY_ATTEMPTS: u32 = 1000;
+#[cfg(unix)]
+const COMPRESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub(super) struct FilesPlugin(pub Arc<dyn PlatformBackend>);
 
-fn action(id: &str, title: &str, shortcut: Option<&str>) -> ActionNode {
+fn action(
+    id: &str,
+    title: &str,
+    shortcut: Option<&str>,
+    destructive: bool,
+    section: Option<&str>,
+) -> ActionNode {
     ActionNode {
         id: ActionId(id.into()),
         title: title.into(),
         shortcut: shortcut.map(str::to_owned),
-        destructive: false,
-        section: None,
+        destructive,
+        section: section.map(str::to_owned),
     }
 }
 
@@ -27,15 +38,527 @@ fn command() -> CatalogEntry {
         category: "Command".into(),
         priority: 10,
         icon: IconSpec::Symbol("folder".into()),
-        actions: vec![action("search", TITLE, Some("Enter"))],
+        actions: vec![action("search", TITLE, Some("Enter"), false, None)],
         payload: BTreeMap::new(),
     }
+}
+
+fn file_actions() -> Vec<ActionNode> {
+    vec![
+        action("open", "Open", Some("Enter"), false, None),
+        action("copy-path", "Copy Path", Some("Mod+Enter"), false, None),
+        action("reveal", "Reveal in Finder / File Manager", None, false, None),
+        action("quicklook", "Quick Look Preview", None, false, Some("Preview")),
+        action("copy-name", "Copy File Name", None, false, Some("Copy")),
+        action("duplicate", "Duplicate", None, false, Some("File")),
+        action("compress", "Compress to ZIP", None, false, Some("File")),
+        action("trash", "Move to Trash", None, true, Some("Danger")),
+    ]
+}
+
+fn is_text_preview_path(path: &Path) -> bool {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        return matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "txt"
+                | "md"
+                | "markdown"
+                | "rst"
+                | "adoc"
+                | "json"
+                | "jsonc"
+                | "jsonl"
+                | "toml"
+                | "yaml"
+                | "yml"
+                | "xml"
+                | "html"
+                | "htm"
+                | "css"
+                | "scss"
+                | "less"
+                | "svg"
+                | "csv"
+                | "tsv"
+                | "ini"
+                | "cfg"
+                | "conf"
+                | "env"
+                | "log"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "fish"
+                | "rs"
+                | "py"
+                | "js"
+                | "jsx"
+                | "ts"
+                | "tsx"
+                | "mjs"
+                | "cjs"
+                | "c"
+                | "h"
+                | "cc"
+                | "cpp"
+                | "hpp"
+                | "java"
+                | "kt"
+                | "kts"
+                | "swift"
+                | "go"
+                | "rb"
+                | "php"
+                | "lua"
+                | "zig"
+                | "sql"
+                | "graphql"
+                | "gql"
+                | "nix"
+                | "vue"
+                | "svelte"
+                | "astro"
+                | "proto"
+                | "tf"
+                | "hcl"
+                | "lock"
+                | "gitignore"
+                | "editorconfig"
+        );
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            matches!(
+                name,
+                "README"
+                    | "LICENSE"
+                    | "Makefile"
+                    | "Dockerfile"
+                    | "Justfile"
+                    | ".gitignore"
+                    | ".env"
+                    | ".editorconfig"
+            )
+        })
+}
+
+fn file_type_label(path: &Path, is_dir: bool) -> String {
+    if is_dir {
+        return "Folder".into();
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("md" | "markdown") => "Markdown (.md)".into(),
+        Some("json" | "jsonc" | "jsonl") => "JSON".into(),
+        Some("toml") => "TOML (.toml)".into(),
+        Some("yaml" | "yml") => "YAML".into(),
+        Some("rs") => "Rust (.rs)".into(),
+        Some("py") => "Python (.py)".into(),
+        Some("ts" | "tsx") => "TypeScript".into(),
+        Some("js" | "jsx" | "mjs" | "cjs") => "JavaScript".into(),
+        Some("txt") => "Plain Text (.txt)".into(),
+        Some(ext) if !ext.is_empty() => format!("File (.{ext})"),
+        _ => "File".into(),
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.1} KB", b / KB)
+    } else if b < GB {
+        format!("{:.1} MB", b / MB)
+    } else {
+        format!("{:.2} GB", b / GB)
+    }
+}
+
+fn code_fence(content: &str) -> String {
+    let mut max_run = 0usize;
+    let mut run = 0usize;
+    for ch in content.chars() {
+        if ch == '`' {
+            run += 1;
+            max_run = max_run.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    "`".repeat(max_run.max(2) + 1)
+}
+
+#[cfg(unix)]
+fn open_nofollow_readonly(path: &Path) -> Result<std::fs::File, String> {
+    use rustix::fs::{Mode, OFlags, open};
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("Cannot open file: {e}"))?;
+    Ok(std::fs::File::from(fd))
+}
+
+#[cfg(not(unix))]
+fn open_nofollow_readonly(path: &Path) -> Result<std::fs::File, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("Cannot inspect file: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err("Refusing to follow symlink".into());
+    }
+    std::fs::File::open(path).map_err(|e| format!("Cannot open file: {e}"))
+}
+
+fn quicklook_preview(profile: OsProfile, path_str: &str) -> PluginActionOutcome {
+    let _ = profile;
+    let path = Path::new(path_str);
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) => return PluginActionOutcome::Error(format!("Cannot inspect path: {e}")),
+    };
+    if meta.file_type().is_symlink() {
+        return PluginActionOutcome::Error("Refusing to preview symlink".into());
+    }
+    let title = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path_str)
+        .to_string();
+
+    if meta.file_type().is_dir() {
+        let metadata = vec![
+            ("Path".into(), path_str.to_string()),
+            ("Size".into(), "—".into()),
+            ("Type".into(), file_type_label(path, true)),
+        ];
+        return PluginActionOutcome::PushDetail {
+            title,
+            markdown: format!("Directory `{path_str}`"),
+            metadata,
+        };
+    }
+
+    if !meta.file_type().is_file() {
+        return PluginActionOutcome::Error("Unsupported file type for preview".into());
+    }
+
+    let size = meta.len();
+    let file_type = file_type_label(path, false);
+    let metadata = vec![
+        ("Path".into(), path_str.to_string()),
+        ("Size".into(), format_bytes(size)),
+        ("Type".into(), file_type),
+    ];
+
+    if is_text_preview_path(path) {
+        let file = match open_nofollow_readonly(path) {
+            Ok(f) => f,
+            Err(e) => return PluginActionOutcome::Error(e),
+        };
+        let stat = match file.metadata() {
+            Ok(s) if s.is_file() => s,
+            _ => return PluginActionOutcome::Error("Target is not a regular file".into()),
+        };
+        if stat.len() > MAX_PREVIEW_BYTES as u64 {
+            return PluginActionOutcome::PushDetail {
+                title,
+                markdown: format!(
+                    "Preview omitted: file size ({}) exceeds the 64 KiB text preview limit.",
+                    format_bytes(stat.len())
+                ),
+                metadata,
+            };
+        }
+        let mut buf = Vec::with_capacity((stat.len() as usize).min(MAX_PREVIEW_BYTES));
+        if let Err(e) = file
+            .take((MAX_PREVIEW_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+        {
+            return PluginActionOutcome::Error(format!("Failed to read file: {e}"));
+        }
+        if buf.len() > MAX_PREVIEW_BYTES {
+            return PluginActionOutcome::PushDetail {
+                title,
+                markdown: "Preview omitted: file exceeds the 64 KiB text preview limit.".into(),
+                metadata,
+            };
+        }
+        if buf.contains(&0) {
+            return PluginActionOutcome::PushDetail {
+                title,
+                markdown: "Binary content detected — text preview unavailable.".into(),
+                metadata,
+            };
+        }
+        let Ok(text) = String::from_utf8(buf) else {
+            return PluginActionOutcome::PushDetail {
+                title,
+                markdown: "Non-UTF-8 content — text preview unavailable.".into(),
+                metadata,
+            };
+        };
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let markdown = if matches!(ext.as_str(), "md" | "markdown") {
+            text
+        } else {
+            let fence = code_fence(&text);
+            format!("{fence}{ext}\n{text}\n{fence}")
+        };
+        return PluginActionOutcome::PushDetail {
+            title,
+            markdown,
+            metadata,
+        };
+    }
+
+    #[cfg(target_os = "macos")]
+    if profile == OsProfile::Macos {
+        use std::process::Stdio;
+        return match Command::new("/usr/bin/qlmanage")
+            .args(["-p", "--", path_str])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(_) => PluginActionOutcome::Done {
+                hide_overlay: true,
+                hud: Some("Opened Quick Look".into()),
+                toast: None,
+            },
+            Err(e) => PluginActionOutcome::Error(format!("Failed to launch Quick Look: {e}")),
+        };
+    }
+
+    PluginActionOutcome::PushDetail {
+        title,
+        markdown: format!("Metadata preview for `{path_str}`."),
+        metadata,
+    }
+}
+
+fn duplicate_file(src: &Path) -> PluginActionOutcome {
+    let meta = match std::fs::symlink_metadata(src) {
+        Ok(m) => m,
+        Err(e) => return PluginActionOutcome::Error(format!("Cannot inspect file: {e}")),
+    };
+    if meta.file_type().is_symlink() {
+        return PluginActionOutcome::Error("Refusing to duplicate symlink".into());
+    }
+    if !meta.file_type().is_file() {
+        return PluginActionOutcome::Error("Only regular files can be duplicated".into());
+    }
+    let mut reader = match open_nofollow_readonly(src) {
+        Ok(f) => f,
+        Err(e) => return PluginActionOutcome::Error(e),
+    };
+    if !reader.metadata().is_ok_and(|m| m.is_file()) {
+        return PluginActionOutcome::Error("Target is not a regular file".into());
+    }
+    let Some(parent) = src.parent() else {
+        return PluginActionOutcome::Error("Cannot determine parent directory".into());
+    };
+    let Some(stem) = src.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()) else {
+        return PluginActionOutcome::Error("Invalid file name".into());
+    };
+    let ext = src.extension().and_then(|e| e.to_str());
+
+    for n in 1..=MAX_COPY_ATTEMPTS {
+        let candidate_name = match (n, ext) {
+            (1, Some(ext)) => format!("{stem} copy.{ext}"),
+            (1, None) => format!("{stem} copy"),
+            (_, Some(ext)) => format!("{stem} copy {n}.{ext}"),
+            (_, None) => format!("{stem} copy {n}"),
+        };
+        let dst = parent.join(&candidate_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dst)
+        {
+            Ok(mut writer) => {
+                if let Err(e) = std::io::copy(&mut reader, &mut writer) {
+                    drop(writer);
+                    let _ = std::fs::remove_file(&dst);
+                    return PluginActionOutcome::Error(format!("Failed to copy file: {e}"));
+                }
+                return PluginActionOutcome::Done {
+                    hide_overlay: false,
+                    hud: Some(format!("Duplicated as {candidate_name}")),
+                    toast: None,
+                };
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return PluginActionOutcome::Error(format!("Failed to create duplicate: {e}")),
+        }
+    }
+    PluginActionOutcome::Error("Too many duplicate copies already exist".into())
+}
+
+fn next_zip_destination(parent: &Path, name: &str) -> Result<(PathBuf, String), String> {
+    for n in 1..=MAX_COPY_ATTEMPTS {
+        let zip_name = if n == 1 {
+            format!("{name}.zip")
+        } else {
+            format!("{name} {n}.zip")
+        };
+        let dst = parent.join(&zip_name);
+        if dst.symlink_metadata().is_err() {
+            return Ok((dst, zip_name));
+        }
+    }
+    Err("Too many ZIP archives with this name already exist".into())
+}
+
+fn compress_to_zip(
+    src: &Path,
+    cancelled: &dyn Fn() -> bool,
+    is_locked: &dyn Fn() -> bool,
+) -> PluginActionOutcome {
+    let meta = match std::fs::symlink_metadata(src) {
+        Ok(m) => m,
+        Err(e) => return PluginActionOutcome::Error(format!("Cannot inspect target: {e}")),
+    };
+    if meta.file_type().is_symlink() {
+        return PluginActionOutcome::Error("Refusing to compress symlink".into());
+    }
+    let Some(parent) = src.parent() else {
+        return PluginActionOutcome::Error("Cannot determine parent directory".into());
+    };
+    let Some(name) = src.file_name().and_then(|n| n.to_str()).filter(|s| !s.is_empty()) else {
+        return PluginActionOutcome::Error("Invalid target name".into());
+    };
+    let (dst, zip_name) = match next_zip_destination(parent, name) {
+        Ok(v) => v,
+        Err(e) => return PluginActionOutcome::Error(e),
+    };
+
+    #[cfg(unix)]
+    {
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        let mut cmd = {
+            #[cfg(target_os = "macos")]
+            {
+                let mut c = Command::new("/usr/bin/ditto");
+                c.args(["-c", "-k", "--sequesterRsrc", "--keepParent", "--"])
+                    .arg(src)
+                    .arg(&dst);
+                c
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut c = Command::new("/usr/bin/zip");
+                c.current_dir(parent)
+                    .args(["-r", "--"])
+                    .arg(&dst)
+                    .arg(name);
+                c
+            }
+        };
+
+        let mut child = match cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => return PluginActionOutcome::Error(format!("Failed to start archiver: {e}")),
+        };
+        let start = Instant::now();
+        loop {
+            if cancelled() || is_locked() {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&dst);
+                return PluginActionOutcome::Error("Compression cancelled".into());
+            }
+            if start.elapsed() > COMPRESS_TIMEOUT {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&dst);
+                return PluginActionOutcome::Error("Compression timed out".into());
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if status.success() {
+                        return PluginActionOutcome::Done {
+                            hide_overlay: false,
+                            hud: Some(format!("Compressed to {zip_name}")),
+                            toast: None,
+                        };
+                    }
+                    let _ = std::fs::remove_file(&dst);
+                    return PluginActionOutcome::Error("Failed to compress to ZIP".into());
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(&dst);
+                    return PluginActionOutcome::Error(format!("Archiver wait failed: {e}"));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (cancelled, is_locked, dst, zip_name);
+        PluginActionOutcome::Error("Compress to ZIP is unavailable on this platform".into())
+    }
+}
+
+fn is_safe_trash_target(path: &Path) -> bool {
+    if path.parent().is_none() {
+        return false;
+    }
+    if let Some(home) = dirs::home_dir()
+        && (path == home || home.starts_with(path))
+    {
+        return false;
+    }
+    true
 }
 
 impl BuiltinPlugin for FilesPlugin {
     fn search_placeholder(&self, key: &StableCommandKey, action: &str) -> Option<&'static str> {
         (key.as_str() == "builtin.files:search" && action == "search")
             .then_some("Search files by name or path…")
+    }
+
+    fn dismiss_before_execute(
+        &self,
+        key: &StableCommandKey,
+        action: &str,
+        payload: &BTreeMap<String, String>,
+    ) -> bool {
+        if key.as_str() != "builtin.files:search" || action != "quicklook" {
+            return false;
+        }
+        if self.0.profile() != OsProfile::Macos {
+            return false;
+        }
+        payload
+            .get("path")
+            .filter(|p| valid(p))
+            .is_some_and(|p| !is_text_preview_path(Path::new(p)))
     }
 
     fn manifest(&self) -> PluginManifest {
@@ -67,6 +590,9 @@ impl BuiltinPlugin for FilesPlugin {
         limit: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<CatalogEntry>, String> {
+        if limit == 0 || cancelled() || self.0.is_session_locked() {
+            return Ok(vec![]);
+        }
         if query.len() > MAX_SEARCH_QUERY_BYTES || query.chars().any(char::is_control) {
             return Err("Enter a shorter name or path without control characters".into());
         }
@@ -74,6 +600,9 @@ impl BuiltinPlugin for FilesPlugin {
         let paths = backend
             .search_files(query, limit, cancelled)
             .map_err(|e| e.to_string())?;
+        if cancelled() || self.0.is_session_locked() {
+            return Ok(vec![]);
+        }
         let home = std::env::var_os("HOME")
             .map(std::path::PathBuf::from)
             .filter(|h| h.is_absolute() && h.parent().is_some());
@@ -107,12 +636,7 @@ impl BuiltinPlugin for FilesPlugin {
                         is_dir,
                     },
                     payload: BTreeMap::from([("path".into(), path)]),
-                    actions: vec![
-                        action("open", "Open", Some("Enter")),
-                        action("copy_path", "Copy Path", Some("Mod+Enter")),
-                        action("reveal", "Show in Finder / File Manager", None),
-                        action("copy_name", "Copy Name", None),
-                    ],
+                    actions: file_actions(),
                     ..command()
                 }
             })
@@ -124,12 +648,31 @@ impl BuiltinPlugin for FilesPlugin {
         key: &StableCommandKey,
         action: &str,
         payload: &BTreeMap<String, String>,
-        _: Option<&str>,
+        text: Option<&str>,
     ) -> PluginActionOutcome {
+        self.execute_cancellable(key, action, payload, text, &|| false)
+    }
+
+    fn execute_cancellable(
+        &self,
+        key: &StableCommandKey,
+        action: &str,
+        payload: &BTreeMap<String, String>,
+        _: Option<&str>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> PluginActionOutcome {
+        if cancelled() {
+            return PluginActionOutcome::Error("Cancelled".into());
+        }
+        if self.0.is_session_locked() {
+            return PluginActionOutcome::Error("Session is locked".into());
+        }
         if key.as_str() != "builtin.files:search" {
             return PluginActionOutcome::Error("Unknown command".into());
         }
-        if payload.is_empty() && let Some(placeholder) = self.search_placeholder(key, action) {
+        if payload.is_empty()
+            && let Some(placeholder) = self.search_placeholder(key, action)
+        {
             return PluginActionOutcome::PushSearch {
                 placeholder: placeholder.into(),
             };
@@ -142,7 +685,7 @@ impl BuiltinPlugin for FilesPlugin {
                 target: path.clone(),
                 hide_overlay: true,
             },
-            "copy_path" => PluginActionOutcome::CopyToClipboard {
+            "copy-path" | "copy_path" => PluginActionOutcome::CopyToClipboard {
                 text: path.clone(),
                 concealed: false,
                 hud: Some("Path copied".into()),
@@ -159,7 +702,7 @@ impl BuiltinPlugin for FilesPlugin {
                     hide_overlay: true,
                 }
             }
-            "copy_name" => {
+            "copy-name" | "copy_name" => {
                 let name = Path::new(path)
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -168,8 +711,27 @@ impl BuiltinPlugin for FilesPlugin {
                 PluginActionOutcome::CopyToClipboard {
                     text: name.to_string(),
                     concealed: false,
-                    hud: Some("Name copied".into()),
+                    hud: Some("File name copied".into()),
                     hide_overlay: true,
+                }
+            }
+            "quicklook" => quicklook_preview(self.0.profile(), path),
+            "duplicate" => duplicate_file(Path::new(path)),
+            "compress" => compress_to_zip(Path::new(path), cancelled, &|| {
+                self.0.is_session_locked()
+            }),
+            "trash" => {
+                let target = PathBuf::from(path);
+                if !is_safe_trash_target(&target) {
+                    return PluginActionOutcome::Error("Refusing to trash protected path".into());
+                }
+                match self.0.trash_paths(&[target]) {
+                    Ok(()) => PluginActionOutcome::Done {
+                        hide_overlay: false,
+                        hud: Some("Moved to Trash".into()),
+                        toast: None,
+                    },
+                    Err(e) => PluginActionOutcome::Error(e.to_string()),
                 }
             }
             _ => PluginActionOutcome::Error("Unknown file action".into()),

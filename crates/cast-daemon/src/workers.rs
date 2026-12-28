@@ -19,12 +19,12 @@ mod history;
 use zeroize::Zeroizing;
 
 type Job = Box<dyn FnOnce() + Send>;
-type Update = Box<dyn FnOnce(&mut BrainHost) + Send>;
+pub(crate) type Update = Box<dyn FnOnce(&mut BrainHost) + Send>;
 
 #[derive(Clone)]
-pub(super) struct BrainSender {
+pub(crate) struct BrainSender {
     script_signal: scripts::Signal,
-    tx: SyncSender<Update>,
+    pub(crate) tx: SyncSender<Update>,
     revision: Arc<AtomicU64>,
     observed_lock: Arc<AtomicU64>,
     // Odd epochs are locked. The watcher invalidates work immediately, even
@@ -51,7 +51,7 @@ impl BrainSender {
         )
     }
 
-    fn epoch(&self) -> u64 {
+    pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
     }
 
@@ -232,6 +232,8 @@ pub(super) struct Workers {
     search: search::Lane,
     scripts: scripts::Scripts,
     history: history::History,
+    pub(crate) extensions: extensions::ExtensionManager,
+    pub(crate) expander: expander::AutoExpander,
     actions: SyncSender<Job>,
     clipboard: SyncSender<Job>,
     storage: SyncSender<Job>,
@@ -242,6 +244,7 @@ pub(super) struct Workers {
 
 impl Workers {
     pub fn new(sender: &BrainSender, store: Database) -> Self {
+        let ext_store = store.clone();
         // A lock must not compete with ordinary writes for a queue slot.
         let (storage, rx) = sync_channel::<Job>(32);
         let epoch = sender.epoch.clone();
@@ -262,6 +265,8 @@ impl Workers {
             search: search::Lane::new(),
             scripts: Default::default(),
             history: history::History::new(sender.clone()),
+            extensions: extensions::ExtensionManager::new(sender.clone(), ext_store),
+            expander: expander::AutoExpander::disabled(),
             actions: lane(),
             clipboard: lane(),
             storage,
@@ -291,6 +296,11 @@ impl BrainHost {
     fn change_lock(&mut self, locked: bool) {
         if locked {
             self.workers.history.lock();
+            self.workers.expander.clear();
+            self.workers.extensions.terminate_all();
+            for plugin in self.plugins.values() {
+                plugin.clear_session();
+            }
             let effects = self.state.on_session_locked();
             self.sync_search();
             self.apply_effects(effects);
@@ -366,83 +376,82 @@ impl BrainHost {
     pub(super) fn apply_effects(&mut self, effects: Vec<CoreEffect>) {
         for effect in effects {
             match effect {
+                CoreEffect::RecordCalculation { expression, value } => {
+                    if let Some(history) = self.plugins.get(&PluginId::new("builtin.calc-history")) {
+                        history.record_calculation(&expression, &value);
+                    }
+                }
+                CoreEffect::SaveFavorites(keys) => {
+                    let store = self.store.clone();
+                    let sender = self.sender.clone();
+                    Self::schedule(&mut self.state, &self.workers.storage, move || {
+                        let saved = store.lock().unwrap().as_mut()
+                            .is_some_and(|db| db.save_favorites(&keys).is_ok());
+                        if !saved {
+                            let _ = sender.tx.send(Box::new(|brain| {
+                                if !brain.state.is_locked() {
+                                    brain.state.show_toast(
+                                        ToastStyle::Failure,
+                                        "Favorites could not be saved",
+                                        None,
+                                    );
+                                    brain.publish_snapshot();
+                                }
+                            }));
+                        }
+                    });
+                }
                 CoreEffect::System(action) => {
                     self.system_command(cast_plugins_builtin::system::Command::Perform(action))
                 }
+                CoreEffect::TriggerConfetti => {
+                    if !self.state.is_locked() {
+                        self.mailbox.publish(BrainToUi::Confetti {
+                            lock_epoch: self.state.lock_epoch(),
+                        });
+                    }
+                }
                 CoreEffect::TerminateAllExternalPlugins => {
                     self.workers.invalidate();
+                    self.workers.extensions.terminate_all();
+                    self.workers.expander.clear();
                     self.reset_scripts();
                 }
-                CoreEffect::CopyToClipboard { text, concealed } => {
-                    if !concealed
-                        && self.state.private_detail()
-                        && let Some(ticket) = self.state.current_ticket()
-                    {
-                        self.write_history(Zeroizing::new(text), false, ticket);
-                    } else {
-                        self.clipboard(text, concealed, None)
-                    }
-                }
-                CoreEffect::PasteToOriginApp { origin_app, text } => {
-                    self.clipboard(text, false, Some(origin_app))
-                }
-                CoreEffect::ExecutePluginAction {
+                CoreEffect::SubmitPluginForm {
                     plugin_id,
                     stable_key,
-                    action_id,
-                    payload,
-                    fallback_text,
+                    frame_id: _,
+                    values,
                 } => {
-                    if plugin_id.as_str() == cast_plugins_builtin::clipboard::ID {
-                        self.history_action(stable_key, action_id.0);
-                        continue;
-                    }
                     let Some(plugin) = self.plugins.get(&plugin_id).cloned() else {
                         continue;
                     };
                     if !self.state.plugins().is_active(&plugin_id) {
                         continue;
                     }
-                    if payload.is_empty()
-                        && let Some(placeholder) = plugin.search_placeholder(&stable_key, &action_id.0)
-                    {
-                        self.state.push_search(plugin_id, placeholder.into());
-                        continue;
-                    }
-                    if plugin_id.as_str() == "builtin.system"
-                        && stable_key.plugin_id() == Some("builtin.system")
-                        && action_id.0 == "run"
-                        && let Some(command) = stable_key.command_id().and_then(cast_plugins_builtin::system::command)
-                    {
-                        self.system_command(command);
-                        continue;
-                    }
-                    let Some(ticket) = self.state.active_list_ticket() else {
+                    let Some(ticket) = self.state.current_ticket() else {
                         continue;
                     };
-                    if plugin_id.as_str() == cast_plugins_builtin::scripts::ID {
-                        if action_id.0 == "run" {
-                            self.open_script(stable_key, payload, ticket);
-                        }
-                        continue;
-                    }
-                    self.workers.sync_ticket(Some(ticket));
                     let cancelled = self.action_cancellation(true);
-                    let stale = self.workers.search.cancellation();
-                    let cancelled = move || cancelled() || stale();
                     let sender = self.sender.clone();
                     let backend = self.backend.clone();
+                    let store = self.store.clone();
+                    let reload = sender.reload_ticket();
                     Self::schedule(&mut self.state, &self.workers.actions, move || {
                         if cancelled() {
                             return;
                         }
-                        let mut outcome = plugin.execute_cancellable(
-                            &stable_key,
-                            &action_id.0,
-                            &payload,
-                            fallback_text.as_deref(),
-                            &cancelled,
-                        );
+                        let mut outcome = plugin.submit_form(&stable_key, &values, &cancelled);
+                        if matches!(outcome, PluginActionOutcome::ReloadConfig) {
+                            match sender.reload(&backend, &store, reload) {
+                                IpcResponse::Ok { .. } => return,
+                                IpcResponse::Error { message, .. } => {
+                                    outcome = PluginActionOutcome::Error(format!(
+                                        "Saved, but reload failed: {message}"
+                                    ));
+                                }
+                            }
+                        }
                         if cancelled() {
                             return;
                         }
@@ -462,12 +471,278 @@ impl BrainHost {
                         }
                         let _ = sender.tx.send(Box::new(move |brain| {
                             if cancelled()
-                                || brain.state.active_list_ticket() != Some(ticket)
+                                || !brain.state.same_frame(ticket)
                                 || !brain.state.plugins().is_active(&plugin_id)
                             {
                                 return;
                             }
-                            brain.complete(plugin_id, outcome);
+                            brain.complete_with_key(plugin_id, Some(stable_key), outcome, false);
+                        }));
+                    });
+                }
+                CoreEffect::ExtensionQueryChanged {
+                    plugin_id,
+                    frame_id,
+                    query_gen,
+                    query,
+                } => {
+                    if let Some(session_id) = self.state.snapshot().session_id {
+                        self.workers.extensions.query_changed(
+                            &plugin_id,
+                            session_id,
+                            frame_id,
+                            query_gen,
+                            query,
+                        );
+                    }
+                }
+                CoreEffect::ExtensionFilterChanged {
+                    plugin_id,
+                    frame_id,
+                    filter_id,
+                } => {
+                    if let Some(session_id) = self.state.snapshot().session_id {
+                        self.workers.extensions.filter_changed(
+                            &plugin_id,
+                            session_id,
+                            frame_id,
+                            filter_id,
+                        );
+                    }
+                }
+                CoreEffect::ExtensionActivate {
+                    plugin_id,
+                    frame_id,
+                    target_item_id,
+                    action_id,
+                } => {
+                    if let Some(session_id) = self.state.snapshot().session_id {
+                        self.workers.extensions.execute_action(
+                            &plugin_id,
+                            session_id,
+                            frame_id,
+                            target_item_id,
+                            action_id,
+                        );
+                    }
+                }
+                CoreEffect::ExtensionFormSubmit {
+                    plugin_id,
+                    frame_id,
+                    values,
+                } => {
+                    if let Some(session_id) = self.state.snapshot().session_id {
+                        self.workers.extensions.submit_form(
+                            &plugin_id,
+                            session_id,
+                            frame_id,
+                            values,
+                        );
+                    }
+                }
+                CoreEffect::ExtensionPopView {
+                    plugin_id,
+                    frame_id,
+                } => {
+                    if let Some(session_id) = self.state.snapshot().session_id {
+                        self.workers.extensions.pop_view(
+                            &plugin_id,
+                            session_id,
+                            frame_id,
+                        );
+                    }
+                }
+                CoreEffect::CopyToClipboard { text, concealed } => {
+                    if !concealed
+                        && self.state.private_detail()
+                        && let Some(ticket) = self.state.current_ticket()
+                    {
+                        self.write_history(Zeroizing::new(text), false, ticket);
+                    } else {
+                        self.clipboard(text, concealed, None)
+                    }
+                }
+                CoreEffect::PasteToOriginApp { origin_app, text } => {
+                    self.clipboard(text, false, Some(origin_app))
+                }
+                CoreEffect::ExecutePluginAction {
+                    plugin_id,
+                    stable_key,
+                    action_id,
+                    mut payload,
+                    fallback_text,
+                } => {
+                    if !plugin_id.is_builtin() {
+                        if !self.state.plugins().is_active(&plugin_id) {
+                            continue;
+                        }
+                        let Some(session_id) = self.state.snapshot().session_id else {
+                            continue;
+                        };
+                        let command_id = stable_key.command_id().unwrap_or("default").to_string();
+                        let launch_context = payload
+                            .remove("__launch_context__")
+                            .and_then(|raw| serde_json::from_str(&raw).ok());
+                        let mut preferences = std::collections::BTreeMap::new();
+                        let granted_capabilities = self
+                            .state
+                            .plugins()
+                            .get(&plugin_id)
+                            .filter(|p| p.is_authorized())
+                            .map(|p| {
+                                for pref in &p.manifest.preferences {
+                                    if let Some(default) = &pref.default_value {
+                                        preferences.insert(pref.name.clone(), default.clone());
+                                    }
+                                }
+                                p.manifest.capabilities.clone()
+                            })
+                            .unwrap_or_default();
+                        if let Some(ov) = self.state.config().plugin_overrides.get(plugin_id.as_str()) {
+                            for (k, v) in &ov.preferences {
+                                preferences.insert(k.clone(), v.clone());
+                            }
+                        }
+                        if let Err(msg) = self.workers.extensions.invoke_command(
+                            &self.backend,
+                            self.state.config(),
+                            &plugin_id,
+                            session_id,
+                            command_id,
+                            payload,
+                            fallback_text,
+                            launch_context,
+                            preferences,
+                            granted_capabilities,
+                        ) {
+                            self.state.show_toast(ToastStyle::Failure, msg, None);
+                        }
+                        continue;
+                    }
+                    if plugin_id.as_str() == cast_plugins_builtin::clipboard::ID {
+                        self.history_action(stable_key, action_id.0);
+                        continue;
+                    }
+                    let Some(plugin) = self.plugins.get(&plugin_id).cloned() else {
+                        continue;
+                    };
+                    if !self.state.plugins().is_active(&plugin_id) {
+                        continue;
+                    }
+                    if payload.is_empty()
+                        && let Some(placeholder) = plugin.search_placeholder(&stable_key, &action_id.0)
+                    {
+                        self.state.push_search_view(plugin_id, placeholder.into(), plugin.search_on_empty());
+                        continue;
+                    }
+                    if plugin_id.as_str() == "builtin.system"
+                        && stable_key.as_str() == "builtin.system:plugins"
+                        && action_id.0 == "run"
+                    {
+                        let registry = self.state.plugins();
+                        let mut rows = registry.iter().map(|p| {
+                            let id = &p.manifest.id;
+                            let status = if registry.is_active(id) { "Active" } else if !p.enabled {
+                                "Disabled"
+                            } else if !p.is_authorized() {
+                                "Permission required"
+                            } else {
+                                "Replaced"
+                            };
+                            format!("- {} · `{}` · {status}", p.manifest.name, id.as_str())
+                        }).collect::<Vec<_>>();
+                        rows.sort();
+                        self.state.push_detail(plugin_id, "Installed Plugins".into(), rows.join("\n"), vec![]);
+                        continue;
+                    }
+                    if plugin_id.as_str() == "builtin.system"
+                        && stable_key.plugin_id() == Some("builtin.system")
+                        && action_id.0 == "run"
+                        && let Some(command) = stable_key.command_id().and_then(cast_plugins_builtin::system::command)
+                    {
+                        self.system_command(command);
+                        continue;
+                    }
+                    let Some(ticket) = self
+                        .state
+                        .active_list_ticket()
+                        .or_else(|| self.state.active_grid_query().map(|(t, ..)| t))
+                    else {
+                        continue;
+                    };
+                    if plugin_id.as_str() == cast_plugins_builtin::scripts::ID {
+                        if action_id.0 == "run" {
+                            self.open_script(stable_key, payload, ticket);
+                        }
+                        continue;
+                    }
+                    let dismissed = plugin.dismiss_before_execute(&stable_key, &action_id.0, &payload);
+                    let ticket = if dismissed {
+                        self.state.hide(false, self.now_monotonic());
+                        self.publish_snapshot();
+                        None
+                    } else {
+                        Some(ticket)
+                    };
+                    self.workers.sync_ticket(ticket);
+                    let cancelled = self.action_cancellation(ticket.is_some());
+                    let stale = (!dismissed).then(|| self.workers.search.cancellation());
+                    let cancelled = move || cancelled() || stale.as_ref().is_some_and(|f| f());
+                    let sender = self.sender.clone();
+                    let backend = self.backend.clone();
+                    let store = self.store.clone();
+                    let reload = sender.reload_ticket();
+                    Self::schedule(&mut self.state, &self.workers.actions, move || {
+                        if cancelled() {
+                            return;
+                        }
+                        let mut outcome = plugin.execute_cancellable(
+                            &stable_key,
+                            &action_id.0,
+                            &payload,
+                            fallback_text.as_deref(),
+                            &cancelled,
+                        );
+                        // The edit may already be durable even if the view has closed.
+                        // Epoch and revision checks still guard the staged catalog.
+                        if matches!(outcome, PluginActionOutcome::ReloadConfig) {
+                            match sender.reload(&backend, &store, reload) {
+                                IpcResponse::Ok { .. } => return,
+                                IpcResponse::Error { message, .. } => {
+                                    outcome = PluginActionOutcome::Error(format!("Saved, but reload failed: {message}"));
+                                }
+                            }
+                        }
+                        if cancelled() {
+                            return;
+                        }
+                        if let PluginActionOutcome::OpenTarget {
+                            target,
+                            hide_overlay,
+                        } = outcome
+                        {
+                            outcome = match backend.open_url_or_path(&target) {
+                                Ok(()) => PluginActionOutcome::Done {
+                                    hide_overlay,
+                                    hud: None,
+                                    toast: None,
+                                },
+                                Err(e) => PluginActionOutcome::Error(e.to_string()),
+                            };
+                        }
+                        let _ = sender.tx.send(Box::new(move |brain| {
+                            if cancelled()
+                                || (ticket.is_some()
+                                    && brain
+                                        .state
+                                        .active_list_ticket()
+                                        .or_else(|| brain.state.active_grid_query().map(|(t, ..)| t))
+                                        != ticket)
+                                || !brain.state.plugins().is_active(&plugin_id)
+                            {
+                                return;
+                            }
+                            brain.complete_with_key(plugin_id, Some(stable_key), outcome, dismissed);
                         }));
                     });
                 }
@@ -503,10 +778,73 @@ impl BrainHost {
         }
     }
 
-    fn complete(&mut self, plugin_id: PluginId, outcome: PluginActionOutcome) {
+    fn complete(&mut self, plugin_id: PluginId, outcome: PluginActionOutcome, dismissed: bool) {
+        self.complete_with_key(plugin_id, None, outcome, dismissed);
+    }
+
+    fn complete_with_key(
+        &mut self,
+        plugin_id: PluginId,
+        stable_key: Option<cast_protocol::StableCommandKey>,
+        outcome: PluginActionOutcome,
+        dismissed: bool,
+    ) {
+        let needs_overlay = matches!(
+            outcome,
+            PluginActionOutcome::Error(_)
+                | PluginActionOutcome::PushDetail { .. }
+                | PluginActionOutcome::PushSearch { .. }
+                | PluginActionOutcome::PushGrid { .. }
+                | PluginActionOutcome::PushForm { .. }
+                | PluginActionOutcome::Done {
+                    hide_overlay: false,
+                    ..
+                }
+                | PluginActionOutcome::CopyToClipboard {
+                    hide_overlay: false,
+                    ..
+                }
+                | PluginActionOutcome::PasteToOrigin {
+                    hide_overlay: false,
+                    ..
+                }
+        );
+        if dismissed && !self.state.is_visible() && needs_overlay {
+            let _ = self.state.show(None, self.now_monotonic(), self.now_wall());
+        }
+        let hidden = !self.state.is_visible();
         let hide = match outcome {
+            PluginActionOutcome::ReloadConfig => unreachable!("reload handled on the action worker"),
             PluginActionOutcome::PushSearch { placeholder } => {
-                self.state.push_search(plugin_id, placeholder);
+                let initial = self.plugins.get(&plugin_id).is_some_and(|p| p.search_on_empty());
+                self.state.push_search_view(plugin_id, placeholder, initial);
+                false
+            }
+            PluginActionOutcome::PushGrid {
+                placeholder,
+                columns,
+            } => {
+                let filter = self.plugins.get(&plugin_id).and_then(|p| p.search_filter());
+                if let Some(frame_id) = self.state.push_grid_view(
+                    plugin_id,
+                    placeholder,
+                    columns,
+                    String::new(),
+                    filter,
+                ) {
+                    self.state.set_grid_sections(frame_id, Vec::new(), true);
+                }
+                false
+            }
+            PluginActionOutcome::PushForm {
+                title,
+                submit_label,
+                fields,
+            } => {
+                let key = stable_key
+                    .unwrap_or_else(|| cast_protocol::StableCommandKey::new(plugin_id.as_str(), "form"));
+                self.state
+                    .push_form_view(plugin_id, key, title, submit_label, fields);
                 false
             }
             PluginActionOutcome::InsertTemplate { template } => {
@@ -520,11 +858,18 @@ impl BrainHost {
                 hud,
                 toast,
             } => {
-                if let Some(hud) = hud {
-                    self.state.show_hud(hud);
-                }
-                if let Some(toast) = toast {
-                    self.state.show_toast(ToastStyle::Info, toast, None);
+                if hidden {
+                    self.state.queue_hidden_feedback(
+                        hud,
+                        toast.map(|t| (ToastStyle::Info, t)),
+                    );
+                } else {
+                    if let Some(hud) = hud {
+                        self.state.show_hud(hud);
+                    }
+                    if let Some(toast) = toast {
+                        self.state.show_toast(ToastStyle::Info, toast, None);
+                    }
                 }
                 hide_overlay
             }
@@ -535,10 +880,39 @@ impl BrainHost {
                 hide_overlay,
             } => {
                 self.clipboard(text, concealed, None);
-                if let Some(hud) = hud {
+                if hidden {
+                    self.state.queue_hidden_feedback(hud, None);
+                } else if let Some(hud) = hud {
                     self.state.show_hud(hud);
                 }
                 hide_overlay
+            }
+            PluginActionOutcome::PasteToOrigin {
+                text,
+                hud,
+                hide_overlay,
+            } => {
+                let origin = self.state.paste_origin();
+                self.clipboard(text, false, origin);
+                if hidden {
+                    self.state.queue_hidden_feedback(hud, None);
+                } else if let Some(hud) = hud {
+                    self.state.show_hud(hud);
+                }
+                hide_overlay
+            }
+            PluginActionOutcome::Confetti { hud } => {
+                if !self.state.is_locked() {
+                    self.mailbox.publish(BrainToUi::Confetti {
+                        lock_epoch: self.state.lock_epoch(),
+                    });
+                }
+                if hidden {
+                    self.state.queue_hidden_feedback(hud, None);
+                } else if let Some(hud) = hud {
+                    self.state.show_hud(hud);
+                }
+                false
             }
             PluginActionOutcome::PushDetail {
                 title,

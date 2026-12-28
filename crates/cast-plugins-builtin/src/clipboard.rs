@@ -1,4 +1,6 @@
 use super::*;
+use cast_protocol::{FilterOption, ListFilter};
+use url::Url;
 
 pub const ID: &str = "builtin.clipboard";
 pub struct Clipboard(pub bool);
@@ -11,6 +13,213 @@ fn action(id: &str, title: &str, key: Option<&str>) -> ActionNode {
         destructive: matches!(id, "delete" | "clear"),
         section: None,
     }
+}
+
+pub fn filter_options() -> ListFilter {
+    ListFilter {
+        options: vec![
+            FilterOption {
+                id: "all".into(),
+                label: "All Types".into(),
+            },
+            FilterOption {
+                id: "text".into(),
+                label: "Text".into(),
+            },
+            FilterOption {
+                id: "image".into(),
+                label: "Images".into(),
+            },
+            FilterOption {
+                id: "link".into(),
+                label: "Links".into(),
+            },
+            FilterOption {
+                id: "color".into(),
+                label: "Colors".into(),
+            },
+            FilterOption {
+                id: "file".into(),
+                label: "Files".into(),
+            },
+        ],
+        selected: "all".into(),
+    }
+}
+
+fn normalize_hex_color(input: &str) -> Option<String> {
+    let hex = input.trim().strip_prefix('#')?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        3 | 4 => {
+            let mut b = hex.bytes();
+            let r = b.next()? as char;
+            let g = b.next()? as char;
+            let bl = b.next()? as char;
+            Some(
+                format!("#{r}{r}{g}{g}{bl}{bl}")
+                    .to_ascii_uppercase(),
+            )
+        }
+        6 | 8 => Some(format!("#{}", hex[..6].to_ascii_uppercase())),
+        _ => None,
+    }
+}
+
+fn split_color_args(inner: &str) -> Option<(Vec<&str>, Option<&str>)> {
+    let inner = inner.trim();
+    if inner.is_empty() || inner.contains('(') || inner.contains(')') {
+        return None;
+    }
+    if inner.contains(',') {
+        if inner.contains('/') {
+            return None;
+        }
+        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+        match parts.len() {
+            3 => Some((parts, None)),
+            4 => Some((parts[..3].to_vec(), Some(parts[3]))),
+            _ => None,
+        }
+    } else if let Some((channels, alpha)) = inner.split_once('/') {
+        if alpha.contains('/') {
+            return None;
+        }
+        let parts: Vec<&str> = channels.split_whitespace().collect();
+        let alpha = alpha.trim();
+        if parts.len() == 3 && !alpha.is_empty() {
+            Some((parts, Some(alpha)))
+        } else {
+            None
+        }
+    } else {
+        let parts: Vec<&str> = inner.split_whitespace().collect();
+        if parts.len() == 3 {
+            Some((parts, None))
+        } else {
+            None
+        }
+    }
+}
+
+fn is_valid_percent(tok: &str) -> bool {
+    tok.strip_suffix('%')
+        .and_then(|n| n.parse::<f64>().ok())
+        .is_some_and(|v| v.is_finite() && (0.0..=100.0).contains(&v))
+}
+
+fn is_valid_alpha(tok: &str) -> bool {
+    is_valid_percent(tok)
+        || tok
+            .parse::<f64>()
+            .ok()
+            .is_some_and(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+}
+
+fn is_valid_rgb_channel(tok: &str) -> bool {
+    is_valid_percent(tok)
+        || tok
+            .parse::<f64>()
+            .ok()
+            .is_some_and(|v| v.is_finite() && (0.0..=255.0).contains(&v))
+}
+
+fn is_valid_hue(tok: &str) -> bool {
+    let num = tok
+        .strip_suffix("deg")
+        .or_else(|| tok.strip_suffix("grad"))
+        .or_else(|| tok.strip_suffix("rad"))
+        .or_else(|| tok.strip_suffix("turn"))
+        .unwrap_or(tok);
+    num.parse::<f64>().ok().is_some_and(f64::is_finite)
+}
+
+fn is_color_string(s: &str) -> bool {
+    if normalize_hex_color(s).is_some() {
+        return true;
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(inner) = lower
+        .strip_prefix("rgb(")
+        .or_else(|| lower.strip_prefix("rgba("))
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return split_color_args(inner).is_some_and(|(channels, alpha)| {
+            channels.iter().all(|c| is_valid_rgb_channel(c))
+                && alpha.is_none_or(is_valid_alpha)
+        });
+    }
+    if let Some(inner) = lower
+        .strip_prefix("hsl(")
+        .or_else(|| lower.strip_prefix("hsla("))
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return split_color_args(inner).is_some_and(|(channels, alpha)| {
+            is_valid_hue(channels[0])
+                && is_valid_percent(channels[1])
+                && is_valid_percent(channels[2])
+                && alpha.is_none_or(is_valid_alpha)
+        });
+    }
+    false
+}
+
+fn extract_link_host(s: &str) -> Option<String> {
+    if s.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (scheme, rest) = s.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    let url = Url::parse(s).ok()?;
+    let host = url.host_str()?;
+    let sanitized = cast_core::sanitize_bidi_and_controls(host);
+    (!sanitized.is_empty()).then_some(sanitized)
+}
+
+fn is_file_path(s: &str) -> bool {
+    if s.starts_with('/') && !s.starts_with("//") && s.len() > 1 {
+        return true;
+    }
+    if s.starts_with("~/") && s.len() > 2 {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+pub fn classify_preview(preview: &str) -> &'static str {
+    if preview.starts_with("\0PNG ") {
+        return "image";
+    }
+    let trimmed = preview.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains('\0')
+    {
+        return "text";
+    }
+    if is_color_string(trimmed) {
+        return "color";
+    }
+    if extract_link_host(trimmed).is_some() {
+        return "link";
+    }
+    if is_file_path(trimmed) {
+        return "file";
+    }
+    "text"
 }
 
 impl BuiltinPlugin for Clipboard {
@@ -32,6 +241,11 @@ impl BuiltinPlugin for Clipboard {
             }],
         )
     }
+
+    fn search_filter(&self) -> Option<ListFilter> {
+        Some(filter_options())
+    }
+
     fn root_items(&self) -> Vec<CatalogEntry> {
         if !self.0 {
             return vec![];
@@ -49,6 +263,7 @@ impl BuiltinPlugin for Clipboard {
             payload: BTreeMap::new(),
         }]
     }
+
     fn execute(
         &self,
         _: &StableCommandKey,
@@ -84,14 +299,35 @@ pub fn row(
     epoch: i64,
     pinned: bool,
 ) -> ListItem {
+    row_with_default(uid, preview, source, epoch, pinned, false)
+}
+
+pub fn row_with_default(
+    uid: [u8; 16],
+    preview: &str,
+    source: Option<&str>,
+    epoch: i64,
+    pinned: bool,
+    copy_default: bool,
+) -> ListItem {
     let id = format!("{:032x}", u128::from_be_bytes(uid));
     let timestamp = format_timestamp_in_tz(epoch, jiff::tz::TimeZone::system());
-    let image = preview.starts_with("\0PNG ");
-    let mut actions = vec![
-        action("paste", "Paste", Some("Enter")),
-        action("copy", "Copy", Some("Mod+Enter")),
-    ];
-    if !image {
+    let kind = classify_preview(preview);
+    let image = kind == "image";
+    let mut actions = if copy_default {
+        vec![
+            action("copy", "Copy", Some("Enter")),
+            action("paste", "Paste", Some("Mod+Enter")),
+        ]
+    } else {
+        vec![
+            action("paste", "Paste", Some("Enter")),
+            action("copy", "Copy", Some("Mod+Enter")),
+        ]
+    };
+    if image {
+        actions.push(action("ocr", "Extract Text (OCR)", None));
+    } else {
         actions.push(action("plain", "Paste as Plain Text", None));
         actions.push(action("preview", "View Full Text", None));
     }
@@ -113,6 +349,35 @@ pub fn row(
         .chars()
         .take(100)
         .collect::<String>();
+
+    let icon = if pinned {
+        IconSpec::Emoji("📌".into())
+    } else {
+        match kind {
+            "image" => IconSpec::Emoji("🖼".into()),
+            "color" => match normalize_hex_color(preview) {
+                Some(accent) => IconSpec::Badge {
+                    text: "■".into(),
+                    accent,
+                },
+                None => IconSpec::Emoji("🎨".into()),
+            },
+            "link" => IconSpec::Emoji("🔗".into()),
+            "file" => IconSpec::Emoji("📄".into()),
+            _ => IconSpec::Emoji("📋".into()),
+        }
+    };
+
+    let mut accessories = Vec::new();
+    if kind == "link"
+        && let Some(host) = extract_link_host(preview.trim())
+    {
+        accessories.push(Accessory {
+            text: host,
+            tag: true,
+        });
+    }
+
     ListItem {
         id: ItemId(id.clone()),
         stable_key: StableCommandKey::new(ID, &id),
@@ -125,17 +390,8 @@ pub fn row(
             "{} · {timestamp}",
             cast_core::sanitize_bidi_and_controls(source.unwrap_or("Unknown source"))
         )),
-        icon: IconSpec::Emoji(
-            if pinned {
-                "📌"
-            } else if image {
-                "🖼"
-            } else {
-                "📋"
-            }
-            .into(),
-        ),
-        accessories: vec![],
+        icon,
+        accessories,
         actions,
     }
 }
@@ -167,5 +423,105 @@ mod tests {
             bad.subtitle.as_deref(),
             Some("Unknown source · Unknown date")
         );
+        assert_eq!(bad.actions[0].id.0, "paste");
+        assert_eq!(bad.actions[1].id.0, "copy");
+
+        let copy_first = row_with_default([0x33; 16], "hello", None, epoch, false, true);
+        assert_eq!(copy_first.actions[0].id.0, "copy");
+        assert_eq!(copy_first.actions[0].shortcut.as_deref(), Some("Enter"));
+        assert_eq!(copy_first.actions[1].id.0, "paste");
+        assert_eq!(copy_first.actions[1].shortcut.as_deref(), Some("Mod+Enter"));
+    }
+
+    #[test]
+    fn filter_options_returns_expected_types_with_all_selected() {
+        let filter = filter_options();
+        assert_eq!(filter.selected, "all");
+        let pairs: Vec<(&str, &str)> = filter
+            .options
+            .iter()
+            .map(|o| (o.id.as_str(), o.label.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("all", "All Types"),
+                ("text", "Text"),
+                ("image", "Images"),
+                ("link", "Links"),
+                ("color", "Colors"),
+                ("file", "Files"),
+            ]
+        );
+    }
+
+    #[test]
+    fn classify_preview_distinguishes_all_types() {
+        assert_eq!(classify_preview("\0PNG 800x600\nJ:24:12:AAAA"), "image");
+        assert_eq!(classify_preview("#f50"), "color");
+        assert_eq!(classify_preview("#FF5733"), "color");
+        assert_eq!(classify_preview("rgb(12, 34, 56)"), "color");
+        assert_eq!(classify_preview("hsl(210deg, 50%, 40%)"), "color");
+        assert_eq!(classify_preview("https://docs.rs/gpui/latest/"), "link");
+        assert_eq!(classify_preview("http://localhost:8080/health"), "link");
+        assert_eq!(classify_preview("/usr/local/bin/aerocast"), "file");
+        assert_eq!(classify_preview("~/Documents/notes.md"), "file");
+        assert_eq!(classify_preview("C:\\Users\\demo\\file.txt"), "file");
+        assert_eq!(classify_preview("just some plain text"), "text");
+        assert_eq!(classify_preview("https://example.com\nsecond line"), "text");
+        assert_eq!(classify_preview("   "), "text");
+    }
+
+    #[test]
+    fn row_renders_color_swatch_link_accessory_and_image_ocr_action() {
+        let epoch = 1_700_000_000;
+
+        let short_hex = row([0x01; 16], "#f5a", Some("Figma"), epoch, false);
+        assert_eq!(
+            short_hex.icon,
+            IconSpec::Badge {
+                text: "■".into(),
+                accent: "#FF55AA".into(),
+            }
+        );
+
+        let full_hex = row([0x02; 16], "#3b82f6", Some("Figma"), epoch, false);
+        assert_eq!(
+            full_hex.icon,
+            IconSpec::Badge {
+                text: "■".into(),
+                accent: "#3B82F6".into(),
+            }
+        );
+
+        let link = row([0x03; 16], "https://docs.rs/gpui/latest/", Some("Arc"), epoch, false);
+        assert_eq!(link.icon, IconSpec::Emoji("🔗".into()));
+        assert_eq!(
+            link.accessories,
+            vec![Accessory {
+                text: "docs.rs".into(),
+                tag: true,
+            }]
+        );
+
+        let file = row([0x04; 16], "/tmp/report.pdf", Some("Finder"), epoch, false);
+        assert_eq!(file.icon, IconSpec::Emoji("📄".into()));
+
+        let text = row([0x05; 16], "hello world", Some("Notes"), epoch, false);
+        assert_eq!(text.icon, IconSpec::Emoji("📋".into()));
+        assert!(!text.actions.iter().any(|a| a.id.0 == "ocr"));
+
+        let pinned_color = row([0x06; 16], "#112233", Some("Figma"), epoch, true);
+        assert_eq!(pinned_color.icon, IconSpec::Emoji("📌".into()));
+
+        let image = row([0x07; 16], "\0PNG 640x480", Some("Preview"), epoch, false);
+        assert_eq!(image.icon, IconSpec::Emoji("🖼".into()));
+        let ocr = image
+            .actions
+            .iter()
+            .find(|a| a.id.0 == "ocr")
+            .expect("image row must expose ocr action");
+        assert_eq!(ocr.title, "Extract Text (OCR)");
+        assert!(!image.actions.iter().any(|a| a.id.0 == "plain"));
     }
 }

@@ -14,7 +14,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -47,6 +47,8 @@ pub enum StorageError {
     CheckpointBusy(i64),
     #[error("invalid padded payload")]
     InvalidPadding,
+    #[error("invalid backup bundle: {0}")]
+    InvalidBundle(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +109,7 @@ pub struct StoredClipboardPreview {
     pub characters: usize,
     pub words: usize,
     pub item_uid: [u8; 16],
+    pub kind: ClipboardItemKind,
     pub preview: Zeroizing<String>,
     pub source_app_id: Option<String>,
     pub created_epoch_secs: i64,
@@ -114,8 +117,9 @@ pub struct StoredClipboardPreview {
     pub pinned: bool,
 }
 
+pub mod bundle;
 mod clipboard;
-pub use clipboard::ClipboardLimits;
+pub use clipboard::{classify_clipboard_text, ClipboardItemKind, ClipboardLimits};
 
 pub struct Store {
     conn: Connection,
@@ -159,6 +163,11 @@ impl Store {
                 nonce BLOB NOT NULL,
                 ciphertext BLOB NOT NULL,
                 created_epoch_secs INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS favorites (
+                position INTEGER PRIMARY KEY,
+                stable_key TEXT UNIQUE NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS frecency (
@@ -483,7 +492,8 @@ impl Store {
         }
 
         let item_uid = random_bytes_16()?;
-        let kind: i32 = 1; // text
+        let kind = classify_clipboard_text(text);
+        let kind_i32 = kind as i32;
         let preview = truncate_utf8(
             cast_platform::clipboard::preview(text).unwrap_or(text),
             PREVIEW_MAX_BYTES,
@@ -499,7 +509,7 @@ impl Store {
         let aad = len_prefixed_aad(&[
             b"clipboard",
             &item_uid,
-            &kind.to_le_bytes(),
+            &kind_i32.to_le_bytes(),
             &SCHEMA_VERSION.to_le_bytes(),
         ]);
         let ct = encrypt_padded(&keys.clip_aead_key, &nonce, &json, &aad)?;
@@ -513,7 +523,7 @@ impl Store {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8)",
             params![
                 &item_uid[..],
-                kind,
+                kind as i64,
                 &dedup_bytes[..],
                 ct.len() as i64,
                 wall_now_secs,
@@ -538,18 +548,31 @@ impl Store {
         limit: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<StoredClipboardPreview>, StorageError> {
+        self.list_previews_by_kind_until(None, limit, cancelled)
+    }
+
+    pub fn list_previews_by_kind_until(
+        &self,
+        kind: Option<ClipboardItemKind>,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<StoredClipboardPreview>, StorageError> {
         let keys = self.require_keys()?;
-        let count: usize =
-            self.conn
-                .query_row("SELECT count(*) FROM clipboard_items", [], |r| r.get(0))?;
+        let kind_filter = kind.map(|k| k as i64);
+        let count: usize = self.conn.query_row(
+            "SELECT count(*) FROM clipboard_items WHERE (?1 IS NULL OR kind = ?1)",
+            params![kind_filter],
+            |r| r.get(0),
+        )?;
         let per_item = PREVIEW_MAX_BYTES.min(4 * 1024 * 1024 / count.min(limit).max(1));
         let mut stmt = self.conn.prepare(
             "SELECT item_uid, kind, created_epoch_secs, last_used_epoch_secs, pinned, nonce, ciphertext
              FROM clipboard_items
+             WHERE (?1 IS NULL OR kind = ?1)
              ORDER BY pinned DESC, last_used_epoch_secs DESC, rowid DESC
-             LIMIT ?1",
+             LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |r| {
+        let rows = stmt.query_map(params![kind_filter, limit as i64], |r| {
             Ok((
                 r.get::<_, Vec<u8>>(0)?,
                 r.get::<_, i32>(1)?,
@@ -566,14 +589,14 @@ impl Store {
             if cancelled() {
                 return Err(StorageError::Cancelled);
             }
-            let (uid_vec, kind, created, last_used, pinned, nonce, ct) = row?;
+            let (uid_vec, row_kind, created, last_used, pinned, nonce, ct) = row?;
             if uid_vec.len() != 16 {
                 continue;
             }
             let aad = len_prefixed_aad(&[
                 b"clipboard",
                 &uid_vec,
-                &kind.to_le_bytes(),
+                &row_kind.to_le_bytes(),
                 &SCHEMA_VERSION.to_le_bytes(),
             ]);
             let pt = decrypt_padded(&keys.clip_aead_key, &nonce, &ct, &aad)?;
@@ -585,6 +608,7 @@ impl Store {
                 characters: rec.payload.chars().count(),
                 words: rec.payload.split_whitespace().count(),
                 item_uid,
+                kind: ClipboardItemKind::from_i32(row_kind),
                 preview,
                 source_app_id: rec.source_app_id.take(),
                 created_epoch_secs: created,
@@ -701,6 +725,21 @@ impl Store {
         Ok(Some(decrypt_padded(&keys.ext_secret_key, &nonce, &ct, &aad)?))
     }
 
+    pub fn load_favorites(&self) -> Result<Vec<String>, StorageError> {
+        let mut query = self.conn.prepare("SELECT stable_key FROM favorites ORDER BY position")?;
+        Ok(query.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?)
+    }
+
+    pub fn save_favorites(&mut self, keys: &[String]) -> Result<(), StorageError> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM favorites", [])?;
+        for (position, key) in keys.iter().enumerate() {
+            tx.execute("INSERT INTO favorites (position, stable_key) VALUES (?1, ?2)", params![position, key])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn load_frecency(&self) -> Result<HashMap<StableCommandKey, (f64, i64)>, StorageError> {
         let mut stmt = self
             .conn
@@ -761,7 +800,7 @@ impl Store {
         &self,
         ext_id: &str,
         cap_hash: &[u8; 32],
-        approved_epoch_secs: i64,
+        epoch_secs: i64,
     ) -> Result<(), StorageError> {
         self.conn.execute(
             "INSERT INTO ext_grants (ext_id, manifest_cap_hash, approved_epoch_secs)
@@ -769,9 +808,178 @@ impl Store {
              ON CONFLICT(ext_id) DO UPDATE SET
                manifest_cap_hash = excluded.manifest_cap_hash,
                approved_epoch_secs = excluded.approved_epoch_secs",
-            params![ext_id, &cap_hash[..], approved_epoch_secs],
+            params![ext_id, &cap_hash[..], epoch_secs],
         )?;
         Ok(())
+    }
+
+    pub fn revoke_ext_grant(&self, ext_id: &str) -> Result<(), StorageError> {
+        self.conn
+            .execute("DELETE FROM ext_grants WHERE ext_id = ?1", params![ext_id])?;
+        Ok(())
+    }
+
+    /// Reads an extension local storage entry. Decrypts with `ext_secret_key` and
+    /// length-prefixed AAD `(ext_id, key)` when `is_secret == 1` (requiring unlocked storage).
+    pub fn ext_storage_get(
+        &self,
+        ext_id: &str,
+        key: &str,
+    ) -> Result<Option<String>, StorageError> {
+        let row: Option<(i32, Option<Vec<u8>>, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT is_secret, nonce, value FROM ext_local_storage
+                 WHERE ext_id = ?1 AND storage_key = ?2",
+                params![ext_id, key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((is_secret, nonce, value)) = row else {
+            return Ok(None);
+        };
+        if is_secret != 0 {
+            let keys = self.require_keys()?;
+            let nonce = nonce.ok_or(StorageError::Crypto)?;
+            let aad = len_prefixed_aad(&[
+                b"ext_secret",
+                ext_id.as_bytes(),
+                key.as_bytes(),
+                &SCHEMA_VERSION.to_le_bytes(),
+            ]);
+            let pt = decrypt_padded(&keys.ext_secret_key, &nonce, &value, &aad)?;
+            let text = String::from_utf8(pt.to_vec()).map_err(|_| StorageError::InvalidPadding)?;
+            Ok(Some(text))
+        } else {
+            let text = String::from_utf8(value).map_err(|_| StorageError::InvalidPadding)?;
+            Ok(Some(text))
+        }
+    }
+
+    /// Writes an extension local storage entry. Encrypts with XChaCha20-Poly1305 + random
+    /// 24-byte nonce + length-prefixed AAD when `is_secret == true` (requiring unlocked storage).
+    pub fn ext_storage_set(
+        &self,
+        ext_id: &str,
+        key: &str,
+        value: &str,
+        is_secret: bool,
+        epoch_secs: i64,
+    ) -> Result<(), StorageError> {
+        if is_secret {
+            let keys = self.require_keys()?;
+            let nonce = random_nonce()?;
+            let aad = len_prefixed_aad(&[
+                b"ext_secret",
+                ext_id.as_bytes(),
+                key.as_bytes(),
+                &SCHEMA_VERSION.to_le_bytes(),
+            ]);
+            let ct = encrypt_padded(&keys.ext_secret_key, &nonce, value.as_bytes(), &aad)?;
+            self.conn.execute(
+                "INSERT OR REPLACE INTO ext_local_storage
+                 (ext_id, storage_key, is_secret, nonce, value, updated_epoch_secs)
+                 VALUES (?1, ?2, 1, ?3, ?4, ?5)",
+                params![ext_id, key, &nonce[..], &ct[..], epoch_secs],
+            )?;
+        } else {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO ext_local_storage
+                 (ext_id, storage_key, is_secret, nonce, value, updated_epoch_secs)
+                 VALUES (?1, ?2, 0, NULL, ?3, ?4)",
+                params![ext_id, key, value.as_bytes(), epoch_secs],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn ext_storage_remove(&self, ext_id: &str, key: &str) -> Result<(), StorageError> {
+        let was_secret: Option<i32> = self
+            .conn
+            .query_row(
+                "SELECT is_secret FROM ext_local_storage WHERE ext_id = ?1 AND storage_key = ?2",
+                params![ext_id, key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        self.conn.execute(
+            "DELETE FROM ext_local_storage WHERE ext_id = ?1 AND storage_key = ?2",
+            params![ext_id, key],
+        )?;
+        if was_secret == Some(1) {
+            self.checkpoint_truncate()?;
+        }
+        Ok(())
+    }
+
+    pub fn ext_storage_clear(
+        &self,
+        ext_id: &str,
+        secrets_only: bool,
+    ) -> Result<(), StorageError> {
+        let deleted = if secrets_only {
+            self.conn.execute(
+                "DELETE FROM ext_local_storage WHERE ext_id = ?1 AND is_secret = 1",
+                params![ext_id],
+            )?
+        } else {
+            self.conn.execute(
+                "DELETE FROM ext_local_storage WHERE ext_id = ?1",
+                params![ext_id],
+            )?
+        };
+        if deleted > 0 {
+            self.checkpoint_truncate()?;
+        }
+        Ok(())
+    }
+
+    pub fn ext_storage_all(
+        &self,
+        ext_id: &str,
+        include_secrets: bool,
+    ) -> Result<BTreeMap<String, String>, StorageError> {
+        let keys = if include_secrets {
+            Some(self.require_keys()?)
+        } else {
+            None
+        };
+        let sql = if include_secrets {
+            "SELECT storage_key, is_secret, nonce, value FROM ext_local_storage
+             WHERE ext_id = ?1 ORDER BY storage_key"
+        } else {
+            "SELECT storage_key, is_secret, nonce, value FROM ext_local_storage
+             WHERE ext_id = ?1 AND is_secret = 0 ORDER BY storage_key"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![ext_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i32>(1)?,
+                r.get::<_, Option<Vec<u8>>>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+            ))
+        })?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (key, is_secret, nonce, value) = row?;
+            let decoded = if is_secret != 0 {
+                let keys = keys.ok_or(StorageError::NotUnlocked(self.key_state))?;
+                let nonce = nonce.ok_or(StorageError::Crypto)?;
+                let aad = len_prefixed_aad(&[
+                    b"ext_secret",
+                    ext_id.as_bytes(),
+                    key.as_bytes(),
+                    &SCHEMA_VERSION.to_le_bytes(),
+                ]);
+                let pt = decrypt_padded(&keys.ext_secret_key, &nonce, &value, &aad)?;
+                String::from_utf8(pt.to_vec()).map_err(|_| StorageError::InvalidPadding)?
+            } else {
+                String::from_utf8(value).map_err(|_| StorageError::InvalidPadding)?
+            };
+            out.insert(key, decoded);
+        }
+        Ok(out)
     }
 
     /// Truncates WAL and asserts `busy == 0` so deleted secrets do not linger in WAL frames.
@@ -943,6 +1151,17 @@ mod tests {
     }
 
     #[test]
+    fn favorites_preserve_order_and_failed_replacement_is_atomic() {
+        let mut db = Store::memory().unwrap();
+        let keys = vec!["builtin.apps:z".to_string(), "builtin.files:search".to_string()];
+        db.save_favorites(&keys).unwrap();
+        assert!(db.save_favorites(&[keys[0].clone(), keys[0].clone()]).is_err());
+        assert_eq!(db.load_favorites().unwrap(), keys);
+        db.save_favorites(&[]).unwrap();
+        assert!(db.load_favorites().unwrap().is_empty());
+    }
+
+    #[test]
     fn clipboard_same_second_eviction_never_discards_the_newest() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("db")).unwrap();
@@ -1038,5 +1257,136 @@ mod tests {
         assert!(store.reset_key(&failing_kc, 2000).is_err());
         // Original clipboard data MUST still be intact!
         assert_eq!(store.list_clipboard_previews(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn ext_storage_and_grants_enforce_encryption_and_lock_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let kc = MemKeychain::empty();
+        let mut store = Store::open(&dir.path().join("store.db")).unwrap();
+
+        // Grants can be upserted, loaded, and revoked
+        let cap_hash = [0xAB; 32];
+        store.upsert_ext_grant("ext.github", &cap_hash, 1000).unwrap();
+        assert_eq!(store.load_ext_grants().unwrap().get("ext.github"), Some(&cap_hash));
+        store.revoke_ext_grant("ext.github").unwrap();
+        assert!(!store.load_ext_grants().unwrap().contains_key("ext.github"));
+
+        // Non-secret storage works while locked; secret writes fail closed with NotUnlocked
+        store
+            .ext_storage_set("ext.github", "theme", "solarized", false, 1001)
+            .unwrap();
+        assert_eq!(
+            store.ext_storage_get("ext.github", "theme").unwrap().as_deref(),
+            Some("solarized")
+        );
+        assert!(matches!(
+            store.ext_storage_set("ext.github", "token", "ghp_secret", true, 1002),
+            Err(StorageError::NotUnlocked(KeyStateKind::Locked))
+        ));
+        assert!(matches!(
+            store.ext_storage_all("ext.github", true),
+            Err(StorageError::NotUnlocked(KeyStateKind::Locked))
+        ));
+
+        // Unlock and write secret entry
+        assert_eq!(store.unlock_with_keychain(&kc, 1003), KeyStateKind::Unlocked);
+        store
+            .ext_storage_set("ext.github", "token", "ghp_secret", true, 1004)
+            .unwrap();
+        assert_eq!(
+            store.ext_storage_get("ext.github", "token").unwrap().as_deref(),
+            Some("ghp_secret")
+        );
+
+        let all_with_secrets = store.ext_storage_all("ext.github", true).unwrap();
+        assert_eq!(all_with_secrets.len(), 2);
+        assert_eq!(all_with_secrets.get("theme").map(String::as_str), Some("solarized"));
+        assert_eq!(all_with_secrets.get("token").map(String::as_str), Some("ghp_secret"));
+
+        let public_only = store.ext_storage_all("ext.github", false).unwrap();
+        assert_eq!(public_only.len(), 1);
+        assert_eq!(public_only.get("theme").map(String::as_str), Some("solarized"));
+
+        // Lock again: secret reads rejected, non-secret reads still work
+        store.lock_and_zeroize(KeyStateKind::Locked);
+        assert!(matches!(
+            store.ext_storage_get("ext.github", "token"),
+            Err(StorageError::NotUnlocked(KeyStateKind::Locked))
+        ));
+        assert_eq!(
+            store.ext_storage_get("ext.github", "theme").unwrap().as_deref(),
+            Some("solarized")
+        );
+        assert_eq!(store.ext_storage_all("ext.github", false).unwrap().len(), 1);
+
+        // Unlock, clear secrets only, then remove and clear all
+        assert_eq!(store.unlock_with_keychain(&kc, 1005), KeyStateKind::Unlocked);
+        store.ext_storage_clear("ext.github", true).unwrap();
+        assert_eq!(store.ext_storage_get("ext.github", "token").unwrap(), None);
+        assert_eq!(
+            store.ext_storage_get("ext.github", "theme").unwrap().as_deref(),
+            Some("solarized")
+        );
+
+        store
+            .ext_storage_set("ext.github", "extra", "val", false, 1006)
+            .unwrap();
+        store.ext_storage_remove("ext.github", "theme").unwrap();
+        assert_eq!(store.ext_storage_get("ext.github", "theme").unwrap(), None);
+        store.ext_storage_clear("ext.github", false).unwrap();
+        assert!(store.ext_storage_all("ext.github", true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn clipboard_classification_and_kind_filtering() {
+        assert_eq!(classify_clipboard_text("\0PNG 100x200"), ClipboardItemKind::Image);
+        assert_eq!(classify_clipboard_text("#f0a"), ClipboardItemKind::Color);
+        assert_eq!(classify_clipboard_text("#112233"), ClipboardItemKind::Color);
+        assert_eq!(classify_clipboard_text("#112233cc"), ClipboardItemKind::Color);
+        assert_eq!(classify_clipboard_text("rgb(255, 128, 0)"), ClipboardItemKind::Color);
+        assert_eq!(classify_clipboard_text("rgba(255, 0, 128, 0.5)"), ClipboardItemKind::Color);
+        assert_eq!(classify_clipboard_text("hsl(120, 100%, 50%)"), ClipboardItemKind::Color);
+        assert_eq!(classify_clipboard_text("hsl(120deg 100% 50% / 50%)"), ClipboardItemKind::Color);
+        assert_eq!(classify_clipboard_text("rgb(not a color)"), ClipboardItemKind::Text);
+        assert_eq!(classify_clipboard_text("https://aerocast.dev/docs"), ClipboardItemKind::Link);
+        assert_eq!(classify_clipboard_text("http://localhost:8080"), ClipboardItemKind::Link);
+        assert_eq!(classify_clipboard_text("https://a.com\nhttps://b.com"), ClipboardItemKind::Text);
+        assert_eq!(classify_clipboard_text("/usr/local/bin/aerocast"), ClipboardItemKind::File);
+        assert_eq!(classify_clipboard_text("~/Documents/notes.md"), ClipboardItemKind::File);
+        assert_eq!(classify_clipboard_text(r"C:\Users\alice\report.pdf"), ClipboardItemKind::File);
+        assert_eq!(classify_clipboard_text("// rust comment"), ClipboardItemKind::Text);
+        assert_eq!(classify_clipboard_text("just plain text"), ClipboardItemKind::Text);
+
+        let mut store = Store::memory().unwrap();
+        store.unlock_with_keychain(&MemKeychain::empty(), 0);
+        store.upsert_clipboard_text("plain hello", None, 1, 50).unwrap();
+        store.upsert_clipboard_text("https://example.org", None, 2, 50).unwrap();
+        store.upsert_clipboard_text("#ff00aa", None, 3, 50).unwrap();
+        store.upsert_clipboard_text("/etc/hosts", None, 4, 50).unwrap();
+        store.upsert_clipboard_text("\0PNG 64x64", None, 5, 50).unwrap();
+
+        let all = store.list_previews_by_kind_until(None, 50, &|| false).unwrap();
+        assert_eq!(all.len(), 5);
+        assert_eq!(all[0].kind, ClipboardItemKind::Image);
+
+        let links = store
+            .list_previews_by_kind_until(Some(ClipboardItemKind::Link), 50, &|| false)
+            .unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].kind, ClipboardItemKind::Link);
+        assert_eq!(links[0].preview.as_str(), "https://example.org");
+
+        let colors = store
+            .list_previews_by_kind_until(Some(ClipboardItemKind::Color), 50, &|| false)
+            .unwrap();
+        assert_eq!(colors.len(), 1);
+        assert_eq!(colors[0].kind, ClipboardItemKind::Color);
+
+        let files = store
+            .list_previews_by_kind_until(Some(ClipboardItemKind::File), 50, &|| false)
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].kind, ClipboardItemKind::File);
     }
 }

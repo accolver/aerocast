@@ -1,0 +1,569 @@
+use super::*;
+
+const PROFILE: OsProfile = OsProfile::LinuxX11;
+static TEST_SYNC_SERIAL: Mutex<()> = Mutex::new(());
+
+fn settings(src: &str) -> Settings {
+    portable(&AeroCastConfig::parse_for_profile(src, PROFILE).unwrap()).unwrap()
+}
+
+fn test_sync(
+    repo: Option<PathBuf>,
+    backend: Arc<cast_platform::MockPlatformBackend>,
+    include: Vec<String>,
+    local: Result<Settings, String>,
+    config_path: Option<PathBuf>,
+    bundle_paths: Option<bundle::BundlePaths>,
+) -> SettingsSync {
+    SettingsSync {
+        repo,
+        profile: PROFILE,
+        backend,
+        include,
+        snippets_file: "~/.config/aerocast/snippets.toml".into(),
+        local,
+        config_path,
+        bundle_paths,
+    }
+}
+
+#[test]
+fn snapshot_only_contains_validated_scalars() {
+    let local = settings(
+        r#"
+        # secret comment
+        [general]
+        theme = "forest"
+        [plugins."builtin.sync".preferences]
+        repository = "/private/path"
+        [aliases]
+        "builtin.clipboard:history" = "private-alias"
+        [[quicklinks]]
+        id = "private"
+        name = "Private"
+        url = "https://example.com/?key=secret"
+    "#,
+    );
+    let text = encode(&local);
+    assert!(!text.contains("secret") && !text.contains("private") && !text.contains("clipboard"));
+    assert_eq!(decode(&text, PROFILE).unwrap(), local);
+    for invalid in [
+        format!("{text}\n[ipc]\nallow-cli-clipboard = true\n"),
+        text.replace("forest", "secret"),
+        text.replace("max-results = 50", "max-results = 500"),
+        format!("{text}# hand-edited\n"),
+    ] {
+        assert!(decode(&invalid, PROFILE).is_err());
+    }
+}
+
+#[test]
+fn merge_keeps_local_changes_and_comments_and_refuses_conflicts_atomically() {
+    let src = "# keep\n[general]\ntheme = 'dark' # color\n[search]\nmax-results = 20\n[clipboard]\nenabled = true\n";
+    let mut doc: DocumentMut = src.parse().unwrap();
+    let local = settings(src);
+    let base = settings("");
+    let conflict = settings("[general]\ntheme = 'light'\n[search]\nmax-results = 35");
+    assert!(
+        merge(&mut doc, PROFILE, &local, Some(&base), &conflict)
+            .unwrap_err()
+            .contains("search.max-results")
+    );
+    assert_eq!(doc.to_string(), src);
+    let incoming = settings("[general]\ntheme = 'light'");
+    assert!(merge(&mut doc, PROFILE, &local, None, &incoming).is_err());
+    merge(&mut doc, PROFILE, &local, Some(&base), &incoming).unwrap();
+    let saved = doc.to_string();
+    assert!(
+        saved.contains("# color") && saved.contains("# keep") && saved.contains("enabled = true")
+    );
+    assert_eq!(
+        settings(&saved),
+        settings("[general]\ntheme = 'light'\n[search]\nmax-results = 20")
+    );
+}
+
+#[test]
+fn first_import_can_fill_missing_fields_but_not_override_os_or_stale_edits() {
+    let remote = settings("[search]\nmax-results = 15");
+    let mut doc = DocumentMut::new();
+    merge(&mut doc, PROFILE, &settings(""), None, &remote).unwrap();
+    assert_eq!(settings(&doc.to_string()), remote);
+    for src in [
+        "[os.linux.search]\nmax-results = 50",
+        "[search]\nmax-results = 40",
+    ] {
+        let mut doc = src.parse().unwrap();
+        assert!(
+            merge(
+                &mut doc,
+                PROFILE,
+                &settings(""),
+                Some(&settings("")),
+                &remote
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn local_bare_git_round_trip_rejects_competing_push() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let origin = dir.path().join("origin.git");
+    let a = dir.path().join("a.git");
+    let b = dir.path().join("b.git");
+    for path in [&origin, &a, &b] {
+        assert!(
+            Command::new("git")
+                .args(["init", "--bare", "-q"])
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        if path != &origin {
+            assert!(
+                Command::new("git")
+                    .current_dir(path)
+                    .args(["remote", "add", "origin"])
+                    .arg(&origin)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+    }
+    let first = git::Repo::open(&a, &|| false).unwrap();
+    let second = git::Repo::open(&b, &|| false).unwrap();
+    assert!(first.fetch().unwrap().is_none());
+    let text = encode(&settings(""));
+    let base = first.publish(&text, None).unwrap();
+    first.remember(&base, None).unwrap();
+    assert_eq!(first.baseline().unwrap().as_ref(), Some(&base));
+    assert_eq!(second.fetch().unwrap().as_ref(), Some(&base));
+    assert_eq!(second.snapshot(&base).unwrap(), text);
+    let next = first
+        .publish(&encode(&settings("[general]\ntheme = 'plum'")), Some(&base))
+        .unwrap();
+    assert!(
+        second
+            .publish(
+                &encode(&settings("[general]\ntheme = 'light'")),
+                Some(&base)
+            )
+            .is_err()
+    );
+    assert_eq!(second.fetch().unwrap().as_ref(), Some(&next));
+    second.require_ancestor(&base, &next).unwrap();
+}
+
+#[test]
+fn ls_remote_requires_exact_unique_branch_match() {
+    let oid_a = "a".repeat(40);
+    let oid_b = "b".repeat(40);
+    assert_eq!(git::parse_ls_remote("").unwrap(), None);
+    assert_eq!(
+        git::parse_ls_remote(&format!("{oid_a}\trefs/heads/aerocast-settings-other\n")).unwrap(),
+        None
+    );
+    assert_eq!(
+        git::parse_ls_remote(&format!("{oid_a}\trefs/tags/refs/heads/aerocast-settings\n"))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        git::parse_ls_remote(&format!(
+            "{oid_b}\trefs/tags/aerocast-settings\n{oid_a}\trefs/heads/aerocast-settings\n"
+        ))
+        .unwrap(),
+        Some(oid_a.clone())
+    );
+    assert!(
+        git::parse_ls_remote(&format!(
+            "{oid_a}\trefs/heads/aerocast-settings\n{oid_b}\trefs/heads/aerocast-settings\n"
+        ))
+        .is_err()
+    );
+    assert!(git::parse_ls_remote("malformed-line").is_err());
+}
+
+#[test]
+fn export_rejects_stale_local_settings_when_disk_changed() {
+    let _serial = TEST_SYNC_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let origin = dir.path().join("origin.git");
+    let local_repo = dir.path().join("local.git");
+    for path in [&origin, &local_repo] {
+        assert!(
+            Command::new("git")
+                .args(["init", "--bare", "-q"])
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    assert!(
+        Command::new("git")
+            .current_dir(&local_repo)
+            .args(["remote", "add", "origin"])
+            .arg(&origin)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let cfg_path = dir.path().join("aerocast.toml");
+    std::fs::write(&cfg_path, "[general]\ntheme = 'light'\n").unwrap();
+    let backend = Arc::new(cast_platform::MockPlatformBackend::default());
+    let stale_sync = test_sync(
+        Some(local_repo.clone()),
+        backend.clone(),
+        vec!["config".into()],
+        Ok(settings("[general]\ntheme = 'dark'\n")),
+        Some(cfg_path.clone()),
+        None,
+    );
+    let err = stale_sync.run("export", &|| false).unwrap_err();
+    assert_eq!(err, "Local settings changed; reload and retry");
+    // Verify nothing was published to origin.
+    let repo = git::Repo::open(&local_repo, &|| false).unwrap();
+    assert!(repo.fetch().unwrap().is_none());
+
+    // Once local matches disk, export succeeds.
+    let fresh_sync = test_sync(
+        Some(local_repo.clone()),
+        backend,
+        vec!["config".into()],
+        Ok(settings("[general]\ntheme = 'light'\n")),
+        Some(cfg_path),
+        None,
+    );
+    assert!(matches!(
+        fresh_sync.run("export", &|| false).unwrap(),
+        PluginActionOutcome::Done { .. }
+    ));
+    assert!(repo.fetch().unwrap().is_some());
+}
+
+#[test]
+fn encrypted_bundle_export_import_round_trip_and_wrong_passphrase() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_dir = dir.path().join("src");
+    let dst_dir = dir.path().join("dst");
+    std::fs::create_dir_all(src_dir.join("workspaces")).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+
+    let src_cfg = "[general]\ntheme = \"forest\"\n[search]\nmax-results = 42\n";
+    let src_snip = "[[snippets]]\nid = \"sig\"\nname = \"Signature\"\ntext = \"Best, AeroCast\"\n";
+    let src_ws = r#"{"apps":["org.example.Editor"],"urls":["https://docs.rs"]}"#;
+    std::fs::write(src_dir.join("aerocast.toml"), src_cfg).unwrap();
+    std::fs::write(src_dir.join("snippets.toml"), src_snip).unwrap();
+    std::fs::write(src_dir.join("workspaces/coding.json"), src_ws).unwrap();
+
+    let backup_file = dir.path().join("export.aerocast-backup");
+    let backend = Arc::new(cast_platform::MockPlatformBackend::default());
+
+    let exporter = test_sync(
+        None,
+        backend.clone(),
+        vec!["config".into(), "snippets".into(), "workspaces".into()],
+        Ok(settings(src_cfg)),
+        None,
+        Some(bundle::BundlePaths {
+            config_path: src_dir.join("aerocast.toml"),
+            snippets_path: src_dir.join("snippets.toml"),
+            workspaces_dir: src_dir.join("workspaces"),
+        }),
+    );
+
+    let export_key = StableCommandKey::new(ID, "export-bundle");
+    let import_key = StableCommandKey::new(ID, "import-bundle");
+
+    // PushForm verification for both commands.
+    let export_form = exporter.execute(&export_key, "export-bundle", &BTreeMap::new(), None);
+    assert!(matches!(
+        export_form,
+        PluginActionOutcome::PushForm { ref fields, .. }
+            if fields.len() == 2 && fields[0].id == "path" && fields[1].id == "passphrase"
+    ));
+    let import_form = exporter.execute(&import_key, "import-bundle", &BTreeMap::new(), None);
+    assert!(matches!(
+        import_form,
+        PluginActionOutcome::PushForm { ref fields, .. }
+            if fields.len() == 2 && fields[0].id == "path" && fields[1].id == "passphrase"
+    ));
+
+    // Export succeeds and returns HUD message.
+    let export_vals = BTreeMap::from([
+        ("path".into(), backup_file.display().to_string()),
+        ("passphrase".into(), "correct-horse-battery".into()),
+    ]);
+    let exported = exporter.submit_form(&export_key, &export_vals, &|| false);
+    assert!(matches!(
+        exported,
+        PluginActionOutcome::Done {
+            hud: Some(ref msg),
+            ..
+        } if msg == "Encrypted backup exported"
+    ));
+    assert!(backup_file.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&backup_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let importer = test_sync(
+        None,
+        backend,
+        vec!["config".into(), "snippets".into(), "workspaces".into()],
+        Ok(settings("")),
+        None,
+        Some(bundle::BundlePaths {
+            config_path: dst_dir.join("aerocast.toml"),
+            snippets_path: dst_dir.join("snippets.toml"),
+            workspaces_dir: dst_dir.join("workspaces"),
+        }),
+    );
+
+    // Wrong passphrase fails and leaves destination untouched.
+    let wrong_vals = BTreeMap::from([
+        ("path".into(), backup_file.display().to_string()),
+        ("passphrase".into(), "wrong-passphrase-123".into()),
+    ]);
+    assert!(matches!(
+        importer.submit_form(&import_key, &wrong_vals, &|| false),
+        PluginActionOutcome::Error(ref msg) if msg.contains("Wrong passphrase")
+    ));
+    assert!(!dst_dir.join("aerocast.toml").exists());
+
+    // Correct passphrase restores all files and returns ReloadConfig.
+    let imported = importer.submit_form(&import_key, &export_vals, &|| false);
+    assert!(matches!(imported, PluginActionOutcome::ReloadConfig));
+    assert_eq!(
+        std::fs::read_to_string(dst_dir.join("aerocast.toml")).unwrap(),
+        src_cfg
+    );
+    assert_eq!(
+        std::fs::read_to_string(dst_dir.join("snippets.toml")).unwrap(),
+        src_snip
+    );
+    assert_eq!(
+        std::fs::read_to_string(dst_dir.join("workspaces/coding.json")).unwrap(),
+        src_ws
+    );
+}
+
+#[test]
+fn import_bundle_rejects_invalid_config_before_overwriting_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let existing_cfg = dir.path().join("aerocast.toml");
+    let existing_snip = dir.path().join("snippets.toml");
+    std::fs::write(&existing_cfg, "[general]\ntheme = \"dark\"\n").unwrap();
+    std::fs::write(
+        &existing_snip,
+        "[[snippets]]\nid = \"keep\"\nname = \"Keep\"\ntext = \"original\"\n",
+    )
+    .unwrap();
+
+    // Craft an encrypted bundle containing an invalid config (out-of-bounds max-results).
+    let bad_bundle = cast_storage::bundle::SettingsBundle {
+        version: cast_storage::bundle::BUNDLE_VERSION,
+        exported_epoch_secs: 1_750_000_000,
+        config_toml: Some("[search]\nmax-results = 99999\n".into()),
+        snippets_toml: Some(
+            "[[snippets]]\nid = \"new\"\nname = \"New\"\ntext = \"overwritten\"\n".into(),
+        ),
+        favorites: vec![],
+        workspaces: BTreeMap::new(),
+    };
+    let encrypted =
+        cast_storage::bundle::encrypt_bundle(&bad_bundle, "strong-passphrase-99").unwrap();
+    let bundle_path = dir.path().join("bad.aerocast-backup");
+    std::fs::write(&bundle_path, encrypted).unwrap();
+
+    let backend = Arc::new(cast_platform::MockPlatformBackend::default());
+    let sync = test_sync(
+        None,
+        backend,
+        vec!["config".into()],
+        Ok(settings("")),
+        None,
+        Some(bundle::BundlePaths {
+            config_path: existing_cfg.clone(),
+            snippets_path: existing_snip.clone(),
+            workspaces_dir: dir.path().join("workspaces"),
+        }),
+    );
+
+    let vals = BTreeMap::from([
+        ("path".into(), bundle_path.display().to_string()),
+        ("passphrase".into(), "strong-passphrase-99".into()),
+    ]);
+    let outcome = sync.submit_form(&StableCommandKey::new(ID, "import-bundle"), &vals, &|| false);
+    assert!(matches!(outcome, PluginActionOutcome::Error(_)));
+
+    // Neither config nor snippets were overwritten.
+    assert_eq!(
+        std::fs::read_to_string(&existing_cfg).unwrap(),
+        "[general]\ntheme = \"dark\"\n"
+    );
+    assert!(
+        std::fs::read_to_string(&existing_snip)
+            .unwrap()
+            .contains("original")
+    );
+}
+
+#[test]
+fn sync_and_bundle_enforce_session_lock_and_forbid_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(cast_platform::MockPlatformBackend::default());
+    *backend.locked.lock().unwrap() = true;
+
+    let sync = test_sync(
+        None,
+        backend,
+        vec!["config".into()],
+        Ok(settings("")),
+        None,
+        Some(bundle::BundlePaths {
+            config_path: dir.path().join("aerocast.toml"),
+            snippets_path: dir.path().join("snippets.toml"),
+            workspaces_dir: dir.path().join("workspaces"),
+        }),
+    );
+
+    let export_key = StableCommandKey::new(ID, "export-bundle");
+    let import_key = StableCommandKey::new(ID, "import-bundle");
+    assert!(matches!(
+        sync.execute(&export_key, "export-bundle", &BTreeMap::new(), None),
+        PluginActionOutcome::Error(msg) if msg == "Session locked"
+    ));
+    let vals = BTreeMap::from([
+        (
+            "path".into(),
+            dir.path().join("locked.aerocast-backup").display().to_string(),
+        ),
+        ("passphrase".into(), "correct-horse-battery".into()),
+    ]);
+    assert!(matches!(
+        sync.submit_form(&export_key, &vals, &|| false),
+        PluginActionOutcome::Error(msg) if msg == "Session locked"
+    ));
+    assert!(matches!(
+        sync.submit_form(&import_key, &vals, &|| false),
+        PluginActionOutcome::Error(msg) if msg == "Session locked"
+    ));
+    assert_eq!(sync.run("export", &|| false).unwrap_err(), "Session locked");
+
+    // Secret snippets and credentialed workspace URLs are forbidden in Git sync.
+    assert!(
+        validate_git_snippets(
+            "[[snippets]]\nid = \"aws-api-key\"\nname = \"Key\"\ntext = \"secret\"\n"
+        )
+        .is_err()
+    );
+    let mut bad_ws = BTreeMap::new();
+    bad_ws.insert(
+        "work".into(),
+        r#"{"urls":["https://user:pass@example.com/app"]}"#.into(),
+    );
+    assert!(validate_git_workspaces(&bad_ws).is_err());
+}
+
+#[test]
+fn git_sync_respects_sync_include_for_snippets_and_workspaces() {
+    let _serial = TEST_SYNC_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let origin = dir.path().join("origin.git");
+    let repo_a = dir.path().join("a.git");
+    let repo_b = dir.path().join("b.git");
+    for path in [&origin, &repo_a, &repo_b] {
+        assert!(
+            Command::new("git")
+                .args(["init", "--bare", "-q"])
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        if path != &origin {
+            assert!(
+                Command::new("git")
+                    .current_dir(path)
+                    .args(["remote", "add", "origin"])
+                    .arg(&origin)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+    }
+
+    let a_dir = dir.path().join("dev-a");
+    let b_dir = dir.path().join("dev-b");
+    std::fs::create_dir_all(a_dir.join("workspaces")).unwrap();
+    std::fs::create_dir_all(b_dir.join("workspaces")).unwrap();
+    let snip_src = "[[snippets]]\nid = \"greet\"\nname = \"Greeting\"\ntext = \"Hello!\"\n";
+    let ws_src = r#"{"apps":["org.example.Term"],"urls":["https://docs.rs"]}"#;
+    std::fs::write(a_dir.join("snippets.toml"), snip_src).unwrap();
+    std::fs::write(a_dir.join("workspaces/dev.json"), ws_src).unwrap();
+
+    let backend = Arc::new(cast_platform::MockPlatformBackend::default());
+    let sync_a = test_sync(
+        Some(repo_a),
+        backend.clone(),
+        vec!["snippets".into(), "workspaces".into()],
+        Ok(settings("")),
+        None,
+        Some(bundle::BundlePaths {
+            config_path: a_dir.join("aerocast.toml"),
+            snippets_path: a_dir.join("snippets.toml"),
+            workspaces_dir: a_dir.join("workspaces"),
+        }),
+    );
+    assert!(matches!(
+        sync_a.run("export", &|| false).unwrap(),
+        PluginActionOutcome::Done { .. }
+    ));
+
+    let sync_b = test_sync(
+        Some(repo_b),
+        backend,
+        vec!["snippets".into(), "workspaces".into()],
+        Ok(settings("")),
+        None,
+        Some(bundle::BundlePaths {
+            config_path: b_dir.join("aerocast.toml"),
+            snippets_path: b_dir.join("snippets.toml"),
+            workspaces_dir: b_dir.join("workspaces"),
+        }),
+    );
+    assert!(matches!(
+        sync_b.run("import", &|| false).unwrap(),
+        PluginActionOutcome::ReloadConfig
+    ));
+    assert_eq!(
+        std::fs::read_to_string(b_dir.join("snippets.toml")).unwrap(),
+        snip_src
+    );
+    assert_eq!(
+        std::fs::read_to_string(b_dir.join("workspaces/dev.json")).unwrap(),
+        ws_src
+    );
+    // Config was excluded from sync.include, so aerocast.toml was not created.
+    assert!(!b_dir.join("aerocast.toml").exists());
+}

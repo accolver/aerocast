@@ -1,12 +1,63 @@
 //! Search views keep stock queries out of ordinary launcher searches.
 use super::*;
-use cast_calc::currency::{ALL, Currency, RATE_DATE, convert, lookup};
+use cast_calc::currency::{Currency, Table, convert};
 use rust_decimal::Decimal;
 use serde_json::Value;
 
-pub(super) enum Market {
-    Currencies(String),
-    Stocks(String),
+mod http;
+mod rates;
+pub use rates::Rates;
+
+pub(super) fn rates(config: &AeroCastConfig) -> Rates {
+    Rates::new(&config.search.currency_refresh)
+}
+
+pub(super) fn plugins_with_rates(
+    config: &AeroCastConfig,
+    rates: Rates,
+) -> Vec<Box<dyn BuiltinPlugin>> {
+    let numbers = numbers::Numbers::from_config(config);
+    let code = &config.search.default_currency;
+    vec![
+        Box::new(CalcPlugin(code.clone(), rates.clone())),
+        Box::new(Market::Currencies(code.clone(), rates.clone(), numbers)),
+        Box::new(Market::Stocks(code.clone(), rates, numbers)),
+    ]
+}
+
+fn valid_symbol(s: &str) -> bool {
+    s.as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        && s.len() <= 24
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+}
+
+enum Market {
+    Currencies(String, Rates, numbers::Numbers),
+    Stocks(String, Rates, numbers::Numbers),
+}
+
+fn coin(query: &str) -> Option<&'static str> {
+    const COINS: &[(&str, &str)] = &[
+        ("BTC", "Bitcoin"),
+        ("ETH", "Ethereum"),
+        ("SOL", "Solana"),
+        ("XRP", "Ripple"),
+        ("DOGE", "Dogecoin"),
+        ("ADA", "Cardano"),
+        ("LTC", "Litecoin"),
+        ("BNB", "Binance Coin"),
+        ("USDT", "Tether"),
+        ("USDC", "USD Coin"),
+    ];
+    COINS
+        .iter()
+        .find(|(symbol, name)| {
+            symbol.eq_ignore_ascii_case(query) || name.eq_ignore_ascii_case(query)
+        })
+        .map(|(symbol, _)| *symbol)
 }
 
 fn action(id: &str, title: &str) -> ActionNode {
@@ -22,16 +73,20 @@ fn action(id: &str, title: &str) -> ActionNode {
 impl Market {
     fn details(&self) -> (&'static str, &'static str, &'static str, &str) {
         match self {
-            Self::Currencies(code) => (
+            Self::Currencies(code, rates, _) => (
                 "builtin.currencies",
                 "Search Currencies",
-                "Currency name or code",
+                if rates.enabled() {
+                    "Currency name, code or type refresh"
+                } else {
+                    "Currency name or code"
+                },
                 code,
             ),
-            Self::Stocks(code) => (
+            Self::Stocks(code, ..) => (
                 "builtin.stocks",
                 "Search Stocks",
-                "Company or ticker on Yahoo Finance",
+                "Company, ticker or crypto on Yahoo Finance",
                 code,
             ),
         }
@@ -45,15 +100,20 @@ impl Market {
             title: title.into(),
             subtitle: Some(format!("{hint} · Prices in {code}")),
             keywords: match self {
-                Self::Currencies(_) => vec!["currency".into(), "exchange rates".into()],
-                Self::Stocks(_) => vec!["shares".into(), "ticker".into()],
+                Self::Currencies(..) => vec!["currency".into(), "exchange rates".into()],
+                Self::Stocks(..) => vec![
+                    "shares".into(),
+                    "ticker".into(),
+                    "crypto".into(),
+                    "bitcoin".into(),
+                ],
             },
             category: "Command".into(),
             priority: 10,
             icon: IconSpec::Badge {
                 text: match self {
-                    Self::Currencies(_) => "FX",
-                    Self::Stocks(_) => "ST",
+                    Self::Currencies(..) => "FX",
+                    Self::Stocks(..) => "ST",
                 }
                 .into(),
                 accent: "#6366F1".into(),
@@ -63,9 +123,16 @@ impl Market {
         }
     }
 
-    fn row(&self, symbol: &str, subtitle: String, value: String) -> CatalogEntry {
+    fn row(
+        &self,
+        symbol: &str,
+        subtitle: String,
+        value: String,
+        currency: &str,
+    ) -> CatalogEntry {
+        let (Self::Currencies(_, _, numbers) | Self::Stocks(_, _, numbers)) = self;
         CatalogEntry {
-            title: format!("{symbol} = {value} {}", self.details().3),
+            title: format!("{symbol} = {} {currency}", numbers.display(&value)),
             subtitle: Some(subtitle),
             actions: vec![action("copy", "Copy Value")],
             payload: BTreeMap::from([("value".into(), value)]),
@@ -116,26 +183,42 @@ impl BuiltinPlugin for Market {
         if query.len() > 128 || query.chars().any(char::is_control) {
             return Err("Enter a shorter name or symbol".into());
         }
-        let target = lookup(self.details().3).ok_or("Unsupported default currency")?;
+        let (Self::Currencies(_, rates, _) | Self::Stocks(_, rates, _)) = self;
+        let manual = matches!(self, Self::Currencies(..)) && query.eq_ignore_ascii_case("refresh");
+        let update = rates.refresh(manual, cancelled);
+        if cancelled() {
+            return Ok(vec![]);
+        }
+        if manual {
+            update?;
+        }
+        let table = rates.table();
+        let target = table
+            .lookup(self.details().3)
+            .ok_or("Unsupported default currency")?;
         match self {
-            Self::Currencies(_) => {
+            Self::Currencies(..) => {
                 let q = query.to_lowercase();
-                Ok(ALL
+                Ok(table
+                    .currencies()
                     .iter()
                     .filter(|c| {
-                        c.code.to_lowercase().contains(&q) || c.name.to_lowercase().contains(&q)
+                        manual
+                            || c.code.to_lowercase().contains(&q)
+                            || c.name.to_lowercase().contains(&q)
                     })
                     .take(limit)
                     .filter_map(|c| {
                         Some(self.row(
                             &format!("1 {}", c.code),
-                            format!("{} · ECB {RATE_DATE}", c.name),
+                            format!("{} · ECB {}", c.name, table.date()),
                             convert(Decimal::ONE, c, target)?,
+                            target.code,
                         ))
                     })
                     .collect())
             }
-            Self::Stocks(_) => self.stocks(query, target, limit, cancelled),
+            Self::Stocks(..) => self.stocks(query, &table, target, limit, cancelled),
         }
     }
 
@@ -167,103 +250,142 @@ impl BuiltinPlugin for Market {
 }
 
 // Only called on the daemon's bounded background search lane.
-fn yahoo(path: &str, query: Option<&str>) -> Result<Value, String> {
-    let mut curl = Command::new("curl");
-    curl.args([
-        "-q",
-        "--fail",
-        "--silent",
-        "--globoff",
-        "--max-time",
-        "4",
-        "--max-filesize",
-        "262144",
-        "--user-agent",
-        "Mozilla/5.0 AeroCast",
-    ]);
-    if let Some(query) = query {
-        curl.args(["--get", "--data-urlencode", &format!("q={query}")]);
-    }
-    let output = curl
-        .arg(format!("https://query1.finance.yahoo.com/{path}"))
-        .output()
-        .map_err(|_| "Install curl to search Yahoo Finance")?;
-    if !output.status.success() {
-        return Err("Could not reach Yahoo Finance. Try again later.".into());
-    }
-    serde_json::from_slice(&output.stdout).map_err(|_| "Invalid Yahoo Finance response".into())
+fn yahoo(path: &str, query: Option<&str>, cancelled: &dyn Fn() -> bool) -> Result<Value, String> {
+    http::get(
+        &format!("https://query1.finance.yahoo.com/{path}"),
+        query,
+        cancelled,
+    )
 }
 
 impl Market {
     fn stocks(
         &self,
         query: &str,
+        table: &Table,
         target: &Currency,
         limit: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<CatalogEntry>, String> {
-        let results = yahoo("v1/finance/search?quotesCount=10&newsCount=0", Some(query))?;
+        let mut rows = vec![];
+        let upper = query.to_ascii_uppercase();
+        let crypto = coin(upper.strip_suffix("-USD").unwrap_or(&upper));
+        if let Some(code) = crypto {
+            let symbol = format!("{code}-USD");
+            let path = format!("v8/finance/chart/{symbol}?interval=1d&range=1d");
+            if let Ok(chart) = yahoo(&path, None, cancelled)
+                && !cancelled()
+                && let Some(row) = self.quote(&symbol, &chart, table, target)
+            {
+                rows.push(row);
+            } else if !cancelled()
+                && let Self::Stocks(_, rates, _) = self
+                && let Some(answer) = rates.eval(code, SimWallTime(0), target.code)
+            {
+                rows.push(self.row(
+                    &symbol,
+                    format!("Cached · {}", answer.expression),
+                    answer.copy_value,
+                    target.code,
+                ));
+            }
+            if rows.len() == limit || upper.ends_with("-USD") {
+                return if rows.is_empty() {
+                    Err("Crypto price unavailable".into())
+                } else {
+                    Ok(rows)
+                };
+            }
+        }
+        let results = match yahoo(
+            "v1/finance/search?quotesCount=10&newsCount=0",
+            Some(query),
+            cancelled,
+        ) {
+            Err(_) if !rows.is_empty() => return Ok(rows),
+            other => other?,
+        };
         let quotes = results["quotes"]
             .as_array()
             .ok_or("Invalid stock search response")?;
-        let mut rows = vec![];
         for symbol in quotes
             .iter()
             .filter(|q| q["quoteType"] == "EQUITY")
             .filter_map(|q| q["symbol"].as_str())
-            .filter(|s| {
-                !s.is_empty()
-                    && s.len() <= 24
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
-            })
-            .take(limit.min(3))
+            .filter(|s| valid_symbol(s))
+            .take(limit.min(3) - rows.len())
         {
             if cancelled() {
                 return Ok(vec![]);
             }
             let path = format!("v8/finance/chart/{symbol}?interval=1d&range=1d");
-            if let Ok(chart) = yahoo(&path, None)
-                && let Some(row) = self.quote(symbol, &chart, target)
+            if let Ok(chart) = yahoo(&path, None, cancelled)
+                && let Some(row) = self.quote(symbol, &chart, table, target)
             {
                 rows.push(row);
             }
         }
-        if rows.is_empty() && quotes.iter().any(|q| q["quoteType"] == "EQUITY") {
+        if rows.is_empty()
+            && (crypto.is_some() || quotes.iter().any(|q| q["quoteType"] == "EQUITY"))
+        {
             return Err("Price or exchange rate unavailable. Try a different listing.".into());
         }
         Ok(rows)
     }
 
-    fn quote(&self, symbol: &str, chart: &Value, target: &Currency) -> Option<CatalogEntry> {
+    fn quote(
+        &self,
+        symbol: &str,
+        chart: &Value,
+        table: &Table,
+        target: &Currency,
+    ) -> Option<CatalogEntry> {
         let meta = &chart["chart"]["result"][0]["meta"];
-        if meta["symbol"] != symbol || meta["instrumentType"] != "EQUITY" {
+        let crypto = symbol.strip_suffix("-USD").and_then(coin);
+        let kind = if crypto.is_some() {
+            "CRYPTOCURRENCY"
+        } else {
+            "EQUITY"
+        };
+        if meta["symbol"] != symbol || meta["instrumentType"] != kind {
             return None;
         }
-        let date = jiff::Timestamp::from_second(meta["regularMarketTime"].as_i64()?)
+        let timestamp: i64 = meta["regularMarketTime"].as_str()?.parse().ok()?;
+        if timestamp <= 0 || timestamp > jiff::Timestamp::now().as_second().saturating_add(300) {
+            return None;
+        }
+        let date = jiff::Timestamp::from_second(timestamp)
             .ok()?
             .to_zoned(jiff::tz::TimeZone::UTC)
             .date();
-        let mut price =
-            Decimal::from_str_exact(&meta["regularMarketPrice"].as_number()?.to_string()).ok()?;
-        if price <= Decimal::ZERO {
-            return None;
-        }
+        let mut price = http::decimal(&meta["regularMarketPrice"])?;
         let code = meta["currency"].as_str()?;
+        if let Some(symbol) = crypto {
+            if code != "USD" {
+                return None;
+            }
+            if let Self::Stocks(_, rates, _) = self {
+                rates.remember(symbol, price, timestamp);
+            }
+        }
         let source = match code {
             "GBp" | "GBX" => {
                 price = price.checked_div(Decimal::ONE_HUNDRED)?;
-                lookup("GBP")?
+                table.lookup("GBP")?
             }
-            code if code.bytes().all(|b| b.is_ascii_uppercase()) => lookup(code)?,
+            code if code.bytes().all(|b| b.is_ascii_uppercase()) => table.lookup(code)?,
             _ => return None,
         };
         let name = meta["shortName"].as_str().unwrap_or(symbol);
         let mut subtitle = format!("{name} · {date}");
         if source.code != target.code {
-            subtitle.push_str(&format!(" · {price} {} · ECB {RATE_DATE}", source.code));
+            subtitle.push_str(&format!(
+                " · {price} {} · ECB {}",
+                source.code,
+                table.date()
+            ));
         }
-        Some(self.row(symbol, subtitle, convert(price, source, target)?))
+        Some(self.row(symbol, subtitle, convert(price, source, target)?, target.code))
     }
 }
 
@@ -304,18 +426,85 @@ mod tests {
     }
 
     #[test]
+    fn crypto_quote_is_available_offline_and_checks_listing() {
+        let rates = Rates::default();
+        let stocks = Market::Stocks("EUR".into(), rates.clone(), Default::default());
+        let table = rates.table();
+        let target = table.lookup("EUR").unwrap();
+        let mut chart = serde_json::json!({"chart":{"result":[{"meta":{
+            "currency":"USD","regularMarketPrice":"10695","regularMarketTime":"1700000000",
+            "symbol":"BTC-USD","instrumentType":"EQUITY"
+        }}]}});
+        assert!(stocks.quote("BTC-USD", &chart, &table, target).is_none());
+        assert!(rates.eval("BTC", SimWallTime(0), "USD").is_none());
+        chart["chart"]["result"][0]["meta"]["instrumentType"] = "CRYPTOCURRENCY".into();
+        assert_eq!(
+            stocks
+                .quote("BTC-USD", &chart, &table, target)
+                .unwrap()
+                .title,
+            "BTC-USD = 10000 EUR"
+        );
+        let answer = rates
+            .eval("0.001 btc to EUR", SimWallTime(0), "USD")
+            .unwrap();
+        assert_eq!(answer.formatted, "10 EUR");
+        assert!(answer.expression.contains("Yahoo"));
+        assert_eq!(
+            rates
+                .eval("Bitcoin", SimWallTime(0), "USD")
+                .unwrap()
+                .copy_value,
+            "10695"
+        );
+        assert_eq!(
+            rates
+                .eval("0.1+0.2", SimWallTime(0), "USD")
+                .unwrap()
+                .copy_value,
+            "0.3"
+        );
+    }
+
+    #[test]
     fn stock_prices_use_listing_units_and_reject_missing_rates() {
-        let stocks = Market::Stocks("EUR".into());
-        let quote = |code: &str, price: f64| {
+        let stocks = Market::Stocks("EUR".into(), Rates::default(), Default::default());
+        let table = Table::default();
+        let quote = |code: &str, price: &str| {
             let data = serde_json::json!({"chart":{"result":[{"meta":{
-                "currency":code,"regularMarketPrice":price,"regularMarketTime":1798135201,
+                "currency":code,"regularMarketPrice":price,"regularMarketTime":"1700000000",
                 "symbol":"TEST","instrumentType":"EQUITY","shortName":"Example"
             }}]}});
-            stocks.quote("TEST", &data, lookup("EUR").unwrap())
+            stocks.quote("TEST", &data, &table, table.lookup("EUR").unwrap())
         };
-        assert_eq!(quote("USD", 106.95).unwrap().title, "TEST = 100 EUR");
-        assert_eq!(quote("GBp", 8371.8).unwrap().title, "TEST = 100 EUR");
-        assert!(quote("XYZ", 100.0).is_none());
-        assert!(quote("USD", 0.0).is_none());
+        assert_eq!(quote("USD", "106.95").unwrap().title, "TEST = 100 EUR");
+        assert_eq!(quote("GBp", "8371.8").unwrap().title, "TEST = 100 EUR");
+        assert!(quote("XYZ", "100").is_none());
+        assert!(quote("USD", "0").is_none());
+    }
+
+    #[test]
+    fn symbol_validation_clock_skew_and_normalized_currency() {
+        for bad in ["", ".", "..", "-a", ".a", "A/B"] {
+            assert!(!valid_symbol(bad), "{bad}");
+        }
+        assert!(!valid_symbol(&"A".repeat(25)));
+        for good in ["AAPL", "BRK-B", "BRK.B", "0700.HK"] {
+            assert!(valid_symbol(good), "{good}");
+        }
+
+        let stocks = Market::Stocks("eur".into(), Rates::default(), Default::default());
+        let table = Table::default();
+        let target = table.lookup("eur").unwrap();
+        let now = jiff::Timestamp::now().as_second();
+        let quote_at = |ts: i64| {
+            let data = serde_json::json!({"chart":{"result":[{"meta":{
+                "currency":"USD","regularMarketPrice":"106.95","regularMarketTime":ts.to_string(),
+                "symbol":"TEST","instrumentType":"EQUITY","shortName":"Example"
+            }}]}});
+            stocks.quote("TEST", &data, &table, target)
+        };
+        assert_eq!(quote_at(now + 120).unwrap().title, "TEST = 100 EUR");
+        assert!(quote_at(now + 600).is_none());
     }
 }

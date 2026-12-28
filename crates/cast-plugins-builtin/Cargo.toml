@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = "0.22"
+getrandom.workspace = true
+toml_edit.workspace = true
+url.workspace = true
+tempfile.workspace = true
 rust_decimal.workspace = true
 cast-calc.workspace = true
 cast-config.workspace = true
@@ -14,6 +19,7 @@ cast-platform.workspace = true
 cast-plugin-api.workspace = true
 cast-protocol.workspace = true
 cast-script.workspace = true
+cast-storage.workspace = true
 blake3.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -26,9 +32,6 @@ unicode-segmentation = "1"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["process", "fs"] }
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [lints]
 workspace = true
