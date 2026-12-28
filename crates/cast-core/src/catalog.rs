@@ -308,6 +308,13 @@ impl LauncherState {
             .collect();
         let mut scored = Vec::new();
         let favorites = self.favorite_ranks(&query);
+        let suggestion_ranks = if scope.is_none() && q_lower.is_empty() {
+            self.suggestion_ranks(&query, &favorites, wall_now)
+        } else {
+            HashMap::new()
+        };
+        let next_suggestions: HashSet<StableCommandKey> =
+            suggestion_ranks.keys().cloned().collect();
 
         for (id, picker) in self
             .search_index
@@ -374,8 +381,14 @@ impl LauncherState {
                 frecency_pts,
                 priority,
             ));
-            let rank = favorites.get(&entry.stable_key).copied().unwrap_or(usize::MAX);
-            scored.push(((rank, descending, title_lower, &entry.stable_key), id));
+            let (tier, rank) = if let Some(&fav_rank) = favorites.get(&entry.stable_key) {
+                (0u8, fav_rank)
+            } else if let Some(&sug_rank) = suggestion_ranks.get(&entry.stable_key) {
+                (1u8, sug_rank)
+            } else {
+                (2u8, usize::MAX)
+            };
+            scored.push((((tier, rank), descending, title_lower, &entry.stable_key), id));
         }
 
         // Canonical total ordering (I3)
@@ -394,6 +407,7 @@ impl LauncherState {
             items.push(self.catalog_item(id));
         }
 
+        self.root_suggestions = next_suggestions;
         self.ranked = items;
         self.render_ranked(false);
     }

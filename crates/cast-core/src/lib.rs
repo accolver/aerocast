@@ -31,6 +31,7 @@ pub use private_list::PrivateRow;
 mod registry;
 mod search_view;
 mod scope;
+mod suggestions;
 mod system;
 
 pub use catalog::{decay_frecency, fuzzy_score};
@@ -289,6 +290,7 @@ pub struct LauncherState {
     root_file_results: Vec<RootFileRow>,
     frecency: HashMap<StableCommandKey, FrecencyRecord>,
     favorites: Vec<StableCommandKey>,
+    root_suggestions: HashSet<StableCommandKey>,
     clipboard_index: VecDeque<ClipboardSearchEntry>,
     paste_echo: VecDeque<PasteEchoGuard>,
     echo_key: Zeroizing<[u8; 32]>,
@@ -351,6 +353,7 @@ impl LauncherState {
             root_file_results: Vec::new(),
             frecency: HashMap::new(),
             favorites: Vec::new(),
+            root_suggestions: HashSet::new(),
             clipboard_index: VecDeque::new(),
             paste_echo: VecDeque::new(),
             echo_key: Zeroizing::default(),
@@ -577,6 +580,7 @@ impl LauncherState {
 
     pub fn hide(&mut self, blur_triggered: bool, now: SimInstant) {
         self.ranked.clear();
+        self.root_suggestions.clear();
         let prev = std::mem::replace(
             &mut self.overlay,
             OverlayState::Hidden {
@@ -794,6 +798,7 @@ impl LauncherState {
         self.pending_hud = None;
         self.pending_toast = None;
         self.ranked.clear();
+        self.root_suggestions.clear();
         self.session_locked = true;
         self.lock_epoch += 1;
         self.overlay = OverlayState::Hidden {
@@ -3252,7 +3257,9 @@ impl LauncherState {
                             let mut sections: Vec<ListSection> = Vec::new();
                             let mut seen_files = false;
                             let mut seen_favorites = false;
+                            let mut seen_suggestions = false;
                             let favorites = self.favorite_ranks(query);
+                            let empty_root = query.trim().is_empty() && self.scope(query).is_none();
                             for item in rendered_items {
                                 let is_file = item.id.0.starts_with("root_file:");
                                 let is_fallback = item.id.0.starts_with("fallback:");
@@ -3266,11 +3273,17 @@ impl LauncherState {
                                 {
                                     seen_favorites = true;
                                     Some("Favorites".to_string())
+                                } else if empty_root
+                                    && item.id.0.starts_with("catalog:")
+                                    && self.root_suggestions.contains(&item.stable_key)
+                                {
+                                    seen_suggestions = true;
+                                    Some("Suggestions".to_string())
                                 } else if is_file {
                                     Some("Files".to_string())
                                 } else if seen_files {
                                     Some("Commands".to_string())
-                                } else if seen_favorites {
+                                } else if seen_favorites || seen_suggestions {
                                     Some("Apps and Commands".to_string())
                                 } else {
                                     None
