@@ -415,44 +415,83 @@ impl BuiltinPlugin for UninstallerPlugin {
                 let mut remaining = MAX_TRAVERSAL_ENTRIES;
                 let (app_size, mut truncated) = bounded_size(&app.path, &mut remaining);
                 let mut total_size = app_size;
+                let mut leftover_lines = Vec::with_capacity(leftovers.len());
+                for leftover in &leftovers {
+                    let (size, t) = bounded_size(leftover, &mut remaining);
+                    truncated |= t;
+                    total_size = total_size.saturating_add(size);
+                    leftover_lines.push(format!(
+                        "- `{}` — {}",
+                        leftover.display(),
+                        format_bytes(size)
+                    ));
+                }
+                let size_summary = if truncated {
+                    format!(
+                        "{} (partial; >{MAX_TRAVERSAL_ENTRIES} entries)",
+                        format_bytes(total_size)
+                    )
+                } else {
+                    format_bytes(total_size)
+                };
+                let summary = if leftovers.is_empty() {
+                    format!(
+                        "Moving **{}** to Trash will free **{size_summary}**. No user leftover files were found; you can restore the app from Trash if needed.",
+                        app.name
+                    )
+                } else {
+                    let count = leftovers.len();
+                    let noun = if count == 1 {
+                        "leftover item"
+                    } else {
+                        "leftover items"
+                    };
+                    format!(
+                        "Moving **{}** and {count} {noun} to Trash will free **{size_summary}**. You can restore items from Trash if needed.",
+                        app.name
+                    )
+                };
                 let mut lines = vec![
-                    format!("# {}", app.name),
+                    summary,
                     String::new(),
                     "## Application".into(),
                     format!("- `{}` — {}", app.path.display(), format_bytes(app_size)),
                     String::new(),
                     "## User Leftovers".into(),
                 ];
-                if leftovers.is_empty() {
+                if leftover_lines.is_empty() {
                     lines.push("No user leftover files found.".into());
                 } else {
-                    for leftover in &leftovers {
-                        let (size, t) = bounded_size(leftover, &mut remaining);
-                        truncated |= t;
-                        total_size = total_size.saturating_add(size);
-                        lines.push(format!(
-                            "- `{}` — {}",
-                            leftover.display(),
-                            format_bytes(size)
-                        ));
-                    }
+                    lines.extend(leftover_lines);
                 }
-                let size_summary = if truncated {
-                    format!("{} (partial; >{MAX_TRAVERSAL_ENTRIES} entries)", format_bytes(total_size))
-                } else {
-                    format_bytes(total_size)
-                };
-                lines.push(String::new());
-                lines.push(format!("**Total Size:** {size_summary}"));
-                PluginActionOutcome::PushDetail {
+                let mut actions = vec![self::action(
+                    "uninstall",
+                    "Move to Trash",
+                    Some("Enter"),
+                    true,
+                    Some("Danger"),
+                )];
+                if !leftovers.is_empty() {
+                    actions.push(self::action(
+                        "uninstall_app_only",
+                        "Move App Only to Trash",
+                        Some("Mod+Enter"),
+                        true,
+                        Some("Danger"),
+                    ));
+                }
+                actions.push(self::action("copy", "Copy Details", None, false, None));
+                PluginActionOutcome::PushDetailWithActions {
                     title: format!("Uninstall {}", app.name),
                     markdown: lines.join("\n"),
                     metadata: vec![
                         ("Application".into(), app.name),
                         ("App ID".into(), app.app_id),
-                        ("Paths".into(), (1 + leftovers.len()).to_string()),
+                        ("Items".into(), (1 + leftovers.len()).to_string()),
                         ("Total Size".into(), size_summary),
                     ],
+                    actions,
+                    payload: payload.clone(),
                 }
             }
             "uninstall" => {
@@ -482,6 +521,24 @@ impl BuiltinPlugin for UninstallerPlugin {
                             app.name,
                             if count == 1 { "item" } else { "items" }
                         )),
+                        toast: None,
+                    },
+                    Err(e) => PluginActionOutcome::Error(e.to_string()),
+                }
+            }
+            "uninstall_app_only" => {
+                if !is_safe_app_trash_path(&app.path, home.as_deref()) {
+                    return PluginActionOutcome::Error(
+                        "No safe removable application files found".into(),
+                    );
+                }
+                if cancelled() || self.backend.is_session_locked() {
+                    return PluginActionOutcome::Error("Cancelled".into());
+                }
+                match self.backend.trash_paths(std::slice::from_ref(&app.path)) {
+                    Ok(()) => PluginActionOutcome::Done {
+                        hide_overlay: false,
+                        hud: Some(format!("Moved {} to Trash (kept leftovers)", app.name)),
                         toast: None,
                     },
                     Err(e) => PluginActionOutcome::Error(e.to_string()),
@@ -627,21 +684,47 @@ mod tests {
         assert_eq!(rows[0].actions[1].id.0, "uninstall");
         assert!(rows[0].actions[1].destructive);
 
-        // Preview returns PushDetail listing app path, leftover path, and size.
+        // Preview returns PushDetailWithActions listing app path, leftover path, size, and uninstall actions.
         match plugin.execute(&rows[0].stable_key, "preview", &rows[0].payload, None) {
-            PluginActionOutcome::PushDetail {
+            PluginActionOutcome::PushDetailWithActions {
                 title,
                 markdown,
                 metadata,
+                actions,
+                payload,
             } => {
                 assert!(title.contains("Demo"));
                 assert!(markdown.contains(&app_dir.display().to_string()));
                 assert!(markdown.contains(&leftover.display().to_string()));
                 assert!(markdown.contains("2.5 KB"));
                 assert!(metadata.iter().any(|(k, v)| k == "Total Size" && v == "2.5 KB"));
+                assert_eq!(actions[0].id.0, "uninstall");
+                assert!(actions[0].destructive);
+                assert_eq!(actions[1].id.0, "uninstall_app_only");
+                assert!(actions[1].destructive);
+                assert_eq!(actions[2].id.0, "copy");
+                assert!(!actions[2].destructive);
+                assert_eq!(payload, rows[0].payload);
             }
-            other => panic!("expected PushDetail, got {other:?}"),
+            other => panic!("expected PushDetailWithActions, got {other:?}"),
         }
+
+        // App-only uninstall moves only the application bundle and keeps leftovers.
+        match plugin.execute(
+            &rows[0].stable_key,
+            "uninstall_app_only",
+            &rows[0].payload,
+            None,
+        ) {
+            PluginActionOutcome::Done {
+                hide_overlay: false,
+                hud: Some(hud),
+                toast: None,
+            } => assert!(hud.contains("Demo") && hud.contains("kept leftovers")),
+            other => panic!("expected Done, got {other:?}"),
+        }
+        assert_eq!(*backend.trashed_paths.lock().unwrap(), vec![app_dir.clone()]);
+        backend.trashed_paths.lock().unwrap().clear();
 
         // Uninstall moves app + leftover to Trash via backend.trash_paths.
         match plugin.execute(&rows[0].stable_key, "uninstall", &rows[0].payload, None) {

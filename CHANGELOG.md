@@ -4,6 +4,7 @@
 
 ### December 28, 2026
 
+- Selecting an app in Uninstall Applications now opens a formatted review screen with direct **Move to Trash** and **Move App Only to Trash** actions, and detail screens now render formatted Markdown with clickable confirmation buttons.
 - Scroll through launcher result lists with your mouse wheel or trackpad.
 - Opening the launcher now shows a Suggestions section balancing your recently opened and frequently opened apps.
 - Pick dates and times or mark an event as all-day when creating a calendar event.

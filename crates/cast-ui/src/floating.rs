@@ -93,7 +93,7 @@ fn keycap(key: &'static str, t: &Theme) -> Div {
         .child(key)
 }
 
-fn primary(s: &UiSnapshot) -> Option<(String, UiIntent)> {
+fn primary(s: &UiSnapshot) -> Option<(String, bool, UiIntent)> {
     let session_id = s.session_id?;
     match s.active_view.as_ref()? {
         ViewNode::List {
@@ -117,6 +117,7 @@ fn primary(s: &UiSnapshot) -> Option<(String, UiIntent)> {
             let a = item.actions.first()?;
             Some((
                 a.title.clone(),
+                a.destructive,
                 UiIntent::ActivateSelection {
                     session_id,
                     frame_id: *frame_id,
@@ -132,6 +133,7 @@ fn primary(s: &UiSnapshot) -> Option<(String, UiIntent)> {
             let a = actions.first()?;
             Some((
                 a.title.clone(),
+                a.destructive,
                 UiIntent::Activate {
                     session_id,
                     frame_id: *frame_id,
@@ -331,14 +333,16 @@ impl LauncherView {
                     }),
             );
         } else {
-            if !panel_open && let Some((title, intent)) = primary(&self.snapshot) {
+            if !panel_open && let Some((title, destructive, intent)) = primary(&self.snapshot) {
                 let mb = self.mailbox.clone();
-                pill = pill.child(
-                    button()
-                        .child(div().max_w(px(230.)).truncate().child(title))
-                        .child(keycap("↵", t))
-                        .on_mouse_down(MouseButton::Left, move |_, _, _| mb.emit(intent.clone())),
-                );
+                let btn = button()
+                    .when(destructive, |d| {
+                        d.text_color(rgb(theme::readable(t.error, t.panel)))
+                    })
+                    .child(div().max_w(px(230.)).truncate().child(title))
+                    .child(keycap("↵", t))
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| mb.emit(intent.clone()));
+                pill = pill.child(btn);
             }
             pill = pill.child(
                 button()
@@ -457,6 +461,7 @@ fn floating_primary_tracks_painted_selection() {
         primary(&s),
         Some((
             "Open Application".into(),
+            false,
             UiIntent::ActivateSelection {
                 session_id: SessionId(7),
                 frame_id: FrameId(4),

@@ -77,11 +77,7 @@ impl BrainHost {
 
     fn publish_snapshot(&mut self) {
         self.sync_search();
-        self.workers.sync_ticket(
-            self.state
-                .active_list_ticket()
-                .or_else(|| self.state.active_grid_query().map(|(t, ..)| t)),
-        );
+        self.workers.sync_ticket(self.state.active_action_ticket());
         let mut snapshot = self.state.snapshot();
         self.script_snapshot(&mut snapshot);
         self.mailbox.publish(BrainToUi::Snapshot(snapshot));

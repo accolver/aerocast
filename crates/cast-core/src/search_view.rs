@@ -110,6 +110,35 @@ impl LauncherState {
             .or_else(|| self.active_search().map(|(t, ..)| t))
     }
 
+    /// Re-triggers search on the active pushed search frame (e.g. after uninstalling an app).
+    pub fn refresh_active_search(&mut self) -> bool {
+        let OverlayState::Visible { stack, .. } = &mut self.overlay else {
+            return false;
+        };
+        let Some(f) = stack.last_mut() else {
+            return false;
+        };
+        let Some(search) = &mut f.search else {
+            return false;
+        };
+        let FrameKind::RootSearch {
+            query,
+            rendered_items,
+        } = &mut f.kind
+        else {
+            return false;
+        };
+        f.query_gen = allocate_query(&mut self.next_query_gen);
+        f.view_gen = ViewGen(self.next_view_gen);
+        self.next_view_gen += 1;
+        search.purge();
+        search.loading = search.search_on_empty || !query.trim().is_empty();
+        search.error = None;
+        rendered_items.clear();
+        f.selected_index = None;
+        true
+    }
+
     pub(super) fn handle_search_input(&mut self, intent: &UiIntent) -> bool {
         let OverlayState::Visible {
             session_id: current,

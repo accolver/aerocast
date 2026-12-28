@@ -9,8 +9,8 @@ user-owned configuration, cache, and support leftovers to the OS Trash using
 1. Run **Uninstall Applications** (`builtin.uninstaller:search`).
 2. Filter installed applications by name, bundle/app ID, path, or keywords.
 3. Choose an action:
-   - **Inspect Files & Size** (`Enter`) — opens a detail view listing the application path, every discovered user leftover path, per-path sizes, and total size (bounded traversal up to 4,096 filesystem entries).
-   - **Move App & Leftovers to Trash** (`Mod+Enter`, destructive) — moves the application and discovered leftovers to the OS Trash.
+   - **Inspect Files & Size** (`Enter`) — opens a formatted detail view listing the application path, every discovered user leftover path, per-path sizes, and total size (bounded traversal up to 4,096 filesystem entries). From this screen you can **Move to Trash** (`Enter`), **Move App Only to Trash** (`Mod+Enter` when leftovers are found), or **Copy Details** via the Actions menu (`Mod+K`).
+   - **Move App & Leftovers to Trash** (`Mod+Enter`, destructive) — moves the application and discovered leftovers to the OS Trash directly from the list.
 
 ## Discovered User Leftover Paths
 

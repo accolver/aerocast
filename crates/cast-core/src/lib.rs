@@ -162,6 +162,8 @@ enum FrameKind {
         payloads: HashMap<ItemId, BTreeMap<String, String>>,
     },
     Detail {
+        stable_key: Option<StableCommandKey>,
+        payload: BTreeMap<String, String>,
         title: String,
         markdown: String,
         metadata: Vec<MetadataEntry>,
@@ -491,6 +493,51 @@ impl LauncherState {
         }
     }
 
+    pub fn pop_detail_frame(&mut self, session_id: SessionId, frame_id: FrameId) -> bool {
+        let popped = if let OverlayState::Visible {
+            session_id: cur,
+            stack,
+            action_panel,
+            confirmation,
+            ..
+        } = &mut self.overlay
+        {
+            if *cur == session_id
+                && stack.len() > 1
+                && stack.last().is_some_and(|f| {
+                    f.frame_id == frame_id && matches!(f.kind, FrameKind::Detail { .. })
+                })
+            {
+                *action_panel = None;
+                *confirmation = None;
+                if let Some(mut detail) = stack.pop()
+                    && let FrameKind::Detail {
+                        markdown,
+                        metadata,
+                        payload,
+                        ..
+                    } = &mut detail.kind
+                {
+                    markdown.zeroize();
+                    for entry in metadata {
+                        entry.value.zeroize();
+                    }
+                    for val in payload.values_mut() {
+                        val.zeroize();
+                    }
+                    payload.clear();
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        debug_assert!(self.assert_invariants().is_ok());
+        popped
+    }
+
     pub fn pop_form_frame(&mut self, session_id: SessionId, frame_id: FrameId) -> bool {
         let popped = if let OverlayState::Visible {
             session_id: cur,
@@ -714,12 +761,19 @@ impl LauncherState {
                         payloads.clear();
                     }
                     FrameKind::Detail {
-                        markdown, metadata, ..
+                        markdown,
+                        metadata,
+                        payload,
+                        ..
                     } => {
                         markdown.zeroize();
                         for entry in metadata {
                             entry.value.zeroize();
                         }
+                        for val in payload.values_mut() {
+                            val.zeroize();
+                        }
+                        payload.clear();
                     }
                     FrameKind::Form {
                         title,
@@ -860,13 +914,43 @@ impl LauncherState {
             .is_none_or(|_| self.plugins.is_active(plugin_id))
     }
 
-    pub fn push_detail(&mut self, owner: PluginId, title: String, markdown: String, metadata: Vec<(String, String)>) {
+    pub fn push_detail(
+        &mut self,
+        owner: PluginId,
+        title: String,
+        markdown: String,
+        metadata: Vec<(String, String)>,
+    ) {
+        self.push_detail_with_actions(owner, None, title, markdown, metadata, Vec::new(), BTreeMap::new());
+    }
+
+    pub fn push_detail_with_actions(
+        &mut self,
+        owner: PluginId,
+        stable_key: Option<StableCommandKey>,
+        title: String,
+        markdown: String,
+        metadata: Vec<(String, String)>,
+        actions: Vec<ActionNode>,
+        payload: BTreeMap<String, String>,
+    ) {
         if let OverlayState::Visible { stack, .. } = &mut self.overlay {
             let frame_id = FrameId(self.next_frame_id);
             self.next_frame_id += 1;
             let view_gen = ViewGen(self.next_view_gen);
             self.next_view_gen += 1;
             let query_gen = allocate_query(&mut self.next_query_gen);
+            let resolved_actions = if actions.is_empty() {
+                vec![ActionNode {
+                    id: ActionId("copy".into()),
+                    title: "Copy Content".into(),
+                    shortcut: Some("Enter".into()),
+                    destructive: false,
+                    section: None,
+                }]
+            } else {
+                actions
+            };
             stack.push(ViewFrame {
                 is_extension: false,
                 search: None,
@@ -877,6 +961,8 @@ impl LauncherState {
                 query_gen,
                 owner_plugin: owner,
                 kind: FrameKind::Detail {
+                    stable_key,
+                    payload,
                     title,
                     markdown,
                     metadata: metadata
@@ -884,19 +970,45 @@ impl LauncherState {
                         .map(|(label, value)| MetadataEntry { label, value })
                         .collect(),
                     is_loading: false,
-                    actions: vec![ActionNode {
-                        id: ActionId("copy".into()),
-                        title: "Copy Content".into(),
-                        shortcut: Some("Enter".into()),
-                        destructive: false,
-                        section: None,
-                    }],
+                    actions: resolved_actions,
                 },
                 selected_index: None,
                 completed_dir_path: None,
             });
         }
         debug_assert!(self.assert_invariants().is_ok());
+    }
+
+    /// Returns the active built-in `Detail` view's cancellation ticket, if any.
+    pub fn active_detail_ticket(&self) -> Option<QueryTicket> {
+        let OverlayState::Visible {
+            session_id, stack, ..
+        } = &self.overlay
+        else {
+            return None;
+        };
+        let f = stack.last()?;
+        if f.is_extension {
+            return None;
+        }
+        matches!(f.kind, FrameKind::Detail { .. }).then_some(QueryTicket {
+            session: *session_id,
+            frame: f.frame_id,
+            generation: f.query_gen,
+            epoch: self.lock_epoch,
+        })
+    }
+
+    /// Returns the active built-in `Detail` view's `(SessionId, FrameId)` pair, if any.
+    pub fn active_detail_target(&self) -> Option<(SessionId, FrameId)> {
+        self.active_detail_ticket().map(|t| (t.session, t.frame))
+    }
+
+    /// Returns the active view's ticket across list, search, grid, and built-in detail views.
+    pub fn active_action_ticket(&self) -> Option<QueryTicket> {
+        self.active_list_ticket()
+            .or_else(|| self.active_grid_query().map(|(t, ..)| t))
+            .or_else(|| self.active_detail_ticket())
     }
 
     /// Push a built-in `Grid` view onto the navigation stack.
@@ -2495,6 +2607,10 @@ impl LauncherState {
                                         })
                                         .map(|a| a.id.clone())
                                 }
+                                FrameKind::Detail { actions, .. } => actions
+                                    .get(1)
+                                    .or_else(|| actions.first())
+                                    .map(|a| a.id.clone()),
                                 _ => None,
                             }
                         })
@@ -2528,7 +2644,7 @@ impl LauncherState {
                     DetailCopy(String),
                     Direct {
                         effect: CoreEffect,
-                        confirm: Option<(String, String)>,
+                        confirm: Option<(String, String, String)>,
                     },
                 }
                 let non_root = if let OverlayState::Visible {
@@ -2546,6 +2662,8 @@ impl LauncherState {
                             }
                             match &frame.kind {
                                 FrameKind::Detail {
+                                    stable_key,
+                                    payload,
                                     title,
                                     markdown,
                                     actions,
@@ -2563,12 +2681,38 @@ impl LauncherState {
                                             (
                                                 format!("Confirm: {}", action.title),
                                                 format!("Execute `{}` on {}?", action.title, title),
+                                                "Run".into(),
                                             )
                                         });
                                         Some(NonRootActivation::Direct { effect, confirm })
                                     } else if target_item_id.0 == "detail" && action_id.0 == "copy"
                                     {
                                         Some(NonRootActivation::DetailCopy(markdown.clone()))
+                                    } else if target_item_id.0 == "detail" {
+                                        let key = stable_key.clone()?;
+                                        let effect = CoreEffect::ExecutePluginAction {
+                                            plugin_id: frame.owner_plugin.clone(),
+                                            stable_key: key,
+                                            action_id: action_id.clone(),
+                                            payload: payload.clone(),
+                                            fallback_text: None,
+                                        };
+                                        let confirm = action.destructive.then(|| {
+                                            let subject = payload
+                                                .get("name")
+                                                .filter(|s| !s.is_empty())
+                                                .map(String::as_str)
+                                                .unwrap_or(title.as_str());
+                                            (
+                                                format!("{title}?"),
+                                                format!(
+                                                    "{} for {subject}?",
+                                                    action.title
+                                                ),
+                                                action.title.clone(),
+                                            )
+                                        });
+                                        Some(NonRootActivation::Direct { effect, confirm })
                                     } else {
                                         None
                                     }
@@ -2596,6 +2740,7 @@ impl LauncherState {
                                         (
                                             format!("Confirm: {}", item.title),
                                             format!("Execute `{}`?", action.title),
+                                            "Run".into(),
                                         )
                                     });
                                     Some(NonRootActivation::Direct { effect, confirm })
@@ -2635,6 +2780,7 @@ impl LauncherState {
                                         (
                                             format!("Confirm: {}", item.title),
                                             format!("Execute `{}`?", action.title),
+                                            "Run".into(),
                                         )
                                     });
                                     Some(NonRootActivation::Direct { effect, confirm })
@@ -2661,11 +2807,11 @@ impl LauncherState {
                             }
                         }
                         NonRootActivation::Direct { effect, confirm } => {
-                            if let Some((title, msg)) = confirm {
+                            if let Some((title, msg, confirm_label)) = confirm {
                                 self.request_confirmation(
                                     title,
                                     msg,
-                                    "Run".into(),
+                                    confirm_label,
                                     true,
                                     effect,
                                     now,
@@ -3370,6 +3516,7 @@ impl LauncherState {
                         metadata,
                         is_loading,
                         actions,
+                        ..
                     } => ViewNode::Detail {
                         frame_id: f.frame_id,
                         view_gen: f.view_gen,
@@ -3969,6 +4116,8 @@ fn view_node_to_frame(view: ViewNode) -> (FrameKind, Option<usize>) {
             ..
         } => (
             FrameKind::Detail {
+                stable_key: None,
+                payload: BTreeMap::new(),
                 title,
                 markdown,
                 metadata,

@@ -495,6 +495,7 @@ impl BrainHost {
                                 outcome,
                                 false,
                                 Some((session_id, frame_id)),
+                                None,
                             );
                         }));
                     });
@@ -682,11 +683,8 @@ impl BrainHost {
                         self.system_command(command);
                         continue;
                     }
-                    let Some(ticket) = self
-                        .state
-                        .active_list_ticket()
-                        .or_else(|| self.state.active_grid_query().map(|(t, ..)| t))
-                    else {
+                    let detail_target = self.state.active_detail_target();
+                    let Some(ticket) = self.state.active_action_ticket() else {
                         continue;
                     };
                     if plugin_id.as_str() == cast_plugins_builtin::scripts::ID {
@@ -752,16 +750,19 @@ impl BrainHost {
                         let _ = sender.tx.send(Box::new(move |brain| {
                             if cancelled()
                                 || (ticket.is_some()
-                                    && brain
-                                        .state
-                                        .active_list_ticket()
-                                        .or_else(|| brain.state.active_grid_query().map(|(t, ..)| t))
-                                        != ticket)
+                                    && brain.state.active_action_ticket() != ticket)
                                 || !brain.state.plugins().is_active(&plugin_id)
                             {
                                 return;
                             }
-                            brain.complete_with_key(plugin_id, Some(stable_key), outcome, dismissed);
+                            brain.complete_outcome(
+                                plugin_id,
+                                Some(stable_key),
+                                outcome,
+                                dismissed,
+                                None,
+                                detail_target,
+                            );
                         }));
                     });
                 }
@@ -808,7 +809,7 @@ impl BrainHost {
         outcome: PluginActionOutcome,
         dismissed: bool,
     ) {
-        self.complete_outcome(plugin_id, stable_key, outcome, dismissed, None);
+        self.complete_outcome(plugin_id, stable_key, outcome, dismissed, None, None);
     }
 
     fn complete_outcome(
@@ -818,12 +819,14 @@ impl BrainHost {
         outcome: PluginActionOutcome,
         dismissed: bool,
         form_target: Option<(cast_protocol::SessionId, cast_protocol::FrameId)>,
+        detail_target: Option<(cast_protocol::SessionId, cast_protocol::FrameId)>,
     ) {
         let needs_overlay = matches!(
             outcome,
             PluginActionOutcome::Error(_)
                 | PluginActionOutcome::FormValidationErrors(_)
                 | PluginActionOutcome::PushDetail { .. }
+                | PluginActionOutcome::PushDetailWithActions { .. }
                 | PluginActionOutcome::PushSearch { .. }
                 | PluginActionOutcome::PushGrid { .. }
                 | PluginActionOutcome::PushForm { .. }
@@ -892,6 +895,13 @@ impl BrainHost {
             } => {
                 if let Some((sid, fid)) = form_target {
                     self.state.pop_form_frame(sid, fid);
+                }
+                if let Some((sid, fid)) = detail_target {
+                    if self.state.pop_detail_frame(sid, fid) {
+                        self.state.refresh_active_search();
+                    }
+                } else if plugin_id.as_str() == "builtin.uninstaller" {
+                    self.state.refresh_active_search();
                 }
                 if hidden {
                     self.state.queue_hidden_feedback(
@@ -964,6 +974,24 @@ impl BrainHost {
                 metadata,
             } => {
                 self.state.push_detail(plugin_id, title, markdown, metadata);
+                false
+            }
+            PluginActionOutcome::PushDetailWithActions {
+                title,
+                markdown,
+                metadata,
+                actions,
+                payload,
+            } => {
+                self.state.push_detail_with_actions(
+                    plugin_id,
+                    stable_key,
+                    title,
+                    markdown,
+                    metadata,
+                    actions,
+                    payload,
+                );
                 false
             }
             PluginActionOutcome::FormValidationErrors(errors) => {
@@ -1058,5 +1086,137 @@ mod tests {
         drop(guard);
         release.send(()).unwrap();
         assert!(finished.recv_timeout(Duration::from_secs(1)).unwrap());
+    }
+
+    #[test]
+    fn uninstaller_detail_view_executes_uninstall_and_pops_back_to_search() {
+        use cast_protocol::ViewNode;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let app_dir = tmp.path().join("AeroSpace.app");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(app_dir.join("bin"), vec![0u8; 1024]).unwrap();
+
+        let (sender, updates) = BrainSender::channel(0);
+        let cfg = AeroCastConfig::parse_for_profile("[scripts]\ndirectories=[]", OsProfile::Macos)
+            .unwrap();
+        let mock = Arc::new(MockPlatformBackend {
+            profile: Some(OsProfile::Macos),
+            apps: std::sync::Mutex::new(vec![cast_platform::InstalledApp {
+                app_id: "bobko.aerospace".into(),
+                name: "AeroSpace".into(),
+                path: app_dir.clone(),
+                keywords: vec![],
+            }]),
+            ..Default::default()
+        });
+        let backend: Arc<dyn PlatformBackend> = mock.clone();
+        let (mut state, plugins) =
+            index_catalog(cfg, &backend, vec![], &HashMap::new(), CatalogLoad::Startup).unwrap();
+        state.show(None, SimInstant(0), SimWallTime(0));
+        let session_id = state.snapshot().session_id.unwrap();
+        let mailbox = UiMailbox::new(state.snapshot(), |_| {});
+        let store = Arc::new(Mutex::new(None));
+        let mut brain = BrainHost {
+            state,
+            boot_instant: Instant::now(),
+            backend,
+            workers: Workers::new(&sender, store.clone()),
+            store,
+            plugins,
+            mailbox,
+            sender,
+        };
+
+        // Open Uninstall Applications search view.
+        brain.state.push_search_view(
+            PluginId::new("builtin.uninstaller"),
+            "Choose an application to uninstall…".into(),
+            true,
+        );
+        brain.publish_snapshot();
+        updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut brain);
+
+        // Select AeroSpace -> preview opens actionable Detail view.
+        let (list_frame_id, item_id, preview_action_id) = match brain.state.snapshot().active_view {
+            Some(ViewNode::List {
+                frame_id, sections, ..
+            }) => {
+                let item = &sections[0].items[0];
+                (frame_id, item.id.clone(), item.actions[0].id.clone())
+            }
+            other => panic!("expected search List, got {other:?}"),
+        };
+        brain.handle_intent(UiIntent::Activate {
+            session_id,
+            frame_id: list_frame_id,
+            target_item_id: item_id,
+            action_id: preview_action_id,
+        });
+        updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut brain);
+
+        let detail_frame_id = match brain.state.snapshot().active_view {
+            Some(ViewNode::Detail {
+                frame_id,
+                title,
+                actions,
+                ..
+            }) => {
+                assert_eq!(title, "Uninstall AeroSpace");
+                assert_eq!(actions[0].id.0, "uninstall");
+                assert!(actions[0].destructive);
+                frame_id
+            }
+            other => panic!("expected Detail view, got {other:?}"),
+        };
+
+        // Trigger uninstall from the Detail view -> confirmation dialog appears.
+        brain.handle_intent(UiIntent::Activate {
+            session_id,
+            frame_id: detail_frame_id,
+            target_item_id: cast_protocol::ItemId("detail".into()),
+            action_id: cast_protocol::ActionId("uninstall".into()),
+        });
+        let confirm = brain
+            .state
+            .snapshot()
+            .confirmation
+            .expect("expected confirmation dialog");
+        assert_eq!(confirm.confirm_label, "Move to Trash");
+
+        // Confirm after dwell time -> executes uninstall, trashes app, pops detail view, shows HUD.
+        let confirm_time = SimInstant(brain.now_monotonic().0 + 600);
+        let toggle = brain.state.handle_intent(
+            UiIntent::ConfirmationToggleFocus {
+                session_id,
+                confirm_gen: confirm.confirm_gen,
+            },
+            confirm_time,
+            brain.now_wall(),
+        );
+        brain.apply_effects(toggle);
+        let effects = brain.state.handle_intent(
+            UiIntent::ConfirmationConfirm {
+                session_id,
+                confirm_gen: confirm.confirm_gen,
+            },
+            confirm_time,
+            brain.now_wall(),
+        );
+        brain.apply_effects(effects);
+        updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut brain);
+
+        assert_eq!(*mock.trashed_paths.lock().unwrap(), vec![app_dir]);
+        assert!(matches!(
+            brain.state.snapshot().active_view,
+            Some(ViewNode::List { .. })
+        ));
+        assert!(
+            brain
+                .state
+                .snapshot()
+                .hud
+                .is_some_and(|h| h.message.contains("AeroSpace"))
+        );
     }
 }

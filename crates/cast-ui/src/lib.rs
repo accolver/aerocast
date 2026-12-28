@@ -28,6 +28,7 @@ mod clipboard_preview;
 mod form_pickers;
 mod floating;
 mod icons;
+mod markdown;
 mod theme;
 
 const OVERLAY_WIDTH: f32 = 740.0;
@@ -1378,8 +1379,10 @@ impl LauncherView {
         }) = &self.snapshot.active_view
         {
             if key == "enter" {
+                let action_idx = usize::from(mod_pressed);
                 let action_id = actions
-                    .first()
+                    .get(action_idx)
+                    .or_else(|| actions.first())
                     .map(|a| a.id.clone())
                     .unwrap_or_else(|| cast_protocol::ActionId("copy".into()));
                 self.mailbox.emit(UiIntent::Activate {
@@ -2370,53 +2373,157 @@ impl Render for LauncherView {
                     .child(grid_body)
             }
             Some(ViewNode::Detail {
+                frame_id,
                 title,
                 markdown,
                 metadata,
+                actions,
                 ..
             }) => {
-                let mut meta_col = div().flex().flex_col().gap(px(6.0)).pt(px(8.0));
-                for m in metadata {
-                    meta_col = meta_col.child(
+                let fid = *frame_id;
+                let mb_back = self.mailbox.clone();
+                let header_cta = actions
+                    .first()
+                    .filter(|a| a.id.0 != "copy")
+                    .map(|primary_action| {
+                        let mb_act = self.mailbox.clone();
+                        let act_id = primary_action.id.clone();
+                        let btn_bg = if primary_action.destructive {
+                            0xdc2626
+                        } else {
+                            theme.accent
+                        };
+                        let btn_fg = theme::readable(0xffffff, btn_bg);
+                        div()
+                            .id("detail-primary-btn")
+                            .px(px(12.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(btn_bg))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(btn_fg))
+                            .cursor_pointer()
+                            .on_mouse_down(gpui::MouseButton::Left, move |_ev, _win, _cx| {
+                                if let Some(sid) = session_id {
+                                    mb_act.emit(UiIntent::Activate {
+                                        session_id: sid,
+                                        frame_id: fid,
+                                        target_item_id: cast_protocol::ItemId("detail".into()),
+                                        action_id: act_id.clone(),
+                                    });
+                                }
+                            })
+                            .child(SharedString::from(primary_action.title.clone()))
+                    });
+
+                let header = div()
+                    .px(px(16.0))
+                    .py(px(12.0))
+                    .border_b_1()
+                    .border_color(border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
                         div()
                             .flex()
-                            .justify_between()
-                            .text_sm()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w_0()
                             .child(
                                 div()
+                                    .id("detail-back-btn")
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .text_sm()
                                     .text_color(text_muted)
-                                    .child(SharedString::from(m.label.clone())),
+                                    .cursor_pointer()
+                                    .hover({
+                                        let hover_bg = rgb(theme.selection);
+                                        move |d| d.bg(hover_bg)
+                                    })
+                                    .on_mouse_down(
+                                        gpui::MouseButton::Left,
+                                        move |_ev, _win, _cx| {
+                                            if let Some(sid) = session_id {
+                                                mb_back.emit(UiIntent::Escape { session_id: sid });
+                                            }
+                                        },
+                                    )
+                                    .child("←"),
                             )
                             .child(
                                 div()
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(text_primary)
-                                    .child(SharedString::from(m.value.clone())),
+                                    .truncate()
+                                    .child(SharedString::from(title.clone())),
                             ),
-                    );
-                }
-                div().flex_1().overflow_hidden().child(
-                    div()
-                        .id("detail-content")
-                        .overflow_y_scroll()
-                        .size_full()
-                        .p(px(16.0))
+                    )
+                    .when_some(header_cta, |d, btn| d.child(btn));
+
+                let mut body = div()
+                    .id("detail-content")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(16.0))
+                    .pt(px(14.0))
+                    .pb(px(64.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .child(markdown::render(markdown, &theme));
+
+                if !metadata.is_empty() {
+                    let mut meta_card = div()
+                        .rounded(px(8.0))
+                        .bg(rgb(theme.panel))
+                        .border_1()
+                        .border_color(border)
+                        .px(px(12.0))
+                        .py(px(4.0))
                         .flex()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .child(
+                        .flex_col();
+                    for (idx, m) in metadata.iter().enumerate() {
+                        meta_card = meta_card.child(
                             div()
-                                .text_lg()
-                                .text_color(text_primary)
-                                .child(SharedString::from(title.clone())),
-                        )
-                        .child(
-                            div()
+                                .py(px(7.0))
+                                .when(idx > 0, |d| d.border_t_1().border_color(border))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.0))
                                 .text_sm()
-                                .text_color(text_primary)
-                                .child(SharedString::from(markdown.clone())),
-                        )
-                        .child(meta_col),
-                )
+                                .child(
+                                    div()
+                                        .text_color(panel_muted)
+                                        .flex_shrink_0()
+                                        .child(SharedString::from(m.label.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(panel_text)
+                                        .truncate()
+                                        .child(SharedString::from(m.value.clone())),
+                                ),
+                        );
+                    }
+                    body = body.child(meta_card);
+                }
+
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(header)
+                    .child(body)
             }
             Some(ViewNode::Form {
                 frame_id,
@@ -3496,8 +3603,15 @@ impl Render for LauncherView {
         if let (Some(ap), Some(session)) = (&self.snapshot.action_panel, self.snapshot.session_id) {
             root = root.child(render_action_panel(ap, &theme, self.mailbox.clone(), session));
         }
-        if let Some(confirm) = &self.snapshot.confirmation {
-            root = root.child(render_confirmation_dialog(confirm, &theme));
+        if let (Some(confirm), Some(session)) =
+            (&self.snapshot.confirmation, self.snapshot.session_id)
+        {
+            root = root.child(render_confirmation_dialog(
+                confirm,
+                &theme,
+                self.mailbox.clone(),
+                session,
+            ));
         }
         if let Some(toast) = &self.snapshot.toast {
             root = root.child(
@@ -3646,7 +3760,16 @@ fn render_action_panel(
     col.child(floating::search_line(&ap.filter_query, theme))
 }
 
-fn render_confirmation_dialog(c: &ConfirmationDialogModel, theme: &theme::Theme) -> gpui::Div {
+fn render_confirmation_dialog(
+    c: &ConfirmationDialogModel,
+    theme: &theme::Theme,
+    mailbox: UiMailbox,
+    session_id: cast_protocol::SessionId,
+) -> gpui::Div {
+    let confirm_gen = c.confirm_gen;
+    let is_cancel_focused = c.focus == ConfirmFocus::Cancel;
+    let mb_cancel = mailbox.clone();
+    let mb_confirm = mailbox;
     div()
         .occlude()
         .absolute()
@@ -3669,6 +3792,7 @@ fn render_confirmation_dialog(c: &ConfirmationDialogModel, theme: &theme::Theme)
                 .child(
                     div()
                         .text_base()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(rgb(theme::readable(theme.text, theme.panel)))
                         .child(SharedString::from(c.title.clone())),
                 )
@@ -3685,27 +3809,37 @@ fn render_confirmation_dialog(c: &ConfirmationDialogModel, theme: &theme::Theme)
                         .gap(px(8.0))
                         .child(
                             div()
+                                .id("confirm-cancel-btn")
                                 .px(px(12.0))
                                 .py(px(6.0))
                                 .rounded(px(6.0))
-                                .bg(if c.focus == ConfirmFocus::Cancel {
+                                .cursor_pointer()
+                                .bg(if is_cancel_focused {
                                     rgb(theme.accent)
                                 } else {
                                     rgb(theme.bg)
                                 })
-                                .text_color(rgb(if c.focus == ConfirmFocus::Cancel {
+                                .text_color(rgb(if is_cancel_focused {
                                     theme::readable(theme.text, theme.accent)
                                 } else {
                                     theme.text
                                 }))
                                 .text_sm()
+                                .on_mouse_down(gpui::MouseButton::Left, move |_ev, _win, _cx| {
+                                    mb_cancel.emit(UiIntent::ConfirmationCancel {
+                                        session_id,
+                                        confirm_gen,
+                                    });
+                                })
                                 .child("Cancel"),
                         )
                         .child(
                             div()
+                                .id("confirm-accept-btn")
                                 .px(px(12.0))
                                 .py(px(6.0))
                                 .rounded(px(6.0))
+                                .cursor_pointer()
                                 .bg(if c.focus == ConfirmFocus::Confirm {
                                     rgb(0xdc2626)
                                 } else {
@@ -3713,6 +3847,18 @@ fn render_confirmation_dialog(c: &ConfirmationDialogModel, theme: &theme::Theme)
                                 })
                                 .text_color(rgb(0xf8fafc))
                                 .text_sm()
+                                .on_mouse_down(gpui::MouseButton::Left, move |_ev, _win, _cx| {
+                                    if is_cancel_focused {
+                                        mb_confirm.emit(UiIntent::ConfirmationToggleFocus {
+                                            session_id,
+                                            confirm_gen,
+                                        });
+                                    }
+                                    mb_confirm.emit(UiIntent::ConfirmationConfirm {
+                                        session_id,
+                                        confirm_gen,
+                                    });
+                                })
                                 .child(SharedString::from(c.confirm_label.clone())),
                         ),
                 ),

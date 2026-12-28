@@ -145,12 +145,19 @@ impl Drop for ViewFrame {
                 }
             }
             FrameKind::Detail {
-                markdown, metadata, ..
+                markdown,
+                metadata,
+                payload,
+                ..
             } => {
                 markdown.zeroize();
                 for entry in metadata {
                     entry.value.zeroize();
                 }
+                for val in payload.values_mut() {
+                    val.zeroize();
+                }
+                payload.clear();
             }
             FrameKind::Form {
                 title,

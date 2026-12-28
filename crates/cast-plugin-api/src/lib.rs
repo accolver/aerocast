@@ -533,6 +533,13 @@ pub enum PluginActionOutcome {
         markdown: String,
         metadata: Vec<(String, String)>,
     },
+    PushDetailWithActions {
+        title: String,
+        markdown: String,
+        metadata: Vec<(String, String)>,
+        actions: Vec<ActionNode>,
+        payload: BTreeMap<String, String>,
+    },
     FormValidationErrors(BTreeMap<String, String>),
     Error(String),
 }

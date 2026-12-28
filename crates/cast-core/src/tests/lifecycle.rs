@@ -305,3 +305,120 @@ fn detail_panel_and_enter_copy_once_and_reject_stale_frames() {
     s.handle_intent(UiIntent::Escape { session_id }, NOW, WALL);
     assert!(s.handle_intent(enter, NOW, WALL).is_empty());
 }
+
+#[test]
+fn detail_with_actions_confirms_destructive_executes_plugin_and_pops_on_done() {
+    let mut s = launcher();
+    let owner = PluginId::new("builtin.uninstaller");
+    let key = StableCommandKey::new("builtin.uninstaller", "search");
+    let mut payload = BTreeMap::new();
+    payload.insert("app_id".into(), "com.example.Demo".into());
+    payload.insert("name".into(), "Demo".into());
+    payload.insert("path".into(), "/Applications/Demo.app".into());
+
+    s.push_detail_with_actions(
+        owner.clone(),
+        Some(key.clone()),
+        "Uninstall Demo".into(),
+        "Moving **Demo** to Trash.".into(),
+        vec![("Application".into(), "Demo".into())],
+        vec![
+            ActionNode {
+                id: ActionId("uninstall".into()),
+                title: "Move to Trash".into(),
+                shortcut: Some("Enter".into()),
+                destructive: true,
+                section: Some("Danger".into()),
+            },
+            ActionNode {
+                id: ActionId("copy".into()),
+                title: "Copy Details".into(),
+                shortcut: None,
+                destructive: false,
+                section: None,
+            },
+        ],
+        payload.clone(),
+    );
+
+    let session_id = s.snapshot().session_id.unwrap();
+    let Some(ViewNode::Detail {
+        frame_id, actions, ..
+    }) = s.snapshot().active_view
+    else {
+        panic!("expected Detail view");
+    };
+    assert_eq!(actions.len(), 2);
+    assert_eq!(actions[0].id.0, "uninstall");
+    assert!(s.active_detail_ticket().is_some());
+    assert_eq!(s.active_action_ticket(), s.active_detail_ticket());
+
+    // Activating the destructive primary action requests confirmation first (I6).
+    let effects = s.handle_intent(
+        UiIntent::Activate {
+            session_id,
+            frame_id,
+            target_item_id: ItemId("detail".into()),
+            action_id: ActionId("uninstall".into()),
+        },
+        NOW,
+        WALL,
+    );
+    assert!(effects.is_empty());
+    let confirm = s
+        .snapshot()
+        .confirmation
+        .expect("destructive detail action must ask confirmation");
+    assert_eq!(confirm.confirm_label, "Move to Trash");
+    assert_eq!(confirm.focus, ConfirmFocus::Cancel);
+
+    // Toggle focus and confirm after the 500ms dwell guard.
+    s.handle_intent(
+        UiIntent::ConfirmationToggleFocus {
+            session_id,
+            confirm_gen: confirm.confirm_gen,
+        },
+        SimInstant(NOW.0 + 100),
+        WALL,
+    );
+    let effects = s.handle_intent(
+        UiIntent::ConfirmationConfirm {
+            session_id,
+            confirm_gen: confirm.confirm_gen,
+        },
+        SimInstant(NOW.0 + 600),
+        WALL,
+    );
+    assert!(matches!(
+        effects.as_slice(),
+        [CoreEffect::ExecutePluginAction {
+            plugin_id,
+            stable_key,
+            action_id,
+            payload: p,
+            fallback_text: None,
+        }] if *plugin_id == owner
+            && *stable_key == key
+            && action_id.0 == "uninstall"
+            && *p == payload
+    ));
+
+    // Secondary action runs copy directly without confirmation.
+    let copy_effects = s.handle_intent(
+        UiIntent::ActivateSecondary {
+            session_id,
+            frame_id,
+            target_item_id: ItemId("detail".into()),
+        },
+        SimInstant(NOW.0 + 700),
+        WALL,
+    );
+    assert!(matches!(
+        copy_effects.as_slice(),
+        [CoreEffect::CopyToClipboard { text, .. }] if text == "Moving **Demo** to Trash."
+    ));
+
+    // Popping the detail frame returns cleanly to root search.
+    assert!(s.pop_detail_frame(session_id, frame_id));
+    assert!(s.active_detail_ticket().is_none());
+}
