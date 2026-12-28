@@ -4,12 +4,14 @@
 
 ### December 28, 2026
 
+- Opening the launcher now shows a Suggestions section balancing your recently opened and frequently opened apps.
 - Pick dates and times or mark an event as all-day when creating a calendar event.
 - Resume an unfinished form and see which fields need fixing.
 - On macOS, press `Cmd+1` through `Cmd+9` to open one of the first nine results.
 - The AeroCast and Actions menus now float over the results.
 - The text cursor now blinks so you can see where you’re typing.
 - Fixed a macOS issue where the launcher could disappear just after opening.
+- Application results no longer show their file path; paths are only shown for file search results.
 
 ### December 27, 2026
 

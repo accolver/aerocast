@@ -340,7 +340,7 @@ impl BuiltinPlugin for UninstallerPlugin {
                 payload.insert("path".into(), path_str.clone());
                 CatalogEntry {
                     title: app.name,
-                    subtitle: Some(path_str.clone()),
+                    subtitle: None,
                     icon: IconSpec::AppPath(path_str),
                     category: "Application".into(),
                     actions: vec![
@@ -622,6 +622,7 @@ mod tests {
 
         let rows = plugin.search("demo", 10, &|| false).unwrap();
         assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].subtitle, None);
         assert_eq!(rows[0].actions[0].id.0, "preview");
         assert_eq!(rows[0].actions[1].id.0, "uninstall");
         assert!(rows[0].actions[1].destructive);

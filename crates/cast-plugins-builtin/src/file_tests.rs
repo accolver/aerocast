@@ -85,6 +85,8 @@ fn search_exposes_rich_file_actions_and_quicklook_dismiss_behavior() {
 
     let rows = files.search("", 10, &|| false).unwrap();
     assert_eq!(rows.len(), 2);
+    assert!(rows[0].subtitle.as_deref().is_some_and(|s| s.ends_with("notes.md")));
+    assert!(rows[1].subtitle.as_deref().is_some_and(|s| s.ends_with("diagram.png")));
     let ids: Vec<&str> = rows[0].actions.iter().map(|a| a.id.0.as_str()).collect();
     assert_eq!(
         ids,

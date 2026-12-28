@@ -208,7 +208,7 @@ impl BuiltinPlugin for AppsPlugin {
                     stable_key: StableCommandKey::new("builtin.apps", &app.app_id),
                     plugin_id: PluginId::new("builtin.apps"),
                     title: app.name.clone(),
-                    subtitle: Some(path_str.clone()),
+                    subtitle: None,
                     keywords: app.keywords,
                     icon: IconSpec::AppPath(path_str),
                     category: "Application".into(),
@@ -1090,6 +1090,40 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains("cancelled"));
+    }
+
+    #[test]
+    fn apps_plugin_omits_file_path_subtitle_while_preserving_path_actions() {
+        let app_path = PathBuf::from("/Applications/Safari.app");
+        let backend: Arc<dyn PlatformBackend> = Arc::new(MockPlatformBackend {
+            apps: std::sync::Mutex::new(vec![InstalledApp {
+                app_id: "com.apple.Safari".into(),
+                name: "Safari".into(),
+                path: app_path.clone(),
+                keywords: vec!["browser".into()],
+            }]),
+            ..Default::default()
+        });
+        let plugin = AppsPlugin { backend };
+        let items = plugin.root_items();
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert_eq!(item.title, "Safari");
+        assert_eq!(item.subtitle, None);
+        assert_eq!(item.icon, IconSpec::AppPath("/Applications/Safari.app".into()));
+        assert_eq!(
+            item.payload.get("path").map(String::as_str),
+            Some("/Applications/Safari.app")
+        );
+        assert_eq!(
+            plugin.execute(&item.stable_key, "copy_path", &item.payload, None),
+            PluginActionOutcome::CopyToClipboard {
+                text: "/Applications/Safari.app".into(),
+                concealed: false,
+                hud: Some("Copied App Path".into()),
+                hide_overlay: true,
+            }
+        );
     }
 
     #[test]
