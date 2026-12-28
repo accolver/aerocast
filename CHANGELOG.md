@@ -4,6 +4,7 @@
 
 ### December 28, 2026
 
+- Scroll through launcher result lists with your mouse wheel or trackpad.
 - Opening the launcher now shows a Suggestions section balancing your recently opened and frequently opened apps.
 - Pick dates and times or mark an event as all-day when creating a calendar event.
 - Resume an unfinished form and see which fields need fixing.

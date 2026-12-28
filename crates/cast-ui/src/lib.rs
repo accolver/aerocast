@@ -16,8 +16,9 @@ use cast_protocol::{
 };
 use gpui::{
     div, img, point, prelude::*, px, rgb, rgba, size, App, Application, AsyncApp, Bounds,
-    ClipboardItem, Context, FocusHandle, Focusable, KeyDownEvent, Pixels, QuitMode, SharedString,
-    Window, WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions,
+    ClipboardItem, Context, FocusHandle, Focusable, KeyDownEvent, Pixels, QuitMode, ScrollEvent,
+    SharedString, TouchPhase, Window, WindowBounds, WindowDecorations, WindowHandle, WindowKind,
+    WindowOptions,
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -648,6 +649,7 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                                 {
                                     view.open_calendar = None;
                                     view.app_menu = None;
+                                    view.list_scroll_accum = 0.0;
                                 }
                                 clear_private_text(&mut view.snapshot);
                                 view.snapshot = next_snap;
@@ -829,6 +831,7 @@ fn build_launcher_view(
             last_confetti_seq: confetti_seq,
             cursor_epoch: Instant::now(),
             cursor_visible: true,
+            list_scroll_accum: 0.0,
         }
     })
 }
@@ -848,6 +851,7 @@ struct LauncherView {
     last_confetti_seq: u64,
     cursor_epoch: Instant,
     cursor_visible: bool,
+    list_scroll_accum: f32,
 }
 
 impl LauncherView {
@@ -1770,7 +1774,47 @@ impl Render for LauncherView {
                     18.0,
                 );
 
-                let mut list_col = div().flex_1().flex().flex_col().gap(px(2.0)).p(px(8.0));
+                let scroll_frame = *frame_id;
+                let scroll_vgen = *view_gen;
+                let scroll_total = items.len();
+                let scroll_selected = *selected_index;
+                let mut list_col = div()
+                    .id("list-scroll")
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .p(px(8.0))
+                    .on_scroll(cx.listener(
+                        move |view, ev: &ScrollEvent, window, _cx| {
+                            if scroll_total == 0
+                                || view.app_menu.is_some()
+                                || view.filter_menu_open
+                                || view.snapshot.action_panel.is_some()
+                                || view.snapshot.confirmation.is_some()
+                            {
+                                return;
+                            }
+                            if ev.touch_phase == TouchPhase::Started {
+                                view.list_scroll_accum = 0.0;
+                            }
+                            let delta_y: f32 =
+                                ev.delta.pixel_delta(window.line_height()).y.into();
+                            let steps =
+                                accumulate_list_scroll(&mut view.list_scroll_accum, delta_y);
+                            if let (Some(sid), Some(next)) = (
+                                view.snapshot.session_id,
+                                apply_list_scroll_index(scroll_selected, scroll_total, steps),
+                            ) {
+                                view.mailbox.emit(UiIntent::SelectIndex {
+                                    session_id: sid,
+                                    frame_id: scroll_frame,
+                                    view_gen: scroll_vgen,
+                                    index: next,
+                                });
+                            }
+                        },
+                    ));
                 if items.is_empty() {
                     if let Some(empty) = empty_state {
                         list_col = list_col.items_center().justify_center().child(
@@ -3675,9 +3719,53 @@ fn render_confirmation_dialog(c: &ConfirmationDialogModel, theme: &theme::Theme)
         )
 }
 
+const LIST_SCROLL_STEP_PX: f32 = 24.0;
+
+fn accumulate_list_scroll(accum: &mut f32, delta_y_px: f32) -> i32 {
+    if !delta_y_px.is_finite() || delta_y_px == 0.0 {
+        return 0;
+    }
+    *accum += -delta_y_px;
+    let steps = (*accum / LIST_SCROLL_STEP_PX).trunc() as i32;
+    if steps != 0 {
+        *accum -= steps as f32 * LIST_SCROLL_STEP_PX;
+    }
+    steps
+}
+
+fn apply_list_scroll_index(current: Option<usize>, len: usize, steps: i32) -> Option<usize> {
+    if len == 0 || steps == 0 {
+        return None;
+    }
+    let cur = current.unwrap_or(0).min(len - 1);
+    let next = (cur as isize + steps as isize).clamp(0, (len - 1) as isize) as usize;
+    (next != cur).then_some(next)
+}
+
 #[cfg(test)]
 mod quick_select_tests {
-    use super::quick_select_index;
+    use super::{accumulate_list_scroll, apply_list_scroll_index, quick_select_index};
+
+    #[test]
+    fn list_scroll_accumulates_pixels_and_clamps_bounds() {
+        let mut accum = 0.0;
+        // Negative delta_y scrolls down (positive steps)
+        assert_eq!(accumulate_list_scroll(&mut accum, -12.0), 0);
+        assert_eq!(accumulate_list_scroll(&mut accum, -12.0), 1);
+        assert_eq!(accumulate_list_scroll(&mut accum, -50.0), 2);
+        // Positive delta_y scrolls up (negative steps)
+        assert_eq!(accumulate_list_scroll(&mut accum, 30.0), -1);
+        // Non-finite or zero deltas are ignored
+        assert_eq!(accumulate_list_scroll(&mut accum, 0.0), 0);
+        assert_eq!(accumulate_list_scroll(&mut accum, f32::NAN), 0);
+
+        assert_eq!(apply_list_scroll_index(Some(0), 5, 2), Some(2));
+        assert_eq!(apply_list_scroll_index(Some(3), 5, 10), Some(4));
+        assert_eq!(apply_list_scroll_index(Some(4), 5, 1), None);
+        assert_eq!(apply_list_scroll_index(Some(0), 5, -1), None);
+        assert_eq!(apply_list_scroll_index(Some(2), 5, -5), Some(0));
+        assert_eq!(apply_list_scroll_index(None, 0, 1), None);
+    }
 
     #[test]
     fn quick_select_maps_super_1_through_9() {
