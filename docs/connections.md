@@ -2,6 +2,7 @@
 
 **Default: direct OAuth from the desktop.** See the [connector architecture](oauth-connectors.md)
 for the implementation plan, provider requirements and privacy guarantees.
+The [integration catalog](integration-catalog.md) lists proposed services and launcher commands.
 
 **Settings → Connections** answers “What can AeroCast see, and where will it appear?”
 The launcher command **Manage Connections** opens the same view. This is a design

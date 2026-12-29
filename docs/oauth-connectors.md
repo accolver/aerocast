@@ -249,6 +249,9 @@ session lifetime rather than promising background refresh.
 
 ## 7. First connectors and expansion
 
+See the [proposed integration catalog](integration-catalog.md) for named candidates,
+the first useful action for each, and the order in which to evaluate them.
+
 | Connector | First useful slice | What it proves |
 | --- | --- | --- |
 | Google Calendar | Choose calendars, show seven days of events, open original or join a verified meeting | Browser sign-in, resource selection, time zones, recurring events and private views |
