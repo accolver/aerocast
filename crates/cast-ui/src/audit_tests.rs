@@ -310,3 +310,52 @@ fn native_icon_exceptions_are_contained_even_during_draw() {
     let icons = include_str!("icons.rs");
     assert!(icons.matches("exception::catch").count() >= 2);
 }
+
+#[test]
+fn root_clips_overflow_and_defers_outer_corners_to_macos() {
+    let root = between("let mut root =", ".child(content)");
+    assert!(root.contains(".overflow_hidden()"), "root must clip child overflow");
+    let (before_guard, after_guard) = root
+        .split_once("!cfg!(target_os = \"macos\")")
+        .expect("root must guard outer rounded border with !cfg!(target_os = \"macos\")");
+    assert!(
+        !before_guard.contains(".border_1()") && !before_guard.contains(".rounded(px(12.0))"),
+        "root must not apply border_1 or rounded(12) unconditionally on macOS"
+    );
+    assert!(
+        after_guard.contains(".border_1()") && after_guard.contains(".rounded(px(12.0))"),
+        "non-macOS platforms must keep the 12px rounded border"
+    );
+    let floating = include_str!("floating.rs");
+    assert!(
+        floating.contains("t.fade_stop()"),
+        "bottom fade must respect translucent glass opacity"
+    );
+}
+
+#[test]
+fn action_panel_scroll_accumulates_deltas_instead_of_stepping_every_event() {
+    let panel = between("fn render_action_panel(", "fn render_confirmation_dialog(");
+    assert!(
+        !panel.contains("if y != px(0.)"),
+        "action panel must accumulate scroll deltas instead of stepping on every non-zero pixel event"
+    );
+    let call_site = between("if let (Some(ap), Some(session))", "if let (Some(confirm)");
+    assert!(
+        call_site.contains(".on_scroll(cx.listener(Self::on_action_panel_scroll))"),
+        "render_action_panel must be wired to LauncherView::on_action_panel_scroll"
+    );
+}
+
+#[test]
+fn settings_surfaces_stay_translucent_when_glass_enabled() {
+    let settings = include_str!("settings.rs");
+    assert!(
+        settings.contains(".bg(t.translucent_panel())"),
+        "settings sidebar must use translucent panel surface so glass blur is visible"
+    );
+    assert!(
+        !settings.contains(".bg(rgb(t.panel))"),
+        "settings sidebar must not paint an opaque wall over the glass backdrop"
+    );
+}

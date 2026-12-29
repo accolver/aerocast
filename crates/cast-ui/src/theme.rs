@@ -59,7 +59,7 @@ impl Theme {
             glass,
             opacity: get("opacity")
                 .and_then(appearance::opacity)
-                .unwrap_or(if glass { 85 } else { 100 }),
+                .unwrap_or(if glass { 70 } else { 100 }),
             bg,
             text,
             muted: readable(pick("muted", muted), bg),
@@ -113,6 +113,50 @@ impl Theme {
     pub fn surface(&self) -> gpui::Rgba {
         gpui::rgba((self.bg << 8) | (u32::from(self.opacity) * 255 / 100))
     }
+
+    pub fn translucent_panel(&self) -> gpui::Rgba {
+        let alpha = if self.opacity < 100 { 0x59 } else { 0xff };
+        gpui::rgba((self.panel << 8) | alpha)
+    }
+
+    pub fn translucent_selection(&self) -> gpui::Rgba {
+        let alpha = if self.opacity < 100 { 0xb8 } else { 0xff };
+        gpui::rgba((self.selection << 8) | alpha)
+    }
+
+    pub fn effective_panel(&self) -> u32 {
+        if self.opacity < 100 {
+            blend(self.panel, self.bg, 0x59)
+        } else {
+            self.panel
+        }
+    }
+
+    pub fn effective_selection(&self) -> u32 {
+        if self.opacity < 100 {
+            blend(self.selection, self.bg, 0xb8)
+        } else {
+            self.selection
+        }
+    }
+
+    pub fn fade_stop(&self) -> gpui::Rgba {
+        let alpha = if self.opacity < 100 {
+            (u32::from(self.opacity) * 255 / 100) / 2
+        } else {
+            0xff
+        };
+        gpui::rgba((self.bg << 8) | alpha)
+    }
+}
+
+fn blend(fg: u32, bg: u32, alpha: u32) -> u32 {
+    let mix = |shift: u32| {
+        let f = (fg >> shift) & 0xff;
+        let b = (bg >> shift) & 0xff;
+        ((f * alpha + b * (255 - alpha) + 127) / 255) << shift
+    };
+    mix(16) | mix(8) | mix(0)
 }
 
 impl UiMailbox {
@@ -169,11 +213,24 @@ mod tests {
         );
         assert_eq!(theme.opacity, 75);
         prefs.clear();
-        prefs.insert("opacity".into(), "0".into());
+        prefs.insert("glass".into(), "on".into());
+        let glass_default = Theme::resolve("tokyo-night", Some(&prefs));
+        assert_eq!(glass_default.opacity, 70);
         assert_eq!(
-            Theme::resolve("nord", Some(&prefs)).window_background(),
+            glass_default.window_background(),
+            WindowBackgroundAppearance::Blurred
+        );
+        assert!(glass_default.translucent_panel().a < 0.5);
+        assert!(glass_default.fade_stop().a < 0.5);
+        prefs.clear();
+        prefs.insert("opacity".into(), "0".into());
+        let opaque = Theme::resolve("nord", Some(&prefs));
+        assert_eq!(
+            opaque.window_background(),
             WindowBackgroundAppearance::Opaque
         );
+        assert_eq!(opaque.translucent_panel().a, 1.0);
+        assert_eq!(opaque.fade_stop().a, 1.0);
     }
 
     #[test]
@@ -188,5 +245,16 @@ mod tests {
         );
         assert_eq!(readable(0xffeeee, 0xffffff), 0);
         assert_eq!(readable(0x111111, 0), 0xffffff);
+        // Translucent light panel over dark bg keeps light readable text instead of flipping to black.
+        let mixed = Theme::resolve(
+            "dark",
+            Some(&BTreeMap::from([
+                ("glass".into(), "on".into()),
+                ("background".into(), "#101014".into()),
+                ("panel".into(), "#ffffff".into()),
+            ])),
+        );
+        assert_eq!(readable(mixed.text, mixed.panel), 0);
+        assert_eq!(readable(mixed.text, mixed.effective_panel()), mixed.text);
     }
 }

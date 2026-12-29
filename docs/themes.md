@@ -18,7 +18,7 @@ clears the custom colors, keeping opacity, glass, font, size and density.
 
 **Background Opacity** changes the launcher surface without fading the text.
 Choose a percentage or type `opacity 87` for a precise value from 40 to 100.
-**Glass** requests native background blur and starts at 85% opacity if the
+**Glass** requests native background blur and starts at 70% opacity if the
 background was opaque. At 100% the background hides any blur. Desktops
 without blur support may show transparency alone; transparency also needs
 a compositor.
@@ -51,7 +51,7 @@ Theme Editor writes to `~/.aerocast.toml` or the file specified by `AEROCAST_CON
 theme = "forest"
 
 [plugins."builtin.themes".preferences]
-opacity = "85"
+opacity = "70"
 glass = "on"
 background = "#101F1D"
 panel = "#182E2A"

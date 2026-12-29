@@ -103,10 +103,10 @@ impl LauncherView {
                     .id("settings-back")
                     .cursor_pointer()
                     .rounded(px(6.))
-                    .bg(rgb(t.panel))
+                    .bg(t.translucent_panel())
                     .px(px(10.))
                     .py(px(4.))
-                    .text_color(rgb(readable(t.text, t.panel)))
+                    .text_color(rgb(readable(t.text, t.effective_panel())))
                     .on_click(move |_, _, _| mb.emit(UiIntent::Escape { session_id }))
                     .child(if query.is_empty() {
                         "‹  Settings"
@@ -130,7 +130,7 @@ impl LauncherView {
             .id("settings-nav")
             .w(px(218.))
             .flex_shrink_0()
-            .bg(rgb(t.panel))
+            .bg(t.translucent_panel())
             .border_r_1()
             .border_color(rgb(t.border))
             .p(px(10.))
@@ -155,8 +155,12 @@ impl LauncherView {
                 _ => "⋯",
             };
             let mb = self.mailbox.clone();
-            let bg = if active { t.selection } else { t.panel };
-            let hover = t.selection;
+            let bg = if active {
+                t.effective_selection()
+            } else {
+                t.effective_panel()
+            };
+            let hover = t.translucent_selection();
             sidebar = sidebar.child(
                 div()
                     .id(("settings-group", first))
@@ -168,9 +172,9 @@ impl LauncherView {
                     .px(px(10.))
                     .py(px(8.))
                     .mb(px(3.))
-                    .bg(rgb(bg))
+                    .when(active, |d| d.bg(t.translucent_selection()))
                     .text_color(rgb(readable(t.text, bg)))
-                    .hover(move |d| d.bg(rgb(hover)))
+                    .hover(move |d| d.bg(hover))
                     .on_click(move |_, _, _| {
                         mb.emit(UiIntent::SelectIndex {
                             session_id,
@@ -283,10 +287,16 @@ impl LauncherView {
                 action_id: item.actions.first()?.id.clone(),
             }
         };
-        let bg = if *selected_index == Some(index) {
-            t.selection
+        let selected = *selected_index == Some(index);
+        let bg = if selected {
+            t.effective_selection()
         } else {
-            t.panel
+            t.effective_panel()
+        };
+        let row_fill = if selected {
+            t.translucent_selection()
+        } else {
+            t.translucent_panel()
         };
         let current = item.accessories.first().map(|a| a.text.as_str());
         let control = match current {
@@ -360,7 +370,7 @@ impl LauncherView {
                 }),
             None => div().child("↗"),
         };
-        let hover = t.selection;
+        let hover = t.translucent_selection();
         Some(
             div()
                 .id(("setting", index))
@@ -371,13 +381,13 @@ impl LauncherView {
                 .px(px(14.))
                 .gap(px(12.))
                 .cursor_pointer()
-                .bg(rgb(bg))
+                .bg(row_fill)
                 .when(index == first, |d| d.rounded_t(px(10.)))
                 .when(last, |d| d.rounded_b(px(10.)))
                 .when(!last, |d| d.border_b_1())
                 .border_color(rgb(t.border))
                 .text_color(rgb(readable(t.text, bg)))
-                .hover(move |d| d.bg(rgb(hover)))
+                .hover(move |d| d.bg(hover))
                 .on_click(move |_, _, _| {
                     mb.emit(UiIntent::SelectIndex {
                         session_id,

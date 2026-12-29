@@ -1004,6 +1004,7 @@ fn build_launcher_view(
             icons: icons::IconCache::default(),
             scroll: results::Scroll::default(),
             list_scroll_accum: 0.0,
+            action_panel_scroll_accum: 0.0,
             preview_image: clipboard_preview::PreviewImageCache::default(),
             app_menu: None,
             filter_menu_open: false,
@@ -1026,6 +1027,7 @@ struct LauncherView {
     icons: icons::IconCache,
     scroll: results::Scroll,
     list_scroll_accum: f32,
+    action_panel_scroll_accum: f32,
     preview_image: clipboard_preview::PreviewImageCache,
     app_menu: Option<floating::Menu>,
     filter_menu_open: bool,
@@ -1092,6 +1094,13 @@ impl LauncherView {
             self.app_menu = None;
             self.list_scroll_accum = 0.0;
         }
+        let reset_ap_scroll = reset_frame
+            || next_snap.action_panel.is_none()
+            || self.snapshot.action_panel.as_ref().map(|ap| ap.revision)
+                != next_snap.action_panel.as_ref().map(|ap| ap.revision);
+        if reset_ap_scroll {
+            self.action_panel_scroll_accum = 0.0;
+        }
         clear_private_text(&mut self.snapshot);
         self.snapshot = next_snap;
         self.sync_confetti(confetti_seq, confetti_epoch);
@@ -1138,6 +1147,31 @@ impl LauncherView {
                 view_gen: *view_gen,
                 index,
             });
+        }
+    }
+
+    fn on_action_panel_scroll(
+        &mut self,
+        ev: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        if self.snapshot.action_panel.is_none() || self.snapshot.confirmation.is_some() {
+            return;
+        }
+        if ev.touch_phase == TouchPhase::Started {
+            self.action_panel_scroll_accum = 0.0;
+        }
+        let delta = accumulate_action_panel_scroll(&mut self.action_panel_scroll_accum, ev.delta);
+        if ev.touch_phase == TouchPhase::Ended {
+            self.action_panel_scroll_accum = 0.0;
+        }
+        if delta != 0
+            && let Some(session_id) = self.snapshot.session_id
+        {
+            self.mailbox
+                .emit(UiIntent::ActionPanelMove { session_id, delta });
         }
     }
 
@@ -3851,9 +3885,10 @@ impl Render for LauncherView {
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .bg(bg)
-            .border_1()
-            .border_color(border)
-            .rounded(px(12.0))
+            .overflow_hidden()
+            .when(!cfg!(target_os = "macos"), |d| {
+                d.border_1().border_color(border).rounded(px(12.0))
+            })
             .flex()
             .flex_col()
             .relative()
@@ -3958,7 +3993,10 @@ impl Render for LauncherView {
         }
 
         if let (Some(ap), Some(session)) = (&self.snapshot.action_panel, self.snapshot.session_id) {
-            root = root.child(render_action_panel(ap, &theme, self.mailbox.clone(), session));
+            root = root.child(
+                render_action_panel(ap, &theme, self.mailbox.clone(), session)
+                    .on_scroll(cx.listener(Self::on_action_panel_scroll)),
+            );
         }
         if let (Some(confirm), Some(session)) =
             (&self.snapshot.confirmation, self.snapshot.session_id)
@@ -4106,17 +4144,7 @@ fn render_action_panel(
     mailbox: UiMailbox,
     session_id: cast_protocol::SessionId,
 ) -> gpui::Div {
-    let scroll = mailbox.clone();
     let mut col = div()
-        .on_scroll(move |event, window, cx| {
-            let y = event.delta.pixel_delta(window.line_height()).y;
-            if y != px(0.) {
-                scroll.emit(UiIntent::ActionPanelMove {
-                    session_id, delta: if y > px(0.) { -1 } else { 1 },
-                });
-                cx.stop_propagation();
-            }
-        })
         .absolute()
         .occlude()
         .bottom(px(49.0))
@@ -4331,6 +4359,7 @@ fn render_confirmation_dialog(
 }
 
 const LIST_SCROLL_STEP_PX: f32 = 24.0;
+const ACTION_PANEL_SCROLL_STEP_PX: f32 = 36.0;
 
 fn accumulate_list_scroll(accum: &mut f32, delta_y_px: f32) -> i32 {
     if !delta_y_px.is_finite() || delta_y_px == 0.0 {
@@ -4341,6 +4370,31 @@ fn accumulate_list_scroll(accum: &mut f32, delta_y_px: f32) -> i32 {
     if steps != 0 {
         *accum -= steps as f32 * LIST_SCROLL_STEP_PX;
     }
+    steps
+}
+
+fn accumulate_action_panel_scroll(accum: &mut f32, delta: gpui::ScrollDelta) -> i32 {
+    if !accum.is_finite() {
+        *accum = 0.0;
+    }
+    let (delta_y, step) = match delta {
+        gpui::ScrollDelta::Lines(lines) => (lines.y, 1.0),
+        gpui::ScrollDelta::Pixels(pixels) => (f32::from(pixels.y), ACTION_PANEL_SCROLL_STEP_PX),
+    };
+    if !delta_y.is_finite() || delta_y == 0.0 {
+        return 0;
+    }
+    let signed = -delta_y / step;
+    if (*accum > 0.0 && signed < 0.0) || (*accum < 0.0 && signed > 0.0) {
+        *accum = 0.0;
+    }
+    let next = *accum + signed;
+    if !next.is_finite() || next.abs() >= i32::MAX as f32 {
+        *accum = 0.0;
+        return if signed > 0.0 { i32::MAX } else { i32::MIN };
+    }
+    let steps = next.trunc() as i32;
+    *accum = next - steps as f32;
     steps
 }
 
@@ -4355,7 +4409,90 @@ fn apply_list_scroll_index(current: Option<usize>, len: usize, steps: i32) -> Op
 
 #[cfg(test)]
 mod quick_select_tests {
-    use super::{accumulate_list_scroll, apply_list_scroll_index, quick_select_index};
+    use super::{
+        accumulate_action_panel_scroll, accumulate_list_scroll, apply_list_scroll_index,
+        quick_select_index,
+    };
+    use gpui::{ScrollDelta, point, px};
+
+    #[test]
+    fn action_panel_scroll_accumulates_trackpad_pixels_and_resets_on_reversal() {
+        let mut accum = 0.0;
+        // Fine 120Hz trackpad ticks must not step on every frame.
+        assert_eq!(
+            accumulate_action_panel_scroll(&mut accum, ScrollDelta::Pixels(point(px(0.), px(-4.)))),
+            0
+        );
+        assert_eq!(
+            accumulate_action_panel_scroll(
+                &mut accum,
+                ScrollDelta::Pixels(point(px(0.), px(-20.)))
+            ),
+            0
+        );
+        // Reaching 36px threshold steps once.
+        assert_eq!(
+            accumulate_action_panel_scroll(
+                &mut accum,
+                ScrollDelta::Pixels(point(px(0.), px(-12.)))
+            ),
+            1
+        );
+        // Partial downward travel discarded immediately on upward reversal.
+        assert_eq!(
+            accumulate_action_panel_scroll(
+                &mut accum,
+                ScrollDelta::Pixels(point(px(0.), px(-20.)))
+            ),
+            0
+        );
+        assert_eq!(
+            accumulate_action_panel_scroll(&mut accum, ScrollDelta::Pixels(point(px(0.), px(36.)))),
+            -1
+        );
+        // Discrete mouse wheel notches step 1:1.
+        assert_eq!(
+            accumulate_action_panel_scroll(&mut accum, ScrollDelta::Lines(point(0., -1.))),
+            1
+        );
+        assert_eq!(
+            accumulate_action_panel_scroll(&mut accum, ScrollDelta::Lines(point(0., 1.))),
+            -1
+        );
+        // Zero and NaN are ignored.
+        assert_eq!(
+            accumulate_action_panel_scroll(&mut accum, ScrollDelta::Pixels(point(px(0.), px(0.)))),
+            0
+        );
+        assert_eq!(
+            accumulate_action_panel_scroll(&mut accum, ScrollDelta::Lines(point(0., f32::NAN))),
+            0
+        );
+        // Mixed Pixels -> Lines stays in normalized step units (no 25x jump).
+        let mut mixed = 0.0;
+        assert_eq!(
+            accumulate_action_panel_scroll(
+                &mut mixed,
+                ScrollDelta::Pixels(point(px(0.), px(-24.)))
+            ),
+            0
+        );
+        assert_eq!(
+            accumulate_action_panel_scroll(&mut mixed, ScrollDelta::Lines(point(0., -1.))),
+            1
+        );
+        // Extreme finite values saturate cleanly without poisoning subsequent events.
+        let mut extreme = 0.0;
+        assert_eq!(
+            accumulate_action_panel_scroll(&mut extreme, ScrollDelta::Lines(point(0., -f32::MAX))),
+            i32::MAX
+        );
+        assert_eq!(extreme, 0.0);
+        assert_eq!(
+            accumulate_action_panel_scroll(&mut extreme, ScrollDelta::Lines(point(0., -1.))),
+            1
+        );
+    }
 
     #[test]
     fn list_scroll_accumulates_pixels_and_clamps_bounds() {

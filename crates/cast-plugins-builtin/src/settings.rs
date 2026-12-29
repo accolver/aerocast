@@ -210,7 +210,7 @@ impl Appearance {
             .prefs
             .get("opacity")
             .and_then(|s| appearance::opacity(s))
-            .unwrap_or(if glass { 85 } else { 100 });
+            .unwrap_or(if glass { 70 } else { 100 });
         if matches("appearance glass blur transparency") {
             let toggle = if glass {
                 action("glass:off", "Turn Off")

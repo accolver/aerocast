@@ -238,7 +238,7 @@ impl LauncherView {
                 .bg(linear_gradient(
                     180.,
                     linear_color_stop(rgba(t.bg << 8), 0.),
-                    linear_color_stop(rgb(t.bg), 1.),
+                    linear_color_stop(t.fade_stop(), 1.),
                 )),
         );
         if let Some(hint) = self

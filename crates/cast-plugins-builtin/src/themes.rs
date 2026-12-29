@@ -143,7 +143,7 @@ pub(super) fn apply(
             .and_then(appearance::opacity)
             == Some(100)
         {
-            apply(doc, family, "opacity", "85")?;
+            apply(doc, family, "opacity", "70")?;
         }
     }
     if matches!(field, "preset" | "reset") {
@@ -360,7 +360,7 @@ impl BuiltinPlugin for Themes {
                 },
             ));
         }
-        rows.push(self.row("opacity", "85", "Type opacity 40–100"));
+        rows.push(self.row("opacity", "70", "Type opacity 40–100"));
         for value in ["on", "off"] {
             rows.push(self.row("glass", value, "Blur behind the launcher where supported"));
         }
@@ -516,5 +516,41 @@ accent = "#112233" # keep accent
             AeroCastConfig::parse_for_profile(&text, cast_platform::OsProfile::Macos).unwrap();
         assert_eq!(cfg.general.theme, "plum");
         assert!(!cfg.plugin_overrides[ID].preferences.contains_key("accent"));
+    }
+
+    #[test]
+    fn enabling_glass_lowers_saved_opaque_surface_but_preserves_custom_opacity() {
+        let mut doc: DocumentMut =
+            "[plugins.\"builtin.themes\".preferences]\nopacity = \"100\"\n"
+                .parse()
+                .unwrap();
+        apply(&mut doc, "macos", "glass", "on").unwrap();
+        let saved: toml::Value = toml::from_str(&doc.to_string()).unwrap();
+        assert_eq!(
+            saved["plugins"][ID]["preferences"]["opacity"].as_str(),
+            Some("70")
+        );
+
+        let mut os_doc: DocumentMut =
+            "[os.macos.plugins.\"builtin.themes\".preferences]\nopacity = \"100\"\n"
+                .parse()
+                .unwrap();
+        apply(&mut os_doc, "macos", "glass", "on").unwrap();
+        let saved: toml::Value = toml::from_str(&os_doc.to_string()).unwrap();
+        assert_eq!(
+            saved["os"]["macos"]["plugins"][ID]["preferences"]["opacity"].as_str(),
+            Some("70")
+        );
+
+        let mut custom: DocumentMut =
+            "[plugins.\"builtin.themes\".preferences]\nopacity = \"60\"\n"
+                .parse()
+                .unwrap();
+        apply(&mut custom, "macos", "glass", "on").unwrap();
+        let saved: toml::Value = toml::from_str(&custom.to_string()).unwrap();
+        assert_eq!(
+            saved["plugins"][ID]["preferences"]["opacity"].as_str(),
+            Some("60")
+        );
     }
 }
