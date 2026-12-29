@@ -4,7 +4,8 @@
 
 ### December 28, 2026
 
-- Choose from 24 light and dark themes in Settings → Appearance, customize colors with hex codes, adjust background opacity, and enable glass blur on supported desktops.
+- Choose from 25 light and dark themes in Settings → Appearance, customize colors with hex codes, adjust background opacity, and enable glass blur on supported desktops.
+- Select **Rust** to use the warm charcoal and orange colors of the AeroGrid logo.
 - Press **⌘,** on macOS or **Ctrl+,** on Linux and Windows to search and edit preferences in a grouped Settings panel.
 - External extensions now require an explicit [trusted execution opt-in](docs/extensions.md). Removing a plugin clears its grants and saved data.
 - Fixed stale launcher views, ignored search exclusions, and missing confirmation details when opening links.

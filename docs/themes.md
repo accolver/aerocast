@@ -5,7 +5,7 @@ Press **⌘,** on macOS or **Ctrl+,** on Linux and Windows, then select
 through the swatches. Press **Enter** to apply your selection and **Esc** to
 back out.
 
-- **Dark:** AeroCast Dark, Forest, Plum, Tokyo Night, Catppuccin Mocha,
+- **Dark:** AeroCast Dark, Rust, Forest, Plum, Tokyo Night, Catppuccin Mocha,
   Catppuccin Frappé, Nord, Dracula, One Dark, Gruvbox Dark, Solarized Dark,
   Rosé Pine, GitHub Dark and Everforest Dark.
 - **Light:** AeroCast Light, Tokyo Day, Catppuccin Latte, Nord Light, One Light,

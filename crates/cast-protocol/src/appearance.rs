@@ -29,6 +29,8 @@ const fn preset(id: &'static str, name: &'static str, light: bool, colors: [u32;
 pub const PRESETS: &[Preset] = &[
     //                                       Background, text, muted, border, panel, selection, accent
     preset("dark", "AeroCast Dark", false, [0x14161c, 0xf1f5f9, 0x94a3b8, 0x2b2f3a, 0x1b1e28, 0x252b3b, 0x312e81]),
+    // AeroGrid logo: accolver/aerogrid@cecbd9a, docs/assets/aerogrid.svg
+    preset("rust", "Rust", false, [0x0d0b0a, 0xffffff, 0xfb923c, 0x231f1c, 0x1f1b18, 0x322c28, 0xea580c]),
     preset("forest", "Forest", false, [0x101f1d, 0xe6faf1, 0xa3c8bc, 0x32534c, 0x182e2a, 0x22453d, 0x62ddb3]),
     preset("plum", "Plum", false, [0x211825, 0xfff2ff, 0xd0b4cf, 0x503750, 0x302134, 0x482f4b, 0xe0aeff]),
     preset("tokyo-night", "Tokyo Night", false, [0x1a1b26, 0xc0caf5, 0x9aa5ce, 0x3b4261, 0x24283b, 0x33467c, 0x7aa2f7]),
