@@ -100,7 +100,7 @@ fn settings_shortcut_groups_rows_and_restores_the_selected_setting_after_reload(
     let Some(ViewNode::List { settings: true, sections, selected_index, .. }) =
         brain.state.snapshot().active_view else { panic!("expected restored settings panel") };
     assert_eq!(selected_index, Some(index));
-    assert_eq!(sections[1].items[0].accessories[0].text, "forest");
+    assert_eq!(sections[1].items[0].accessories[0].text, "Forest");
 }
 
 #[test]

@@ -1,4 +1,7 @@
 use super::UiMailbox;
+use cast_protocol::appearance;
+pub(super) use cast_protocol::appearance::color;
+use gpui::WindowBackgroundAppearance;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -14,13 +17,8 @@ pub(super) struct Theme {
     pub family: Option<String>,
     pub size: f32,
     pub padding: f32,
-}
-
-pub(super) fn color(s: &str) -> Option<u32> {
-    let digits = s.strip_prefix('#')?;
-    (digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then(|| u32::from_str_radix(digits, 16).ok())
-        .flatten()
+    pub opacity: u8,
+    pub glass: bool,
 }
 
 fn luminance(c: u32) -> f32 {
@@ -50,26 +48,18 @@ pub(super) fn readable(fg: u32, bg: u32) -> u32 {
 impl Theme {
     pub fn resolve(name: &str, prefs: Option<&BTreeMap<String, String>>) -> Self {
         // background, foreground, secondary, divider, raised, selected, accent
-        let [bg, text, muted, border, panel, selection, accent] = match name {
-            "light" => [
-                0xf8f9fc, 0x172341, 0x455574, 0xc8d2e5, 0xeff3fb, 0xdbe7fe, 0x2453ae,
-            ],
-            "forest" => [
-                0x101f1d, 0xe6faf1, 0xa3c8bc, 0x32534c, 0x182e2a, 0x22453d, 0x62ddb3,
-            ],
-            "plum" => [
-                0x211825, 0xfff2ff, 0xd0b4cf, 0x503750, 0x302134, 0x482f4b, 0xe0aeff,
-            ],
-            _ => [
-                0x14161c, 0xf1f5f9, 0x94a3b8, 0x2b2f3a, 0x1b1e28, 0x252b3b, 0x312e81,
-            ],
-        };
+        let [bg, text, muted, border, panel, selection, accent] = appearance::lookup(name).colors;
         let get = |key: &str| prefs.and_then(|p| p.get(key)).map(String::as_str);
         let pick = |key, fallback| get(key).and_then(color).unwrap_or(fallback);
         let bg = pick("background", bg);
         let text = readable(pick("text", text), bg);
         let selection = pick("selection", selection);
+        let glass = get("glass") == Some("on");
         Self {
+            glass,
+            opacity: get("opacity")
+                .and_then(appearance::opacity)
+                .unwrap_or(if glass { 85 } else { 100 }),
             bg,
             text,
             muted: readable(pick("muted", muted), bg),
@@ -109,6 +99,20 @@ impl Theme {
     pub fn row_height(&self) -> f32 {
         (self.size * 1.5).max(22.) + 2. * self.padding + 2.
     }
+
+    pub fn window_background(&self) -> WindowBackgroundAppearance {
+        if self.glass {
+            WindowBackgroundAppearance::Blurred
+        } else if self.opacity < 100 {
+            WindowBackgroundAppearance::Transparent
+        } else {
+            WindowBackgroundAppearance::Opaque
+        }
+    }
+
+    pub fn surface(&self) -> gpui::Rgba {
+        gpui::rgba((self.bg << 8) | (u32::from(self.opacity) * 255 / 100))
+    }
 }
 
 impl UiMailbox {
@@ -145,6 +149,31 @@ mod tests {
         assert!(theme.row_height() < Theme::resolve("dark", None).row_height());
         mb.set_theme("forest", None);
         assert_eq!(mb.latest.lock().unwrap().theme.accent, 0x62ddb3);
+    }
+
+    #[test]
+    fn window_material_uses_only_background_alpha() {
+        let mut prefs = BTreeMap::from([("opacity".into(), "75".into())]);
+        let theme = Theme::resolve("tokyo-night", Some(&prefs));
+        assert_eq!(theme.bg, 0x1a1b26);
+        assert_eq!(
+            theme.window_background(),
+            WindowBackgroundAppearance::Transparent
+        );
+        assert!((theme.surface().a - 0.75).abs() < 0.005);
+        prefs.insert("glass".into(), "on".into());
+        let theme = Theme::resolve("catppuccin-latte", Some(&prefs));
+        assert_eq!(
+            theme.window_background(),
+            WindowBackgroundAppearance::Blurred
+        );
+        assert_eq!(theme.opacity, 75);
+        prefs.clear();
+        prefs.insert("opacity".into(), "0".into());
+        assert_eq!(
+            Theme::resolve("nord", Some(&prefs)).window_background(),
+            WindowBackgroundAppearance::Opaque
+        );
     }
 
     #[test]

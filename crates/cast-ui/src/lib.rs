@@ -845,12 +845,14 @@ async fn open_overlay_window(
     overlay_opts: OverlayOptions,
     layer_shell_supported: &mut bool,
 ) -> Option<WindowHandle<LauncherView>> {
+    let window_background = mailbox.latest.lock().expect("mailbox lock").theme.window_background();
     #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
     if *layer_shell_supported {
         let mb_clone = mailbox.clone();
         let snap_clone = snapshot.clone();
         let task = cx.update(|cx| {
             let layer_opts = WindowOptions {
+                window_background,
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
                     size(px(OVERLAY_WIDTH), px(OVERLAY_HEIGHT)),
@@ -903,6 +905,7 @@ async fn open_overlay_window(
             WindowKind::PopUp
         };
         let options = WindowOptions {
+            window_background,
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
             focus: true,
@@ -992,6 +995,7 @@ fn build_launcher_view(
         let initially_visible = snapshot.visible;
 
         LauncherView {
+            background: None,
             mailbox,
             snapshot,
             focus_handle: focus,
@@ -1013,6 +1017,7 @@ fn build_launcher_view(
 }
 
 struct LauncherView {
+    background: Option<gpui::WindowBackgroundAppearance>,
     mailbox: UiMailbox,
     snapshot: UiSnapshot,
     focus_handle: FocusHandle,
@@ -1794,6 +1799,21 @@ impl LauncherView {
             return;
         }
 
+        if key == "v" && mod_pressed
+            && let Some(ViewNode::List { settings: true, query, frame_id, .. }) = &self.snapshot.active_view
+            && let Some((field, _)) = query.split_once(' ')
+            && cast_protocol::appearance::COLORS.contains(&field)
+        {
+            if let Some(text) = _cx.read_from_clipboard().and_then(|item| item.text()) {
+                let hex = text.trim().strip_prefix('#').unwrap_or(text.trim());
+                if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    self.mailbox.emit(UiIntent::QueryChanged {
+                        session_id, frame_id: *frame_id, query: format!("{field} #{hex}"),
+                    });
+                }
+            }
+            return;
+        }
         if self.settings_key(event) {
             return;
         }
@@ -2015,7 +2035,12 @@ impl Render for LauncherView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.mailbox.latest.lock().expect("mailbox lock").theme.clone();
         _window.set_rem_size(px(theme.size));
-        let bg = rgb(theme.bg);
+        let appearance = theme.window_background();
+        if self.background != Some(appearance) {
+            _window.set_background_appearance(appearance);
+            self.background = Some(appearance);
+        }
+        let bg = theme.surface();
         let border = rgb(theme.border);
         let text_primary = rgb(theme.text);
         let text_muted = rgb(theme.muted);
@@ -2179,7 +2204,7 @@ impl Render for LauncherView {
                                             .px(px(12.0))
                                             .py(px(theme.padding))
                                             .rounded(px(8.0))
-                                            .bg(rgb(row_bg))
+                                            .when(selected, |d| d.bg(rgb(row_bg)))
                                             .flex()
                                             .items_center()
                                             .justify_between()
@@ -4081,7 +4106,17 @@ fn render_action_panel(
     mailbox: UiMailbox,
     session_id: cast_protocol::SessionId,
 ) -> gpui::Div {
+    let scroll = mailbox.clone();
     let mut col = div()
+        .on_scroll(move |event, window, cx| {
+            let y = event.delta.pixel_delta(window.line_height()).y;
+            if y != px(0.) {
+                scroll.emit(UiIntent::ActionPanelMove {
+                    session_id, delta: if y > px(0.) { -1 } else { 1 },
+                });
+                cx.stop_propagation();
+            }
+        })
         .absolute()
         .occlude()
         .bottom(px(49.0))
@@ -4102,7 +4137,8 @@ fn render_action_panel(
 
     // Keep selection visible even for large, filtered system pickers.
     let start = ap.selected_index.unwrap_or(0).saturating_sub(4);
-    for (i, act) in ap.actions.iter().enumerate().skip(start).take(8) {
+    let visible = if theme.size > 17. { 6 } else { 8 };
+    for (i, act) in ap.actions.iter().enumerate().skip(start).take(visible) {
         if let Some(section) = &act.section
             && (i == start || ap.actions[i - 1].section != act.section)
         {
@@ -4154,9 +4190,15 @@ fn render_action_panel(
                     d.border_l_2().border_color(rgb(theme.error))
                 })
                 .child(
-                    div()
-                        .truncate()
-                        .child(SharedString::from(act.title.clone())),
+                    div().flex().items_center().gap(px(8.)).min_w_0()
+                        .when_some(act.id.0.strip_prefix("preset:"), |d, id| {
+                            let colors = cast_protocol::appearance::lookup(id).colors;
+                            d.child(div().flex().rounded(px(4.)).overflow_hidden()
+                                .border_1().border_color(rgb(theme.border))
+                                .children([colors[0], colors[5], colors[6]].map(|color|
+                                    div().w(px(11.)).h(px(16.)).bg(rgb(color)))))
+                        })
+                        .child(div().truncate().child(SharedString::from(act.title.clone()))),
                 )
                 .when_some(act.shortcut.clone(), |d, sc| {
                     d.child(

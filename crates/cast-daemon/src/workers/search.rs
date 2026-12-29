@@ -141,7 +141,9 @@ impl BrainHost {
                     if cancelled() {
                         return;
                     }
-                    let rows = plugin.search_with_filter(&query, filter.as_deref(), 50, &cancelled);
+                    // Settings includes every built-in provider after the preference rows.
+                    let limit = if owner.as_str() == "builtin.settings" { 100 } else { 50 };
+                    let rows = plugin.search_with_filter(&query, filter.as_deref(), limit, &cancelled);
                     if cancelled() {
                         return;
                     }

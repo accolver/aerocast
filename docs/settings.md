@@ -12,7 +12,7 @@ Click a category or use **Tab** and **Shift+Tab** to switch groups. Use
 Type a name or TOML key to search across groups. **Esc** clears the search,
 then returns to the launcher.
 
-- **Appearance**: choose the dark, light, forest, or plum theme.
+- **Appearance**: choose a [theme](themes.md), turn on Glass, adjust opacity, or select a color to enter a six-digit hex code.
 
 - **Dismiss on Blur**, **Show Calculator**, **Clipboard History**: press
   **Enter** to switch the selected preference on or off.

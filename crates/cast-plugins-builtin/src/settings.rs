@@ -1,6 +1,7 @@
 //! In-launcher editor for a small, typed set of AeroCast preferences.
 use super::*;
 use cast_calc::currency;
+use cast_protocol::appearance::{self, COLORS, PRESETS};
 use toml_edit::{DocumentMut, Item, Table, Value};
 
 const ID: &str = "builtin.settings";
@@ -10,6 +11,7 @@ struct Settings {
     profile: cast_platform::OsProfile,
     family: &'static str,
     options: Vec<Setting>,
+    appearance: Appearance,
     providers: BTreeMap<String, (String, bool)>,
 }
 
@@ -32,6 +34,7 @@ pub(super) fn plugin(
     providers: &[Box<dyn BuiltinPlugin>],
 ) -> Box<dyn BuiltinPlugin> {
     Box::new(Settings {
+        appearance: Appearance::new(config),
         profile: backend.profile(),
         family: backend.profile().family(),
         providers: providers
@@ -59,14 +62,6 @@ pub(super) fn plugin(
                 path: "general.dismiss-on-blur",
                 title: "Dismiss on Blur",
                 kind: Kind::Toggle(config.general.dismiss_on_blur),
-            },
-            Setting {
-                path: "general.theme",
-                title: "Theme",
-                kind: Kind::Choice(
-                    config.general.theme.clone(),
-                    &["dark", "light", "forest", "plum"],
-                ),
             },
             Setting {
                 path: "search.default-currency",
@@ -145,6 +140,149 @@ fn command() -> CatalogEntry {
     )
 }
 
+struct Appearance {
+    preset: &'static appearance::Preset,
+    prefs: BTreeMap<String, String>,
+    enabled: bool,
+}
+
+impl Appearance {
+    fn new(config: &AeroCastConfig) -> Self {
+        Self {
+            preset: appearance::lookup(&config.general.theme),
+            prefs: config
+                .plugin_overrides
+                .get(themes::ID)
+                .map(|p| p.preferences.clone())
+                .unwrap_or_default(),
+            enabled: config.is_plugin_enabled(themes::ID),
+        }
+    }
+
+    fn rows(&self, query: &str) -> Vec<CatalogEntry> {
+        let mut rows = Vec::new();
+        let mut push =
+            |field: &str, title: &str, hint: &str, current: String, actions: Vec<ActionNode>| {
+                if actions.is_empty() {
+                    return;
+                }
+                let mut row = entry(title, hint, actions);
+                row.payload.insert("group".into(), "Appearance".into());
+                row.payload.insert("current".into(), current);
+                row.payload
+                    .insert("setting".into(), format!("theme.{field}"));
+                rows.push(row);
+            };
+        let matches = |label: &str| query.split_whitespace().all(|q| label.contains(q));
+        let custom = self.enabled && COLORS.iter().any(|k| self.prefs.contains_key(*k));
+        let mut presets = Vec::new();
+        for p in PRESETS {
+            let mode = if p.light { "Light" } else { "Dark" };
+            if !matches(
+                &format!("appearance general.theme {} {} {}", p.name, p.id, mode).to_lowercase(),
+            ) {
+                continue;
+            }
+            let mut a = action(&format!("preset:{}", p.id), p.name);
+            a.section = Some(mode.into());
+            presets.push(a);
+        }
+        push(
+            "preset",
+            "Theme",
+            if custom {
+                "Presets reset custom colors."
+            } else {
+                "Choose a light or dark palette."
+            },
+            if custom {
+                format!("Custom · {}", self.preset.name)
+            } else {
+                self.preset.name.into()
+            },
+            presets,
+        );
+        if !self.enabled {
+            return rows;
+        }
+        let glass = self.prefs.get("glass").is_some_and(|v| v == "on");
+        let opacity = self
+            .prefs
+            .get("opacity")
+            .and_then(|s| appearance::opacity(s))
+            .unwrap_or(if glass { 85 } else { 100 });
+        if matches("appearance glass blur transparency") {
+            let toggle = if glass {
+                action("glass:off", "Turn Off")
+            } else {
+                action("glass:on", "Turn On")
+            };
+            push(
+                "glass",
+                "Glass",
+                "Blur behind the launcher where supported.",
+                if glass { "On" } else { "Off" }.into(),
+                vec![toggle],
+            );
+        }
+        let alpha = |n| action(&format!("opacity:{n}"), &format!("{n}%"));
+        let choices = if matches("appearance opacity transparency") {
+            [100, 95, 90, 85, 80, 70, 60, 50, 40]
+                .into_iter()
+                .map(alpha)
+                .collect()
+        } else {
+            query
+                .strip_prefix("opacity ")
+                .and_then(|s| appearance::opacity(s.strip_suffix('%').unwrap_or(s)))
+                .map(alpha)
+                .into_iter()
+                .collect()
+        };
+        push(
+            "opacity",
+            "Background Opacity",
+            "Choose a value or type “opacity 87” (40–100).",
+            format!("{opacity}%"),
+            choices,
+        );
+        for (field, fallback) in COLORS.into_iter().zip(self.preset.colors) {
+            let current = self
+                .prefs
+                .get(field)
+                .and_then(|s| appearance::color(s))
+                .unwrap_or(fallback);
+            let mut title = field.to_string();
+            title[..1].make_ascii_uppercase();
+            let edit = if matches(&format!("appearance custom colors hex {field}")) {
+                action(&format!("edit-color:{field}"), "Edit Hex Color")
+            } else if let Some((key, value)) = query.split_once(' ')
+                && key == field
+            {
+                let value = value.trim().strip_prefix('#').unwrap_or(value.trim());
+                if value.len() != 6 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    continue;
+                }
+                let hex = format!("#{value}").to_ascii_uppercase();
+                action(&format!("{field}:{hex}"), &format!("Apply {hex}"))
+            } else {
+                continue;
+            };
+            let hint = match field {
+                "background" => "Launcher surface",
+                "text" => "Titles and primary text",
+                "muted" => "Descriptions and keyboard hints",
+                "border" => "Outlines and dividers",
+                "panel" => "Menus, dialogs and controls",
+                "selection" => "Highlighted rows",
+                _ => "Badges, switches and highlights",
+            };
+            push(field, &title, hint, format!("#{current:06X}"), vec![edit]);
+        }
+        rows
+    }
+}
+
 impl Setting {
     fn value(&self, raw: &str) -> Result<Value, String> {
         match &self.kind {
@@ -162,7 +300,6 @@ impl Setting {
 
     fn row(&self, query: &str) -> Option<CatalogEntry> {
         let group = match self.path {
-            "general.theme" => "Appearance",
             p if p.starts_with("general.") => "General",
             p if p.starts_with("clipboard.") => "Clipboard",
             _ => "Search & Calculator",
@@ -227,7 +364,6 @@ impl Setting {
             Kind::Choice(current, choices) => (
                 current.clone(),
                 match self.path {
-                    "general.theme" => "Choose the colors of the launcher.",
                     "search.currency-refresh" => "Choose when to update exchange rates.",
                     "clipboard.default-action" => "Copy or paste when you select a history item.",
                     _ => self.path,
@@ -363,11 +499,16 @@ impl BuiltinPlugin for Settings {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<CatalogEntry>, String> {
         let query = query.trim().to_ascii_lowercase();
-        let mut rows = self
-            .options
+        let (general, other) = self.options.split_at(
+            self.options
+                .partition_point(|s| s.path.starts_with("general.")),
+        );
+        let mut rows = general
             .iter()
-            .take_while(|_| !cancelled())
             .filter_map(|option| option.row(&query))
+            .chain(self.appearance.rows(&query))
+            .chain(other.iter().filter_map(|option| option.row(&query)))
+            .take_while(|_| !cancelled())
             .take(limit)
             .collect::<Vec<_>>();
         for (id, (name, enabled)) in &self.providers {
@@ -435,6 +576,22 @@ impl BuiltinPlugin for Settings {
                 }
             }
             _ => {
+                if let Some(field) = payload
+                    .get("setting")
+                    .and_then(|s| s.strip_prefix("theme."))
+                    && let Some((key, value)) = action.split_once(':')
+                    && key == field
+                    && (field == "preset"
+                        || (self.appearance.enabled
+                            && (matches!(field, "glass" | "opacity") || COLORS.contains(&field))))
+                {
+                    if let Err(e) = themes::validate(field, value) {
+                        return PluginActionOutcome::Error(e);
+                    }
+                    return config_edit::edit_config_for(self.profile, |doc| {
+                        themes::apply(doc, self.family, field, value)
+                    });
+                }
                 let Some(setting) = self
                     .options
                     .iter()
@@ -503,13 +660,26 @@ mod tests {
             rows.iter()
                 .any(|r| r.title == "Max Results" && r.payload["current"] == "50")
         );
-        assert_eq!(list("appearance")[0].payload["setting"], "general.theme");
+        assert_eq!(list("appearance")[0].payload["setting"], "theme.preset");
         assert_eq!(list("currency eur")[0].actions[0].id.0, "set:EUR");
         assert_eq!(list("max results 37")[0].actions[0].id.0, "set:37");
         assert_eq!(list("config")[0].actions[0].id.0, "open");
         assert!(list("max results 201").is_empty());
         assert!(plugin.search("", 10, &|| true).unwrap().is_empty());
         assert_eq!(plugin.search("", 2, &|| false).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn appearance_search_offers_only_valid_edits() {
+        let plugin = settings();
+        let list = |q| plugin.search(q, 100, &|| false).unwrap();
+        assert_eq!(list("tokyo night")[0].actions[0].id.0, "preset:tokyo-night");
+        assert_eq!(list("accent")[0].actions[0].id.0, "edit-color:accent");
+        assert_eq!(list("accent #12abcd")[0].actions[0].id.0, "accent:#12ABCD");
+        assert_eq!(list("opacity 87%")[0].actions[0].id.0, "opacity:87");
+        for q in ["accent #12", "accent #gg1234", "opacity 101", "opacity 0"] {
+            assert!(list(q).is_empty(), "{q}");
+        }
     }
 
     #[test]

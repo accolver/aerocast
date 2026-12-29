@@ -2540,6 +2540,8 @@ impl LauncherState {
                             .filter(|a| {
                                 q_lower.is_empty()
                                     || a.title.to_ascii_lowercase().contains(&q_lower)
+                                    || (a.id.0.starts_with("preset:")
+                                        && a.section.as_ref().is_some_and(|s| s.eq_ignore_ascii_case(&q_lower)))
                             })
                             .cloned()
                             .collect();
@@ -2926,6 +2928,14 @@ impl LauncherState {
                 };
 
                 if let Some((stable_key, item_title, is_destructive, query)) = resolved {
+                    if stable_key.plugin_id() == Some("builtin.settings")
+                        && let Some(field) = action_id.0.strip_prefix("edit-color:")
+                        && cast_protocol::appearance::COLORS.contains(&field)
+                    {
+                        return self.handle_intent(UiIntent::QueryChanged {
+                            session_id, frame_id, query: format!("{field} #"),
+                        }, now, wall_now);
+                    }
                     if let Some(effect) = self.search_action(&target_item_id, &action_id) {
                         if is_destructive {
                             self.request_confirmation(

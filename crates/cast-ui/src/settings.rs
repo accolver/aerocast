@@ -211,16 +211,28 @@ impl LauncherView {
         if sections.is_empty()
             && let Some(empty) = empty_state
         {
-            pane = pane
-                .items_center()
-                .justify_center()
-                .child(empty.title.clone())
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(t.muted))
-                        .child(empty.description.clone()),
-                );
+            let edit = query.split_once(' ').and_then(|(field, _)| {
+                if cast_protocol::appearance::COLORS.contains(&field) {
+                    Some((
+                        format!("Edit {field}"),
+                        "Enter six hex digits, for example #7AA2F7.",
+                    ))
+                } else if field == "opacity" {
+                    Some((
+                        "Background opacity".into(),
+                        "Enter a percentage from 40 to 100.",
+                    ))
+                } else {
+                    None
+                }
+            });
+            let (heading, hint) = edit.unwrap_or_else(|| (empty.title.clone(), &empty.description));
+            pane = pane.items_center().justify_center().child(heading).child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(t.muted))
+                    .child(hint.to_owned()),
+            );
         }
         div()
             .flex_1()
@@ -305,7 +317,33 @@ impl LauncherView {
                             ),
                     )
             }
+            Some(value) if theme::color(value).is_some() => {
+                let next = item
+                    .actions
+                    .first()?
+                    .id
+                    .0
+                    .split_once(':')
+                    .and_then(|(_, hex)| theme::color(hex).map(|color| (hex, color)));
+                let (hex, color) = next.unwrap_or((value, theme::color(value)?));
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_sm()
+                    .child(
+                        div()
+                            .size(px(20.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(rgb(t.border))
+                            .bg(rgb(color)),
+                    )
+                    .child(hex.to_owned())
+            }
             Some(value) => div()
+                .max_w(px(252.))
+                .truncate()
                 .rounded(px(6.))
                 .px(px(10.))
                 .py(px(4.))
@@ -317,7 +355,7 @@ impl LauncherView {
                 } else {
                     format!(
                         "{value}  →  {}",
-                        item.actions[0].id.0.trim_start_matches("set:")
+                        item.actions[0].title.trim_start_matches("Set to ")
                     )
                 }),
             None => div().child("↗"),

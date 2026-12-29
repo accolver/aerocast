@@ -1,10 +1,37 @@
 # Launcher themes
 
-Open **Theme Editor** in AeroCast. Use the arrow keys to choose a preset or type a setting below. Press **Enter** to save the selected row and reload the launcher. **Esc** backs out without applying the highlighted change.
+Press **⌘,** on macOS or **Ctrl+,** on Linux and Windows, then select
+**Appearance → Theme**. Search by name, type `light` or `dark`, or scroll
+through the swatches. Press **Enter** to apply your selection and **Esc** to
+back out.
+
+- **Dark:** AeroCast Dark, Forest, Plum, Tokyo Night, Catppuccin Mocha,
+  Catppuccin Frappé, Nord, Dracula, One Dark, Gruvbox Dark, Solarized Dark,
+  Rosé Pine, GitHub Dark and Everforest Dark.
+- **Light:** AeroCast Light, Tokyo Day, Catppuccin Latte, Nord Light, One Light,
+  Gruvbox Light, Solarized Light, Rosé Pine Dawn, GitHub Light and Everforest Light.
+
+For a **custom palette**, select any color row and type or paste a six-digit
+hex value, such as `#7AA2F7`. Check the swatch and press **Enter** to save.
+You can also type `accent #7AA2F7` directly in Settings. Choosing a preset
+clears the custom colors, keeping opacity, glass, font, size and density.
+
+**Background Opacity** changes the launcher surface without fading the text.
+Choose a percentage or type `opacity 87` for a precise value from 40 to 100.
+**Glass** requests native background blur and starts at 85% opacity if the
+background was opaque. At 100% the background hides any blur. Desktops
+without blur support may show transparency alone; transparency also needs
+a compositor.
+
+## Theme Editor
+
+You can also run **Theme Editor** in AeroCast. Type an example below and press **Enter** to apply.
 
 | Type in Theme Editor | Effect |
 | --- | --- |
-| `forest` | Switch to pine and sea glass. Other presets: `dark`, `light`, `plum`. |
+| `tokyo night` | Switch to Tokyo Night. |
+| `opacity 90` | Set the launcher background to 90% opacity. |
+| `glass on` | Request native blur. Use `glass off` to disable it. |
 | `colors` | Browse color settings and example swatches. |
 | `accent #147D75` | Change badges and action highlights. |
 | `background #10191C` | Change the launcher surface. |
@@ -13,7 +40,7 @@ Open **Theme Editor** in AeroCast. Use the arrow keys to choose a preset or type
 | `density compact` | Fit more rows. Other options: `normal`, `spacious`. |
 | `reset` | Restore dark, system font, size 16 and normal spacing. |
 
-Choosing a preset clears custom colors but keeps your font, size and density. To customize a preset, choose it first, then edit individual settings. Color values use six hexadecimal digits after `#`. The renderer substitutes black or white when a text color has insufficient contrast against its surface.
+The renderer substitutes black or white when a text color has insufficient contrast against its surface.
 
 ## Configuration
 
@@ -24,6 +51,8 @@ Theme Editor writes to `~/.aerocast.toml` or the file specified by `AEROCAST_CON
 theme = "forest"
 
 [plugins."builtin.themes".preferences]
+opacity = "85"
+glass = "on"
 background = "#101F1D"
 panel = "#182E2A"
 selection = "#22453D"

@@ -952,7 +952,7 @@ impl ExtensionManager {
         let mut host_cfg =
             ExtensionHostConfig::new(runtime_cache_dir(), extension_support_base_dir());
         host_cfg.node_path = config.extensions.node_path.as_deref().map(expand_tilde);
-        host_cfg.appearance = if config.general.theme.eq_ignore_ascii_case("light") {
+        host_cfg.appearance = if cast_protocol::appearance::lookup(&config.general.theme).light {
             "light".into()
         } else {
             "dark".into()

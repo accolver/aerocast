@@ -1,24 +1,10 @@
 //! Local, keyboard-driven appearance editor. Only explicit activation writes settings.
 use super::*;
+use cast_protocol::appearance::{self, COLORS, PRESETS};
 use toml_edit::{DocumentMut, Item};
 
-const ID: &str = "builtin.themes";
+pub(super) const ID: &str = "builtin.themes";
 const HINT: &str = "Choose a theme or type accent #147D75, font Inter, size 16…";
-const COLORS: &[&str] = &[
-    "accent",
-    "background",
-    "text",
-    "muted",
-    "selection",
-    "panel",
-    "border",
-];
-const PRESETS: &[(&str, &str, &str)] = &[
-    ("dark", "Midnight blue and indigo", "#312E81"),
-    ("light", "Porcelain and cobalt", "#2453AE"),
-    ("forest", "Pine and sea glass", "#62DDB3"),
-    ("plum", "Aubergine and lilac", "#E0AEFF"),
-];
 
 struct Themes {
     profile: cast_platform::OsProfile,
@@ -76,26 +62,24 @@ fn entry(action: &str, title: &str, subtitle: &str, accent: &str) -> CatalogEntr
     }
 }
 
-fn validate(field: &str, input: &str) -> Result<(), String> {
+pub(super) fn validate(field: &str, input: &str) -> Result<(), String> {
     let valid = match field {
-        "preset" => PRESETS.iter().any(|p| p.0 == input),
+        "preset" => PRESETS.iter().any(|p| p.id == input),
+        "opacity" => appearance::opacity(input).is_some(),
+        "glass" => matches!(input, "on" | "off"),
         "density" => matches!(input, "compact" | "normal" | "spacious"),
         "size" => input.parse::<u8>().is_ok_and(|s| (13..=19).contains(&s)),
         "font" => {
             !input.trim().is_empty() && input.len() <= 80 && !input.chars().any(char::is_control)
         }
         "reset" => input == "all",
-        key if COLORS.contains(&key) => {
-            input.len() == 7
-                && input.starts_with('#')
-                && input[1..].bytes().all(|b| b.is_ascii_hexdigit())
-        }
+        key if COLORS.contains(&key) => appearance::color(input).is_some(),
         _ => false,
     };
     if valid {
         Ok(())
     } else {
-        Err("Use #RRGGBB, an installed font name, size 13–19 or density compact, normal or spacious.".into())
+        Err("Use #RRGGBB, opacity 40–100, glass on/off, a font name, size 13–19 or density compact, normal or spacious.".into())
     }
 }
 
@@ -136,8 +120,32 @@ fn os_prefs_has(doc: &DocumentMut, family: &str, key: &str) -> bool {
         .is_some()
 }
 
-fn apply(doc: &mut DocumentMut, family: &str, field: &str, input: &str) -> Result<(), String> {
+pub(super) fn apply(
+    doc: &mut DocumentMut,
+    family: &str,
+    field: &str,
+    input: &str,
+) -> Result<(), String> {
     validate(field, input)?;
+    if field == "glass" && input == "on" {
+        // A previously saved opaque surface would completely hide the blur.
+        let root = if os_prefs_has(doc, family, "opacity") {
+            &doc["os"][family]
+        } else {
+            doc.as_item()
+        };
+        if root
+            .get("plugins")
+            .and_then(|p| p.get(ID))
+            .and_then(|p| p.get("preferences"))
+            .and_then(|p| p.get("opacity"))
+            .and_then(Item::as_str)
+            .and_then(appearance::opacity)
+            == Some(100)
+        {
+            apply(doc, family, "opacity", "85")?;
+        }
+    }
     if matches!(field, "preset" | "reset") {
         let theme_in_os = doc
             .get("os")
@@ -172,9 +180,11 @@ fn apply(doc: &mut DocumentMut, family: &str, field: &str, input: &str) -> Resul
                 "density",
                 "font",
                 "size",
+                "opacity",
+                "glass",
             ]
         } else {
-            COLORS
+            &COLORS
         };
         for target_os in [false, true] {
             if target_os
@@ -248,19 +258,22 @@ impl Themes {
             "preset" => self.preset == input && !COLORS.iter().any(|k| self.prefs.contains_key(*k)),
             _ => self.prefs.get(field).is_some_and(|s| s == input),
         };
-        let mut title = if field == "reset" {
+        let mut title = if field == "preset" {
+            appearance::lookup(input).name.to_owned()
+        } else if field == "reset" {
             "Reset theme".into()
         } else {
             format!("{field} {input}")
         };
         title[..1].make_ascii_uppercase();
+        let swatch;
         let accent = if COLORS.contains(&field) {
             input
+        } else if field == "preset" {
+            swatch = format!("#{:06X}", appearance::lookup(input).colors[6]);
+            &swatch
         } else {
-            PRESETS
-                .iter()
-                .find(|p| field == "preset" && p.0 == input)
-                .map_or("#6366F1", |p| p.2)
+            "#6366F1"
         };
         let subtitle = if current {
             "Current".into()
@@ -322,15 +335,34 @@ impl BuiltinPlugin for Themes {
         if let Some((key, input)) = query.split_once(char::is_whitespace) {
             let key = key.to_ascii_lowercase();
             let input = input.trim();
-            if key == "font" || key == "size" || COLORS.contains(&key.as_str()) {
+            if matches!(key.as_str(), "font" | "size" | "opacity" | "glass")
+                || COLORS.contains(&key.as_str())
+            {
+                let input = if key == "opacity" {
+                    input.strip_suffix('%').unwrap_or(input)
+                } else {
+                    input
+                };
                 validate(&key, input)?;
                 return Ok(vec![self.row(&key, input, "Press Enter to apply")]);
             }
         }
         let q = query.to_ascii_lowercase();
         let mut rows = vec![];
-        for &(preset, description, _) in PRESETS {
-            rows.push(self.row("preset", preset, description));
+        for preset in PRESETS {
+            rows.push(self.row(
+                "preset",
+                preset.id,
+                if preset.light {
+                    "Light theme"
+                } else {
+                    "Dark theme"
+                },
+            ));
+        }
+        rows.push(self.row("opacity", "85", "Type opacity 40–100"));
+        for value in ["on", "off"] {
+            rows.push(self.row("glass", value, "Blur behind the launcher where supported"));
         }
         for density in ["compact", "normal", "spacious"] {
             rows.push(self.row("density", density, "Result row spacing"));
@@ -344,7 +376,7 @@ impl BuiltinPlugin for Themes {
             rows.push(self.row("size", size, "Type size followed by 13–19"));
         }
         for (field, color) in COLORS.iter().zip([
-            "#5C56D7", "#131B27", "#F0F7FF", "#A3B6CC", "#293952", "#192337", "#41506A",
+            "#131B27", "#F0F7FF", "#A3B6CC", "#41506A", "#192337", "#293952", "#5C56D7",
         ]) {
             rows.push(self.row(field, color, "Type a custom #RRGGBB after the color name"));
         }
@@ -357,6 +389,8 @@ impl BuiltinPlugin for Themes {
             .into_iter()
             .filter(|r| {
                 r.title.to_ascii_lowercase().contains(&q)
+                    || (r.payload["field"] == "preset"
+                        && (r.payload["value"].contains(&q) || q == "preset"))
                     || ("colors".starts_with(&q) && COLORS.contains(&r.payload["field"].as_str()))
             })
             .take(limit)
@@ -421,7 +455,13 @@ mod tests {
             .remove(0);
         assert!(matches!(row.icon, IconSpec::Badge { accent, .. } if accent == "#80BBAA"));
         let mut doc = DocumentMut::new();
-        apply(&mut doc, "linux", &row.payload["field"], &row.payload["value"]).unwrap();
+        apply(
+            &mut doc,
+            "linux",
+            &row.payload["field"],
+            &row.payload["value"],
+        )
+        .unwrap();
         let cfg =
             AeroCastConfig::parse_for_profile(&doc.to_string(), cast_platform::OsProfile::LinuxX11)
                 .unwrap();
@@ -435,12 +475,16 @@ mod tests {
                 .parse()
                 .unwrap();
         apply(&mut doc, "linux", "font", "Fira Sans").unwrap();
+        apply(&mut doc, "linux", "glass", "on").unwrap();
+        apply(&mut doc, "linux", "opacity", "78").unwrap();
         apply(&mut doc, "linux", "accent", "#0011ff").unwrap();
         apply(&mut doc, "linux", "preset", "forest").unwrap();
         let saved: toml::Value = toml::from_str(&doc.to_string()).unwrap();
         assert_eq!(saved["general"]["theme"].as_str(), Some("forest"));
         let prefs = &saved["plugins"][ID]["preferences"];
         assert_eq!(prefs["font"].as_str(), Some("Fira Sans"));
+        assert_eq!(prefs["glass"].as_str(), Some("on"));
+        assert_eq!(prefs["opacity"].as_str(), Some("78"));
         assert!(prefs.get("accent").is_none());
         apply(&mut doc, "linux", "reset", "all").unwrap();
         let saved: toml::Value = toml::from_str(&doc.to_string()).unwrap();
