@@ -186,7 +186,24 @@ impl LauncherState {
     /// Commit a fully indexed configuration without resetting live clocks,
     /// session IDs, lock state or accumulated frecency.
     pub fn install_catalog(&mut self, staged: Self, now: SimInstant, wall: SimWallTime) {
+        self.install_catalog_with_settings(staged, now, wall, None);
+    }
+
+    /// Publish freshly computed Settings rows without changing the visible frame identity.
+    pub fn install_catalog_with_settings(
+        &mut self,
+        staged: Self,
+        now: SimInstant,
+        wall: SimWallTime,
+        settings_rows: Option<Result<Vec<CatalogEntry>, String>>,
+    ) {
         let settings = self.settings_position();
+        let preserve_settings = if settings_rows.is_some() && settings.is_some() {
+            self.active_search()
+                .map(|(ticket, _, query)| (ticket.session, ticket.frame, query.to_owned()))
+        } else {
+            None
+        };
         let origin = match &self.overlay {
             OverlayState::Visible { origin_app, .. } => Some(origin_app.clone()),
             _ => None,
@@ -201,12 +218,29 @@ impl LauncherState {
         self.titles = staged.titles;
         self.by_key = staged.by_key;
         self.search_index = staged.search_index;
-        self.toast = None;
         self.hud = None;
         if let Some(origin) = origin {
             self.show(origin, now, wall);
             if let Some((placeholder, key)) = settings {
                 self.restore_settings(placeholder, key);
+            }
+            if let (Some((old_session, old_frame, query)), Some(rows)) =
+                (preserve_settings, settings_rows)
+                && let OverlayState::Visible { session_id, stack, .. } = &mut self.overlay
+                && let Some(frame) = stack.last_mut().filter(|frame| frame.search.is_some())
+                && let FrameKind::RootSearch {
+                    query: current_query,
+                    ..
+                } = &mut frame.kind
+            {
+                // Retain UI identity for focus and scroll; the new generations
+                // still reject actions and results from before this reload.
+                *session_id = old_session;
+                frame.frame_id = old_frame;
+                *current_query = query;
+                if let Some((ticket, _, _)) = self.active_search() {
+                    self.finish_search(ticket, rows);
+                }
             }
         }
     }

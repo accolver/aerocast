@@ -361,6 +361,16 @@ fn action_panel_scroll_accumulates_deltas_instead_of_stepping_every_event() {
 }
 
 #[test]
+fn hover_motion_preserves_glass_and_has_a_static_end_state() {
+    let base = gpui::rgba(0x18203366);
+    let hover = gpui::rgba(0x445577aa);
+    assert_eq!(super::motion::hover_fill(base, hover, 0.0), base);
+    assert_eq!(super::motion::hover_fill(base, hover, 1.0), hover);
+    let mid = super::motion::hover_fill(base, hover, 0.5);
+    assert!(base.a < mid.a && mid.a < hover.a);
+}
+
+#[test]
 fn settings_surfaces_stay_translucent_when_glass_enabled() {
     let settings = include_str!("settings.rs");
     assert!(

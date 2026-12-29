@@ -3,6 +3,26 @@ use super::*;
 const NOW: SimInstant = SimInstant(100);
 const WALL: SimWallTime = SimWallTime(100);
 
+#[test]
+fn reload_toast_expires_without_clearing_a_replacement() {
+    let mut state = launcher();
+    state.show_reload_toast(NOW);
+    assert!(!state.expire_toast(NOW.saturating_add_ms(2_999)));
+    assert!(state.snapshot().toast.unwrap().transient);
+    assert!(state.expire_toast(NOW.saturating_add_ms(3_000)));
+    assert!(state.snapshot().toast.is_none());
+
+    state.show_reload_toast(NOW.saturating_add_ms(4_000));
+    state.show_reload_toast(NOW.saturating_add_ms(5_000));
+    assert!(!state.expire_toast(NOW.saturating_add_ms(7_000)));
+    assert!(state.expire_toast(NOW.saturating_add_ms(8_000)));
+
+    state.show_reload_toast(NOW.saturating_add_ms(9_000));
+    state.show_toast(ToastStyle::Failure, "Failed", None);
+    assert!(!state.expire_toast(NOW.saturating_add_ms(12_000)));
+    assert_eq!(state.snapshot().toast.unwrap().title, "Failed");
+}
+
 fn launcher() -> LauncherState {
     let mut state = LauncherState::new(
         AeroCastConfig::default_for_profile(OsProfile::Macos),

@@ -262,6 +262,8 @@ pub struct ToastModel {
     pub style: ToastStyle,
     pub title: String,
     pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transient: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -384,6 +386,12 @@ pub enum UiIntent {
     ToggleActionPanel {
         session_id: SessionId,
         frame_id: FrameId,
+    },
+    ToggleSelectionActionPanel {
+        session_id: SessionId,
+        frame_id: FrameId,
+        view_gen: ViewGen,
+        target_item_id: ItemId,
     },
     ActionPanelQueryChanged {
         session_id: SessionId,

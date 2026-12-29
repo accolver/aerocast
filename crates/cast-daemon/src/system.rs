@@ -111,8 +111,21 @@ impl BrainHost {
         if let Some(keys) = staged.favorites {
             self.state.set_favorites(keys);
         }
-        self.state
-            .install_catalog(staged.state, self.now_monotonic(), self.now_wall());
+        // Settings searches only the staged in-memory preferences and provider list.
+        // Resolve it here so the first reload snapshot already has the new rows.
+        let settings_rows = self
+            .state
+            .active_search()
+            .filter(|(_, owner, _)| owner.as_str() == "builtin.settings")
+            .and_then(|(_, owner, query)| {
+                staged.plugins.get(owner).map(|plugin| plugin.search(query, 100, &|| false))
+            });
+        self.state.install_catalog_with_settings(
+            staged.state,
+            self.now_monotonic(),
+            self.now_wall(),
+            settings_rows,
+        );
         self.plugins = staged.plugins;
         self.workers.extensions.set_discovered(staged.discovered);
         self.watch_extensions(staged.extension_files);
@@ -128,8 +141,7 @@ impl BrainHost {
         #[cfg(target_os = "linux")]
         crate::hotkeys::linux::refresh(&self.state);
         self.init_history();
-        self.state
-            .show_toast(ToastStyle::Success, "Config reloaded", None);
+        self.state.show_reload_toast(self.now_monotonic());
         self.publish_snapshot();
         IpcResponse::Ok {
             message: Some("config reloaded".into()),

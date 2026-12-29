@@ -107,11 +107,15 @@ fn keycap(key: &'static str, t: &Theme) -> Div {
 
 fn primary(s: &UiSnapshot) -> Option<(String, bool, UiIntent)> {
     let session_id = s.session_id?;
-    if let Some(ViewNode::List { settings: true, sections, selected_index: Some(i), frame_id, .. }) = &s.active_view
-        && results::item_at(sections, *i)?.actions.len() > 1
+    if let Some(ViewNode::List { settings: true, sections, selected_index: Some(i), frame_id, view_gen, .. }) = &s.active_view
+        && let Some(item) = results::item_at(sections, *i)
+        && item.actions.len() > 1
     {
-        return Some(("Choose Value".into(), false, UiIntent::ToggleActionPanel {
-            session_id, frame_id: *frame_id,
+        return Some(("Choose Value".into(), false, UiIntent::ToggleSelectionActionPanel {
+            session_id,
+            frame_id: *frame_id,
+            view_gen: *view_gen,
+            target_item_id: item.id.clone(),
         }));
     }
     match s.active_view.as_ref()? {
@@ -279,8 +283,9 @@ impl LauncherView {
                     .rounded_full()
                     .bg(rgb(theme::readable(t.text, t.panel)))
             };
-            layer = layer.child(
+            layer = layer.child(motion::hover(
                 pill_surface(t)
+                    .id("launcher-menu-button")
                     .absolute()
                     .left(px(9.))
                     .bottom(px(7.))
@@ -289,7 +294,6 @@ impl LauncherView {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .hover(move |d| d.bg(selection))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|view, _, _, cx| view.toggle_menu(cx)),
@@ -302,7 +306,10 @@ impl LauncherView {
                             .child(bar(14.))
                             .child(bar(9.)),
                     ),
-            );
+                "launcher-menu-button",
+                rgba((t.panel << 8) | 0xd8),
+                selection,
+            ));
         }
         let mut pill = pill_surface(t)
             .absolute()
@@ -313,8 +320,9 @@ impl LauncherView {
             .items_center()
             .px(px(4.))
             .gap(px(3.));
-        let button = || {
+        let button = |id| {
             div()
+                .id(id)
                 .flex()
                 .items_center()
                 .gap(px(5.))
@@ -322,13 +330,13 @@ impl LauncherView {
                 .py(px(4.))
                 .rounded_full()
                 .cursor_pointer()
-                .hover(move |d| d.bg(selection))
         };
+        let hover_button = |row, id| motion::hover(row, id, selection.alpha(0.0), selection);
         let modifier = mod_key_label().trim_end_matches('+');
         if let Some(ViewNode::Form { submit_label, .. }) = &self.snapshot.active_view {
             let mb = self.mailbox.clone();
-            pill = pill.child(
-                button()
+            pill = pill.child(hover_button(
+                button("form-submit")
                     .child(submit_label.clone())
                     .child(keycap(modifier, t))
                     .child(keycap("↵", t))
@@ -338,21 +346,22 @@ impl LauncherView {
                             frame_id,
                         })
                     }),
-            );
+                "form-submit",
+            ));
         } else {
             if !panel_open && let Some((title, destructive, intent)) = primary(&self.snapshot) {
                 let mb = self.mailbox.clone();
-                let btn = button()
+                let btn = button("primary-action")
                     .when(destructive, |d| {
                         d.text_color(rgb(theme::readable(t.error, t.panel)))
                     })
                     .child(div().max_w(px(230.)).truncate().child(title))
                     .child(keycap("↵", t))
                     .on_mouse_down(MouseButton::Left, move |_, _, _| mb.emit(intent.clone()));
-                pill = pill.child(btn);
+                pill = pill.child(hover_button(btn, "primary-action"));
             }
-            pill = pill.child(
-                button()
+            pill = pill.child(hover_button(
+                button("actions-button")
                     .text_color(rgb(theme::readable(t.muted, t.panel)))
                     .child("Actions")
                     .child(keycap(modifier, t))
@@ -368,7 +377,8 @@ impl LauncherView {
                             cx.notify();
                         }),
                     ),
-            );
+                "actions-button",
+            ));
         }
         layer = layer.child(pill);
         if let Some(menu) = &self.app_menu {
@@ -395,8 +405,9 @@ impl LauncherView {
                     Entry::About => "ⓘ",
                     Entry::Settings => "⚙",
                 };
-                pop = pop.child(
+                pop = pop.child(motion::hover(
                     div()
+                        .id(entry.label())
                         .flex()
                         .items_center()
                         .gap(px(6.))
@@ -404,8 +415,6 @@ impl LauncherView {
                         .h(px(35.))
                         .rounded(px(9.))
                         .cursor_pointer()
-                        .when(i == menu.index, |d| d.bg(selection))
-                        .hover(move |d| d.bg(selection))
                         .child(div().w(px(18.)).child(icon))
                         .child(div().flex_1().child(entry.label()))
                         .when(entry == Entry::Settings, |d| {
@@ -415,12 +424,18 @@ impl LauncherView {
                             MouseButton::Left,
                             cx.listener(move |view, _, _, cx| view.choose_entry(entry, cx)),
                         ),
-                );
+                    entry.label(),
+                    selection.alpha(if i == menu.index { 1.0 } else { 0.0 }),
+                    selection,
+                ));
             }
             if menu.selected().is_none() {
                 pop = pop.child(div().p(px(9.)).child("No matching actions"));
             }
-            layer = layer.child(pop.child(search_line(&menu.query, t)));
+            layer = layer.child(motion::menu_open(
+                pop.child(search_line(&menu.query, t)),
+                "launcher-menu-entrance",
+            ));
         }
         layer
     }

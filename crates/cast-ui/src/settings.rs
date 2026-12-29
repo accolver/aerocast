@@ -162,7 +162,7 @@ impl LauncherView {
                 t.effective_panel()
             };
             let hover = t.translucent_selection();
-            sidebar = sidebar.child(
+            sidebar = sidebar.child(motion::hover(
                 div()
                     .id(("settings-group", first))
                     .cursor_pointer()
@@ -173,9 +173,7 @@ impl LauncherView {
                     .px(px(10.))
                     .py(px(8.))
                     .mb(px(3.))
-                    .when(active, |d| d.bg(t.translucent_selection()))
                     .text_color(rgb(readable(t.text, bg)))
-                    .hover(move |d| d.bg(hover))
                     .on_click(move |_, _, _| {
                         mb.emit(UiIntent::SelectIndex {
                             session_id,
@@ -186,7 +184,10 @@ impl LauncherView {
                     })
                     .child(div().w(px(20.)).text_size(px(18.)).child(icon))
                     .child(div().text_sm().child(title.to_owned())),
-            );
+                format!("settings-group-{first}"),
+                if active { hover } else { hover.alpha(0.0) },
+                hover,
+            ));
             if !active {
                 continue;
             }
@@ -284,9 +285,11 @@ impl LauncherView {
         let (frame_id, view_gen) = (*frame_id, *view_gen);
         let mb = self.mailbox.clone();
         let action = if item.actions.len() > 1 {
-            UiIntent::ToggleActionPanel {
+            UiIntent::ToggleSelectionActionPanel {
                 session_id,
                 frame_id,
+                view_gen,
+                target_item_id: item.id.clone(),
             }
         } else {
             UiIntent::ActivateSelection {
@@ -381,7 +384,7 @@ impl LauncherView {
             None => div().child("↗"),
         };
         let hover = t.translucent_selection();
-        Some(
+        Some(motion::hover(
             div()
                 .id(("setting", index))
                 .w_full()
@@ -391,13 +394,11 @@ impl LauncherView {
                 .px(px(14.))
                 .gap(px(12.))
                 .cursor_pointer()
-                .bg(row_fill)
                 .when(index == first, |d| d.rounded_t(px(10.)))
                 .when(last, |d| d.rounded_b(px(10.)))
                 .when(!last, |d| d.border_b_1())
                 .border_color(rgb(t.border))
                 .text_color(rgb(readable(t.text, bg)))
-                .hover(move |d| d.bg(hover))
                 .on_click(move |_, _, _| {
                     mb.emit(UiIntent::SelectIndex {
                         session_id,
@@ -423,6 +424,9 @@ impl LauncherView {
                         }),
                 )
                 .child(control.flex_shrink_0()),
-        )
+            format!("setting-row-{index}"),
+            row_fill,
+            hover,
+        ))
     }
 }

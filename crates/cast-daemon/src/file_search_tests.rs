@@ -88,19 +88,67 @@ fn settings_shortcut_groups_rows_and_restores_the_selected_setting_after_reload(
     let titles: Vec<_> = sections.iter().map(|s| s.title.as_deref().unwrap()).collect();
     assert_eq!(titles, ["General", "Appearance", "Search & Calculator", "Clipboard", "Plugins", "Advanced"]);
     let index = sections[0].items.len();
+    let old_item = sections[1].items[0].id.clone();
     let session_id = brain.state.snapshot().session_id.unwrap();
     brain.handle_intent(UiIntent::SelectIndex { session_id, frame_id, view_gen, index });
     let mut config = brain.state.config().clone();
     config.general.theme = "forest".into();
     let (staged, plugins) = index_catalog(config, &brain.backend, vec![], &HashMap::new(), CatalogLoad::Startup).unwrap();
-    brain.state.install_catalog(staged, brain.now_monotonic(), brain.now_wall());
-    brain.plugins = plugins;
-    brain.publish_snapshot();
-    updates.recv_timeout(Duration::from_secs(3)).unwrap()(&mut brain);
-    let Some(ViewNode::List { settings: true, sections, selected_index, .. }) =
-        brain.state.snapshot().active_view else { panic!("expected restored settings panel") };
+    commit_settings_reload(&mut brain, staged, plugins);
+    let snapshot = brain.mailbox.read_latest().1;
+    assert_eq!(snapshot.session_id, Some(session_id));
+    let Some(ViewNode::List { settings: true, sections, selected_index, frame_id: refreshed_frame, view_gen: refreshed_gen, is_loading: false, .. }) =
+        snapshot.active_view else { panic!("expected populated settings in the first reload snapshot") };
+    assert_eq!(refreshed_frame, frame_id);
+    assert_ne!(refreshed_gen, view_gen);
     assert_eq!(selected_index, Some(index));
     assert_eq!(sections[1].items[0].accessories[0].text, "Forest");
+    assert_eq!(snapshot.toast.unwrap().title, "Config reloaded");
+    brain.handle_intent(UiIntent::SelectIndex { session_id, frame_id, view_gen, index: 0 });
+    brain.handle_intent(UiIntent::ToggleSelectionActionPanel {
+        session_id,
+        frame_id,
+        view_gen,
+        target_item_id: old_item,
+    });
+    assert!(brain.state.snapshot().action_panel.is_none());
+    assert!(matches!(brain.state.snapshot().active_view,
+        Some(ViewNode::List { selected_index: Some(i), .. }) if i == index));
+    brain.handle_intent(UiIntent::ToggleSelectionActionPanel {
+        session_id,
+        frame_id,
+        view_gen: refreshed_gen,
+        target_item_id: sections[1].items[0].id.clone(),
+    });
+    assert!(brain.state.snapshot().action_panel.is_some());
+    brain.handle_intent(UiIntent::Escape { session_id });
+
+    query(&mut brain, "default currency");
+    while list(&brain).2 {
+        updates.recv_timeout(Duration::from_secs(3)).unwrap()(&mut brain);
+    }
+    let (staged, plugins) = index_catalog(brain.state.config().clone(), &brain.backend, vec![], &HashMap::new(), CatalogLoad::Startup).unwrap();
+    commit_settings_reload(&mut brain, staged, plugins);
+    let (_, _, query) = brain.state.active_search().unwrap();
+    assert_eq!(query, "default currency");
+    let (refreshed_frame, rows, loading) = list(&brain);
+    assert_eq!(refreshed_frame, frame_id);
+    assert!(!loading);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].title.contains("Currency"));
+}
+
+fn commit_settings_reload(brain: &mut BrainHost, state: LauncherState, plugins: Providers) {
+    let ticket = brain.sender.reload_ticket();
+    let staged = StagedCatalog {
+        state,
+        plugins,
+        discovered: vec![],
+        extension_files: None,
+        favorites: None,
+        auto_expand: vec![],
+    };
+    assert!(matches!(brain.commit_reload_staged(ticket, staged), IpcResponse::Ok { .. }));
 }
 
 #[test]

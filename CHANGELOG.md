@@ -4,6 +4,7 @@
 
 ### December 28, 2026
 
+- Settings stays in place when you change a toggle. “Config reloaded” appears in the top-right for three seconds, and common controls and menus use subtle motion on macOS when Reduce Motion is off.
 - Reopening AeroCast after pressing Enter to run an item now starts back at home, while clicking away or dismissing without acting returns you to where you left off.
 - Fixed clipped outer window corners on macOS, overly fast trackpad scrolling in the theme picker and action dropdowns, macOS transparency and glass blur visibility, hidden `core.root` header, and floating bottom action buttons.
 - AeroCast now has a folded orange “A” logo in the README.

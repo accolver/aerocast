@@ -308,6 +308,7 @@ pub struct LauncherState {
     overlay: OverlayState,
     stashed_form: Option<(SessionId, ViewFrame)>,
     toast: Option<ToastModel>,
+    toast_deadline: Option<SimInstant>,
     hud: Option<HudModel>,
     pending_hud: Option<String>,
     pending_toast: Option<(ToastStyle, String)>,
@@ -380,6 +381,7 @@ impl LauncherState {
             },
             stashed_form: None,
             toast: None,
+            toast_deadline: None,
             hud: None,
             pending_hud: None,
             pending_toast: None,
@@ -995,6 +997,7 @@ impl LauncherState {
             toast.message.zeroize();
         }
         self.toast = None;
+        self.toast_deadline = None;
     }
 
     pub fn show_toast(
@@ -1003,16 +1006,39 @@ impl LauncherState {
         title: impl Into<String>,
         message: Option<String>,
     ) {
+        self.clear_toast();
         self.hud = None;
         self.toast = Some(ToastModel {
             style,
             title: title.into(),
             message,
+            transient: false,
         });
     }
 
+    pub fn show_reload_toast(&mut self, now: SimInstant) {
+        self.show_toast(ToastStyle::Success, "Config reloaded", None);
+        if let Some(toast) = &mut self.toast {
+            toast.transient = true;
+        }
+        self.toast_deadline = Some(now.saturating_add_ms(3_000));
+    }
+
+    pub fn toast_deadline(&self) -> Option<SimInstant> {
+        self.toast_deadline
+    }
+
+    pub fn expire_toast(&mut self, now: SimInstant) -> bool {
+        if self.toast_deadline.is_some_and(|deadline| now >= deadline) {
+            self.clear_toast();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn show_hud(&mut self, message: impl Into<String>) {
-        self.toast = None;
+        self.clear_toast();
         self.hud = Some(HudModel {
             message: message.into(),
             icon: None,
@@ -2550,10 +2576,8 @@ impl LauncherState {
                     }
                 }
             }
-            UiIntent::ToggleActionPanel {
-                session_id,
-                frame_id,
-            } => {
+            intent @ (UiIntent::ToggleActionPanel { session_id, frame_id }
+                | UiIntent::ToggleSelectionActionPanel { session_id, frame_id, .. }) => {
                 if let OverlayState::Visible {
                     session_id: cur_sid,
                     stack,
@@ -2565,40 +2589,42 @@ impl LauncherState {
                     if *cur_sid != session_id || confirmation.is_some() {
                         return effects;
                     }
-                    if action_panel.is_some() {
-                        *action_panel = None;
-                    } else if let Some(frame) = stack.last() {
-                        if frame.frame_id == frame_id {
-                            let (target_id, actions) = match &frame.kind {
-                                FrameKind::RootSearch { rendered_items, .. } => frame
-                                    .selected_index
-                                    .and_then(|i| rendered_items.get(i))
-                                    .map(|item| (Some(item.id.clone()), item.actions.clone()))
-                                    .unwrap_or((None, Vec::new())),
-                                FrameKind::List { sections, .. }
-                                | FrameKind::Grid { sections, .. } => frame
-                                    .selected_index
-                                    .and_then(|i| section_item_at(sections, i))
-                                    .map(|item| (Some(item.id.clone()), item.actions.clone()))
-                                    .unwrap_or((None, Vec::new())),
-                                FrameKind::Detail { actions, .. } => {
-                                    (Some(ItemId("detail".into())), actions.clone())
-                                }
-                                FrameKind::Form { .. } => (None, Vec::new()),
-                            };
-                            if !actions.is_empty() {
-                                self.next_view_gen += 1;
-                                *action_panel = Some(ActionPanelState {
-                                    revision: self.next_view_gen,
-                                    system: HashMap::new(),
-                                    filter_query: String::new(),
-                                    filtered_actions: actions.clone(),
-                                    all_actions: actions,
-                                    selected_index: Some(0),
-                                    target_item_id: target_id,
-                                });
-                                self.append_favorite_actions();
+                    if let Some(frame) = stack.last().filter(|frame| frame.frame_id == frame_id) {
+                        let (target_id, actions) = match &frame.kind {
+                            FrameKind::RootSearch { rendered_items, .. } => frame
+                                .selected_index
+                                .and_then(|i| rendered_items.get(i))
+                                .map(|item| (Some(item.id.clone()), item.actions.as_slice()))
+                                .unwrap_or((None, &[])),
+                            FrameKind::List { sections, .. } | FrameKind::Grid { sections, .. } => frame
+                                .selected_index
+                                .and_then(|i| section_item_at(sections, i))
+                                .map(|item| (Some(item.id.clone()), item.actions.as_slice()))
+                                .unwrap_or((None, &[])),
+                            FrameKind::Detail { actions, .. } => {
+                                (Some(ItemId("detail".into())), actions.as_slice())
                             }
+                            FrameKind::Form { .. } => (None, &[][..]),
+                        };
+                        if let UiIntent::ToggleSelectionActionPanel { view_gen, target_item_id, .. } = &intent
+                            && (frame.view_gen != *view_gen || target_id.as_ref() != Some(target_item_id))
+                        {
+                            return effects;
+                        }
+                        if action_panel.is_some() {
+                            *action_panel = None;
+                        } else if !actions.is_empty() {
+                            self.next_view_gen += 1;
+                            *action_panel = Some(ActionPanelState {
+                                revision: self.next_view_gen,
+                                system: HashMap::new(),
+                                filter_query: String::new(),
+                                filtered_actions: actions.to_vec(),
+                                all_actions: actions.to_vec(),
+                                selected_index: Some(0),
+                                target_item_id: target_id,
+                            });
+                            self.append_favorite_actions();
                         }
                     }
                 }

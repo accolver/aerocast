@@ -969,8 +969,15 @@ fn main() {
     hotkeys::linux::start(&brain.state, sender.clone(), backend.clone());
     std::thread::spawn(move || {
         loop {
-            let next = brain.script_tick();
-            if let Some(wait) = next {
+            let script_wait = brain.script_tick();
+            let now = brain.now_monotonic();
+            if brain.state.expire_toast(now) {
+                brain.publish_snapshot();
+            }
+            let toast_wait = brain.state.toast_deadline().map(|deadline| {
+                std::time::Duration::from_millis(deadline.saturating_duration_since(now))
+            });
+            if let Some(wait) = script_wait.into_iter().chain(toast_wait).min() {
                 match updates.recv_timeout(wait) {
                     Ok(update) => update(&mut brain),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,

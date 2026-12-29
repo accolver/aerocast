@@ -33,6 +33,7 @@ mod icons;
 #[cfg(target_os = "macos")]
 mod macos_blur;
 mod markdown;
+mod motion;
 mod theme;
 
 fn effective_window_background(
@@ -689,6 +690,7 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
         .with_quit_mode(QuitMode::Explicit);
 
     app.run(move |cx: &mut App| {
+        motion::sync_preference(cx);
         if let Some(cb) = mailbox.on_ready.lock().expect("on_ready").take() {
             cb();
         }
@@ -2095,6 +2097,7 @@ fn mod_key_label() -> &'static str {
 
 impl Render for LauncherView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        motion::sync_preference(cx);
         let theme = self.mailbox.latest.lock().expect("mailbox lock").theme.clone();
         _window.set_rem_size(px(theme.size));
         let appearance = effective_window_background(
@@ -4066,15 +4069,16 @@ impl Render for LauncherView {
                             .child(SharedString::from(label)),
                     );
                 }
-                root = root.child(menu);
+                root = root.child(motion::menu_open(menu, "filter-entrance"));
             }
         }
 
         if let (Some(ap), Some(session)) = (&self.snapshot.action_panel, self.snapshot.session_id) {
-            root = root.child(
+            root = root.child(motion::menu_open(
                 render_action_panel(ap, &theme, self.mailbox.clone(), session)
                     .on_scroll(cx.listener(Self::on_action_panel_scroll)),
-            );
+                ("actions-entrance", ap.revision),
+            ));
         }
         if let (Some(confirm), Some(session)) =
             (&self.snapshot.confirmation, self.snapshot.session_id)
@@ -4098,8 +4102,8 @@ impl Render for LauncherView {
             root = root.child(
                 div()
                     .absolute()
-                    .bottom(px(50.0))
-                    .left(px(14.0))
+                    .when(toast.transient, |d| d.top(px(12.0)).right(px(14.0)))
+                    .when(!toast.transient, |d| d.bottom(px(50.0)).left(px(14.0)))
                     .px(px(12.0))
                     .py(px(6.0))
                     .rounded(px(6.0))
@@ -4270,14 +4274,13 @@ fn render_action_panel(
             index: i,
             action_id: act.id.clone(),
         };
-        col = col.child(
+        col = col.child(motion::hover(
             div()
+                .id(("action-row", i))
                 .px(px(9.0))
                 .py(px(6.0))
                 .rounded(px(9.0))
                 .cursor_pointer()
-                .when(selected, |d| d.bg(rgb(surface)))
-                .hover(move |d| d.bg(hover))
                 .on_mouse_down(gpui::MouseButton::Left, move |_, _, _| {
                     mb.emit(intent.clone())
                 })
@@ -4314,7 +4317,10 @@ fn render_action_panel(
                             .child(SharedString::from(sc)),
                     )
                 }),
-        );
+            format!("action-row-{i}"),
+            rgb(surface).alpha(if selected { 1.0 } else { 0.0 }),
+            hover,
+        ));
     }
     col.child(floating::search_line(&ap.filter_query, theme))
 }
