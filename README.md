@@ -1,4 +1,8 @@
-# AeroCast
+<p align="center">
+  <img src="./docs/assets/aerocast.svg" alt="AeroCast logo" width="96" height="96" />
+</p>
+
+<h1 align="center">AeroCast</h1>
 
 **A fast, open-source, keyboard-driven command palette and launcher for macOS, Linux, and Windows.**
 

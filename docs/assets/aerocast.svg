@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="512" height="512" role="img" aria-labelledby="title">
+  <title id="title">AeroCast — Aero</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#1F1B18"/>
+      <stop offset="1" stop-color="#0D0B0A"/>
+    </linearGradient>
+    <linearGradient id="rust" x1="0" y1="0" x2=".8" y2="1">
+      <stop stop-color="#FB923C"/>
+      <stop offset="1" stop-color="#EA580C"/>
+    </linearGradient>
+  </defs>
+  <rect width="120" height="120" rx="27" fill="url(#tile)"/>
+  <rect x=".75" y=".75" width="118.5" height="118.5" rx="26.25" fill="none" stroke="#FFFFFF" stroke-opacity=".12" stroke-width="1.5"/>
+  <path d="M15 92L49 25Q52 18 60 18H65Q70 18 73 25L105 92Q109 101 99 101H86Q80 101 77 94L60 55L39 95Q36 101 30 101H21Q11 101 15 92Z" fill="url(#rust)" stroke="#FFFFFF" stroke-width="1.2" stroke-opacity=".21" stroke-linejoin="round"/>
+  <path d="M60 55L73 25L64 65Z" fill="#8A300A" opacity=".46"/>
+  <path d="M52 94L60 78L67 94" stroke="#FFFFFF" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+</svg>

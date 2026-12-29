@@ -4,6 +4,7 @@
 
 ### December 28, 2026
 
+- AeroCast now has a folded orange “A” logo in the README.
 - Choose from 25 light and dark themes in Settings → Appearance, customize colors with hex codes, adjust background opacity, and enable glass blur on supported desktops.
 - Select **Rust** to use the warm charcoal and orange colors of the AeroGrid logo.
 - Press **⌘,** on macOS or **Ctrl+,** on Linux and Windows to search and edit preferences in a grouped Settings panel.
