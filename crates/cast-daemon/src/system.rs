@@ -123,6 +123,7 @@ impl BrainHost {
             staged.auto_expand,
         );
         self.apply_theme();
+        self.configure_desktop_services();
         #[cfg(target_os = "macos")]
         crate::hotkeys::mac::refresh(&self.state);
         #[cfg(target_os = "linux")]

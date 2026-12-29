@@ -247,6 +247,8 @@ fn command() -> CatalogEntry {
         vec![
             action("search", "Edit Settings"),
             action("open", "Open Config File"),
+            action("toggle-desktop-widgets", "Toggle Desktop Widgets"),
+            action("toggle-auto-join", "Toggle Auto-Join Meetings"),
         ],
     );
     command
@@ -895,6 +897,9 @@ impl BuiltinPlugin for Settings {
             });
         }
         match action {
+            "toggle-desktop-widgets" | "toggle-auto-join" => config_edit::edit_config_for(self.profile, |doc| {
+                self.integrations.toggle(doc, self.family, action)
+            }),
             a if a.starts_with("integration:") => {
                 config_edit::edit_config_for(self.profile, |doc| {
                     self.integrations.write(doc, self.family, payload, a)

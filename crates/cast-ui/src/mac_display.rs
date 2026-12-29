@@ -4,6 +4,38 @@ use objc2_app_kit::{NSEvent, NSScreen, NSView, NSWindowCollectionBehavior as Beh
 use objc2_foundation::{MainThreadMarker, NSPoint};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+fn with_panel(window: &gpui::Window, f: impl FnOnce(&objc2_app_kit::NSWindow)) {
+    let Some(_) = MainThreadMarker::new() else {
+        return;
+    };
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+    // SAFETY: GPUI owns the NSView throughout this main-thread callback.
+    let view = unsafe { appkit.ns_view.cast::<NSView>().as_ref() };
+    if let Some(panel) = view.window() {
+        f(&panel);
+    }
+}
+
+pub(super) fn hide_launcher(window: &gpui::Window) {
+    with_panel(window, |panel| panel.orderOut(None));
+}
+
+pub(super) fn place_widgets(window: &gpui::Window) {
+    with_panel(window, |panel| {
+        // Keep the panel behind ordinary applications without making it key.
+        panel.setLevel(-1);
+        panel.setCollectionBehavior(
+            Behavior::CanJoinAllSpaces | Behavior::Stationary | Behavior::IgnoresCycle,
+        );
+        panel.orderFrontRegardless();
+    });
+}
+
 impl UiMailbox {
     pub fn set_launcher_display(&self, display: LauncherDisplay) {
         self.latest.lock().unwrap().launcher_display = display;

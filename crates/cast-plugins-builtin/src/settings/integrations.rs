@@ -172,6 +172,30 @@ impl Preferences {
                 Toggle,
             ),
             field(
+                CAL,
+                "auto-join",
+                "Auto-Join Meetings",
+                "Open verified meeting links while unlocked. Confirm Before Joining pauses auto-join.",
+                "false",
+                Toggle,
+            ),
+            field(
+                CAL,
+                "join-before",
+                "Auto-Join Lead Time",
+                "Minutes before the meeting. Zero opens the link at the start.",
+                "0",
+                Number(0, 15, &["0", "1", "2", "5", "10", "15"]),
+            ),
+            field(
+                WIDGETS,
+                "desktop",
+                "Show Desktop Widgets",
+                "Keep enabled widgets visible when the launcher closes. Hide them on lock.",
+                "false",
+                Toggle,
+            ),
+            field(
                 WIDGETS,
                 "next-event",
                 "Next Event",
@@ -224,7 +248,7 @@ impl Preferences {
                 WIDGETS,
                 "refresh",
                 "Widget Refresh",
-                "Minutes to reuse feed and EventKit results between previews.",
+                "Minutes between desktop updates and calendar cache refreshes.",
                 "5",
                 Number(1, 10080, &["1", "5", "15", "30", "60"]),
             ),
@@ -306,6 +330,34 @@ impl Preferences {
         Self(fields)
     }
 
+    pub(super) fn toggle(
+        &self,
+        doc: &mut DocumentMut,
+        family: &str,
+        id: &str,
+    ) -> Result<(), String> {
+        let (plugin, key) = match id {
+            "toggle-desktop-widgets" => (WIDGETS, "desktop"),
+            "toggle-auto-join" => (CAL, "auto-join"),
+            _ => return Err("Unknown integration".into()),
+        };
+        let field = self
+            .0
+            .iter()
+            .find(|f| f.plugin == plugin && f.key == key)
+            .ok_or("Integration unavailable")?;
+        self.write(
+            doc,
+            family,
+            &BTreeMap::from([("setting".into(), field.path())]),
+            if field.current == "true" {
+                "integration:false"
+            } else {
+                "integration:true"
+            },
+        )
+    }
+
     pub(super) fn rows<'a>(&'a self, query: &'a str) -> impl Iterator<Item = CatalogEntry> + 'a {
         self.0.iter().filter_map(move |field| field.row(query))
     }
@@ -350,6 +402,38 @@ impl Preferences {
         );
         Ok(())
     }
+}
+
+#[test]
+fn desktop_and_join_shortcuts_write_the_effective_layer() {
+    let mut doc = "[os.macos.plugins.'builtin.calendar'.preferences]\nauto-join='false'"
+        .parse::<DocumentMut>()
+        .unwrap();
+    let parse = |doc: &DocumentMut| {
+        AeroCastConfig::parse_for_profile(&doc.to_string(), cast_platform::OsProfile::Macos)
+            .unwrap()
+    };
+    let prefs = Preferences::new(&parse(&doc));
+    prefs.toggle(&mut doc, "macos", "toggle-auto-join").unwrap();
+    prefs
+        .toggle(&mut doc, "macos", "toggle-desktop-widgets")
+        .unwrap();
+    let config = parse(&doc);
+    assert_eq!(
+        config.plugin_overrides[CAL].preferences["auto-join"],
+        "true"
+    );
+    assert_eq!(
+        config.plugin_overrides[WIDGETS].preferences["desktop"],
+        "true"
+    );
+    Preferences::new(&config)
+        .toggle(&mut doc, "macos", "toggle-auto-join")
+        .unwrap();
+    assert_eq!(
+        parse(&doc).plugin_overrides[CAL].preferences["auto-join"],
+        "false"
+    );
 }
 
 impl Field {

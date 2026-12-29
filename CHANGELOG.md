@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### December 29, 2026
+
+- Keep enabled widgets on your desktop, refresh them on a schedule or by shortcut, and open Widget Previews for actions.
+- Turn on Auto-Join Meetings to open verified links at the start or up to 15 minutes early. Locking your session or requiring confirmation pauses auto-join.
+
 ### December 28, 2026
 
 - Record, clear or reset shortcuts and edit aliases in **Settings → Shortcuts**. Press F2 in Actions to bind a secondary action or an operation on the current selection.

@@ -22,6 +22,8 @@ hide-all-day = "false"
 hide-ongoing = "false"
 meetings-only = "false"
 confirm-join = "false"
+auto-join = "false"
+join-before = "0" # minutes, 0–15
 browser = "default" # or the exact name or app ID of an installed browser
 ```
 
@@ -55,7 +57,21 @@ setting overrides `calendar.eventkit` through the plugin preference `eventkit`.
 **Hide Local Calendars** only affects reading; Create Calendar Event keeps its
 configured destination.
 
-### Widget Previews (`builtin.widgets:preview`)
+### Auto-Join Meetings
+
+Enable **Settings → Calendar → Auto-Join Meetings** and set **Auto-Join Lead
+Time**. AeroCast opens the verified link in your meeting browser. The meeting
+service may still ask you to enter the call. **Confirm Before Joining** takes
+priority and leaves joining manual.
+
+While unlocked, AeroCast checks enabled My Schedule sources every 15 seconds.
+It rechecks the invitation before opening it and skips all-day events, ended
+calls, conflicting links, and meetings more than a minute past the requested
+join time. Each start time gets at most one automatic attempt per daemon run,
+even across a settings reload. Assign **Toggle Auto-Join Meetings** under the
+AeroCast Settings command in Shortcuts.
+
+### Desktop Widgets and Widget Previews (`builtin.widgets:preview`)
 
 Open **Widget Previews** from the launcher. Use **Settings → Widgets** to
 enable each preview. Under **Widget Order**, move any widget to the top;
@@ -76,12 +92,21 @@ available, the launcher hides the command. Widget data stays out of root search.
   track metadata. Enter toggles playback on the active player. Windows does
   not support this preview.
 
-Reopen the view to refresh tasks and media. **Widget Refresh** controls how
-long calendar feeds and EventKit results are reused. No widget polls in the
-background. These are launcher previews, not desktop or menu-bar widgets.
+Turn on **Settings → Widgets → Show Desktop Widgets** to keep an independent
+panel visible when the launcher closes. Drag the AeroCast heading to move it.
+**Widget Refresh** sets the desktop update interval and how long previews reuse
+calendar data. The panel's **Refresh** button (`R`) refreshes immediately;
+**Open Widgets** (`Enter`) opens the interactive previews. Locking the session
+clears the panel and stops updates until unlock. Closing the window pauses
+updates until a manual refresh, settings reload or unlock.
+
+In **Shortcuts**, bind **Toggle Desktop Widgets** under AeroCast Settings and
+**Refresh Desktop Widgets** under Widget Previews. With the desktop panel off,
+reopen Widget Previews to refresh tasks and media.
 
 ```toml
 [plugins."builtin.widgets".preferences]
+desktop = "false"
 next-event = "true"
 schedule = "true"
 today = "false"

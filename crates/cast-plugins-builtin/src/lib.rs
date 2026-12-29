@@ -68,6 +68,8 @@ mod ai;
 mod browser;
 mod calc_history;
 mod calendar;
+pub use calendar::auto_join::{AutoJoin, JoinedMeetings};
+pub use calendar::widgets::DesktopWidgets;
 mod camera;
 mod contacts;
 mod datetime;

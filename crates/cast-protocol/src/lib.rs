@@ -9,6 +9,14 @@ use std::collections::BTreeMap;
 
 pub mod appearance;
 
+/// Display-only data. Never include action payloads or private source URLs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopSection {
+    pub heading: &'static str,
+    pub items: Vec<(String, String)>,
+    pub empty: &'static str,
+}
+
 /// The launcher menu and the shortcut catalog share these destinations.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AppMenuEntry {

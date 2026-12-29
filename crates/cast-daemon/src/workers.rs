@@ -6,6 +6,7 @@ mod todoist_test;
 mod snippets;
 use super::*;
 mod search;
+mod desktop_services;
 use cast_platform::FrontmostApp;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
@@ -244,6 +245,7 @@ fn bounded_lane(capacity: usize) -> SyncSender<Job> {
 }
 
 pub(super) struct Workers {
+    desktop: desktop_services::Services,
     search: search::Lane,
     scripts: scripts::Scripts,
     history: history::History,
@@ -280,6 +282,7 @@ impl Workers {
             }
         });
         Self {
+            desktop: Default::default(),
             search: search::Lane::new(),
             scripts: Default::default(),
             history: history::History::new(sender.clone()),
@@ -338,6 +341,7 @@ impl BrainHost {
 
     fn change_lock(&mut self, locked: bool) {
         if locked {
+            self.workers.desktop.stop();
             self.workers.history.lock();
             self.workers.expander.clear();
             self.workers.extensions.terminate_all();
@@ -353,6 +357,7 @@ impl BrainHost {
             self.state.on_session_unlocked();
             self.init_history();
             self.publish_snapshot();
+            self.configure_desktop_services();
         }
     }
 
@@ -704,6 +709,15 @@ impl BrainHost {
                         continue;
                     };
                     if !self.state.plugins().is_active(&plugin_id) {
+                        continue;
+                    }
+                    if plugin_id.as_str() == "builtin.widgets"
+                        && stable_key.as_str() == "builtin.widgets:preview"
+                        && action_id.0 == "refresh-desktop"
+                    {
+                        if !self.workers.desktop.request_refresh() {
+                            self.state.show_toast(ToastStyle::Warning, "Enable desktop widgets in Settings", None);
+                        }
                         continue;
                     }
                     if payload.is_empty()

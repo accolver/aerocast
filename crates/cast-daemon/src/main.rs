@@ -995,6 +995,7 @@ fn main() {
         expander::AutoExpander::from_config(brain.state.config(), backend.profile(), auto_expand);
     brain.apply_theme();
     brain.start_history();
+    brain.configure_desktop_services();
     #[cfg(target_os = "linux")]
     hotkeys::linux::start(&brain.state, sender.clone(), backend.clone());
     std::thread::spawn(move || {

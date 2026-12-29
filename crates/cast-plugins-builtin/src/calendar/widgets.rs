@@ -79,6 +79,10 @@ pub(crate) fn plugin(
     config: &AeroCastConfig,
     backend: Arc<dyn PlatformBackend>,
 ) -> Box<dyn BuiltinPlugin> {
+    Box::new(configured_widgets(config, backend))
+}
+
+fn configured_widgets(config: &AeroCastConfig, backend: Arc<dyn PlatformBackend>) -> Widgets {
     let pref = |name: &str| {
         config
             .plugin_overrides
@@ -126,12 +130,84 @@ pub(crate) fn plugin(
     let tasks = order
         .contains(&Kind::Today)
         .then(|| todoist::plugin(config, backend));
-    Box::new(Widgets {
+    Widgets {
         calendar,
         order,
         tasks,
         snapshot: Mutex::default(),
-    })
+    }
+}
+
+/// A private instance keeps background refreshes from invalidating action IDs
+/// in an open Widget Previews list.
+pub struct DesktopWidgets(Widgets);
+
+impl DesktopWidgets {
+    pub fn new(config: &AeroCastConfig, backend: Arc<dyn PlatformBackend>) -> Option<Self> {
+        if config
+            .plugin_overrides
+            .get(WIDGETS)?
+            .preferences
+            .get("desktop")?
+            != "true"
+        {
+            return None;
+        }
+        let widgets = configured_widgets(config, backend);
+        (!widgets.order.is_empty()).then_some(Self(widgets))
+    }
+
+    pub fn interval(&self) -> Duration {
+        self.0.calendar.display.menu.as_ref().unwrap().refresh
+    }
+
+    pub fn refresh(&self, cancelled: &dyn Fn() -> bool) -> Vec<cast_protocol::DesktopSection> {
+        let widgets = &self.0;
+        if cancelled() || widgets.calendar.backend.is_session_locked() {
+            return vec![];
+        }
+        widgets.calendar.clear_session();
+        widgets.load(cancelled);
+        let result = widgets.search("", 32, cancelled);
+        if cancelled() || widgets.calendar.backend.is_session_locked() {
+            widgets.clear_session();
+            return vec![];
+        }
+        let snapshot = widgets.snapshot.lock().unwrap();
+        widgets
+            .order
+            .iter()
+            .map(|kind| {
+                let heading = kind.label();
+                let items = result
+                    .iter()
+                    .flatten()
+                    .filter(|r| r.category == heading)
+                    .map(|row| {
+                        let subtitle = row.subtitle.as_deref().unwrap_or_default();
+                        let detail = subtitle
+                            .strip_prefix(heading)
+                            .unwrap_or(subtitle)
+                            .trim_start_matches(" · ");
+                        (row.title.clone(), detail.to_owned())
+                    })
+                    .collect();
+                let empty = match kind {
+                    Kind::Today if snapshot.task_error.is_some() => "Check your Todoist connection",
+                    Kind::Today => "No more tasks due today",
+                    Kind::Playing => "No track available",
+                    _ if result.is_err() => "Check your calendar sources",
+                    Kind::Next => "No upcoming events",
+                    Kind::Schedule => "Nothing else scheduled",
+                };
+                cast_protocol::DesktopSection {
+                    heading,
+                    items,
+                    empty,
+                }
+            })
+            .collect()
+    }
 }
 
 fn preview() -> CatalogEntry {
@@ -148,7 +224,10 @@ fn preview() -> CatalogEntry {
             "today for todoist".into(),
             "now playing".into(),
         ],
-        actions: vec![action("preview", "Show Widgets")],
+        actions: vec![
+            action("preview", "Show Widgets"),
+            action("refresh-desktop", "Refresh Desktop Widgets"),
+        ],
         ..command()
     }
 }
@@ -526,6 +605,40 @@ impl BuiltinPlugin for Widgets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_follows_order_interval_lock_and_dependency_state() {
+        let backend = Arc::new(cast_platform::MockPlatformBackend::default());
+        let mut cfg = AeroCastConfig::default_for_profile(backend.profile());
+        assert!(DesktopWidgets::new(&cfg, backend.clone()).is_none());
+        let prefs = &mut cfg
+            .plugin_overrides
+            .entry(WIDGETS.into())
+            .or_default()
+            .preferences;
+        prefs.insert("desktop".into(), "true".into());
+        prefs.insert("refresh".into(), "2".into());
+        prefs.insert("order".into(), "schedule,next-event".into());
+        cfg.calendar.eventkit = "off".into();
+        cfg.plugin_overrides
+            .entry(ID.into())
+            .or_default()
+            .preferences
+            .insert("disable-local".into(), "true".into());
+        let widgets = DesktopWidgets::new(&cfg, backend.clone()).unwrap();
+        assert_eq!(widgets.interval(), Duration::from_secs(120));
+        let sections = widgets.refresh(&|| false);
+        assert_eq!(
+            sections.iter().map(|s| s.heading).collect::<Vec<_>>(),
+            ["My Schedule", "Next Event"]
+        );
+        *backend.locked.lock().unwrap() = true;
+        assert!(widgets.refresh(&|| false).is_empty());
+        cfg.search
+            .disabled_commands
+            .insert("builtin.calendar:search".into());
+        assert!(DesktopWidgets::new(&cfg, backend).is_none());
+    }
 
     #[test]
     fn reads_media_metadata_with_the_native_helper_and_ignores_missing_titles() {

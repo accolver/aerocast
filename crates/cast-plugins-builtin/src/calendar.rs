@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 mod ics;
+pub(super) mod auto_join;
 #[cfg(test)]
 mod tests;
 pub(super) mod widgets;
@@ -101,6 +102,7 @@ struct DisplayOptions {
     meetings_only: bool,
     local_disabled: bool,
     menu: Option<widgets::Menu>,
+    auto_lead: Option<i64>,
 }
 
 // Keep private feed URLs out of settings payloads and preserve selections
@@ -178,6 +180,7 @@ fn configured(config: &AeroCastConfig, backend: Arc<dyn PlatformBackend>) -> Cal
             meetings_only: enabled("meetings-only"),
             local_disabled: enabled("disable-local"),
             menu: None,
+            auto_lead: None,
         },
         sources,
         feeds,
@@ -561,6 +564,7 @@ function run(argv) {
       })();
       for (var j = 0; j < evs.length && out.length < 500; j++) {
         var e = evs[j];
+        if (typeof e.status === "function" && /^cancell?ed$/i.test(String(e.status()))) continue;
         var s = e.startDate();
         var d = e.endDate();
         if (!s || !d) continue;
@@ -1401,6 +1405,13 @@ impl Calendar {
             .checked_add(self.days.days())
             .map_err(|e| e.to_string())?
             .timestamp();
+        // An ICS event without DTEND is instantaneous. Include the preceding
+        // minute for the scheduler, then apply the exact due window below.
+        let since = if self.display.auto_lead.is_some() {
+            now.checked_sub(60.seconds()).unwrap_or(now)
+        } else {
+            now
+        };
         if query.len() > cast_platform::MAX_SEARCH_QUERY_BYTES {
             return Err("Enter a shorter calendar search".into());
         }
@@ -1504,10 +1515,11 @@ impl Calendar {
             if cancelled() {
                 return Ok(vec![]);
             }
-            match self.load_eventkit(now, until, &local, cancelled) {
+            match self.load_eventkit(since, until, &local, cancelled) {
                 Ok(events) => source_batches.push(events),
                 Err(err) => {
-                    if self.eventkit == EventKitMode::Always
+                    if self.display.auto_lead.is_some()
+                        || self.eventkit == EventKitMode::Always
                         || (sources.is_empty() && self.feeds.is_empty())
                     {
                         return Err(err);
@@ -1531,8 +1543,10 @@ impl Calendar {
                 if !words.iter().all(|w| haystack.contains(w)) {
                     continue;
                 }
-                event.visit(now, until, cancelled, &mut budget, |start, end| {
-                    if (self.display.hide_ongoing && start < now)
+                event.visit(since, until, cancelled, &mut budget, |start, end| {
+                    if self.display.auto_lead.is_some_and(|lead| {
+                        !auto_join::due(now.as_second(), start.as_second(), lead)
+                    }) || (self.display.hide_ongoing && start < now)
                         || self
                             .display
                             .menu
@@ -1584,6 +1598,11 @@ impl Calendar {
                     {
                         label.push_str(&format!(" · {}", event.location));
                     }
+                    let mut payload = BTreeMap::from([payload]);
+                    if self.display.auto_lead.is_some() {
+                        payload.insert("start".into(), start.as_second().to_string());
+                        payload.insert("end".into(), end.as_second().to_string());
+                    }
                     rows.insert(
                         key,
                         CatalogEntry {
@@ -1591,7 +1610,7 @@ impl Calendar {
                             subtitle: Some(label),
                             category: badge,
                             actions: vec![action],
-                            payload: BTreeMap::from([payload]),
+                            payload,
                             ..command()
                         },
                     );

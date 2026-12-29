@@ -30,6 +30,8 @@ mod shortcut_recorder;
 mod form_pickers;
 mod results;
 mod settings;
+mod desktop_widgets;
+pub use desktop_widgets::{DesktopAction, DesktopPanel};
 mod floating;
 mod icons;
 mod markdown;
@@ -153,6 +155,8 @@ impl ConfettiOverlay {
 }
 
 struct MailboxState {
+    desktop_panel: Option<DesktopPanel>,
+    desktop_changed: bool,
     waiter: Option<std::task::Waker>,
     pending_edits: std::collections::HashMap<String, VecDeque<zeroize::Zeroizing<String>>>,
     pending_focus: VecDeque<usize>,
@@ -348,6 +352,8 @@ impl UiMailbox {
         Self {
             script_edit: None,
             latest: Arc::new(Mutex::new(MailboxState {
+                desktop_panel: None,
+                desktop_changed: false,
                 waiter: None,
                 pending_edits: Default::default(),
                 pending_focus: Default::default(),
@@ -389,6 +395,7 @@ impl UiMailbox {
                 state.reconcile_edits(&mut snap);
                 clear_private_text(&mut state.snapshot);
                 if snap.lock_epoch > epoch {
+                    state.desktop_changed |= state.desktop_panel.take().is_some();
                     state.clipboard.drain(..).for_each(|mut s| s.zeroize());
                     state.confetti_epoch = None;
                 }
@@ -400,6 +407,7 @@ impl UiMailbox {
                     return;
                 }
                 state.purged = true;
+                state.desktop_changed |= state.desktop_panel.take().is_some();
                 state.pending_edits.clear();
                 state.pending_focus.clear();
                 clear_private_text(&mut state.snapshot);
@@ -597,6 +605,7 @@ impl UiMailbox {
             use std::task::Poll;
             let mut state = self.latest.lock().expect("mailbox lock");
             if state.revision != revision
+                || state.desktop_changed
                 || !state.clipboard.is_empty()
                 || state.activated_copy.is_some()
                 || timer
@@ -720,6 +729,7 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                 };
 
             let mut last_gen = initial_gen;
+            let mut widgets = None;
             let mut was_visible = initial_snap.visible;
             drop(initial_snap);
             loop {
@@ -754,6 +764,7 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                 mb_poll
                     .wait_for_work(last_gen, delay.map(|d| cx.background_executor().timer(d)))
                     .await;
+                desktop_widgets::sync(cx, &mb_poll, &mut widgets).await;
 
                 // Drain UI-assisted clipboard writes BEFORE closing any Wayland surface so the
                 // active focus serial is still valid for `wl_data_device.set_selection`.
@@ -845,8 +856,12 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                                         view.has_been_active = true;
                                     }
                                 }
+                                #[cfg(target_os = "macos")]
+                                if !now_visible && was_visible && widgets.is_some() {
+                                    mac_display::hide_launcher(window);
+                                }
                             });
-                            if !now_visible && was_visible {
+                            if !now_visible && was_visible && !(cfg!(target_os = "macos") && widgets.is_some()) {
                                 cx.hide();
                             }
                         });
