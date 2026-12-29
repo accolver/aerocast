@@ -36,9 +36,8 @@ impl LauncherState {
                 return Err("Finish the current confirmation first");
             }
             origin = origin_app.clone();
-            self.hide(false, now);
         }
-        self.clear_stashed_form();
+        self.hide_after_action(now);
         if !self.show(origin, now, wall) {
             return Err("Show suppressed");
         }

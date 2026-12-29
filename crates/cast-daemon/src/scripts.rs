@@ -426,6 +426,7 @@ impl BrainHost {
         let config = self.state.config().scripts.clone();
         let m = self.workers.scripts.modal.as_mut().unwrap();
         let form = m.form.take().unwrap();
+        let ticket = m.ticket;
         let token = m.token;
         let (key, payload, stop, progress) = (
             m.key.clone(),
@@ -452,7 +453,22 @@ impl BrainHost {
                     },
                 )
             });
+            let completed_outcome = outcome.as_ref().is_some_and(|o| {
+                !matches!(
+                    o,
+                    PluginActionOutcome::Error(_) | PluginActionOutcome::FormValidationErrors(_)
+                )
+            });
             if cancel() && !leased {
+                if completed_outcome {
+                    let _ = tx.send(Box::new(move |brain| {
+                        if !brain.state.is_locked() {
+                            brain
+                                .state
+                                .clear_saved_state_for_session(ticket.session_id());
+                        }
+                    }));
+                }
                 return;
             }
             let _ = tx.send(Box::new(move |brain| {
@@ -470,15 +486,28 @@ impl BrainHost {
                         .as_ref()
                         .is_none_or(|m| m.token != token)
                 {
+                    if !brain.state.is_locked() && completed_outcome {
+                        brain
+                            .state
+                            .clear_saved_state_for_session(ticket.session_id());
+                    }
                     return;
                 }
                 brain.close_script();
                 if form.meta.mode == ScriptMode::Inline {
+                    let completed = !matches!(
+                        outcome,
+                        PluginActionOutcome::Error(_)
+                            | PluginActionOutcome::FormValidationErrors(_)
+                    );
                     brain
                         .workers
                         .scripts
                         .subtitles
                         .insert(key.0, subtitle(outcome));
+                    if completed {
+                        brain.state.mark_action_completed();
+                    }
                 } else {
                     brain.complete(PluginId::new(ID), outcome, false);
                 }

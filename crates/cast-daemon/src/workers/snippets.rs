@@ -138,10 +138,26 @@ impl BrainHost {
             let outcome =
                 origin.and_then(|app| backend.paste_to_origin_app(&app, &text, nonce).ok());
             if cancelled() {
+                if matches!(
+                    outcome,
+                    Some(PasteOutcome::Pasted | PasteOutcome::FallbackCopiedOnly { .. })
+                ) {
+                    let _ = sender.tx.send(Box::new(move |brain| {
+                        if !brain.state.is_locked() {
+                            brain
+                                .state
+                                .clear_saved_state_for_session(ticket.session_id());
+                        }
+                    }));
+                }
                 return;
             }
             let ui_copy =
                 outcome.is_none() && backend.write_clipboard(&text, false, nonce).is_err();
+            let completed_on_worker = matches!(
+                outcome,
+                Some(PasteOutcome::Pasted | PasteOutcome::FallbackCopiedOnly { .. })
+            ) || (outcome.is_none() && !ui_copy);
             let paste = if backend.profile() == OsProfile::Macos {
                 "Cmd+V"
             } else {
@@ -149,10 +165,15 @@ impl BrainHost {
             };
             let _ = sender.tx.send(Box::new(move |brain| {
                 if cancelled() || brain.state.active_root_query().map(|(t, _)| t) != Some(ticket) {
+                    if !brain.state.is_locked() && completed_on_worker {
+                        brain
+                            .state
+                            .clear_saved_state_for_session(ticket.session_id());
+                    }
                     return;
                 }
                 if matches!(outcome, Some(PasteOutcome::Pasted)) {
-                    brain.state.hide(false, brain.now_monotonic());
+                    brain.state.hide_after_action(brain.now_monotonic());
                 } else {
                     let mut message = format!("Esc, then {paste}");
                     if cursor_left > 0 {
@@ -168,6 +189,7 @@ impl BrainHost {
                                         == Some(ticket)
                                 {
                                     brain.state.show_hud(format!("Copy requested — {message}"));
+                                    brain.state.mark_action_completed();
                                     brain.publish_snapshot();
                                 }
                             }));
@@ -185,6 +207,7 @@ impl BrainHost {
                             .show_toast(ToastStyle::Failure, "Clipboard unavailable", None);
                     } else {
                         brain.state.show_hud(format!("Copied — {message}"));
+                        brain.state.mark_action_completed();
                     }
                 }
                 brain.publish_snapshot();

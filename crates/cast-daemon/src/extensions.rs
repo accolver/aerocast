@@ -573,6 +573,7 @@ pub(crate) struct ExtensionManager {
     supervisor: Option<RunningSupervisor>,
     authorization: Arc<()>,
     awaiting_view: Option<(PluginId, SessionId)>,
+    pending_command: HashMap<PluginId, SessionId>,
     alert: Option<(u64, Arc<std::sync::mpsc::SyncSender<bool>>)>,
     guest_to_core: HashMap<(PluginId, FrameId), FrameId>,
     core_to_guest: HashMap<(PluginId, FrameId), (SessionId, FrameId)>,
@@ -591,6 +592,7 @@ impl ExtensionManager {
             supervisor: None,
             authorization: Arc::new(()),
             awaiting_view: None,
+            pending_command: HashMap::new(),
             alert: None,
             guest_to_core: HashMap::new(),
             core_to_guest: HashMap::new(),
@@ -702,6 +704,7 @@ impl ExtensionManager {
                 })
                 .map_err(|_| "Extension host supervisor unavailable".to_string())?;
             self.awaiting_view = Some((plugin_id.clone(), session_id));
+            self.pending_command.insert(plugin_id.clone(), session_id);
             return Ok(());
         }
         let bridge = DaemonHostBridge::new(
@@ -733,12 +736,14 @@ impl ExtensionManager {
                 let preferences = match result {
                     Ok(values) => values,
                     Err(msg) => {
+                        let pid = ext.manifest.id.clone();
                         let _ = bridge.sender.tx.try_send(Box::new(move |brain| {
                             if authorization.upgrade().is_some()
                                 && brain.sender.epoch() == epoch
                                 && brain.state.visible_session() == Some(session_id)
                             {
                                 brain.workers.extensions.awaiting_view = None;
+                                brain.workers.extensions.pending_command.remove(&pid);
                                 brain.state.show_toast(
                                     ToastStyle::Failure,
                                     "Extension preferences",
@@ -765,7 +770,18 @@ impl ExtensionManager {
             }))
             .map_err(|_| "Extension action queue unavailable".to_string())?;
         self.awaiting_view = Some((plugin_id.clone(), session_id));
+        self.pending_command.insert(plugin_id.clone(), session_id);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_pending_command_for_test(
+        &mut self,
+        plugin_id: PluginId,
+        session_id: SessionId,
+    ) {
+        self.awaiting_view = Some((plugin_id.clone(), session_id));
+        self.pending_command.insert(plugin_id, session_id);
     }
 
     pub(crate) fn finish_alert(&mut self, confirmed: bool) {
@@ -927,6 +943,7 @@ impl ExtensionManager {
         self.guest_to_core.clear();
         self.core_to_guest.clear();
         self.awaiting_view = None;
+        self.pending_command.clear();
         self.pending_oauth.lock().unwrap().clear();
         if let Some(sup) = self.supervisor.take() {
             let (ack_tx, ack_rx) = sync_channel(1);
@@ -944,6 +961,7 @@ impl ExtensionManager {
         {
             self.awaiting_view = None;
         }
+        self.pending_command.remove(plugin_id);
         self.guest_to_core.retain(|(pid, _), _| pid != plugin_id);
         self.core_to_guest.retain(|(pid, _), _| pid != plugin_id);
     }
@@ -1402,7 +1420,7 @@ impl BrainHost {
                 if clear_root_search {
                     self.state.pop_to_root(true);
                 }
-                self.state.hide(false, self.now_monotonic());
+                self.state.hide_after_action(self.now_monotonic());
                 self.publish_snapshot();
             }
             ExtensionEvent::ShowToast { plugin_id, toast } => {
@@ -1430,9 +1448,17 @@ impl BrainHost {
                 {
                     self.workers.extensions.awaiting_view = None;
                 }
+                if let Some(sid) = self.workers.extensions.pending_command.remove(&plugin_id) {
+                    if self.state.visible_session() == Some(sid) {
+                        self.state.mark_action_completed();
+                    } else if !self.state.is_locked() {
+                        self.state.clear_saved_state_for_session(sid);
+                    }
+                }
                 tracing::debug!(plugin = %plugin_id.as_str(), "extension command completed");
             }
             ExtensionEvent::Error { plugin_id, message } => {
+                self.workers.extensions.pending_command.remove(&plugin_id);
                 if !self.state.plugins().is_active(&plugin_id) {
                     return;
                 }

@@ -191,8 +191,7 @@ impl LauncherState {
             OverlayState::Visible { origin_app, .. } => Some(origin_app.clone()),
             _ => None,
         };
-        self.hide(false, now);
-        self.clear_stashed_form();
+        self.hide_after_action(now);
         if self.config.clipboard != staged.config.clipboard {
             self.clipboard_index.clear();
         }

@@ -394,10 +394,24 @@ impl BrainHost {
             };
             drop(text);
             if cancelled() {
+                if result.is_ok() {
+                    let _ = sender.tx.send(Box::new(move |brain| {
+                        if !brain.state.is_locked() {
+                            brain
+                                .state
+                                .clear_saved_state_for_session(ticket.session_id());
+                        }
+                    }));
+                }
                 return;
             }
             let _ = sender.tx.send(Box::new(move |brain| {
                 if cancelled() || !brain.state.same_frame(ticket) {
+                    if !brain.state.is_locked() && result.is_ok() {
+                        brain
+                            .state
+                            .clear_saved_state_for_session(ticket.session_id());
+                    }
                     return;
                 }
                 match result {
@@ -410,7 +424,7 @@ impl BrainHost {
                             "Copied"
                         });
                         if brain.state.current_ticket() == Some(ticket) {
-                            brain.state.hide(false, brain.now_monotonic());
+                            brain.state.hide_after_action(brain.now_monotonic());
                         }
                     }
                     Err(_) => {
@@ -714,6 +728,7 @@ impl BrainHost {
                     Ok(text) if !text.trim().is_empty() => {
                         brain.clipboard(text, true, None);
                         brain.state.show_hud("Recognized text copied");
+                        brain.state.mark_action_completed();
                     }
                     Ok(_) => {
                         brain.state.show_toast(

@@ -504,6 +504,13 @@ impl BrainHost {
                             }
                         }
                         if cancelled() {
+                            if matches!(outcome, PluginActionOutcome::Done { .. }) {
+                                let _ = sender.tx.send(Box::new(move |brain| {
+                                    if !brain.state.is_locked() {
+                                        brain.state.clear_saved_state_for_session(session_id);
+                                    }
+                                }));
+                            }
                             return;
                         }
                         if let PluginActionOutcome::OpenTarget {
@@ -525,6 +532,11 @@ impl BrainHost {
                                 || !brain.state.same_frame(ticket)
                                 || !brain.state.plugins().is_active(&plugin_id)
                             {
+                                if !brain.state.is_locked()
+                                    && matches!(outcome, PluginActionOutcome::Done { .. })
+                                {
+                                    brain.state.clear_saved_state_for_session(session_id);
+                                }
                                 return;
                             }
                             brain.complete_outcome(
@@ -728,9 +740,10 @@ impl BrainHost {
                         }
                         continue;
                     }
+                    let action_session = ticket.session_id();
                     let dismissed = plugin.dismiss_before_execute(&stable_key, &action_id.0, &payload);
                     let ticket = if dismissed {
-                        self.state.hide(false, self.now_monotonic());
+                        self.state.hide_after_action(self.now_monotonic());
                         self.publish_snapshot();
                         None
                     } else {
@@ -766,6 +779,13 @@ impl BrainHost {
                             }
                         }
                         if cancelled() {
+                            if matches!(outcome, PluginActionOutcome::Done { .. }) {
+                                let _ = sender.tx.send(Box::new(move |brain| {
+                                    if !brain.state.is_locked() {
+                                        brain.state.clear_saved_state_for_session(action_session);
+                                    }
+                                }));
+                            }
                             return;
                         }
                         if let PluginActionOutcome::OpenTarget {
@@ -788,6 +808,11 @@ impl BrainHost {
                                     && brain.state.active_action_ticket() != ticket)
                                 || !brain.state.plugins().is_active(&plugin_id)
                             {
+                                if !brain.state.is_locked()
+                                    && matches!(outcome, PluginActionOutcome::Done { .. })
+                                {
+                                    brain.state.clear_saved_state_for_session(action_session);
+                                }
                                 return;
                             }
                             brain.complete_outcome(
@@ -883,6 +908,13 @@ impl BrainHost {
             let _ = self.state.show(None, self.now_monotonic(), self.now_wall());
         }
         let hidden = !self.state.is_visible();
+        let completed = matches!(
+            outcome,
+            PluginActionOutcome::Done { .. }
+                | PluginActionOutcome::CopyToClipboard { .. }
+                | PluginActionOutcome::PasteToOrigin { .. }
+                | PluginActionOutcome::Confetti { .. }
+        );
         let hide = match outcome {
             PluginActionOutcome::ReloadConfig => unreachable!("reload handled on the action worker"),
             PluginActionOutcome::PushSearch { placeholder } => {
@@ -1047,7 +1079,9 @@ impl BrainHost {
             PluginActionOutcome::OpenTarget { .. } => unreachable!("resolved on worker"),
         };
         if hide {
-            self.state.hide(false, self.now_monotonic());
+            self.state.hide_after_action(self.now_monotonic());
+        } else if completed {
+            self.state.mark_action_completed();
         }
         self.publish_snapshot();
     }
@@ -1253,5 +1287,287 @@ mod tests {
                 .hud
                 .is_some_and(|h| h.message.contains("AeroSpace"))
         );
+    }
+
+    #[test]
+    fn enter_on_app_reopens_at_home_even_when_blur_races_launch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_dir = tmp.path().join("Safari.app");
+        std::fs::create_dir_all(&app_dir).unwrap();
+
+        let (sender, updates) = BrainSender::channel(0);
+        let cfg = AeroCastConfig::parse_for_profile("[scripts]\ndirectories=[]", OsProfile::Macos)
+            .unwrap();
+        let mock = Arc::new(MockPlatformBackend {
+            profile: Some(OsProfile::Macos),
+            apps: std::sync::Mutex::new(vec![cast_platform::InstalledApp {
+                app_id: "com.apple.Safari".into(),
+                name: "Safari".into(),
+                path: app_dir.clone(),
+                keywords: vec![],
+            }]),
+            ..Default::default()
+        });
+        let backend: Arc<dyn PlatformBackend> = mock.clone();
+        let (mut state, plugins) =
+            index_catalog(cfg, &backend, vec![], &HashMap::new(), CatalogLoad::Startup).unwrap();
+        state.show(None, SimInstant(0), SimWallTime(0));
+        let mailbox = UiMailbox::new(state.snapshot(), |_| {});
+        let store = Arc::new(Mutex::new(None));
+        let mut brain = BrainHost {
+            state,
+            boot_instant: Instant::now(),
+            backend,
+            workers: Workers::new(&sender, store.clone()),
+            store,
+            plugins,
+            mailbox,
+            sender,
+        };
+
+        let root_frame = |brain: &BrainHost| match brain.state.snapshot().active_view {
+            Some(cast_protocol::ViewNode::List { frame_id, .. }) => frame_id,
+            other => panic!("expected root List, got {other:?}"),
+        };
+
+        // 1. Normal Enter on Safari: completes and hides; reopening lands back at home.
+        let (ticket, _) = brain.state.active_root_query().unwrap();
+        brain.handle_intent(UiIntent::QueryChanged {
+            session_id: ticket.session_id(),
+            frame_id: root_frame(&brain),
+            query: "Safari".into(),
+        });
+        let (frame_id, item_id, action_id) = match brain.state.snapshot().active_view {
+            Some(cast_protocol::ViewNode::List {
+                frame_id, sections, ..
+            }) => {
+                let item = &sections[0].items[0];
+                (frame_id, item.id.clone(), item.actions[0].id.clone())
+            }
+            other => panic!("expected root List, got {other:?}"),
+        };
+        brain.handle_intent(UiIntent::Activate {
+            session_id: ticket.session_id(),
+            frame_id,
+            target_item_id: item_id,
+            action_id,
+        });
+        updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut brain);
+        assert!(!brain.state.is_visible());
+        assert!(brain.state.show(None, SimInstant(100), SimWallTime(0)));
+        assert_eq!(brain.state.active_root_query().unwrap().1, "");
+
+        // 2. BlurHide racing before worker completion still clears the saved query.
+        let (ticket2, _) = brain.state.active_root_query().unwrap();
+        brain.handle_intent(UiIntent::QueryChanged {
+            session_id: ticket2.session_id(),
+            frame_id: root_frame(&brain),
+            query: "Safari".into(),
+        });
+        let (frame_id2, item_id2, action_id2) = match brain.state.snapshot().active_view {
+            Some(cast_protocol::ViewNode::List {
+                frame_id, sections, ..
+            }) => {
+                let item = &sections[0].items[0];
+                (frame_id, item.id.clone(), item.actions[0].id.clone())
+            }
+            other => panic!("expected root List, got {other:?}"),
+        };
+        brain.handle_intent(UiIntent::Activate {
+            session_id: ticket2.session_id(),
+            frame_id: frame_id2,
+            target_item_id: item_id2,
+            action_id: action_id2,
+        });
+        // Simulate open_url_or_path completing on the worker while BlurHide arrives on
+        // Brain before the completion callback is drained.
+        let completion = updates.recv_timeout(Duration::from_secs(2)).unwrap();
+        brain.handle_intent(UiIntent::BlurHide);
+        assert!(!brain.state.is_visible());
+        completion(&mut brain);
+        let reopen_at = SimInstant(brain.now_monotonic().0 + 1_000);
+        assert!(brain.state.show(None, reopen_at, SimWallTime(0)));
+        assert_eq!(brain.state.active_root_query().unwrap().1, "");
+
+        // 3. Clicking away without pressing Enter still returns to where the user left off.
+        let (ticket3, _) = brain.state.active_root_query().unwrap();
+        brain.handle_intent(UiIntent::QueryChanged {
+            session_id: ticket3.session_id(),
+            frame_id: root_frame(&brain),
+            query: "Saf".into(),
+        });
+        brain.handle_intent(UiIntent::BlurHide);
+        assert!(!brain.state.is_visible());
+        let reopen_at2 = SimInstant(brain.now_monotonic().0 + 1_000);
+        assert!(brain.state.show(None, reopen_at2, SimWallTime(0)));
+        assert_eq!(brain.state.active_root_query().unwrap().1, "Saf");
+    }
+
+    #[test]
+    fn inflight_blur_during_done_action_and_extension_command_complete_reopen_at_home() {
+        use cast_plugin_api::{
+            BuiltinPlugin, CapabilitySet, CatalogEntry, PluginActionOutcome, PluginManifest,
+            PluginRuntimeKind,
+        };
+        use cast_protocol::{ActionId, ActionNode, IconSpec, StableCommandKey};
+        use std::sync::mpsc::sync_channel;
+
+        struct BlockingDonePlugin {
+            entered: std::sync::mpsc::SyncSender<()>,
+            release: Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+        impl BuiltinPlugin for BlockingDonePlugin {
+            fn manifest(&self) -> PluginManifest {
+                PluginManifest {
+                    id: PluginId::new("builtin.test_focus"),
+                    name: "Test Focus".into(),
+                    version: "0.1.0".into(),
+                    api_version: 1,
+                    description: String::new(),
+                    runtime: PluginRuntimeKind::Builtin,
+                    platforms: vec![],
+                    capabilities: CapabilitySet::default(),
+                    replaces: None,
+                    commands: vec![],
+                    tools: vec![],
+                    preferences: vec![],
+                }
+            }
+            fn execute(
+                &self,
+                _key: &StableCommandKey,
+                _action_id: &str,
+                _payload: &std::collections::BTreeMap<String, String>,
+                _fallback_text: Option<&str>,
+            ) -> PluginActionOutcome {
+                let _ = self.entered.send(());
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2));
+                PluginActionOutcome::Done {
+                    hide_overlay: true,
+                    hud: None,
+                    toast: None,
+                }
+            }
+        }
+
+        let (entered_tx, entered_rx) = sync_channel(1);
+        let (release_tx, release_rx) = sync_channel(1);
+        let plugin: Arc<dyn BuiltinPlugin> = Arc::new(BlockingDonePlugin {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        });
+        let pid = PluginId::new("builtin.test_focus");
+        let entry = CatalogEntry {
+            plugin_id: pid.clone(),
+            stable_key: StableCommandKey::new("builtin.test_focus", "focus"),
+            title: "Focus Window".into(),
+            subtitle: None,
+            keywords: vec![],
+            icon: IconSpec::Emoji("W".into()),
+            category: "Windows".into(),
+            priority: 0,
+            actions: vec![ActionNode {
+                id: ActionId("run".into()),
+                title: "Focus".into(),
+                shortcut: Some("Enter".into()),
+                destructive: false,
+                section: None,
+            }],
+            payload: std::collections::BTreeMap::new(),
+        };
+
+        let (sender, updates) = BrainSender::channel(0);
+        let cfg = AeroCastConfig::parse_for_profile("[scripts]\ndirectories=[]", OsProfile::Macos)
+            .unwrap();
+        let backend: Arc<dyn PlatformBackend> = Arc::new(MockPlatformBackend {
+            profile: Some(OsProfile::Macos),
+            ..Default::default()
+        });
+        let mut state = LauncherState::new(cfg, BackendCapabilities::all());
+        state
+            .configure_plugins([plugin.manifest()], &HashMap::new())
+            .unwrap();
+        state
+            .set_plugin_entries(&pid, vec![entry], SimWallTime(0))
+            .unwrap();
+        state.show(None, SimInstant(0), SimWallTime(0));
+        let mailbox = UiMailbox::new(state.snapshot(), |_| {});
+        let store = Arc::new(Mutex::new(None));
+        let mut plugins = HashMap::new();
+        plugins.insert(pid, plugin);
+        let mut brain = BrainHost {
+            state,
+            boot_instant: Instant::now(),
+            backend,
+            workers: Workers::new(&sender, store.clone()),
+            store,
+            plugins,
+            mailbox,
+            sender,
+        };
+
+        let root_frame = |brain: &BrainHost| match brain.state.snapshot().active_view {
+            Some(cast_protocol::ViewNode::List { frame_id, .. }) => frame_id,
+            other => panic!("expected root List, got {other:?}"),
+        };
+
+        // 1. BlurHide fires WHILE execute_cancellable is still in-flight, before returning Done.
+        let (ticket, _) = brain.state.active_root_query().unwrap();
+        brain.handle_intent(UiIntent::QueryChanged {
+            session_id: ticket.session_id(),
+            frame_id: root_frame(&brain),
+            query: "Focus".into(),
+        });
+        let (frame_id, item_id, action_id) = match brain.state.snapshot().active_view {
+            Some(cast_protocol::ViewNode::List {
+                frame_id, sections, ..
+            }) => {
+                let item = &sections[0].items[0];
+                (frame_id, item.id.clone(), item.actions[0].id.clone())
+            }
+            other => panic!("expected root List, got {other:?}"),
+        };
+        brain.handle_intent(UiIntent::Activate {
+            session_id: ticket.session_id(),
+            frame_id,
+            target_item_id: item_id,
+            action_id,
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // BlurHide arrives while the worker is mid-execution (flips cancelled() == true).
+        brain.handle_intent(UiIntent::BlurHide);
+        assert!(!brain.state.is_visible());
+        // Now the worker finishes with Done and posts clear_saved_state_for_session.
+        release_tx.send(()).unwrap();
+        updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut brain);
+        let reopen_at = SimInstant(brain.now_monotonic().0 + 1_000);
+        assert!(brain.state.show(None, reopen_at, SimWallTime(0)));
+        assert_eq!(brain.state.active_root_query().unwrap().1, "");
+
+        // 2. Extension CommandComplete after BlurHide still clears the saved query even though
+        //    sync_extension_frames cleared awaiting_view on hide.
+        let (ticket2, _) = brain.state.active_root_query().unwrap();
+        let ext_pid = PluginId::new("ext.demo");
+        brain.handle_intent(UiIntent::QueryChanged {
+            session_id: ticket2.session_id(),
+            frame_id: root_frame(&brain),
+            query: "demo".into(),
+        });
+        brain
+            .workers
+            .extensions
+            .record_pending_command_for_test(ext_pid.clone(), ticket2.session_id());
+        brain.handle_intent(UiIntent::BlurHide);
+        assert!(!brain.state.is_visible());
+        brain.handle_extension_event(cast_ext_host::ExtensionEvent::CommandComplete {
+            plugin_id: ext_pid,
+        });
+        let reopen_at2 = SimInstant(brain.now_monotonic().0 + 2_000);
+        assert!(brain.state.show(None, reopen_at2, SimWallTime(0)));
+        assert_eq!(brain.state.active_root_query().unwrap().1, "");
     }
 }

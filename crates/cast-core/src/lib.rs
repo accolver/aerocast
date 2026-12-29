@@ -229,7 +229,7 @@ struct ConfirmationState {
 enum OverlayState {
     Hidden {
         last_blur_hide_at: Option<SimInstant>,
-        root_query: Option<(SimInstant, Zeroizing<String>)>,
+        root_query: Option<(SessionId, SimInstant, Zeroizing<String>)>,
     },
     Visible {
         session_id: SessionId,
@@ -237,6 +237,7 @@ enum OverlayState {
         stack: Vec<ViewFrame>,
         action_panel: Option<ActionPanelState>,
         confirmation: Option<ConfirmationState>,
+        root_query_completed: bool,
     },
 }
 
@@ -305,7 +306,7 @@ pub struct LauncherState {
     paste_echo: VecDeque<PasteEchoGuard>,
     echo_key: Zeroizing<[u8; 32]>,
     overlay: OverlayState,
-    stashed_form: Option<ViewFrame>,
+    stashed_form: Option<(SessionId, ViewFrame)>,
     toast: Option<ToastModel>,
     hud: Option<HudModel>,
     pending_hud: Option<String>,
@@ -340,6 +341,12 @@ pub struct QueryTicket {
     frame: FrameId,
     generation: QueryGen,
     epoch: u64,
+}
+
+impl QueryTicket {
+    pub fn session_id(self) -> SessionId {
+        self.session
+    }
 }
 
 fn allocate_query(next: &mut u64) -> QueryGen {
@@ -437,11 +444,11 @@ impl LauncherState {
         // Only retain text, never the previous session's results or query ticket.
         let query = root_query
             .take()
-            .filter(|(hidden_at, _)| {
+            .filter(|(_, hidden_at, _)| {
                 now.saturating_duration_since(*hidden_at) / 1000
                     < self.config.general.clear_query_after_hide_secs
             })
-            .map(|(_, mut text)| std::mem::take(&mut *text))
+            .map(|(_, _, mut text)| std::mem::take(&mut *text))
             .unwrap_or_default();
 
         let session_id = SessionId(self.next_session_id);
@@ -480,7 +487,7 @@ impl LauncherState {
             selected_index: None,
             completed_dir_path: None,
         }];
-        if let Some(mut form_frame) = self.stashed_form.take() {
+        if let Some((_, mut form_frame)) = self.stashed_form.take() {
             if self.plugins.is_active(&form_frame.owner_plugin) {
                 form_frame.frame_id = FrameId(self.next_frame_id);
                 self.next_frame_id += 1;
@@ -498,6 +505,7 @@ impl LauncherState {
             stack,
             action_panel: None,
             confirmation: None,
+            root_query_completed: false,
         };
         self.recompute_root_items(wall_now);
         debug_assert!(self.assert_invariants().is_ok());
@@ -505,7 +513,7 @@ impl LauncherState {
     }
 
     pub fn clear_stashed_form(&mut self) {
-        if let Some(mut frame) = self.stashed_form.take() {
+        if let Some((_, mut frame)) = self.stashed_form.take() {
             zeroize_form_frame(&mut frame);
         }
     }
@@ -643,24 +651,85 @@ impl LauncherState {
     }
 
     pub fn hide(&mut self, blur_triggered: bool, now: SimInstant) {
+        self.hide_inner(blur_triggered, true, now);
+    }
+
+    /// Hide the overlay after a user-completed action so the next open starts back at home
+    /// (empty root search, no stashed form).
+    pub fn hide_after_action(&mut self, now: SimInstant) {
+        self.hide_inner(false, false, now);
+    }
+
+    /// Mark that the user completed an action during the current visible session so a later
+    /// dismiss returns them to home unless they edit the root query again.
+    pub fn mark_action_completed(&mut self) {
+        if let OverlayState::Visible {
+            root_query_completed,
+            ..
+        } = &mut self.overlay
+        {
+            *root_query_completed = true;
+        }
+    }
+
+    /// Drop saved hidden state (root query and stashed form) originating from `session_id`
+    /// (e.g., when a focus-stealing action triggered `BlurHide` before the worker reported
+    /// completion). Does not disturb state belonging to a newer session.
+    pub fn clear_saved_state_for_session(&mut self, session_id: SessionId) {
+        if let OverlayState::Hidden { root_query, .. } = &mut self.overlay
+            && root_query
+                .as_ref()
+                .is_some_and(|(sid, _, _)| *sid == session_id)
+        {
+            *root_query = None;
+        }
+        if self
+            .stashed_form
+            .as_ref()
+            .is_some_and(|(sid, _)| *sid == session_id)
+        {
+            self.clear_stashed_form();
+        }
+    }
+
+    fn hide_inner(&mut self, blur_triggered: bool, preserve_state: bool, now: SimInstant) {
         self.ranked.clear();
         self.root_suggestions.clear();
         let root_query = match &mut self.overlay {
-            OverlayState::Hidden { root_query, .. } => root_query.take(),
-            OverlayState::Visible { stack, .. } => {
+            OverlayState::Hidden { root_query, .. } => {
+                if preserve_state {
+                    root_query.take()
+                } else {
+                    *root_query = None;
+                    None
+                }
+            }
+            OverlayState::Visible {
+                session_id,
+                stack,
+                root_query_completed,
+                ..
+            } => {
                 let at_root = stack.len() == 1;
+                let completed = *root_query_completed;
+                let sid = *session_id;
                 stack.first_mut().and_then(|frame| {
                     let FrameKind::RootSearch { query, .. } = &mut frame.kind else {
                         return None;
                     };
                     let text = Zeroizing::new(std::mem::take(query));
-                    (at_root
+                    (preserve_state
+                        && !completed
+                        && at_root
                         && !text.is_empty()
                         && self.config.general.clear_query_after_hide_secs != 0)
-                        .then_some((now, text))
+                        .then_some((sid, now, text))
                 })
             }
         };
+        if !preserve_state {
+            self.clear_stashed_form();
+        }
         let prev = std::mem::replace(
             &mut self.overlay,
             OverlayState::Hidden {
@@ -668,13 +737,19 @@ impl LauncherState {
                 root_query,
             },
         );
-        if let OverlayState::Visible { mut stack, .. } = prev {
-            let should_stash = stack.last().is_some_and(|frame| {
-                matches!(frame.kind, FrameKind::Form { .. })
-                    && !frame.is_extension
-                    && frame.private.is_none()
-                    && self.plugins.is_active(&frame.owner_plugin)
-            });
+        if let OverlayState::Visible {
+            session_id,
+            mut stack,
+            ..
+        } = prev
+        {
+            let should_stash = preserve_state
+                && stack.last().is_some_and(|frame| {
+                    matches!(frame.kind, FrameKind::Form { .. })
+                        && !frame.is_extension
+                        && frame.private.is_none()
+                        && self.plugins.is_active(&frame.owner_plugin)
+                });
             if should_stash {
                 if let Some(mut form_frame) = stack.pop() {
                     if let FrameKind::Form { fields, validation_errors, .. } = &mut form_frame.kind {
@@ -690,7 +765,7 @@ impl LauncherState {
                         }
                     }
                     self.clear_stashed_form();
-                    self.stashed_form = Some(form_frame);
+                    self.stashed_form = Some((session_id, form_frame));
                 }
             }
             for frame in &mut stack {
@@ -2297,12 +2372,14 @@ impl LauncherState {
                     stack,
                     action_panel,
                     confirmation,
+                    root_query_completed,
                     ..
                 } = &mut self.overlay
                 {
                     if *cur_sid != session_id || confirmation.is_some() || action_panel.is_some() {
                         return effects;
                     }
+                    let at_root = stack.len() == 1;
                     if let Some(frame) = stack.last_mut() {
                         if frame.frame_id == frame_id {
                             frame.completed_dir_path = None;
@@ -2311,6 +2388,9 @@ impl LauncherState {
                                     q.zeroize();
                                     *q = query;
                                     frame.query_gen = allocate_query(&mut self.next_query_gen);
+                                    if at_root {
+                                        *root_query_completed = false;
+                                    }
                                     root_changed = true;
                                 }
                                 FrameKind::List { query: q, .. } => {
@@ -2875,6 +2955,7 @@ impl LauncherState {
                             if !self.private_detail() {
                                 self.show_hud("Copied Detail Content");
                             }
+                            self.mark_action_completed();
                         }
                         NonRootActivation::Direct { effect, confirm } => {
                             if let Some((title, msg, confirm_label)) = confirm {
@@ -3069,7 +3150,7 @@ impl LauncherState {
                             });
                             self.show_hud("Copied to Clipboard");
                         }
-                        self.hide(false, now);
+                        self.hide_after_action(now);
                     } else if let Some(entry) = self
                         .by_key
                         .get(&stable_key)
@@ -3739,7 +3820,7 @@ impl LauncherState {
                 return Err(InvariantError::DisabledPluginEntry);
             }
         }
-        if let Some(f) = &self.stashed_form {
+        if let Some((_, f)) = &self.stashed_form {
             if !self.plugins.is_active(&f.owner_plugin) {
                 return Err(InvariantError::DisabledPluginEntry);
             }

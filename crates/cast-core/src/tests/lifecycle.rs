@@ -499,3 +499,149 @@ fn detail_with_actions_confirms_destructive_executes_plugin_and_pops_on_done() {
     assert!(s.pop_detail_frame(session_id, frame_id));
     assert!(s.active_detail_ticket().is_none());
 }
+
+#[test]
+fn enter_on_inline_item_reopens_at_home_while_blur_restores_query() {
+    let mut state = launcher();
+    edit(&mut state, "2+2");
+    let (ticket, _) = state.active_root_query().unwrap();
+    let item_id = ItemId("calc:2+2".into());
+    let stable_key = StableCommandKey::new("builtin.calc", "result");
+    let calc = PluginId::new("builtin.calc");
+    state.set_inline_results(
+        ticket,
+        [(
+            calc.clone(),
+            Some(InlineProviderResult {
+                plugin_id: calc,
+                item: ListItem {
+                    id: item_id.clone(),
+                    stable_key,
+                    title: "4".into(),
+                    subtitle: Some("Calculator".into()),
+                    icon: IconSpec::Emoji("=".into()),
+                    accessories: vec![],
+                    actions: vec![ActionNode {
+                        id: ActionId("copy".into()),
+                        title: "Copy Answer".into(),
+                        shortcut: Some("Enter".into()),
+                        destructive: false,
+                        section: None,
+                    }],
+                },
+                copy_value: "4".into(),
+            }),
+        )],
+    );
+
+    // Pressing Enter completes the inline action and hides.
+    let rendered = first(&state);
+    let effects = state.handle_intent(
+        UiIntent::Activate {
+            session_id: ticket.session,
+            frame_id: ticket.frame,
+            target_item_id: rendered.id,
+            action_id: ActionId("copy".into()),
+        },
+        SimInstant(200),
+        WALL,
+    );
+    assert!(matches!(
+        effects.as_slice(),
+        [CoreEffect::CopyToClipboard { text, .. }] if text == "4"
+    ));
+    assert!(!state.is_visible());
+
+    // Reopening immediately after completing an action must land back at home.
+    assert!(state.show(None, SimInstant(250), WALL));
+    assert_eq!(state.active_root_query().unwrap().1, "");
+
+    // Typing a query and clicking away (BlurHide) without acting must restore it.
+    edit(&mut state, "unfinished");
+    state.handle_intent(UiIntent::BlurHide, SimInstant(300), WALL);
+    assert!(!state.is_visible());
+    assert!(state.show(None, SimInstant(600), WALL));
+    assert_eq!(state.active_root_query().unwrap().1, "unfinished");
+}
+
+#[test]
+fn completed_action_resets_next_open_unless_root_query_is_edited_again() {
+    let mut state = launcher();
+    edit(&mut state, "confetti");
+    state.mark_action_completed();
+    state.handle_intent(UiIntent::BlurHide, SimInstant(200), WALL);
+    assert!(state.show(None, SimInstant(500), WALL));
+    assert_eq!(state.active_root_query().unwrap().1, "");
+
+    // Editing root query after a completed action starts a fresh unfinished action.
+    edit(&mut state, "confetti");
+    state.mark_action_completed();
+    edit(&mut state, "safari");
+    state.handle_intent(UiIntent::BlurHide, SimInstant(600), WALL);
+    assert!(state.show(None, SimInstant(900), WALL));
+    assert_eq!(state.active_root_query().unwrap().1, "safari");
+}
+
+#[test]
+fn clear_saved_state_for_session_only_clears_matching_hidden_session() {
+    let mut state = launcher();
+    edit(&mut state, "safari");
+    let first_session = state.active_root_query().unwrap().0.session_id();
+    // Simulate BlurHide racing before async worker completion.
+    state.handle_intent(UiIntent::BlurHide, SimInstant(200), WALL);
+    state.clear_saved_state_for_session(first_session);
+    assert!(state.show(None, SimInstant(500), WALL));
+    assert_eq!(state.active_root_query().unwrap().1, "");
+
+    // Stale completion for first_session must not wipe a newer session's saved query.
+    edit(&mut state, "new search");
+    state.handle_intent(UiIntent::BlurHide, SimInstant(600), WALL);
+    state.clear_saved_state_for_session(first_session);
+    assert!(state.show(None, SimInstant(900), WALL));
+    assert_eq!(state.active_root_query().unwrap().1, "new search");
+
+    // Matching session also clears a stashed form if BlurHide raced form submission.
+    let form_session = state.active_root_query().unwrap().0.session_id();
+    state.push_form_view(
+        PluginId::new("builtin.scripts"),
+        StableCommandKey::new("builtin.scripts", "create"),
+        "Create".into(),
+        "Save".into(),
+        vec![FormField {
+            id: "name".into(),
+            label: "Name".into(),
+            kind: FormFieldKind::Text,
+            value: "draft".into(),
+            placeholder: String::new(),
+            required: true,
+        }],
+    );
+    state.handle_intent(UiIntent::BlurHide, SimInstant(1_000), WALL);
+    state.clear_saved_state_for_session(form_session);
+    assert!(state.show(None, SimInstant(1_300), WALL));
+    assert!(state.active_root_query().is_some());
+    assert_eq!(state.active_root_query().unwrap().1, "");
+}
+
+#[test]
+fn hide_after_action_clears_stashed_form_and_root_query() {
+    let mut state = launcher();
+    state.push_form_view(
+        PluginId::new("builtin.scripts"),
+        StableCommandKey::new("builtin.scripts", "create"),
+        "Create".into(),
+        "Save".into(),
+        vec![FormField {
+            id: "name".into(),
+            label: "Name".into(),
+            kind: FormFieldKind::Text,
+            value: "draft".into(),
+            placeholder: String::new(),
+            required: true,
+        }],
+    );
+    state.hide_after_action(SimInstant(200));
+    assert!(state.show(None, SimInstant(300), WALL));
+    assert!(state.active_root_query().is_some());
+    assert_eq!(state.active_root_query().unwrap().1, "");
+}

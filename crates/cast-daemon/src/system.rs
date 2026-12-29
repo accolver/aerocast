@@ -375,6 +375,7 @@ impl BrainHost {
                 lock_epoch: self.state.lock_epoch(),
             });
             self.state.show_hud("Confetti!");
+            self.state.mark_action_completed();
             self.publish_snapshot();
             return;
         }
@@ -407,6 +408,13 @@ impl BrainHost {
                     || brain.state.active_root_query().map(|x| x.0) != Some(ticket)
                     || !brain.state.plugins().is_active(&plugin)
                 {
+                    if !brain.state.is_locked()
+                        && matches!(result, Ok(Completion::Done(_) | Completion::Hide))
+                    {
+                        brain
+                            .state
+                            .clear_saved_state_for_session(ticket.session_id());
+                    }
                     return;
                 }
                 match result {
@@ -423,10 +431,11 @@ impl BrainHost {
                         }
                     }
                     Ok(Completion::Done(msg)) => {
-                        brain.state.show_toast(ToastStyle::Success, msg, None)
+                        brain.state.show_toast(ToastStyle::Success, msg, None);
+                        brain.state.mark_action_completed();
                     }
                     Ok(Completion::Hide) => {
-                        brain.state.hide(false, brain.now_monotonic());
+                        brain.state.hide_after_action(brain.now_monotonic());
                     }
                     Err(msg) => brain.state.show_toast(ToastStyle::Failure, msg, None),
                 }
