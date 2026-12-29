@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{Div, MouseButton, linear_color_stop, linear_gradient};
+use gpui::{Div, MouseButton};
 use theme::Theme;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -56,6 +56,18 @@ fn surface(t: &Theme) -> Div {
     div()
         .occlude()
         .bg(rgba((t.panel << 8) | 0xf4))
+        .border_1()
+        .border_color(rgb(t.border))
+        .rounded(px(18.))
+        .shadow_md()
+        .text_sm()
+        .text_color(rgb(theme::readable(t.text, t.panel)))
+}
+
+fn pill_surface(t: &Theme) -> Div {
+    div()
+        .occlude()
+        .bg(rgba((t.panel << 8) | 0xd8))
         .border_1()
         .border_color(rgb(t.border))
         .rounded(px(18.))
@@ -228,19 +240,7 @@ impl LauncherView {
         else {
             return layer;
         };
-        let mut layer = layer.child(
-            div()
-                .absolute()
-                .bottom_0()
-                .left_0()
-                .right_0()
-                .h(px(68.))
-                .bg(linear_gradient(
-                    180.,
-                    linear_color_stop(rgba(t.bg << 8), 0.),
-                    linear_color_stop(t.fade_stop(), 1.),
-                )),
-        );
+        let mut layer = layer;
         if let Some(hint) = self
             .snapshot
             .active_view
@@ -248,7 +248,7 @@ impl LauncherView {
             .and_then(script_editor::footer)
         {
             return layer.child(
-                surface(t)
+                pill_surface(t)
                     .absolute()
                     .bottom(px(6.))
                     .right(px(9.))
@@ -280,7 +280,7 @@ impl LauncherView {
                     .bg(rgb(theme::readable(t.text, t.panel)))
             };
             layer = layer.child(
-                surface(t)
+                pill_surface(t)
                     .absolute()
                     .left(px(9.))
                     .bottom(px(7.))
@@ -304,7 +304,7 @@ impl LauncherView {
                     ),
             );
         }
-        let mut pill = surface(t)
+        let mut pill = pill_surface(t)
             .absolute()
             .bottom(px(7.))
             .right(px(9.))

@@ -578,6 +578,7 @@ pub(super) fn pane(
         .flex_none()
         .w(px(286.))
         .p(px(16.))
+        .pb(px(52.))
         .gap(px(10.))
         .overflow_hidden()
         .text_sm();
@@ -669,6 +670,7 @@ pub(super) fn pane(
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
+                        .pb(px(52.0))
                         .text_xs()
                         .text_color(muted)
                         .child(ocr.to_owned()),

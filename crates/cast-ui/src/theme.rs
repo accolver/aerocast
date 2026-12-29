@@ -100,6 +100,7 @@ impl Theme {
         (self.size * 1.5).max(22.) + 2. * self.padding + 2.
     }
 
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn window_background(&self) -> WindowBackgroundAppearance {
         if self.glass {
             WindowBackgroundAppearance::Blurred
@@ -138,15 +139,6 @@ impl Theme {
         } else {
             self.selection
         }
-    }
-
-    pub fn fade_stop(&self) -> gpui::Rgba {
-        let alpha = if self.opacity < 100 {
-            (u32::from(self.opacity) * 255 / 100) / 2
-        } else {
-            0xff
-        };
-        gpui::rgba((self.bg << 8) | alpha)
     }
 }
 
@@ -221,7 +213,6 @@ mod tests {
             WindowBackgroundAppearance::Blurred
         );
         assert!(glass_default.translucent_panel().a < 0.5);
-        assert!(glass_default.fade_stop().a < 0.5);
         prefs.clear();
         prefs.insert("opacity".into(), "0".into());
         let opaque = Theme::resolve("nord", Some(&prefs));
@@ -230,7 +221,6 @@ mod tests {
             WindowBackgroundAppearance::Opaque
         );
         assert_eq!(opaque.translucent_panel().a, 1.0);
-        assert_eq!(opaque.fade_stop().a, 1.0);
     }
 
     #[test]

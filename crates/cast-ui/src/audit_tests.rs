@@ -328,8 +328,21 @@ fn root_clips_overflow_and_defers_outer_corners_to_macos() {
     );
     let floating = include_str!("floating.rs");
     assert!(
-        floating.contains("t.fade_stop()"),
-        "bottom fade must respect translucent glass opacity"
+        floating.contains("fn pill_surface(") && !floating.contains("linear_gradient"),
+        "floating controls must use translucent floating pills without a docked bottom gradient"
+    );
+}
+
+#[test]
+fn root_omits_core_root_breadcrumb_and_bottom_spacer() {
+    let root = between("let trail:", "if self.filter_menu_open");
+    assert!(
+        root.contains("!= \"core.root\""),
+        "synthetic core.root breadcrumb must be hidden"
+    );
+    assert!(
+        !root.contains(".child(div().h(px(44.0)).flex_shrink_0())"),
+        "root must not reserve a 44px docked bottom spacer behind floating controls"
     );
 }
 

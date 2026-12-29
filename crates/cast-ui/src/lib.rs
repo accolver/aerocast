@@ -30,8 +30,24 @@ mod results;
 mod settings;
 mod floating;
 mod icons;
+#[cfg(target_os = "macos")]
+mod macos_blur;
 mod markdown;
 mod theme;
+
+fn effective_window_background(
+    theme: &theme::Theme,
+    #[cfg(target_os = "macos")] mac_blur: macos_blur::MacBlurState,
+) -> gpui::WindowBackgroundAppearance {
+    #[cfg(target_os = "macos")]
+    {
+        macos_blur::effective_background(theme, mac_blur)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        theme.window_background()
+    }
+}
 
 const OVERLAY_WIDTH: f32 = 740.0;
 const OVERLAY_HEIGHT: f32 = 470.0;
@@ -814,6 +830,10 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                                 view.apply_snapshot(next_snap, window, confetti_seq, confetti_epoch);
                                 cx.notify();
                                 if now_visible && !was_visible {
+                                    #[cfg(target_os = "macos")]
+                                    {
+                                        view.mac_blur.invalidate();
+                                    }
                                     view.has_been_active = false;
                                     view.last_shown_at = Some(Instant::now());
                                     cx.activate(true);
@@ -845,7 +865,11 @@ async fn open_overlay_window(
     overlay_opts: OverlayOptions,
     layer_shell_supported: &mut bool,
 ) -> Option<WindowHandle<LauncherView>> {
-    let window_background = mailbox.latest.lock().expect("mailbox lock").theme.window_background();
+    let window_background = effective_window_background(
+        &mailbox.latest.lock().expect("mailbox lock").theme,
+        #[cfg(target_os = "macos")]
+        macos_blur::MacBlurState::Unapplied,
+    );
     #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
     if *layer_shell_supported {
         let mb_clone = mailbox.clone();
@@ -996,6 +1020,8 @@ fn build_launcher_view(
 
         LauncherView {
             background: None,
+            #[cfg(target_os = "macos")]
+            mac_blur: macos_blur::MacBlurState::Unapplied,
             mailbox,
             snapshot,
             focus_handle: focus,
@@ -1019,6 +1045,8 @@ fn build_launcher_view(
 
 struct LauncherView {
     background: Option<gpui::WindowBackgroundAppearance>,
+    #[cfg(target_os = "macos")]
+    mac_blur: macos_blur::MacBlurState,
     mailbox: UiMailbox,
     snapshot: UiSnapshot,
     focus_handle: FocusHandle,
@@ -2069,10 +2097,45 @@ impl Render for LauncherView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.mailbox.latest.lock().expect("mailbox lock").theme.clone();
         _window.set_rem_size(px(theme.size));
-        let appearance = theme.window_background();
+        let appearance = effective_window_background(
+            &theme,
+            #[cfg(target_os = "macos")]
+            self.mac_blur,
+        );
         if self.background != Some(appearance) {
             _window.set_background_appearance(appearance);
             self.background = Some(appearance);
+            #[cfg(target_os = "macos")]
+            {
+                self.mac_blur.invalidate();
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let target_blur = macos_blur::target_radius(theme.glass, theme.opacity);
+            if let macos_blur::BlurStep::Apply(radius) = self.mac_blur.next_step(target_blur) {
+                let result = macos_blur::apply(_window, radius);
+                if let Err(macos_blur::BlurError::Failed(ref err)) = result {
+                    tracing::warn!("macOS WindowServer blur unavailable: {err}");
+                }
+                match self.mac_blur.record_result(radius, result) {
+                    macos_blur::ApplyOutcome::Done => {}
+                    macos_blur::ApplyOutcome::RetryNextFrame => {
+                        let entity = cx.entity().downgrade();
+                        _window.on_next_frame(move |_, cx| {
+                            let _ = entity.update(cx, |_, cx| cx.notify());
+                        });
+                    }
+                    macos_blur::ApplyOutcome::FallbackToAppKitBlur => {
+                        if self.background != Some(gpui::WindowBackgroundAppearance::Blurred) {
+                            _window.set_background_appearance(
+                                gpui::WindowBackgroundAppearance::Blurred,
+                            );
+                            self.background = Some(gpui::WindowBackgroundAppearance::Blurred);
+                        }
+                    }
+                }
+            }
         }
         let bg = theme.surface();
         let border = rgb(theme.border);
@@ -2151,10 +2214,11 @@ impl Render for LauncherView {
                 } else {
                     let theme = theme.clone();
                     let height = theme.row_height();
+                    let trailing_spacers = ((52.0 / height).ceil() as usize).max(1);
                     let rows =
                         gpui::uniform_list(
                             "list-results",
-                            layout.rows,
+                            layout.rows + trailing_spacers,
                             cx.processor(move |view, range: std::ops::Range<usize>, _window, cx| {
                                 let Some(ViewNode::List {
                                     sections,
@@ -2170,7 +2234,8 @@ impl Render for LauncherView {
                                 let mut rows = Vec::with_capacity(range.len());
                                 for index in range {
                                     let Some(row) = layout.row(index, sections) else {
-                                        break;
+                                        rows.push(div().h(px(height)));
+                                        continue;
                                     };
                                     let section = &sections[row.section];
                                     let container = div()
@@ -2486,7 +2551,7 @@ impl Render for LauncherView {
                     let theme = theme.clone();
                     let rows = gpui::uniform_list(
                         "grid-results",
-                        layout.rows,
+                        layout.rows + 1,
                         cx.processor(move |view, range: std::ops::Range<usize>, _window, _| {
                             let Some(ViewNode::Grid {
                                 sections,
@@ -2501,7 +2566,8 @@ impl Render for LauncherView {
                             let mut rows = Vec::with_capacity(range.len());
                             for index in range {
                                 let Some(row) = layout.row(index, sections) else {
-                                    break;
+                                    rows.push(div().h(px(tile_h)));
+                                    continue;
                                 };
                                 let sec = &sections[row.section];
                                 let Some(chunk) = sec
@@ -2937,6 +3003,7 @@ impl Render for LauncherView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .p(px(16.0))
+                    .pb(px(52.0))
                     .flex()
                     .flex_col()
                     .gap(px(12.0));
@@ -3878,6 +3945,13 @@ impl Render for LauncherView {
             )
         );
 
+        let trail: Vec<&str> = self
+            .snapshot
+            .breadcrumbs
+            .iter()
+            .map(String::as_str)
+            .filter(|b| *b != "core.root")
+            .collect();
         let mut root = div()
             .when_some(theme.family.clone(), |d, family| d.font_family(family))
             .text_base()
@@ -3901,27 +3975,31 @@ impl Render for LauncherView {
                     }
                 }),
             )
-            .when(!matches!(self.snapshot.active_view, Some(ViewNode::List { settings: true, .. }))
-                && (loading || !self.snapshot.breadcrumbs.is_empty()), |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .px(px(16.))
-                        .pt(px(6.))
-                        .text_xs()
-                        .text_color(text_muted)
-                        .child(
-                            div()
-                                .flex_1()
-                                .truncate()
-                                .child(SharedString::from(self.snapshot.breadcrumbs.join("  ›  "))),
-                        )
-                        .when(loading, |d| d.child("Loading…")),
-                )
-            })
+            .when(
+                !matches!(
+                    self.snapshot.active_view,
+                    Some(ViewNode::List { settings: true, .. })
+                ) && (loading || !trail.is_empty()),
+                |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .px(px(16.))
+                            .pt(px(6.))
+                            .text_xs()
+                            .text_color(text_muted)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .truncate()
+                                    .child(SharedString::from(trail.join("  ›  "))),
+                            )
+                            .when(loading, |d| d.child("Loading…")),
+                    )
+                },
+            )
             .child(content)
-            .child(div().h(px(44.0)).flex_shrink_0())
             .child(footer);
 
         if self.filter_menu_open

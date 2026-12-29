@@ -134,6 +134,7 @@ impl LauncherView {
             .border_r_1()
             .border_color(rgb(t.border))
             .p(px(10.))
+            .pb(px(52.))
             .overflow_y_scroll();
         let mut pane = div()
             .flex_1()
@@ -192,12 +193,21 @@ impl LauncherView {
             self.scroll
                 .follow(*selected_index, selected_index.map(|i| i - first));
             let theme = t.clone();
+            let count = section.items.len();
+            let row_height = (t.size * 3.8).max(58.);
             let rows = gpui::uniform_list(
                 "settings-rows",
-                section.items.len(),
+                count + 1,
                 cx.processor(move |view, range: std::ops::Range<usize>, _, _| {
                     range
-                        .filter_map(|row| view.setting_row(first + row, &theme))
+                        .filter_map(|row| {
+                            if row >= count {
+                                Some(div().h(px(row_height)).into_any_element())
+                            } else {
+                                view.setting_row(first + row, &theme)
+                                    .map(IntoElement::into_any_element)
+                            }
+                        })
                         .collect::<Vec<_>>()
                 }),
             )
