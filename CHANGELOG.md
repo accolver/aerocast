@@ -4,6 +4,7 @@
 
 ### December 29, 2026
 
+- Icons and toggle knobs on the **Rust** theme's orange accent (and similar saturated accents) now render in white for clearer contrast, while pastel and bright accents keep dark icons.
 - The macOS menu bar icon, macOS app icon, and Linux system tray and desktop icons now use AeroCast's folded-A logo instead of generic system placeholders.
 - Improved the **Rust** theme with the higher-contrast Forge Ember palette (warm sandstone secondary text, clearer borders, softer off-white primary text, and a brighter ember accent) and updated the AeroCast logo to match.
 - Replaced mismatched text and emoji placeholders with a uniform, theme-aware Lucide vector icon pack across launcher rows, grid tiles, Settings, and menus so all icons and backdrops share consistent dimensions.

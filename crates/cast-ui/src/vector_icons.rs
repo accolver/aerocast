@@ -580,7 +580,7 @@ fn render_framed_icon(
 }
 
 fn text_badge(label: String, bg: u32, m: IconMetrics) -> AnyElement {
-    let fg = theme::readable(0xffffff, bg);
+    let fg = theme::icon_fg(bg);
     div()
         .w(px(m.box_size))
         .h(px(m.box_size))
@@ -598,7 +598,7 @@ fn text_badge(label: String, bg: u32, m: IconMetrics) -> AnyElement {
 }
 
 fn svg_badge(path: &'static str, bg: u32, m: IconMetrics) -> AnyElement {
-    let fg = theme::readable(0xffffff, bg);
+    let fg = theme::icon_fg(bg);
     div()
         .w(px(m.box_size))
         .h(px(m.box_size))

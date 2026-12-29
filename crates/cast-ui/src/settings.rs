@@ -391,7 +391,7 @@ impl LauncherView {
                                 div()
                                     .size(px(14.))
                                     .rounded(px(7.))
-                                    .bg(rgb(readable(0xffffff, track))),
+                                    .bg(rgb(theme::icon_fg(track))),
                             ),
                     )
             }
