@@ -3,6 +3,15 @@ use cast_protocol::ListSection;
 use gpui::Div;
 use theme::{Theme, readable};
 
+fn opens_picker(item: &cast_protocol::ListItem) -> bool {
+    item.actions.len() > 1
+        && item.actions[1].id.0 != "reset-setting"
+        && !matches!(
+            item.actions[0].id.0.as_str(),
+            "toggle-plugin" | "record-launcher"
+        )
+}
+
 // Section offsets keep sidebar clicks and keyboard navigation in the same
 // absolute index space as the launcher's selection and action validation.
 fn groups(sections: &[ListSection]) -> impl Iterator<Item = (usize, &ListSection)> {
@@ -14,7 +23,7 @@ fn groups(sections: &[ListSection]) -> impl Iterator<Item = (usize, &ListSection
 }
 
 impl LauncherView {
-    pub(super) fn settings_key(&self, event: &KeyDownEvent) -> bool {
+    pub(super) fn settings_key(&self, event: &KeyDownEvent, resolved: &str) -> bool {
         let (
             Some(session_id),
             Some(ViewNode::List {
@@ -30,11 +39,11 @@ impl LauncherView {
             return false;
         };
         let key = &event.keystroke;
-        match key.key.as_str() {
-            "tab" => {
+        match resolved {
+            "tab" | "left" | "right" => {
                 let starts: Vec<_> = groups(sections).map(|(first, _)| first).collect();
                 let next = starts.partition_point(|first| first <= i);
-                let step = if key.modifiers.shift {
+                let step = if resolved == "left" || (resolved == "tab" && key.modifiers.shift) {
                     starts.len() - 1
                 } else {
                     1
@@ -46,9 +55,7 @@ impl LauncherView {
                     index: starts[(next - 1 + step) % starts.len()],
                 });
             }
-            "enter"
-                if results::item_at(sections, *i).is_some_and(|item| item.actions.len() > 1) =>
-            {
+            "enter" if results::item_at(sections, *i).is_some_and(opens_picker) => {
                 self.mailbox.emit(UiIntent::ToggleActionPanel {
                     session_id,
                     frame_id: *frame_id,
@@ -134,6 +141,7 @@ impl LauncherView {
             .border_r_1()
             .border_color(rgb(t.border))
             .p(px(10.))
+            .track_scroll(&self.settings_nav)
             .overflow_y_scroll();
         let mut pane = div()
             .flex_1()
@@ -142,14 +150,26 @@ impl LauncherView {
             .flex_col()
             .p(px(20.))
             .gap(px(14.));
-        for (first, section) in groups(sections) {
+        for (group_index, (first, section)) in groups(sections).enumerate() {
             let active =
                 selected_index.is_some_and(|i| (first..first + section.items.len()).contains(&i));
             let title = section.title.as_deref().unwrap_or("Settings");
             let icon = match title {
                 "General" => "⚙",
                 "Appearance" => "◐",
-                "Search & Calculator" => "±",
+                "Launcher" => "⌕",
+                "Calculator" => "±",
+                "Shortcuts" => "⌘",
+                "Keyboard" => "⌨",
+                "Commands" => "›_",
+                "Calendar" => "▦",
+                "Widgets" => "◫",
+                "File Search" => "⌕",
+                "Emoji & Symbols" => "☺",
+                "Screenshots" => "▣",
+                "Snippets" => "{ }",
+                "Sync" | "Sync & Backup" => "↻",
+                "Advanced" => "☷",
                 "Clipboard" => "▤",
                 "Plugins" => "⊞",
                 _ => "⋯",
@@ -180,10 +200,22 @@ impl LauncherView {
                         })
                     })
                     .child(div().w(px(20.)).text_size(px(18.)).child(icon))
-                    .child(div().text_sm().child(title.to_owned())),
+                    .child(div().flex_1().truncate().text_sm().child(title.to_owned()))
+                    .when(!query.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(readable(t.muted, bg)))
+                                .child(section.items.len().to_string()),
+                        )
+                    }),
             );
             if !active {
                 continue;
+            }
+            if self.settings_group != Some(group_index) {
+                self.settings_nav.scroll_to_item(group_index);
+                self.settings_group = Some(group_index);
             }
             self.scroll
                 .follow(*selected_index, selected_index.map(|i| i - first));
@@ -202,9 +234,31 @@ impl LauncherView {
             pane = pane
                 .child(
                     div()
-                        .text_lg()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(title.to_owned()),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(title.to_owned()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(readable(t.muted, t.bg)))
+                                .child(if title == "Keyboard" {
+                                    use cast_config::NavigationMode::*;
+                                    match self.mailbox.navigation_mode() {
+                                        Vim => "Ctrl + H J K L   ·   ← ↓ ↑ →",
+                                        Emacs => "Ctrl + B N P F   ·   ← ↓ ↑ →",
+                                        Both => "Ctrl + H J K L  /  B N P F   ·   ← ↓ ↑ →",
+                                        _ => "Ctrl + N P   ·   ↓ ↑",
+                                    }
+                                } else {
+                                    "Tab  Switch section   ·   ↵  Select"
+                                }),
+                        ),
                 )
                 .child(rows);
         }
@@ -269,7 +323,7 @@ impl LauncherView {
         let last = index + 1 == first + group.items.len();
         let (frame_id, view_gen) = (*frame_id, *view_gen);
         let mb = self.mailbox.clone();
-        let action = if item.actions.len() > 1 {
+        let action = if opens_picker(item) {
             UiIntent::ToggleActionPanel {
                 session_id,
                 frame_id,
@@ -350,7 +404,7 @@ impl LauncherView {
                 .text_sm()
                 .bg(rgb(t.bg))
                 .text_color(rgb(t.text))
-                .child(if item.actions.len() > 1 {
+                .child(if opens_picker(item) {
                     format!("{value}   ▾")
                 } else {
                     format!(

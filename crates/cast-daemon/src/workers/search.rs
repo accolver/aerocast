@@ -92,12 +92,6 @@ impl BrainHost {
                 {
                     return None;
                 }
-                let files_id = PluginId::new("builtin.files");
-                if !self.state.plugins().is_active(&files_id)
-                    || !self.plugins.contains_key(&files_id)
-                {
-                    return None;
-                }
                 Some(Target::RootFiles(ticket, query.to_owned(), is_path))
             })
         } else {
@@ -137,12 +131,17 @@ impl BrainHost {
                 let sender = self.sender.clone();
                 let job = move || {
                     // Coalesce rapid edits before launching a native process.
-                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    if !matches!(owner.as_str(), "builtin.settings" | "builtin.shortcuts") {
+                        std::thread::sleep(std::time::Duration::from_millis(60));
+                    }
                     if cancelled() {
                         return;
                     }
                     // Settings includes every built-in provider after the preference rows.
-                    let limit = if owner.as_str() == "builtin.settings" { 100 } else { 50 };
+                    let limit = match owner.as_str() {
+                        "builtin.settings" | "builtin.shortcuts" => 4096,
+                        _ => 50,
+                    };
                     let rows = plugin.search_with_filter(&query, filter.as_deref(), limit, &cancelled);
                     if cancelled() {
                         return;
@@ -268,10 +267,22 @@ impl BrainHost {
                 let _ = lane.wake.try_send(());
             }
             Target::RootFiles(ticket, query, is_path) => {
-                let files_id = PluginId::new("builtin.files");
-                let Some(plugin) = self.plugins.get(&files_id).cloned() else {
-                    return;
+                let search = &self.state.config().search;
+                let provider = |name: &str, enabled: bool| {
+                    let id = PluginId::new(name);
+                    if enabled && self.state.plugins().is_active(&id)
+                        && !search.disabled_commands.contains(&format!("{name}:search"))
+                    {
+                        self.plugins.get(&id).cloned()
+                    } else {
+                        None
+                    }
                 };
+                let files = provider("builtin.files", search.include_files);
+                let contacts = provider("builtin.contacts", search.include_contacts && !is_path);
+                if files.is_none() && contacts.is_none() {
+                    return;
+                }
                 let limit = if is_path { 50 } else { 12 };
                 let debounce_ms = if is_path { 0 } else { 80 };
                 let stale = lane.cancellation();
@@ -285,9 +296,14 @@ impl BrainHost {
                     if cancelled() {
                         return;
                     }
-                    let Ok(rows) = plugin.search(&query, limit, &cancelled) else {
-                        return;
-                    };
+                    let mut rows = files.and_then(|p| p.search_root(&query, limit, &cancelled).ok())
+                        .unwrap_or_default();
+                    if let Some(contacts) = contacts
+                        && !cancelled()
+                        && let Ok(matches) = contacts.search(&query, 5, &cancelled)
+                    {
+                        rows.extend(matches);
+                    }
                     if cancelled() || rows.is_empty() {
                         return;
                     }

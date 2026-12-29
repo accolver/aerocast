@@ -193,6 +193,20 @@ fn snippet_launcher(
     std::sync::mpsc::Receiver<Update>,
     Arc<MockPlatformBackend>,
 ) {
+    snippet_launcher_options(text, paste, capture, write_unavailable, "")
+}
+
+fn snippet_launcher_options(
+    text: &str,
+    paste: bool,
+    capture: Option<ClipboardCapture>,
+    write_unavailable: bool,
+    options: &str,
+) -> (
+    BrainHost,
+    std::sync::mpsc::Receiver<Update>,
+    Arc<MockPlatformBackend>,
+) {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("snippets.toml");
     std::fs::write(
@@ -202,7 +216,7 @@ fn snippet_launcher(
     .unwrap();
     let config = AeroCastConfig::parse_for_profile(
         &format!(
-            "[clipboard]\nenabled=true\n[scripts]\ndirectories=[]\n[snippets]\nfile='{}'",
+            "[clipboard]\nenabled=true\n[scripts]\ndirectories=[]\n[snippets]\nfile='{}'\n{options}",
             file.display()
         ),
         OsProfile::LinuxX11,
@@ -252,6 +266,64 @@ fn snippet_launcher(
         sender,
     };
     (brain, updates, mock)
+}
+
+#[test]
+fn snippets_immediate_delay_is_cancelled_before_reading_and_respects_copy_only() {
+    let (mut brain, updates, mock) = snippet_launcher_options(
+        "test",
+        true,
+        None,
+        false,
+        "auto-expand=true\nexpand-trigger='immediate'\nword-boundary='word'\nexpand-delay-ms=70\npaste-on-expand=false",
+    );
+    brain.plugins.remove(&PluginId::new("builtin.files"));
+    brain.workers.expander = expander::AutoExpander::from_config(
+        brain.state.config(),
+        OsProfile::LinuxX11,
+        vec![(";sig".into(), "Signature".into())],
+    );
+    let snap = brain.state.snapshot();
+    let session_id = snap.session_id.unwrap();
+    let Some(ViewNode::List { frame_id, .. }) = snap.active_view else {
+        panic!()
+    };
+    let type_char = |c: char| UiIntent::EditQuery {
+        session_id,
+        frame_id,
+        panel: false,
+        insert: Some(c.to_string()),
+    };
+    for c in ";sigx".chars() {
+        brain.handle_intent(type_char(c));
+    }
+    assert!(updates.recv_timeout(Duration::from_millis(120)).is_err());
+    assert!(mock.clipboard.lock().unwrap().is_none());
+    let start = Instant::now();
+    for c in " ;sig".chars() {
+        brain.handle_intent(type_char(c));
+    }
+    for _ in 0..3 {
+        updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut brain);
+    }
+    assert!(start.elapsed() >= Duration::from_millis(70));
+    assert_eq!(mock.clipboard.lock().unwrap().as_deref(), Some("Signature"));
+    assert!(brain.state.is_visible());
+}
+
+#[test]
+fn snippets_delete_requires_confirmation_before_file_access() {
+    let (mut brain, _, _) = snippet_launcher("test", false, None, false);
+    assert!(matches!(
+        brain.run_command("builtin.snippets:hello#delete-snippet", None),
+        IpcResponse::Ok { .. }
+    ));
+    let snap = brain.state.snapshot();
+    assert!(snap.confirmation.is_some());
+    brain.handle_intent(UiIntent::Escape {
+        session_id: snap.session_id.unwrap(),
+    });
+    assert!(brain.state.snapshot().confirmation.is_none());
 }
 
 #[test]

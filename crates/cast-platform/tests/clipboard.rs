@@ -64,6 +64,7 @@ fn image_envelopes_round_trip_without_text_spoofing() {
 #[test]
 fn source_policy_trims_case_and_fails_closed_on_blank_identifiers() {
     let policy = Policy {
+        auto_ocr: true,
         epoch: 2,
         revision: 0,
         cap: 64,
@@ -78,6 +79,7 @@ fn source_policy_trims_case_and_fails_closed_on_blank_identifiers() {
 #[test]
 fn foreground_is_not_ownership_and_transitions_are_ambiguous() {
     let mut p = Policy {
+        auto_ocr: true,
         epoch: 0,
         revision: 0,
         cap: 16,

@@ -40,6 +40,7 @@ impl LauncherState {
             .unzip();
         self.next_view_gen += 1;
         *action_panel = Some(ActionPanelState {
+            recorder: None,
             revision: self.next_view_gen,
             system,
             filter_query: String::new(),

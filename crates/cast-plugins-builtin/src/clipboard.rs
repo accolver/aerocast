@@ -5,6 +5,27 @@ use url::Url;
 pub const ID: &str = "builtin.clipboard";
 pub struct Clipboard(pub bool);
 
+const COMMANDS: [(&str, &str, &str, &str); 3] = [
+    (
+        "history",
+        "Clipboard History",
+        "Search previous copies",
+        "open",
+    ),
+    (
+        "paste-next",
+        "Paste Next Clipboard Item",
+        "Step through history, newest first",
+        "paste-next",
+    ),
+    (
+        "reset-sequence",
+        "Reset Clipboard Sequence",
+        "Start again at the newest copy",
+        "reset-sequence",
+    ),
+];
+
 fn action(id: &str, title: &str, key: Option<&str>) -> ActionNode {
     ActionNode {
         id: ActionId(id.into()),
@@ -58,10 +79,7 @@ fn normalize_hex_color(input: &str) -> Option<String> {
             let r = b.next()? as char;
             let g = b.next()? as char;
             let bl = b.next()? as char;
-            Some(
-                format!("#{r}{r}{g}{g}{bl}{bl}")
-                    .to_ascii_uppercase(),
-            )
+            Some(format!("#{r}{r}{g}{g}{bl}{bl}").to_ascii_uppercase())
         }
         6 | 8 => Some(format!("#{}", hex[..6].to_ascii_uppercase())),
         _ => None,
@@ -147,8 +165,7 @@ fn is_color_string(s: &str) -> bool {
         .and_then(|rest| rest.strip_suffix(')'))
     {
         return split_color_args(inner).is_some_and(|(channels, alpha)| {
-            channels.iter().all(|c| is_valid_rgb_channel(c))
-                && alpha.is_none_or(is_valid_alpha)
+            channels.iter().all(|c| is_valid_rgb_channel(c)) && alpha.is_none_or(is_valid_alpha)
         });
     }
     if let Some(inner) = lower
@@ -228,17 +245,24 @@ impl BuiltinPlugin for Clipboard {
             ID,
             "Clipboard History",
             "Search encrypted clipboard history",
-            vec![CommandContribution {
-                id: "history".into(),
-                title: "Clipboard History".into(),
-                subtitle: None,
-                mode: CommandMode::View,
-                keywords: vec!["paste".into()],
-                prefix: None,
-                interval_secs: None,
-                arguments: vec![],
-                preferences: vec![],
-            }],
+            COMMANDS
+                .into_iter()
+                .map(|(id, title, _, _)| CommandContribution {
+                    id: id.into(),
+                    title: title.into(),
+                    subtitle: None,
+                    mode: if id == "history" {
+                        CommandMode::View
+                    } else {
+                        CommandMode::NoView
+                    },
+                    keywords: vec!["paste".into()],
+                    prefix: None,
+                    interval_secs: None,
+                    arguments: vec![],
+                    preferences: vec![],
+                })
+                .collect(),
         )
     }
 
@@ -250,18 +274,33 @@ impl BuiltinPlugin for Clipboard {
         if !self.0 {
             return vec![];
         }
-        vec![CatalogEntry {
-            stable_key: StableCommandKey::new(ID, "history"),
-            plugin_id: PluginId::new(ID),
-            title: "Clipboard History".into(),
-            subtitle: Some("Search previous copies".into()),
-            keywords: vec!["paste".into(), "copy".into()],
-            icon: IconSpec::Emoji("📋".into()),
-            category: "Utilities".into(),
-            priority: 5,
-            actions: vec![action("open", "Show Clipboard History", Some("Enter"))],
-            payload: BTreeMap::new(),
-        }]
+        COMMANDS
+            .into_iter()
+            .map(|(id, title, description, op)| CatalogEntry {
+                stable_key: StableCommandKey::new(ID, id),
+                plugin_id: PluginId::new(ID),
+                title: title.into(),
+                subtitle: Some(description.into()),
+                keywords: if id == "history" {
+                    vec!["paste".into(), "copy".into()]
+                } else {
+                    vec!["sequential paste".into()]
+                },
+                icon: IconSpec::Emoji("📋".into()),
+                category: "Utilities".into(),
+                priority: if id == "history" { 5 } else { 3 },
+                actions: vec![action(
+                    op,
+                    if op == "open" {
+                        "Show Clipboard History"
+                    } else {
+                        title
+                    },
+                    Some("Enter"),
+                )],
+                payload: BTreeMap::new(),
+            })
+            .collect()
     }
 
     fn execute(
@@ -310,9 +349,25 @@ pub fn row_with_default(
     pinned: bool,
     copy_default: bool,
 ) -> ListItem {
+    history_row(uid, preview, source, epoch, pinned, copy_default, true)
+}
+
+pub fn history_row(
+    uid: [u8; 16],
+    preview: &str,
+    source: Option<&str>,
+    epoch: i64,
+    pinned: bool,
+    copy_default: bool,
+    recognize_types: bool,
+) -> ListItem {
     let id = format!("{:032x}", u128::from_be_bytes(uid));
     let timestamp = format_timestamp_in_tz(epoch, jiff::tz::TimeZone::system());
-    let kind = classify_preview(preview);
+    let kind = if recognize_types || preview.starts_with("\0PNG ") {
+        classify_preview(preview)
+    } else {
+        "text"
+    };
     let image = kind == "image";
     let mut actions = if copy_default {
         vec![
@@ -406,15 +461,17 @@ mod tests {
         let epoch = 1_700_000_000;
         let mst = jiff::tz::TimeZone::fixed(jiff::tz::offset(-7));
         assert_eq!(format_timestamp_in_tz(epoch, mst), "2023-11-14 15:13");
-        let ist = jiff::tz::TimeZone::fixed(
-            jiff::tz::Offset::from_seconds(5 * 3600 + 1800).unwrap(),
-        );
+        let ist =
+            jiff::tz::TimeZone::fixed(jiff::tz::Offset::from_seconds(5 * 3600 + 1800).unwrap());
         assert_eq!(format_timestamp_in_tz(epoch, ist), "2023-11-15 03:43");
 
         let item = row([0x11; 16], "hello", Some("Safari"), epoch, false);
         let subtitle = item.subtitle.expect("subtitle");
         assert!(subtitle.starts_with("Safari · "), "got {subtitle}");
-        assert!(!subtitle.contains("UTC"), "unexpected UTC suffix: {subtitle}");
+        assert!(
+            !subtitle.contains("UTC"),
+            "unexpected UTC suffix: {subtitle}"
+        );
         let expected = format_timestamp_in_tz(epoch, jiff::tz::TimeZone::system());
         assert_eq!(subtitle.strip_prefix("Safari · "), Some(expected.as_str()));
 
@@ -494,8 +551,25 @@ mod tests {
             }
         );
 
-        let link = row([0x03; 16], "https://docs.rs/gpui/latest/", Some("Arc"), epoch, false);
+        let link = row(
+            [0x03; 16],
+            "https://docs.rs/gpui/latest/",
+            Some("Arc"),
+            epoch,
+            false,
+        );
         assert_eq!(link.icon, IconSpec::Emoji("🔗".into()));
+        let plain = history_row(
+            [0x03; 16],
+            "https://docs.rs/gpui/latest/",
+            None,
+            epoch,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(plain.icon, IconSpec::Emoji("📋".into()));
+        assert!(plain.accessories.is_empty());
         assert_eq!(
             link.accessories,
             vec![Accessory {

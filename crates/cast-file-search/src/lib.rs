@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
 //! Bounded native adapters. Called only on the daemon's search thread.
-use cast_platform::{MAX_SEARCH_QUERY_BYTES, PlatformError, valid_file_search_path};
+use cast_platform::{
+    FileSearchOptions, MAX_SEARCH_QUERY_BYTES, PlatformError, valid_file_search_path,
+};
 use std::{collections::HashSet, path::Path, process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command};
 
@@ -23,8 +25,11 @@ fn validate(query: &str, limit: usize, cancelled: &dyn Fn() -> bool) -> Result<(
     Ok(())
 }
 
-fn fd(binary: &str, query: &str, home: &Path) -> Command {
+fn fd(binary: &str, query: &str, options: &FileSearchOptions) -> Command {
     let mut cmd = Command::new(binary);
+    if options.show_hidden {
+        cmd.arg("--hidden");
+    }
     cmd.args([
         "--fixed-strings",
         "--full-path",
@@ -37,7 +42,7 @@ fn fd(binary: &str, query: &str, home: &Path) -> Command {
         "--",
         query,
     ])
-    .arg(home);
+    .args(&options.scopes);
     cmd
 }
 
@@ -78,6 +83,16 @@ pub fn browse_path(
     limit: usize,
     cancelled: &dyn Fn() -> bool,
 ) -> Results {
+    browse_with_options(query, home, limit, cancelled, &FileSearchOptions::default())
+}
+
+fn browse_with_options(
+    query: &str,
+    home: Option<&Path>,
+    limit: usize,
+    cancelled: &dyn Fn() -> bool,
+    options: &FileSearchOptions,
+) -> Results {
     validate(query, limit, cancelled)?;
     let Some(expanded) = expand_tilde(query, home) else {
         return Ok(Vec::new());
@@ -106,6 +121,9 @@ pub fn browse_path(
         }
     };
 
+    if !options.allows(&dir, true) {
+        return Ok(Vec::new());
+    }
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Ok(Vec::new());
     };
@@ -128,7 +146,7 @@ pub fn browse_path(
         let Some(name) = name_os.to_str() else {
             continue;
         };
-        if !show_hidden && name.starts_with('.') {
+        if !show_hidden && !options.show_hidden && name.starts_with('.') {
             continue;
         }
         let name_lower = name.to_lowercase();
@@ -143,7 +161,10 @@ pub fn browse_path(
         let Some(path_str) = path.to_str() else {
             continue;
         };
-        if !valid_file_search_path(path_str) || !seen.insert(path_str.to_owned()) {
+        if !valid_file_search_path(path_str)
+            || !options.allows(&path, true)
+            || !seen.insert(path_str.to_owned())
+        {
             continue;
         }
         let is_dir = entry
@@ -163,26 +184,55 @@ pub fn browse_path(
 }
 
 pub fn linux(query: &str, home: &Path, limit: usize, cancelled: &dyn Fn() -> bool) -> Results {
+    linux_with_options(query, home, limit, cancelled, &FileSearchOptions::default())
+}
+
+pub fn linux_with_options(
+    query: &str,
+    home: &Path,
+    limit: usize,
+    cancelled: &dyn Fn() -> bool,
+    options: &FileSearchOptions,
+) -> Results {
     validate(query, limit, cancelled)?;
     if !home.is_absolute() || home.parent().is_none() {
         return Err(failed());
     }
     if is_path_query(query) {
-        return browse_path(query, Some(home), limit, cancelled);
+        return browse_with_options(query, Some(home), limit, cancelled, options);
+    }
+    let mut options = options.clone();
+    if options.scopes.is_empty() {
+        options.scopes.push(home.into());
+    }
+    if options
+        .scopes
+        .iter()
+        .any(|p| !p.is_absolute() || p.parent().is_none())
+    {
+        return Err(failed());
     }
     for binary in ["/usr/bin/fd", "/usr/bin/fdfind"] {
         if Path::new(binary).is_file() {
-            return run(fd(binary, query, home), limit, cancelled);
+            return collect_filtered(
+                fd(binary, query, &options),
+                limit,
+                cancelled,
+                None,
+                &options,
+            );
         }
     }
-    run(find(query, home), limit, cancelled)
+    collect_filtered(find(query, &options), limit, cancelled, None, &options)
 }
 
-fn find(query: &str, home: &Path) -> Command {
+fn find(query: &str, options: &FileSearchOptions) -> Command {
     let mut cmd = Command::new("/usr/bin/find");
-    cmd.arg("-H")
-        .arg(home)
-        .args(["-mindepth", "1", "-name", ".*", "-prune", "-o", "-ipath"])
+    cmd.arg("-H").args(&options.scopes).args(["-mindepth", "1"]);
+    if !options.show_hidden {
+        cmd.args(["-name", ".*", "-prune", "-o"]);
+    }
+    cmd.arg("-ipath")
         .arg(format!("*{}*", escaped(query, r"\*?[]")))
         .arg("-print0");
     cmd
@@ -190,18 +240,20 @@ fn find(query: &str, home: &Path) -> Command {
 
 #[cfg(test)]
 fn spotlight(name: &str) -> Command {
-    spotlight_in(name, None)
+    spotlight_in(name, None, false)
 }
 
-fn spotlight_in(name: &str, scope: Option<&Path>) -> Command {
+fn spotlight_in(name: &str, scope: Option<&Path>, contents: bool) -> Command {
     let mut cmd = Command::new("/usr/bin/mdfind");
     if let Some(dir) = scope {
         cmd.arg("-onlyin").arg(dir);
     }
-    cmd.arg("-0").arg(format!(
-        r#"kMDItemFSName == "*{}*"cd"#,
-        escaped(name, "\\\"*?")
-    ));
+    let term = escaped(name, "\\\"*?");
+    let mut predicate = format!(r#"kMDItemFSName == "*{term}*"cd"#);
+    if contents {
+        predicate.push_str(&format!(r#" || kMDItemTextContent == "*{term}*"cd"#));
+    }
+    cmd.arg("-0").arg(predicate);
     cmd
 }
 
@@ -256,27 +308,36 @@ pub(crate) fn rank_search_paths(
                 0
             } else if file_name.starts_with(&needle) {
                 1
-            } else {
+            } else if file_name.contains(&needle) {
                 2
+            } else {
+                3
             };
             let depth = path.bytes().filter(|&b| b == b'/').count();
             let lower = path.to_lowercase();
             (tier, name_rank, depth, lower, path)
         })
         .collect();
-    ranked.sort_by(|a, b| {
-        (a.0, a.1, a.2, &a.3, &a.4).cmp(&(b.0, b.1, b.2, &b.3, &b.4))
-    });
+    ranked.sort_by(|a, b| (a.0, a.1, a.2, &a.3, &a.4).cmp(&(b.0, b.1, b.2, &b.3, &b.4)));
     ranked.into_iter().take(limit).map(|r| r.4).collect()
 }
 
 pub fn macos(query: &str, limit: usize, cancelled: &dyn Fn() -> bool) -> Results {
+    macos_with_options(query, limit, cancelled, &FileSearchOptions::default())
+}
+
+pub fn macos_with_options(
+    query: &str,
+    limit: usize,
+    cancelled: &dyn Fn() -> bool,
+    options: &FileSearchOptions,
+) -> Results {
     validate(query, limit, cancelled)?;
     let home = std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
         .filter(|h| h.is_absolute() && h.parent().is_some());
     if is_path_query(query) {
-        return browse_path(query, home.as_deref(), limit, cancelled);
+        return browse_with_options(query, home.as_deref(), limit, cancelled, options);
     }
     // Spotlight does not index kMDItemPath for predicates. Narrow by basename,
     // then check path-qualified input before counting a result.
@@ -286,18 +347,29 @@ pub fn macos(query: &str, limit: usize, cancelled: &dyn Fn() -> bool) -> Results
         return Ok(Vec::new());
     }
     let path_filter = query.contains('/').then(|| query.to_lowercase());
+    let contents = options.search_contents && path_filter.is_none();
     let candidate_cap = (limit.saturating_mul(10)).clamp(150, 400);
     let mut collected = Vec::new();
     let mut seen = HashSet::new();
 
     // Search inside $HOME first so user files are never crowded out by /System or /Library.
     // Propagate errors/cancellations immediately instead of spawning a second 5s mdfind.
-    if let Some(h) = home.as_deref() {
-        let home_hits = collect(
-            spotlight_in(name, Some(h)),
+    let scopes = if options.scopes.is_empty() {
+        home.as_slice()
+    } else {
+        &options.scopes
+    };
+    let start = std::time::Instant::now();
+    for h in scopes {
+        if collected.len() >= candidate_cap {
+            break;
+        }
+        let home_hits = collect_filtered(
+            spotlight_in(name, Some(h), contents),
             candidate_cap,
-            cancelled,
+            &|| cancelled() || start.elapsed() >= Duration::from_secs(5),
             path_filter.as_deref(),
+            options,
         )?;
         for p in home_hits {
             if seen.insert(p.clone()) {
@@ -311,12 +383,13 @@ pub fn macos(query: &str, limit: usize, cancelled: &dyn Fn() -> bool) -> Results
     }
 
     // Only fall back to global Spotlight if $HOME did not already satisfy `limit`.
-    if collected.len() < limit {
-        match collect(
-            spotlight_in(name, None),
+    if options.scopes.is_empty() && collected.len() < limit {
+        match collect_filtered(
+            spotlight_in(name, None, contents),
             candidate_cap,
             cancelled,
             path_filter.as_deref(),
+            options,
         ) {
             Ok(global_hits) => {
                 for p in global_hits {
@@ -336,6 +409,7 @@ pub fn macos(query: &str, limit: usize, cancelled: &dyn Fn() -> bool) -> Results
     Ok(rank_search_paths(collected, name, home.as_deref(), limit))
 }
 
+#[cfg(test)]
 fn run(cmd: Command, limit: usize, cancelled: &dyn Fn() -> bool) -> Results {
     collect(cmd, limit, cancelled, None)
 }
@@ -360,11 +434,31 @@ async fn reap(wait: impl Future<Output = ()> + Send + 'static) {
     let _ = tokio::time::timeout(Duration::from_millis(100), tokio::spawn(wait)).await;
 }
 
+#[cfg(test)]
 fn collect(
+    cmd: Command,
+    limit: usize,
+    cancelled: &dyn Fn() -> bool,
+    filter: Option<&str>,
+) -> Results {
+    collect_filtered(
+        cmd,
+        limit,
+        cancelled,
+        filter,
+        &FileSearchOptions {
+            show_hidden: true,
+            ..Default::default()
+        },
+    )
+}
+
+fn collect_filtered(
     mut cmd: Command,
     limit: usize,
     cancelled: &dyn Fn() -> bool,
     filter: Option<&str>,
+    options: &FileSearchOptions,
 ) -> Results {
     static CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
     let is_find = cmd.as_std().get_program() == "/usr/bin/find";
@@ -407,6 +501,7 @@ fn collect(
                     }
                     if let Ok(path) = std::str::from_utf8(&record)
                         && valid_file_search_path(path)
+                        && options.allows(Path::new(path), false)
                         && filter.is_none_or(|q| path.to_lowercase().contains(q))
                         && seen.insert(path.to_owned()) {
                         paths.push(path.to_owned());
@@ -445,10 +540,13 @@ fn stalled_reapers_keep_their_capacity_until_completion() {
         reap(async move {
             let _ = wait.await;
             drop(permit);
-        }).await;
+        })
+        .await;
         assert!(capacity.try_acquire().is_err());
         release.send(()).unwrap();
         let _permit = tokio::time::timeout(Duration::from_secs(1), capacity.acquire())
-            .await.unwrap().unwrap();
+            .await
+            .unwrap()
+            .unwrap();
     });
 }

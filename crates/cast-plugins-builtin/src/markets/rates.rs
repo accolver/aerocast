@@ -14,6 +14,8 @@ struct Snapshot {
 #[derive(Default)]
 struct State {
     mode: String,
+    font_px: Option<u16>,
+    disable_crypto: bool,
     loaded: OnceLock<Option<PathBuf>>,
     snapshot: Mutex<Snapshot>,
 }
@@ -75,14 +77,25 @@ fn write(path: &Path, data: &Value) -> std::io::Result<()> {
 }
 
 impl Rates {
-    pub(super) fn new(mode: &str) -> Self {
-        if !matches!(mode, "daily" | "manual") {
-            return Self::default();
-        }
+    pub(super) fn configured(config: &AeroCastConfig) -> Self {
+        let mode = config.search.currency_refresh.as_str();
+        let prefs = config.plugin_overrides.get("builtin.calc");
         let rates = Self(Arc::new(State {
-            mode: mode.into(),
+            mode: if matches!(mode, "daily" | "manual") {
+                mode.into()
+            } else {
+                String::new()
+            },
+            font_px: prefs
+                .and_then(|p| p.preferences.get("rem-base"))
+                .and_then(|s| s.parse().ok())
+                .filter(|n| (1..=512).contains(n)),
+            disable_crypto: !config.is_plugin_enabled("builtin.stocks"),
             ..State::default()
         }));
+        if !rates.enabled() {
+            return rates;
+        }
         let loader = rates.clone();
         let _ = std::thread::Builder::new()
             .name("fx-cache".into())
@@ -199,7 +212,7 @@ impl Rates {
     pub fn eval(
         &self,
         query: &str,
-        wall_now: SimWallTime,
+        _wall_now: SimWallTime,
         default: &str,
     ) -> Option<cast_calc::CalcResult> {
         let input = query.trim();
@@ -207,15 +220,20 @@ impl Rates {
             return None;
         }
         let snapshot = self.0.snapshot.lock().unwrap();
-        if let Some(answer) =
-            crypto(input, default, &snapshot).or_else(|| snapshot.table.eval(input, default))
+        if let Some(answer) = (if self.0.disable_crypto {
+            None
+        } else {
+            crypto(input, default, &snapshot)
+        })
+        .or_else(|| snapshot.table.eval(input, default))
         {
             return Some(answer);
         }
         drop(snapshot);
         // A conversion that overflowed using current rates must not silently
         // retry against the older, bundled table.
-        cast_calc::eval_with_currency(query, wall_now, default).filter(|r| r.category != "Currency")
+        cast_calc::eval_with_defaults(query, default, self.0.font_px.unwrap_or(16))
+            .filter(|r| r.category != "Currency")
     }
 }
 

@@ -11,6 +11,9 @@
 
 #[cfg(target_os = "linux")]
 mod desktop;
+#[cfg(target_os = "macos")]
+#[path = "mac_desktop.rs"]
+mod desktop;
 mod expander;
 mod extension_watch;
 mod extensions;
@@ -64,7 +67,7 @@ fn error(code: &str, message: &str) -> IpcResponse {
 
 impl BrainHost {
     fn apply_theme(&self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         desktop::apply(self);
         let config = self.state.config();
         let prefs = config
@@ -76,7 +79,10 @@ impl BrainHost {
                     .is_active(&PluginId::new("builtin.themes"))
             })
             .map(|p| &p.preferences);
+        self.mailbox
+            .set_navigation(config.general.navigation_mode, config.general.page_navigation);
         self.mailbox.set_theme(&config.general.theme, prefs);
+        self.mailbox.set_keyboard_preferences(&config.general);
     }
 
     fn now_monotonic(&self) -> SimInstant {
@@ -144,13 +150,14 @@ impl BrainHost {
         }) else {
             return;
         };
-        if format_numbers {
-            for (id, answer) in &mut results {
-                if matches!(
-                    id.as_str(),
-                    "builtin.calc" | "builtin.math" | "builtin.calc-history"
-                ) && let Some(answer) = answer
-                {
+        for (id, answer) in &mut results {
+            if matches!(
+                id.as_str(),
+                "builtin.calc" | "builtin.math" | "builtin.calc-history"
+            ) && let Some(answer) = answer
+            {
+                cast_plugins_builtin::style_calculation(self.state.config(), answer);
+                if format_numbers {
                     cast_plugins_builtin::format_answer(self.state.config(), answer);
                 }
             }
@@ -159,6 +166,10 @@ impl BrainHost {
     }
 
     fn handle_intent(&mut self, intent: UiIntent) {
+        // Repeated Return must not cancel an in-flight POST and start another.
+        if self.workers.repeats_todoist_submit(&intent) {
+            return;
+        }
         self.workers.revoke_activation();
         if self.script_modal() && !matches!(intent, UiIntent::BlurHide) {
             return;
@@ -166,11 +177,11 @@ impl BrainHost {
         let now = self.now_monotonic();
         let wall = self.now_wall();
         let previous = self.state.active_root_query().map(|(t, _)| t);
-        // Only a typed Space in the root search can trigger expansion. Programmatic
+        // Only a single typed character in root search can trigger expansion. Programmatic
         // queries (including deep links) must never read or replace the clipboard.
         let expand = matches!(&intent, UiIntent::EditQuery {
             panel: false, insert: Some(text), ..
-        } if text == " ");
+        } if text.chars().count() == 1 && (text == " " || self.state.config().snippets.expand_trigger == "immediate"));
         let effects = self.state.handle_intent(intent, now, wall);
         if self.state.active_root_query().map(|(t, _)| t) != previous {
             if expand
@@ -182,10 +193,10 @@ impl BrainHost {
                 && let Some(body) = self
                     .workers
                     .expander
-                    .launcher_match(query, self.state.snippet_origin())
+                    .launcher_match(query, self.state.snippet_origin(), &self.state.config().snippets)
             {
                 self.workers.sync_ticket(self.state.active_action_ticket());
-                self.expand_template(body);
+                self.expand_keyword(body);
             } else {
                 self.evaluate_inline_providers();
             }
@@ -695,14 +706,24 @@ fn index_catalog_with_snippets(
         let entries = extensions::catalog_entries_for_manifest(&manifest);
         state.set_plugin_entries(&manifest.id, entries, SimWallTime(0))?;
     }
+    if let Some(settings) = plugins.get_mut(&PluginId::new("builtin.settings")) {
+        let settings = Arc::get_mut(settings).expect("unpublished provider");
+        for plugin in state.plugins().iter().filter(|p| !p.manifest.id.is_builtin()) {
+            settings.register_extension_setting(
+                &plugin.manifest,
+                plugin.enabled,
+                state.plugins().is_active(&plugin.manifest.id),
+            );
+        }
+        settings.set_shortcut_targets(&mut state.root_catalog_entries().filter(|e| !e.actions.is_empty()));
+    }
     if let Some(editor) = plugins.get_mut(&PluginId::new("builtin.shortcuts")) {
         Arc::get_mut(editor)
             .expect("unpublished provider")
             .set_shortcut_targets(
                 &mut state
-                    .root_catalog_entries()
-                    .filter(|e| !e.actions.is_empty())
-                    .map(|e| (&e.stable_key, e.title.as_str())),
+                    .catalog_entries()
+                    .filter(|e| !e.actions.is_empty()),
             );
     }
     Ok((state, plugins))
@@ -803,7 +824,9 @@ fn dispatch(
                 status["hotkeys_active"] = hotkeys::linux::active().into();
                 status
             };
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "macos")]
+            let desktop = desktop::status();
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let desktop = serde_json::Value::Null;
             let capabilities = backend.capabilities();
             sender.request(move |brain| IpcResponse::Ok {
@@ -830,7 +853,14 @@ fn dispatch(
             } else {
                 None
             };
-            sender.request(move |brain| brain.handle_ipc(req, origin, profile))
+            sender.request(move |brain| {
+                if let IpcRequest::RunCommand { stable_key, .. } = &req
+                    && brain.private_history_command(stable_key)
+                {
+                    return error("unavailable", "Clipboard actions require interactive activation");
+                }
+                brain.handle_ipc(req, origin, profile)
+            })
         }
     }
 }

@@ -4,7 +4,7 @@ type Callback = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 struct Binding {
     reference: EventHotKeyRef,
-    command: bool,
+    command: Option<CommandHotkey>,
     callback: Callback,
 }
 
@@ -52,43 +52,66 @@ extern "C" fn hotkey_trampoline(
     .unwrap_or(UNHANDLED)
 }
 
-/// Replace only command bindings. Unique ids make trailing events from old
-/// registrations harmless, even after assigning their chord to another command.
+/// Acquire replacements before releasing obsolete handles. Callbacks carry
+/// both the physical chord and its owner across the main-thread/daemon hop.
 pub fn replace_command_hotkeys(
-    chords: Vec<String>,
-    trigger: impl Fn(String) + Send + Sync + 'static,
+    configured: std::collections::BTreeMap<String, String>,
+    available: HashSet<String>,
+    trigger: impl Fn(CommandHotkey) + Send + Sync + 'static,
     failed: impl Fn(String) + Send + Sync + 'static,
 ) {
     use std::sync::Arc;
     let trigger = Arc::new(trigger);
     let apply = move || {
-        let removed: Vec<EventHotKeyRef> = BINDINGS.with(|map| {
-            let mut map = map.borrow_mut();
+        let previous = BINDINGS.with(|map| {
+            map.borrow()
+                .values()
+                .filter_map(|b| {
+                    let key = b.command.as_ref()?;
+                    Some((key.chord.clone(), key.clone()))
+                })
+                .collect()
+        });
+        let callback = |key: CommandHotkey| -> Callback {
+            let send = trigger.clone();
+            Arc::new(move || send(key.clone()))
+        };
+        let (active, mut failures) = hotkey_policy::reconcile(
+            &previous,
+            &configured,
+            |key| available.contains(key),
+            |key| {
+                install(&key.chord, Some(key.clone()), callback(key.clone()))
+                    .map_err(|e| e.to_string())
+            },
+        );
+        let removed = BINDINGS.with(|map| {
             let mut refs = Vec::new();
-            map.retain(|_, binding| {
-                if !binding.command {
+            map.borrow_mut().retain(|_, binding| {
+                let Some(old) = &mut binding.command else {
+                    return true;
+                };
+                if let Some(key) = active.get(&old.chord) {
+                    if old != key {
+                        old.clone_from(key);
+                        binding.callback = callback(key.clone());
+                    }
                     return true;
                 }
-                refs.push(binding.reference);
+                refs.push((old.chord.clone(), binding.reference));
                 false
             });
             refs
         });
-        for reference in removed {
+        for (chord, reference) in removed {
             // SAFETY: these handles are live and owned by the main thread.
             let status = unsafe { UnregisterEventHotKey(reference) };
             if status != 0 {
-                failed(format!(
-                    "UnregisterEventHotKey failed with OSStatus {status}"
-                ));
+                failures.push(format!("{chord}: unregister failed with OSStatus {status}"));
             }
         }
-        for spec in &chords {
-            let chord = spec.clone();
-            let send = trigger.clone();
-            if let Err(error) = install(spec, true, Arc::new(move || send(chord.clone()))) {
-                failed(error.to_string());
-            }
+        if !failures.is_empty() {
+            failed(failures.join("; "));
         }
     };
     if MainThreadMarker::new().is_some() {

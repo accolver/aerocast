@@ -186,7 +186,7 @@ impl LauncherState {
     /// Commit a fully indexed configuration without resetting live clocks,
     /// session IDs, lock state or accumulated frecency.
     pub fn install_catalog(&mut self, staged: Self, now: SimInstant, wall: SimWallTime) {
-        let settings = self.settings_position();
+        let settings = self.settings_positions();
         let origin = match &self.overlay {
             OverlayState::Visible { origin_app, .. } => Some(origin_app.clone()),
             _ => None,
@@ -196,6 +196,7 @@ impl LauncherState {
         if self.config.clipboard != staged.config.clipboard {
             self.clipboard_index.clear();
         }
+        self.search_history = None;
         self.config = staged.config;
         self.plugins = staged.plugins;
         self.entries = staged.entries;
@@ -206,8 +207,8 @@ impl LauncherState {
         self.hud = None;
         if let Some(origin) = origin {
             self.show(origin, now, wall);
-            if let Some((placeholder, key)) = settings {
-                self.restore_settings(placeholder, key);
+            for position in settings {
+                self.restore_settings(position);
             }
         }
     }

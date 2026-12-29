@@ -19,7 +19,7 @@ cast-platform.workspace = true
 cast-plugin-api.workspace = true
 cast-protocol.workspace = true
 cast-script.workspace = true
-cast-storage.workspace = true
+cast-storage = { workspace = true, features = ["system-keychain"] }
 blake3.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -29,6 +29,7 @@ serde.workspace = true
 toml.workspace = true
 tracing.workspace = true
 unicode-segmentation = "1"
+zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["process", "fs"] }

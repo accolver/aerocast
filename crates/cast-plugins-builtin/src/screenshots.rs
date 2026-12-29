@@ -2,6 +2,7 @@
 use super::*;
 use cast_platform::OsProfile;
 
+mod gallery;
 #[cfg(unix)]
 mod native;
 
@@ -30,10 +31,10 @@ const COMMANDS: &[(&str, &str, &str)] = &[
 ];
 
 pub(super) fn plugin(
-    _config: &AeroCastConfig,
+    config: &AeroCastConfig,
     backend: Arc<dyn PlatformBackend>,
 ) -> Box<dyn BuiltinPlugin> {
-    Box::new(Screenshots(backend))
+    Box::new(Screenshots(backend, gallery::Gallery::new(config)))
 }
 
 /// Run local OCR directly on raw PNG image bytes (used by Clipboard History image OCR).
@@ -56,7 +57,7 @@ pub fn ocr_png_bytes(
     }
 }
 
-struct Screenshots(Arc<dyn PlatformBackend>);
+struct Screenshots(Arc<dyn PlatformBackend>, gallery::Gallery);
 
 impl BuiltinPlugin for Screenshots {
     fn manifest(&self) -> PluginManifest {
@@ -77,6 +78,15 @@ impl BuiltinPlugin for Screenshots {
             }],
         );
         manifest.capabilities.clipboard_write = true;
+        manifest.preferences = settings::media::specs(ID);
+        manifest.commands.push(gallery::command());
+        manifest.capabilities.filesystem_read = self
+            .1
+            .scopes
+            .iter()
+            .flatten()
+            .map(|p| p.display().to_string())
+            .collect();
         manifest.capabilities.filesystem_write = vec!["Pictures/AeroCast".into()];
         let tools: &[&str] = match self.0.profile() {
             OsProfile::Macos => &["screencapture", "open", "osascript"],
@@ -122,7 +132,37 @@ impl BuiltinPlugin for Screenshots {
                 }],
                 payload: BTreeMap::new(),
             })
+            .chain([gallery::root()])
             .collect()
+    }
+
+    fn search_on_empty(&self) -> bool {
+        true
+    }
+
+    fn search_filter(&self) -> Option<cast_protocol::ListFilter> {
+        Some(self.1.filter())
+    }
+
+    fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<CatalogEntry>, String> {
+        self.search_with_filter(query, None, limit, cancelled)
+    }
+
+    fn search_with_filter(
+        &self,
+        query: &str,
+        filter: Option<&str>,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<CatalogEntry>, String> {
+        self.1.search(query, filter, limit, &|| {
+            cancelled() || self.0.is_session_locked()
+        })
     }
 
     fn dismiss_before_execute(
@@ -152,6 +192,12 @@ impl BuiltinPlugin for Screenshots {
         _text: Option<&str>,
         cancelled: &dyn Fn() -> bool,
     ) -> PluginActionOutcome {
+        if key == &StableCommandKey::new(ID, "gallery")
+            && !cancelled()
+            && !self.0.is_session_locked()
+        {
+            return self.1.execute(action, payload);
+        }
         let Some(id) = key
             .command_id()
             .filter(|&id| key.plugin_id() == Some(ID) && COMMANDS.iter().any(|cmd| cmd.0 == id))
@@ -179,7 +225,10 @@ mod tests {
     #[test]
     fn rejects_untrusted_or_stale_capture_requests() {
         let backend = Arc::new(MockPlatformBackend::default());
-        let plugin = Screenshots(backend.clone());
+        let plugin = plugin(
+            &AeroCastConfig::default_for_profile(OsProfile::Macos),
+            backend.clone(),
+        );
         let key = StableCommandKey::new(ID, "screen");
         let empty = BTreeMap::new();
         let forged = BTreeMap::from([("path".into(), "/tmp/injected".into())]);

@@ -6,6 +6,7 @@ use zeroize::Zeroizing;
 
 #[derive(Clone)]
 pub struct Policy {
+    pub auto_ocr: bool,
     pub epoch: u64,
     pub revision: u64,
     pub cap: usize,

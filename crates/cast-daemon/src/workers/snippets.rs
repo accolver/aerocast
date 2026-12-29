@@ -28,6 +28,40 @@ impl BrainHost {
         }
     }
 
+    pub(crate) fn expand_keyword(&mut self, template: String) {
+        let delay = self.state.config().snippets.expand_delay_ms;
+        if delay == 0 {
+            self.expand_template(template);
+            return;
+        }
+        let Some((ticket, _)) = self.state.active_root_query() else {
+            return;
+        };
+        let cancelled = self.action_cancellation(true);
+        let sender = self.sender.clone();
+        let deadline = Instant::now() + Duration::from_millis(delay.into());
+        // Defer even clipboard and selection reads. Reuse the bounded lane and
+        // release it promptly if the user continues typing.
+        Self::schedule(&mut self.state, &self.workers.actions, move || {
+            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                if cancelled() {
+                    return;
+                }
+                std::thread::sleep(left.min(Duration::from_millis(10)));
+            }
+            if !cancelled() {
+                let _ = sender.tx.send(Box::new(move |brain| {
+                    if !cancelled()
+                        && brain.state.active_root_query().map(|(t, _)| t) == Some(ticket)
+                    {
+                        brain.expand_template(template);
+                        brain.publish_snapshot();
+                    }
+                }));
+            }
+        });
+    }
+
     pub(crate) fn expand_template(&mut self, template: String) {
         let Some((ticket, _)) = self.state.active_root_query() else {
             return;
@@ -120,10 +154,11 @@ impl BrainHost {
             .arm_paste_echo(nonce, &text, self.now_monotonic());
         // The platform paste contract cannot reposition the caret. Preserve
         // that instruction in the copy HUD for non-terminal cursor markers.
-        let origin = self
-            .state
-            .paste_origin()
-            .filter(|app| cursor_left == 0 && app.pid != std::process::id());
+        let origin = self.state.paste_origin().filter(|app| {
+            self.state.config().snippets.paste_on_expand
+                && cursor_left == 0
+                && app.pid != std::process::id()
+        });
         let backend = self.backend.clone();
         let sender = self.sender.clone();
         let cancelled = self.action_cancellation(true);

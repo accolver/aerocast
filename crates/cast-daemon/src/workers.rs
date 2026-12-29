@@ -1,6 +1,8 @@
 //! Bounded queues. Only the Brain thread owns and mutates LauncherState.
 #[cfg(test)]
 mod emoji_test;
+#[cfg(test)]
+mod todoist_test;
 mod snippets;
 use super::*;
 mod search;
@@ -162,6 +164,11 @@ impl BrainSender {
         });
     }
 
+    #[cfg(test)]
+    pub(super) fn simulate_awake(&self) {
+        self.monitored.store(true, Ordering::Release);
+    }
+
     fn power_event(
         &self,
         event: cast_platform::SleepEvent,
@@ -244,6 +251,7 @@ pub(super) struct Workers {
     pub(super) extension_watch: Option<Arc<()>>,
     pub(crate) expander: expander::AutoExpander,
     actions: SyncSender<Job>,
+    pending_todoist: std::sync::Weak<(cast_protocol::SessionId, cast_protocol::FrameId)>,
     inline: SyncSender<Job>,
     clipboard: SyncSender<Job>,
     storage: SyncSender<Job>,
@@ -279,6 +287,7 @@ impl Workers {
             extension_watch: None,
             expander: expander::AutoExpander::disabled(),
             actions: lane(),
+            pending_todoist: Default::default(),
             inline: bounded_lane(1),
             clipboard: lane(),
             storage,
@@ -290,6 +299,11 @@ impl Workers {
 
     pub fn invalidate(&self) {
         self.revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn repeats_todoist_submit(&self, intent: &UiIntent) -> bool {
+        matches!(intent, UiIntent::FormSubmit { session_id, frame_id }
+            if self.pending_todoist.upgrade().is_some_and(|pending| *pending == (*session_id, *frame_id)))
     }
 
     pub fn revoke_activation(&self) {
@@ -482,6 +496,13 @@ impl BrainHost {
                     let Some(session_id) = self.state.snapshot().session_id else {
                         continue;
                     };
+                    // The queued job owns this guard through result delivery.
+                    // Cancellation and queue rejection release it on drop.
+                    let pending = (plugin_id.as_str() == "builtin.todoist").then(|| {
+                        let guard = Arc::new((session_id, frame_id));
+                        self.workers.pending_todoist = Arc::downgrade(&guard);
+                        guard
+                    });
                     let cancelled = self.action_cancellation(true);
                     let sender = self.sender.clone();
                     let backend = self.backend.clone();
@@ -521,6 +542,7 @@ impl BrainHost {
                             };
                         }
                         let _ = sender.tx.send(Box::new(move |brain| {
+                            let _pending = pending;
                             if cancelled()
                                 || !brain.state.same_frame(ticket)
                                 || !brain.state.plugins().is_active(&plugin_id)
@@ -685,6 +707,17 @@ impl BrainHost {
                         continue;
                     }
                     if payload.is_empty()
+                        && stable_key.as_str() == "builtin.todoist:quick-add"
+                        && plugin_id.as_str() == "builtin.todoist"
+                        && action_id.0 == "open"
+                    {
+                        // Pure form metadata: publish the input in the first snapshot,
+                        // even when the action worker is busy with another request.
+                        let (title, label, fields) = cast_plugins_builtin::todoist_quick_add_form();
+                        self.state.push_form_view(plugin_id, stable_key, title, label, fields);
+                        continue;
+                    }
+                    if payload.is_empty()
                         && let Some(placeholder) = plugin.search_placeholder(&stable_key, &action_id.0)
                     {
                         self.state.push_search_view(plugin_id, placeholder.into(), plugin.search_on_empty());
@@ -719,7 +752,11 @@ impl BrainHost {
                         continue;
                     }
                     let detail_target = self.state.active_detail_target();
-                    let Some(ticket) = self.state.active_action_ticket() else {
+                    // Shortcut edits originate in any action panel, including
+                    // private and extension frames without a built-in query.
+                    let active = self.state.active_action_ticket();
+                    let recorder = plugin_id.as_str() == "builtin.shortcuts" && active.is_none();
+                    let Some(ticket) = (if recorder { self.state.current_ticket() } else { active }) else {
                         continue;
                     };
                     if plugin_id.as_str() == cast_plugins_builtin::scripts::ID {
@@ -736,7 +773,7 @@ impl BrainHost {
                     } else {
                         Some(ticket)
                     };
-                    self.workers.sync_ticket(ticket);
+                    self.workers.sync_ticket(if recorder { active } else { ticket });
                     let cancelled = self.action_cancellation(ticket.is_some());
                     let stale = (!dismissed).then(|| self.workers.search.cancellation());
                     let cancelled = move || cancelled() || stale.as_ref().is_some_and(|f| f());
@@ -783,9 +820,13 @@ impl BrainHost {
                             };
                         }
                         let _ = sender.tx.send(Box::new(move |brain| {
+                            let current = if recorder {
+                                brain.state.current_ticket()
+                            } else {
+                                brain.state.active_action_ticket()
+                            };
                             if cancelled()
-                                || (ticket.is_some()
-                                    && brain.state.active_action_ticket() != ticket)
+                                || (ticket.is_some() && current != ticket)
                                 || !brain.state.plugins().is_active(&plugin_id)
                             {
                                 return;

@@ -3,13 +3,27 @@
 Type `emoji` in the launcher and press **Enter** on **Emoji & Unicode
 Symbols**, or type `emoji ` (including the space). Browse the top results with
 the arrow keys. Type to narrow the list, then press **Enter** or double-click
-to copy the complete sequence and close the launcher. Backspace through the
+to copy the complete sequence by default and close the launcher. Backspace through the
 prefix to return to ordinary search.
 
 There is no native paste shortcut in the launcher's search field. The
 glyph examples below describe query matching if the text reaches the field;
-type the name or code point when direct input is unavailable. Enter copies
-the result, without automatically pasting it into the previous app.
+type the name or code point when direct input is unavailable.
+
+Press **Cmd/Ctrl+Enter** on the picker command to browse the grid. On a
+glyph, **Cmd/Ctrl+Enter** uses the alternate action (Paste by default).
+Paste sends the result to the previous app where supported. Change these
+defaults in Settings with `Emoji Grid Columns 4`, `Emoji Skin Tone medium`
+or `Emoji Default Action paste`. A tone applies only when the catalog has a
+matching variant. Explicitly toned results keep their original tone.
+
+To add personal search terms, type `Emoji Custom Keywords 🚀=deploy,ship;✅=done`
+in Settings or edit the preference below. Separate glyphs with semicolons and
+keywords with commas. This replaces the custom list; use `Emoji Custom Keywords
+reset` to clear it. Only bundled glyphs are accepted. Keywords work in both
+`emoji ` search and the grid, alongside the original names and annotations.
+Use up to 64 mappings, 16 keywords per glyph, 64 bytes per keyword and
+2,048 bytes total.
 
 Examples:
 
@@ -36,6 +50,12 @@ Font coverage depends on the system.
 [plugins."builtin.emoji"]
 enabled = true # false removes both the picker and individual symbols
 prefix = "glyph" # optional; type "glyph " instead of "emoji "
+
+[plugins."builtin.emoji".preferences]
+grid-columns = "6" # 2–8
+skin-tone = "default" # default, light, medium-light, medium, medium-dark, dark
+default-action = "copy" # copy or paste
+custom-keywords = "🚀=deploy,ship;✅=done"
 
 [aliases]
 "builtin.emoji:picker" = "pick"

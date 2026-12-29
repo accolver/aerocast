@@ -11,7 +11,46 @@ previous root query. To remove the command, set:
 enabled = false
 ```
 
+## Search inside files on macOS
+
+Both content settings are off by default. In Settings, type either command
+and press Enter. Use `false` instead of `true` to turn it off.
+
+- `File Search Contents true` includes text matches in **Search Files**.
+- `File Search Root Contents true` includes text matches in the main launcher
+  when file results are enabled (`[search]` → `include-files = true`).
+
+For plain queries, AeroCast asks Spotlight for matching names or indexed
+text in the same request. It keeps no separate content index. Results depend
+on Spotlight coverage, file type and access permissions. A file matching both
+appears once. Queries containing `/` still match paths only. Both settings
+use the same folders, exclusions and hidden-file rules below.
+
 ## Scope and limits
+
+In Settings, type `File Search Scopes ~/Documents;~/Projects` to replace
+the search roots, or `File Search Scopes reset` to restore native defaults.
+Use `File Search Ignores node_modules;*.tmp;~/Projects/Archive` to exclude
+exact file or folder names, suffixes and absolute subtrees. Enter `File Search
+Show Hidden true` to include dotfiles. The same settings in `~/.aerocast.toml`:
+
+```toml
+[plugins."builtin.files".preferences]
+scopes = "~/Documents;~/Projects"
+ignores = "node_modules;*.tmp;~/Projects/Archive"
+show-hidden = "true"
+search-contents = "true"
+root-search-contents = "false"
+```
+
+Each list accepts up to 16 semicolon-separated entries. Roots must be
+absolute or start with `~/`. Scope and ignore checks apply to displayed paths,
+including direct browsing; they are search filters, not filesystem permissions.
+Typing a dot prefix while browsing still explicitly requests hidden entries.
+Showing hidden files does not disable native ignore rules or add files to
+Spotlight's index.
+
+Default behavior:
 
 - Linux searches the home directory via `/usr/bin/fd` or `/usr/bin/fdfind`
   (literal, case-insensitive full-path matching; normal ignore rules apply).
@@ -19,7 +58,7 @@ enabled = false
   hidden entries and does not apply Git ignore files. `find -H` follows a
   symlinked home directory but not nested symlinks. No Baloo or Tracker
   installation is required. Directories can also appear.
-- macOS uses `/usr/bin/mdfind -0` and the Spotlight filename index. For queries
+- macOS uses `/usr/bin/mdfind -0` and the Spotlight index. For queries
   containing `/`, it searches the final component and checks the returned
   full paths case-insensitively before applying the row limit. Results depend
   on indexing and access permissions. Broad queries can exceed the scan cap.
@@ -59,7 +98,12 @@ An already dispatched OS open cannot be recalled.
 3. Search again and press Enter. Verify the system handler opens the selected
    file. Repeat while changing the query rapidly, then Escape twice. No late
    results should replace the root list.
-4. Reload with the plugin disabled and verify the command disappears.
+4. On macOS, put a unique word inside both files, but not in either name.
+   After Spotlight indexes them, enable only **File Search Contents**. Verify
+   the word finds both files in Search Files and neither in Root Search.
+   Reverse the toggles and confirm the reverse behavior. Limit the scope
+   to one folder and verify only its file appears.
+5. Reload with the plugin disabled and verify the command disappears.
 
 ## Test record
 

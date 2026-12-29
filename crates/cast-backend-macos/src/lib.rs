@@ -14,6 +14,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub mod capabilities;
+#[cfg(any(target_os = "macos", test))]
+mod hotkey_policy;
+#[cfg(target_os = "macos")]
+pub use hotkey_policy::CommandHotkey;
+#[cfg(any(target_os = "macos", test))]
+pub mod input_source;
+#[cfg(target_os = "macos")]
+pub mod menu_bar;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub mod login;
 
 #[cfg(target_os = "macos")]
 mod system;
@@ -36,6 +46,16 @@ impl Default for MacOsBackend {
 }
 
 impl cast_platform::FileSearchBackend for MacOsBackend {
+    fn search_files_with_options(
+        &self,
+        query: &str,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+        options: &cast_platform::FileSearchOptions,
+    ) -> Result<Vec<String>, PlatformError> {
+        cast_file_search::macos_with_options(query, limit, cancelled, options)
+    }
+
     fn search_files(
         &self,
         query: &str,
@@ -807,7 +827,9 @@ mod macos_native {
             };
             last = next;
             if let Some((source_label, mime, bytes)) = payload
-                && let Some(text) = decode_with_ocr(&mime, &bytes, policy.cap, recognize_text_from_png)
+                && let Some(text) = decode_with_ocr(&mime, &bytes, policy.cap, |png| {
+                    if policy.auto_ocr { recognize_text_from_png(png) } else { None }
+                })
             {
                 // Re-check policy after OCR so a lock or config change drops the capture.
                 let still_valid = watch.policy().is_some_and(|now| {
@@ -921,10 +943,14 @@ mod macos_native {
                 "register_carbon_hotkey must be called on the macOS main thread".into(),
             ));
         }
-        install(hotkey_spec, false, on_trigger.into())
+        install(hotkey_spec, None, on_trigger.into())
     }
 
-    fn install(hotkey_spec: &str, command: bool, callback: Callback) -> Result<(), PlatformError> {
+    fn install(
+        hotkey_spec: &str,
+        command: Option<CommandHotkey>,
+        callback: Callback,
+    ) -> Result<(), PlatformError> {
         let Some((keycode, mods)) = capabilities::parse_carbon_hotkey_spec(hotkey_spec)? else {
             return Err(PlatformError::Unsupported(format!(
                 "Unsupported Carbon hotkey: {hotkey_spec}"

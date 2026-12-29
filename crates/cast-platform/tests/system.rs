@@ -69,6 +69,50 @@ impl Runner for Fake {
     }
 }
 #[test]
+fn media_and_mute_use_the_native_player_and_correct_audio_endpoint() {
+    use SystemAction::*;
+    for (os, action, expected) in [
+        (
+            Desktop::Mac,
+            MediaPlayPause,
+            vec!["nowplaying-cli", "togglePlayPause"],
+        ),
+        (
+            Desktop::Gnome,
+            MediaPlayPause,
+            vec!["playerctl", "play-pause"],
+        ),
+        (
+            Desktop::Other,
+            ToggleMicrophone,
+            vec!["pactl", "set-source-mute", "@DEFAULT_SOURCE@", "toggle"],
+        ),
+        (
+            Desktop::Kde,
+            ToggleMute,
+            vec!["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"],
+        ),
+    ] {
+        let fake = Fake::default();
+        apply(&fake, os, &action).unwrap();
+        assert_eq!(*fake.calls.borrow(), vec![expected]);
+    }
+}
+
+#[test]
+fn unsupported_app_actions_and_unknown_notification_state_do_not_mutate() {
+    use SystemAction::*;
+    let fake = Fake::default();
+    for action in [QuitAllApps, HideAllApps, UnhideAllApps, ToggleDock, LogOut] {
+        assert!(apply(&fake, Desktop::Gnome, &action).is_err());
+    }
+    assert!(fake.calls.borrow().is_empty());
+    assert!(apply(&fake, Desktop::Gnome, &ToggleNotifications).is_err());
+    assert_eq!(fake.calls.borrow().len(), 1);
+    assert_eq!(fake.calls.borrow()[0][1], "get");
+}
+
+#[test]
 fn invalid_volume_never_runs_and_bounds_are_exact() {
     for os in [Desktop::Gnome, Desktop::Mac] {
         let fake = Fake::default();

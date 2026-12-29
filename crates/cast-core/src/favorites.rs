@@ -174,6 +174,7 @@ mod tests {
                 [
                     test_manifest("builtin.apps"),
                     test_manifest("builtin.favorites"),
+                    test_manifest("builtin.themes"),
                 ],
                 &HashMap::new(),
             )
@@ -263,6 +264,34 @@ mod tests {
         assert!(send(&mut state, click(panel.revision, index + 1)).is_empty());
         assert_eq!(state.snapshot().action_panel, Some(panel.clone()));
         assert!(matches!(send(&mut state, click(panel.revision, index)).as_slice(), [CoreEffect::SaveFavorites(_)]));
+    }
+
+    #[test]
+    fn compact_home_only_selects_visible_favorites_and_expands_on_search() {
+        let mut state = launcher(true, &["builtin.apps:Beta"]);
+        let (ticket, _) = state.active_root_query().unwrap();
+        let query = |text: &str| UiIntent::QueryChanged {
+            session_id: ticket.session,
+            frame_id: ticket.frame,
+            query: text.into(),
+        };
+        let prefs = state.config.plugin_overrides.entry("builtin.themes".into()).or_default();
+        prefs.preferences.insert("window-mode".into(), "compact".into());
+        send(&mut state, query("Alpha"));
+        send(&mut state, query(""));
+        let ViewNode::List { sections, selected_index, .. } = state.snapshot().active_view.unwrap() else { panic!() };
+        assert!(sections.is_empty());
+        assert_eq!(selected_index, None);
+        state.config.plugin_overrides.get_mut("builtin.themes").unwrap().preferences
+            .insert("compact-favorites".into(), "on".into());
+        send(&mut state, query("Alpha"));
+        let ViewNode::List { sections, .. } = state.snapshot().active_view.unwrap() else { panic!() };
+        assert_eq!(sections[0].items[0].title, "Alpha");
+        send(&mut state, query(""));
+        let ViewNode::List { sections, .. } = state.snapshot().active_view.unwrap() else { panic!() };
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].items.len(), 1);
+        assert_eq!(sections[0].items[0].title, "Beta");
     }
 
     #[test]

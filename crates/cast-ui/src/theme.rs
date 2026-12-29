@@ -19,6 +19,8 @@ pub(super) struct Theme {
     pub padding: f32,
     pub opacity: u8,
     pub glass: bool,
+    pub compact: bool,
+    pub scale: f32,
 }
 
 fn luminance(c: u32) -> f32 {
@@ -55,7 +57,14 @@ impl Theme {
         let text = readable(pick("text", text), bg);
         let selection = pick("selection", selection);
         let glass = get("glass") == Some("on");
+        let scale = match get("interface-size") {
+            Some("small") => 0.9,
+            Some("large") => 1.125,
+            _ => 1.,
+        };
         Self {
+            compact: get("window-mode") == Some("compact"),
+            scale,
             glass,
             opacity: get("opacity")
                 .and_then(appearance::opacity)
@@ -87,7 +96,8 @@ impl Theme {
             size: get("size")
                 .and_then(|s| s.parse::<u8>().ok())
                 .filter(|n| (13..=19).contains(n))
-                .unwrap_or(16) as f32,
+                .unwrap_or(16) as f32
+                * scale,
             padding: match get("density") {
                 Some("compact") => 3.,
                 Some("spacious") => 12.,
@@ -98,6 +108,37 @@ impl Theme {
 
     pub fn row_height(&self) -> f32 {
         (self.size * 1.5).max(22.) + 2. * self.padding + 2.
+    }
+
+    pub fn compact_home(&self, snapshot: &cast_protocol::UiSnapshot) -> bool {
+        self.compact
+            && snapshot.breadcrumbs.len() == 1
+            && snapshot.breadcrumbs[0] == "core.root"
+            && matches!(&snapshot.active_view, Some(cast_protocol::ViewNode::List { query, .. }) if query.trim().is_empty())
+    }
+
+    pub fn overlay_size(
+        &self,
+        snapshot: &cast_protocol::UiSnapshot,
+        menu: bool,
+    ) -> gpui::Size<gpui::Pixels> {
+        let mut height = super::OVERLAY_HEIGHT * self.scale;
+        if self.compact_home(snapshot)
+            && !menu
+            && snapshot.action_panel.is_none()
+            && snapshot.confirmation.is_none()
+            && let Some(cast_protocol::ViewNode::List { sections, .. }) = &snapshot.active_view
+        {
+            let rows = sections
+                .iter()
+                .map(|s| s.items.len() + usize::from(s.title.is_some()))
+                .sum::<usize>();
+            height = height.min(124. + 2. * self.size + rows as f32 * self.row_height());
+        }
+        gpui::size(
+            gpui::px(super::OVERLAY_WIDTH * self.scale),
+            gpui::px(height),
+        )
     }
 
     pub fn window_background(&self) -> WindowBackgroundAppearance {
@@ -118,19 +159,70 @@ impl Theme {
 impl UiMailbox {
     /// Called with the active config at startup and after a successful reload.
     pub fn set_theme(&self, name: &str, preferences: Option<&BTreeMap<String, String>>) {
-        let theme = Theme::resolve(name, preferences);
+        let (theme, light) = if let Some(prefs) = preferences
+            && prefs.get("follow-system").is_some_and(|v| v == "on")
+        {
+            // Fixed-theme overrides must not wash out the other palette.
+            let mut shared = prefs.clone();
+            for key in appearance::COLORS {
+                shared.remove(key);
+            }
+            let resolve =
+                |light| Theme::resolve(appearance::system_preset(prefs, light).id, Some(&shared));
+            (resolve(false), Some(resolve(true)))
+        } else {
+            (Theme::resolve(name, preferences), None)
+        };
         let mut state = self.latest.lock().expect("mailbox lock");
-        if state.theme != theme {
+        if state.theme != theme || state.light_theme != light {
             state.theme = theme;
+            state.light_theme = light;
             state.revision = state.revision.wrapping_add(1);
             state.wake();
         }
+    }
+
+    pub(super) fn window_theme(&self, mode: gpui::WindowAppearance) -> Theme {
+        let state = self.latest.lock().expect("mailbox lock");
+        match mode {
+            gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight => {
+                state.light_theme.as_ref().unwrap_or(&state.theme)
+            }
+            _ => &state.theme,
+        }
+        .clone()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_appearance_selects_pair_and_preserves_fixed_overrides() {
+        use gpui::WindowAppearance::*;
+        let mb = UiMailbox::new(cast_protocol::UiSnapshot::hidden(0), |_| {});
+        let mut prefs = BTreeMap::from([
+            ("follow-system".into(), "on".into()),
+            ("dark-theme".into(), "forest".into()),
+            ("light-theme".into(), "tokyo-day".into()),
+            ("background".into(), "#abcdef".into()),
+            ("interface-size".into(), "large".into()),
+        ]);
+        mb.set_theme("rust", Some(&prefs));
+        assert_eq!(
+            mb.window_theme(VibrantLight).bg,
+            appearance::lookup("tokyo-day").colors[0]
+        );
+        assert_eq!(
+            mb.window_theme(Dark).bg,
+            appearance::lookup("forest").colors[0]
+        );
+        assert_eq!(mb.window_theme(Light).size, 18.);
+        prefs.remove("follow-system");
+        mb.set_theme("rust", Some(&prefs));
+        assert_eq!(mb.window_theme(Light).bg, 0xabcdef);
+    }
 
     #[test]
     fn presets_and_overrides_are_applied_on_reload() {

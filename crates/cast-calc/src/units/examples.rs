@@ -58,7 +58,7 @@ fn compound_displays_copy_numeric_values() {
         ("187.96 cm to feet and inches", "6.1667"),
         ("8 mph to min/mi", "7.5"),
     ] {
-        assert_eq!(super::eval(input).unwrap().copy_value, expected);
+        assert_eq!(super::eval(input, 16).unwrap().copy_value, expected);
     }
 }
 
@@ -86,6 +86,6 @@ fn malformed_or_incompatible_quantities() {
         "-8 L/100km to mpg",
         "79228162514264337593543950335 TB at 1 Mbps",
     ] {
-        assert!(super::eval(input).is_none(), "{input}");
+        assert!(super::eval(input, 16).is_none(), "{input}");
     }
 }

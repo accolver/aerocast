@@ -51,6 +51,7 @@ AeroCast is a native Rust + [GPUI](https://github.com/zed-industries/gpui) launc
 | Open selected result’s Actions menu (bottom right) | `Mod + K` |
 | Open AeroCast menu (bottom left) | `F10` |
 | Open AeroCast Settings | `Mod + ,` |
+| Assign a shortcut to the highlighted action | `F2` in Actions |
 | Cycle list / grid filter (e.g. Clipboard types) | `Cmd + P` (macOS) / `Alt + P` (Linux & Windows) |
 | Navigate list | `Up` / `Down` or `Ctrl + N` / `Ctrl + P` |
 | Go back / clear query / dismiss | `Esc` |
@@ -60,6 +61,11 @@ AeroCast is a native Rust + [GPUI](https://github.com/zed-industries/gpui) launc
 *(Where `Mod` is `Cmd` on macOS and `Ctrl` on Linux and Windows.)*
 
 ### Hotkey Syntax (`~/.aerocast.toml`)
+
+Use [Settings → Shortcuts](docs/shortcuts.md) to bind a command or a secondary
+action. On macOS, enable Clipboard History and [Todoist](docs/todoist.md) to
+assign `⌃⌥⌘C` and `⌃⌥⌘T` for direct access. Choose **Both** in
+[Keyboard Navigation](docs/settings.md#keyboard) for Ctrl+H/J/K/L and Ctrl+B/N/P/F.
 
 ```toml
 [general]

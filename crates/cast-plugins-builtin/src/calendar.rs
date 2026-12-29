@@ -19,9 +19,10 @@ use url::Url;
 mod ics;
 #[cfg(test)]
 mod tests;
+pub(super) mod widgets;
 
 const ID: &str = "builtin.calendar";
-const TITLE: &str = "Upcoming Calendar Events";
+const TITLE: &str = "My Schedule";
 const CREATE_TITLE: &str = "Create Calendar Event";
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_FEED_BYTES: usize = 4 * 1024 * 1024;
@@ -78,6 +79,7 @@ struct CachedEventKit {
 }
 
 struct Calendar {
+    display: DisplayOptions,
     sources: Vec<PathBuf>,
     feeds: Vec<String>,
     eventkit: EventKitMode,
@@ -86,6 +88,25 @@ struct Calendar {
     cache: Mutex<HashMap<PathBuf, CachedCalendar>>,
     feed_cache: Mutex<HashMap<String, CachedFeed>>,
     eventkit_cache: Mutex<Option<CachedEventKit>>,
+}
+
+#[derive(Default)]
+struct DisplayOptions {
+    browser: Option<String>,
+    hidden_sources: Vec<PathBuf>,
+    feeds_paused: bool,
+    hide_all_day: bool,
+    hide_ongoing: bool,
+    confirm_join: bool,
+    meetings_only: bool,
+    local_disabled: bool,
+    menu: Option<widgets::Menu>,
+}
+
+// Keep private feed URLs out of settings payloads and preserve selections
+// across reordering. A newly added calendar is visible by default.
+pub(super) fn source_key(raw: &str) -> String {
+    format!("source-{}", blake3::hash(raw.trim().as_bytes()).to_hex())
 }
 
 fn expand_source_path(raw: &str) -> PathBuf {
@@ -98,18 +119,30 @@ pub(super) fn plugin(
     config: &AeroCastConfig,
     backend: Arc<dyn PlatformBackend>,
 ) -> Box<dyn BuiltinPlugin> {
+    Box::new(configured(config, backend))
+}
+
+fn configured(config: &AeroCastConfig, backend: Arc<dyn PlatformBackend>) -> Calendar {
     let pref = |name: &str| config.plugin_overrides.get(ID)?.preferences.get(name);
+    let enabled = |name: &str| pref(name).is_some_and(|v| v == "true");
+    let hidden = |raw: &str| pref(&source_key(raw)).is_some_and(|s| s == "false");
     let mut sources = Vec::new();
-    for raw in config.calendar.sources.iter().map(String::as_str).chain(
-        pref("sources")
-            .into_iter()
-            .flat_map(|s| s.lines()),
-    ) {
+    let mut hidden_sources = Vec::new();
+    for raw in config
+        .calendar
+        .sources
+        .iter()
+        .map(String::as_str)
+        .chain(pref("sources").into_iter().flat_map(|s| s.lines()))
+    {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
         }
         let path = expand_source_path(trimmed);
+        if hidden(trimmed) {
+            hidden_sources.push(path.clone());
+        }
         if !sources.contains(&path) {
             sources.push(path);
         }
@@ -118,10 +151,12 @@ pub(super) fn plugin(
         .calendar
         .feeds
         .iter()
+        .filter(|raw| !enabled("disable-feeds") && !hidden(raw))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .collect();
-    let eventkit = match config.calendar.eventkit.as_str() {
+        .collect::<Vec<_>>();
+    let eventkit = match pref("eventkit").map_or(config.calendar.eventkit.as_str(), String::as_str)
+    {
         "always" => EventKitMode::Always,
         "off" => EventKitMode::Off,
         _ => EventKitMode::Auto,
@@ -130,7 +165,20 @@ pub(super) fn plugin(
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(30)
         .clamp(1, 365);
-    Box::new(Calendar {
+    Calendar {
+        display: DisplayOptions {
+            browser: pref("browser")
+                .filter(|s| !s.is_empty() && *s != "default")
+                .cloned(),
+            hidden_sources,
+            feeds_paused: !config.calendar.feeds.is_empty() && feeds.is_empty(),
+            hide_all_day: enabled("hide-all-day"),
+            hide_ongoing: enabled("hide-ongoing"),
+            confirm_join: enabled("confirm-join"),
+            meetings_only: enabled("meetings-only"),
+            local_disabled: enabled("disable-local"),
+            menu: None,
+        },
         sources,
         feeds,
         eventkit,
@@ -139,7 +187,7 @@ pub(super) fn plugin(
         cache: Mutex::default(),
         feed_cache: Mutex::default(),
         eventkit_cache: Mutex::default(),
-    })
+    }
 }
 
 fn action(id: &str, title: &str) -> ActionNode {
@@ -159,6 +207,7 @@ fn command() -> CatalogEntry {
         title: TITLE.into(),
         subtitle: Some("Search events and join meetings".into()),
         keywords: vec![
+            "upcoming calendar events".into(),
             "agenda".into(),
             "schedule".into(),
             "meeting".into(),
@@ -342,18 +391,16 @@ fn meeting(raw: &str) -> Option<Url> {
             let trimmed = path.trim_matches('/');
             !trimmed.is_empty() && !trimmed.contains('/')
         }
-        "app.slack.com" => {
-            path.strip_prefix("/huddle/")
-                .is_some_and(|rest| !rest.trim_matches('/').is_empty())
-        }
+        "app.slack.com" => path
+            .strip_prefix("/huddle/")
+            .is_some_and(|rest| !rest.trim_matches('/').is_empty()),
         "discord.gg" => {
             let trimmed = path.trim_matches('/');
             !trimmed.is_empty() && !trimmed.contains('/')
         }
-        "discord.com" => {
-            path.strip_prefix("/channels/")
-                .is_some_and(|rest| !rest.trim_matches('/').is_empty())
-        }
+        "discord.com" => path
+            .strip_prefix("/channels/")
+            .is_some_and(|rest| !rest.trim_matches('/').is_empty()),
         "facetime.apple.com" => path == "/join" || path.starts_with("/join/"),
         _ => false,
     };
@@ -748,7 +795,10 @@ fn write_calendar_atomic(path: &Path, content: &str) -> Result<(), String> {
     let mut file = opts
         .open(&tmp)
         .map_err(|e| format!("Cannot create temporary calendar file: {e}"))?;
-    if let Err(e) = file.write_all(content.as_bytes()).and_then(|_| file.sync_all()) {
+    if let Err(e) = file
+        .write_all(content.as_bytes())
+        .and_then(|_| file.sync_all())
+    {
         drop(file);
         let _ = fs::remove_file(&tmp);
         return Err(format!("Cannot write calendar file: {e}"));
@@ -874,8 +924,22 @@ impl BuiltinPlugin for Calendar {
         key: &StableCommandKey,
         action: &str,
         payload: &BTreeMap<String, String>,
-        _: Option<&str>,
+        text: Option<&str>,
     ) -> PluginActionOutcome {
+        self.execute_cancellable(key, action, payload, text, &|| false)
+    }
+
+    fn execute_cancellable(
+        &self,
+        key: &StableCommandKey,
+        action: &str,
+        payload: &BTreeMap<String, String>,
+        _: Option<&str>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> PluginActionOutcome {
+        if cancelled() {
+            return PluginActionOutcome::Error("Cancelled".into());
+        }
         if self.backend.is_session_locked() {
             self.clear_session();
             return PluginActionOutcome::Error("Session locked".into());
@@ -892,8 +956,48 @@ impl BuiltinPlugin for Calendar {
         }
         if key.as_str() == "builtin.calendar:search" {
             match action {
-                "join" => {
+                "join" | "confirm-join" => {
                     if let Some(url) = payload.get("meeting").and_then(|s| meeting(s)) {
+                        if action == "join" && self.display.confirm_join {
+                            return PluginActionOutcome::PushDetailWithActions {
+                                title: "Join meeting?".into(),
+                                markdown: format!(
+                                    "Open **{}** in your selected browser?",
+                                    url.host_str().unwrap_or_default()
+                                ),
+                                metadata: vec![],
+                                actions: vec![self::action("confirm-join", "Join Meeting")],
+                                payload: BTreeMap::from([("meeting".into(), url.to_string())]),
+                            };
+                        }
+                        if let Some(browser) = &self.display.browser {
+                            let Ok(apps) = self.backend.discover_apps() else {
+                                return PluginActionOutcome::Error(
+                                    "Could not list installed browsers".into(),
+                                );
+                            };
+                            let mut matches = apps.iter().filter(|app| {
+                                app.app_id.eq_ignore_ascii_case(browser)
+                                    || app.name.eq_ignore_ascii_case(browser)
+                            });
+                            let (Some(app), None) = (matches.next(), matches.next()) else {
+                                return PluginActionOutcome::Error(
+                                    "Select an installed meeting browser in Calendar settings"
+                                        .into(),
+                                );
+                            };
+                            if cancelled() || self.backend.is_session_locked() {
+                                return PluginActionOutcome::Error("Cancelled".into());
+                            }
+                            return match self.backend.open_url_or_path_with(url.as_str(), app) {
+                                Ok(()) => PluginActionOutcome::Done {
+                                    hide_overlay: true,
+                                    hud: None,
+                                    toast: None,
+                                },
+                                Err(e) => PluginActionOutcome::Error(e.to_string()),
+                            };
+                        }
                         return PluginActionOutcome::OpenTarget {
                             target: url.to_string(),
                             hide_overlay: true,
@@ -1183,7 +1287,12 @@ impl Calendar {
         validate_feed_url(feed_url)?;
         if let Ok(guard) = self.feed_cache.lock()
             && let Some(cached) = guard.get(feed_url)
-            && cached.fetched_at.elapsed() < FEED_CACHE_TTL
+            && cached.fetched_at.elapsed()
+                < self
+                    .display
+                    .menu
+                    .as_ref()
+                    .map_or(FEED_CACHE_TTL, |m| m.refresh)
             && cached.local == *local
         {
             return Ok(Arc::clone(&cached.events));
@@ -1219,7 +1328,12 @@ impl Calendar {
     ) -> Result<Arc<Vec<ics::Event>>, String> {
         if let Ok(guard) = self.eventkit_cache.lock()
             && let Some(cached) = guard.as_ref()
-            && cached.fetched_at.elapsed() < EVENTKIT_CACHE_TTL
+            && cached.fetched_at.elapsed()
+                < self
+                    .display
+                    .menu
+                    .as_ref()
+                    .map_or(EVENTKIT_CACHE_TTL, |m| m.refresh)
             && cached.local == *local
         {
             return Ok(Arc::clone(&cached.events));
@@ -1254,21 +1368,28 @@ impl Calendar {
         let ek_active = self.eventkit_active();
         // The first creation may happen after startup. Don't require a local
         // file to exist for feed-only or EventKit-only configurations.
-        let default_file = self
-            .sources
-            .is_empty()
+        let default_file = (self.sources.is_empty() && !self.display.local_disabled)
             .then(default_calendar_file)
             .and_then(Result::ok)
             .filter(|p| p.symlink_metadata().is_ok());
-        let sources = if self.sources.is_empty() {
-            default_file.as_slice()
-        } else {
-            self.sources.as_slice()
-        };
+        let sources: Vec<_> = self
+            .sources
+            .iter()
+            .chain(default_file.iter())
+            .filter(|path| {
+                !self.display.local_disabled && !self.display.hidden_sources.contains(path)
+            })
+            .collect();
         if sources.is_empty() && self.feeds.is_empty() && !ek_active {
+            if self.display.local_disabled
+                || self.display.feeds_paused
+                || !self.display.hidden_sources.is_empty()
+            {
+                return Ok(vec![]);
+            }
             return Err("Configure calendar.sources, calendar.feeds, or plugins.\"builtin.calendar\".preferences.sources in ~/.aerocast.toml".into());
         }
-        if self.sources.len() + self.feeds.len() > 16 {
+        if sources.len() + self.feeds.len() > 16 {
             return Err("Configure at most 16 calendars".into());
         }
         let limit = limit.min(100);
@@ -1288,7 +1409,7 @@ impl Calendar {
         let mut budget = 1_000_000;
         let mut source_batches: Vec<Arc<Vec<ics::Event>>> = Vec::new();
 
-        for (index, path) in sources.iter().enumerate() {
+        for (index, &path) in sources.iter().enumerate() {
             if self.backend.is_session_locked() {
                 self.clear_session();
                 return Ok(vec![]);
@@ -1400,12 +1521,26 @@ impl Calendar {
                 if cancelled() {
                     return Ok(vec![]);
                 }
+                if (self.display.hide_all_day && event.all_day)
+                    || (self.display.meetings_only && event.link.is_none())
+                {
+                    continue;
+                }
                 let haystack = format!("{} {} {}", event.title, event.location, event.description)
                     .to_lowercase();
                 if !words.iter().all(|w| haystack.contains(w)) {
                     continue;
                 }
                 event.visit(now, until, cancelled, &mut budget, |start, end| {
+                    if (self.display.hide_ongoing && start < now)
+                        || self
+                            .display
+                            .menu
+                            .as_ref()
+                            .is_some_and(|menu| !menu.visible(now, start))
+                    {
+                        return;
+                    }
                     let key = (start, index, number);
                     if rows.len() == limit
                         && rows.last_key_value().is_some_and(|(last, _)| key >= *last)

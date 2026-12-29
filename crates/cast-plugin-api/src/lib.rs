@@ -549,8 +549,11 @@ pub trait BuiltinPlugin: Send + Sync {
     fn manifest(&self) -> PluginManifest;
 
     /// Optional shortcut editor index, populated after the active catalog is staged.
-    /// Only identifiers and titles are shared, never action payloads.
-    fn set_shortcut_targets(&mut self, _targets: &mut dyn Iterator<Item = (&StableCommandKey, &str)>) {}
+    /// Retain only identifiers and display metadata, never action payloads.
+    fn set_shortcut_targets(&mut self, _targets: &mut dyn Iterator<Item = &CatalogEntry>) {}
+
+    /// Populate Settings with installed extensions, including inactive ones.
+    fn register_extension_setting(&mut self, _manifest: &PluginManifest, _enabled: bool, _active: bool) {}
 
     /// List initial choices without requiring a keystroke. Never implicitly
     /// enable this for providers which forward the query to another service.
@@ -613,6 +616,16 @@ pub trait BuiltinPlugin: Send + Sync {
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<CatalogEntry>, String> {
         Err("Search unavailable".into())
+    }
+
+    /// Live matches on the root search worker, separate from the dedicated list.
+    fn search_root(
+        &self,
+        query: &str,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<CatalogEntry>, String> {
+        self.search(query, limit, cancelled)
     }
 
     /// Populates cached Root Search entries (called on boot & live refresh, never blocking keystrokes).

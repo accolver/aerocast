@@ -2,6 +2,20 @@ use cast_config::AeroCastConfig;
 use cast_platform::OsProfile;
 
 #[test]
+fn keyboard_preferences_are_opt_in_and_hyper_only_changes_labels() {
+    let parse = |text| AeroCastConfig::parse_for_profile(text, OsProfile::Macos);
+    let defaults = parse("").unwrap().general;
+    assert!(!defaults.auto_switch_input_source && !defaults.show_hyper);
+    let cfg = parse("[general]\nauto-switch-input-source = true\nshow-hyper = true").unwrap();
+    assert!(cfg.general.auto_switch_input_source && cfg.general.show_hyper);
+    assert!(parse("[general]\nauto-switch-input-source = 'true'").is_err());
+    let chord = "shift-mod-alt-ctrl-k";
+    assert_eq!(cast_config::shortcut_label(chord, false), chord);
+    assert_eq!(cast_config::shortcut_label(chord, true), "Hyper+K");
+    assert_eq!(cast_config::shortcut_label("ctrl-alt-shift-k", true), "ctrl-alt-shift-k");
+}
+
+#[test]
 fn explicit_empty_quicklinks_override_defaults() {
     let cfg = AeroCastConfig::parse_for_profile("quicklinks = []", OsProfile::Macos).unwrap();
     assert!(cfg.quicklinks.is_empty());
@@ -40,8 +54,12 @@ fn report_independent_errors_together() {
     );
 }
 #[test]
-fn linux_login_registration_requires_an_explicit_opt_in() {
-    for profile in [OsProfile::LinuxX11, OsProfile::LinuxWaylandLayerShell] {
+fn login_registration_requires_an_explicit_opt_in() {
+    for profile in [
+        OsProfile::Macos,
+        OsProfile::LinuxX11,
+        OsProfile::LinuxWaylandLayerShell,
+    ] {
         assert!(
             !AeroCastConfig::default_for_profile(profile)
                 .general
@@ -54,4 +72,21 @@ fn linux_login_registration_requires_an_explicit_opt_in() {
                 .start_at_login
         );
     }
+}
+
+#[test]
+fn mac_display_selection_respects_profile_and_rejects_unknown_values() {
+    let config = AeroCastConfig::parse_for_profile(
+        "[general]\ndisplay = 'primary'\n[os.macos.general]\ndisplay = 'pointer'",
+        OsProfile::Macos,
+    )
+    .unwrap();
+    assert_eq!(
+        config.general.display,
+        cast_config::LauncherDisplay::Pointer
+    );
+    assert!(
+        AeroCastConfig::parse_for_profile("[general]\ndisplay = 'missing'", OsProfile::Macos)
+            .is_err()
+    );
 }

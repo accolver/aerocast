@@ -10,7 +10,97 @@ const MAX_COPY_ATTEMPTS: u32 = 1000;
 #[cfg(unix)]
 const COMPRESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-pub(super) struct FilesPlugin(pub Arc<dyn PlatformBackend>);
+pub(super) struct FilesPlugin {
+    backend: Arc<dyn PlatformBackend>,
+    options: Result<cast_platform::FileSearchOptions, String>,
+    root_contents: bool,
+}
+
+impl FilesPlugin {
+    pub(super) fn new(backend: Arc<dyn PlatformBackend>, config: &AeroCastConfig) -> Self {
+        use settings::media::{paths, pref};
+        let macos = backend.profile() == OsProfile::Macos;
+        let options = (|| {
+            Ok(cast_platform::FileSearchOptions {
+                scopes: paths(pref(config, ID, "scopes"), false)?,
+                ignores: paths(pref(config, ID, "ignores"), true)?
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+                show_hidden: pref(config, ID, "show-hidden") == "true",
+                search_contents: macos && pref(config, ID, "search-contents") == "true",
+            })
+        })();
+        Self {
+            backend,
+            options,
+            root_contents: macos && pref(config, ID, "root-search-contents") == "true",
+        }
+    }
+
+    fn search_files(
+        &self,
+        query: &str,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+        options: &cast_platform::FileSearchOptions,
+    ) -> Result<Vec<CatalogEntry>, String> {
+        if limit == 0 || cancelled() || self.backend.is_session_locked() {
+            return Ok(vec![]);
+        }
+        if query.len() > MAX_SEARCH_QUERY_BYTES || query.chars().any(char::is_control) {
+            return Err("Enter a shorter name or path without control characters".into());
+        }
+        let backend = self
+            .backend
+            .file_search()
+            .ok_or("Native search unavailable")?;
+        let paths = backend
+            .search_files_with_options(query, limit, cancelled, options)
+            .map_err(|e| e.to_string())?;
+        if cancelled() || self.backend.is_session_locked() {
+            return Ok(vec![]);
+        }
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .filter(|h| h.is_absolute() && h.parent().is_some());
+        Ok(paths
+            .into_iter()
+            .filter(|p| valid(p))
+            .take(limit)
+            .map(|path| {
+                let p = Path::new(&path);
+                let is_dir = p.is_dir();
+                let subtitle = home
+                    .as_deref()
+                    .and_then(|h| p.strip_prefix(h).ok())
+                    .map(|rel| {
+                        if rel.as_os_str().is_empty() {
+                            "~".into()
+                        } else {
+                            format!("~/{}", rel.display())
+                        }
+                    })
+                    .unwrap_or_else(|| path.clone());
+                CatalogEntry {
+                    title: p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&path)
+                        .into(),
+                    subtitle: Some(subtitle),
+                    icon: IconSpec::FilePath {
+                        path: path.clone(),
+                        is_dir,
+                    },
+                    payload: BTreeMap::from([("path".into(), path)]),
+                    actions: file_actions(),
+                    ..command()
+                }
+            })
+            .collect())
+    }
+}
 
 fn action(
     id: &str,
@@ -571,7 +661,12 @@ fn audit_file_manifest() {
         profile: Some(OsProfile::Macos),
         ..Default::default()
     };
-    let caps = FilesPlugin(Arc::new(backend)).manifest().capabilities;
+    let caps = FilesPlugin::new(
+        Arc::new(backend),
+        &AeroCastConfig::default_for_profile(OsProfile::Macos),
+    )
+    .manifest()
+    .capabilities;
     assert!(caps.exec_binaries.contains(&"ditto".into()));
     assert!(caps.exec_binaries.contains(&"qlmanage".into()));
 }
@@ -604,8 +699,13 @@ fn is_safe_trash_target(path: &Path) -> bool {
 
 impl BuiltinPlugin for FilesPlugin {
     fn search_placeholder(&self, key: &StableCommandKey, action: &str) -> Option<&'static str> {
-        (key.as_str() == "builtin.files:search" && action == "search")
-            .then_some("Search files by name or path…")
+        (key.as_str() == "builtin.files:search" && action == "search").then_some(
+            if self.options.as_ref().is_ok_and(|o| o.search_contents) {
+                "Search files by name, path or contents…"
+            } else {
+                "Search files by name or path…"
+            },
+        )
     }
 
     fn dismiss_before_execute(
@@ -617,7 +717,7 @@ impl BuiltinPlugin for FilesPlugin {
         if key.as_str() != "builtin.files:search" || action != "quicklook" {
             return false;
         }
-        if self.0.profile() != OsProfile::Macos {
+        if self.backend.profile() != OsProfile::Macos {
             return false;
         }
         payload
@@ -644,7 +744,9 @@ impl BuiltinPlugin for FilesPlugin {
             }],
         );
         manifest.capabilities.clipboard_write = true;
-        let tools: &[&str] = match self.0.profile() {
+        manifest.preferences =
+            settings::media::specs_for(ID, self.backend.profile() == OsProfile::Macos);
+        let tools: &[&str] = match self.backend.profile() {
             OsProfile::Macos => &["mdfind", "qlmanage", "ditto"],
             OsProfile::Windows => &[],
             _ => &["fd", "fdfind", "find", "zip"],
@@ -654,7 +756,22 @@ impl BuiltinPlugin for FilesPlugin {
     }
 
     fn root_items(&self) -> Vec<CatalogEntry> {
-        vec![command()]
+        let mut entry = command();
+        if self.options.as_ref().is_ok_and(|o| o.search_contents) {
+            entry.subtitle = Some("Find files by name, path or contents".into());
+        }
+        vec![entry]
+    }
+
+    fn search_root(
+        &self,
+        query: &str,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<CatalogEntry>, String> {
+        let mut options = self.options.clone()?;
+        options.search_contents = self.root_contents;
+        self.search_files(query, limit, cancelled, &options)
     }
 
     fn search(
@@ -663,57 +780,12 @@ impl BuiltinPlugin for FilesPlugin {
         limit: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<CatalogEntry>, String> {
-        if limit == 0 || cancelled() || self.0.is_session_locked() {
-            return Ok(vec![]);
-        }
-        if query.len() > MAX_SEARCH_QUERY_BYTES || query.chars().any(char::is_control) {
-            return Err("Enter a shorter name or path without control characters".into());
-        }
-        let backend = self.0.file_search().ok_or("Native search unavailable")?;
-        let paths = backend
-            .search_files(query, limit, cancelled)
-            .map_err(|e| e.to_string())?;
-        if cancelled() || self.0.is_session_locked() {
-            return Ok(vec![]);
-        }
-        let home = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .filter(|h| h.is_absolute() && h.parent().is_some());
-        Ok(paths
-            .into_iter()
-            .filter(|p| valid(p))
-            .take(limit)
-            .map(|path| {
-                let p = Path::new(&path);
-                let is_dir = p.is_dir();
-                let subtitle = home
-                    .as_deref()
-                    .and_then(|h| p.strip_prefix(h).ok())
-                    .map(|rel| {
-                        if rel.as_os_str().is_empty() {
-                            "~".into()
-                        } else {
-                            format!("~/{}", rel.display())
-                        }
-                    })
-                    .unwrap_or_else(|| path.clone());
-                CatalogEntry {
-                    title: p
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(&path)
-                        .into(),
-                    subtitle: Some(subtitle),
-                    icon: IconSpec::FilePath {
-                        path: path.clone(),
-                        is_dir,
-                    },
-                    payload: BTreeMap::from([("path".into(), path)]),
-                    actions: file_actions(),
-                    ..command()
-                }
-            })
-            .collect())
+        self.search_files(
+            query,
+            limit,
+            cancelled,
+            self.options.as_ref().map_err(Clone::clone)?,
+        )
     }
 
     fn execute(
@@ -737,7 +809,7 @@ impl BuiltinPlugin for FilesPlugin {
         if cancelled() {
             return PluginActionOutcome::Error("Cancelled".into());
         }
-        if self.0.is_session_locked() {
+        if self.backend.is_session_locked() {
             return PluginActionOutcome::Error("Session is locked".into());
         }
         if key.as_str() != "builtin.files:search" {
@@ -788,17 +860,17 @@ impl BuiltinPlugin for FilesPlugin {
                     hide_overlay: true,
                 }
             }
-            "quicklook" => quicklook_preview(self.0.profile(), path),
+            "quicklook" => quicklook_preview(self.backend.profile(), path),
             "duplicate" => duplicate_file(Path::new(path)),
             "compress" => compress_to_zip(Path::new(path), cancelled, &|| {
-                self.0.is_session_locked()
+                self.backend.is_session_locked()
             }),
             "trash" => {
                 let target = PathBuf::from(path);
                 if !is_safe_trash_target(&target) {
                     return PluginActionOutcome::Error("Refusing to trash protected path".into());
                 }
-                match self.0.trash_paths(&[target]) {
+                match self.backend.trash_paths(&[target]) {
                     Ok(()) => PluginActionOutcome::Done {
                         hide_overlay: false,
                         hud: Some("Moved to Trash".into()),

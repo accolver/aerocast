@@ -4,6 +4,28 @@
 
 ### December 28, 2026
 
+- Record, clear or reset shortcuts and edit aliases in **Settings → Shortcuts**. Press F2 in Actions to bind a secondary action or an operation on the current selection.
+- On macOS, assign ⌃⌥⌘C to Clipboard History and ⌃⌥⌘T to Todoist Quick Add. Repeating the shortcut keeps your search or draft.
+- Search, create, complete and reschedule Todoist tasks. Filter tasks locally by label.
+- Choose Vim, Emacs or Both under **Settings → Keyboard**. With Vim keys enabled, Ctrl+K moves up and Ctrl+Shift+K opens Actions.
+- Use Page Up and Page Down to move through results and actions, and choose whether Escape hides main search immediately.
+- Recall the last app or command prefix with ↑ in an empty launcher when Search History is on.
+- On macOS, switch input sources while the launcher is open and display four-modifier shortcuts as Hyper.
+- On macOS, if a replacement command shortcut is unavailable, AeroCast keeps the previous shortcut when possible and shows the failed chord when you open the launcher.
+- Manage individual commands and action shortcuts in Settings, choose which files and contacts appear in root search, and reorder fallback commands.
+- Configure encrypted backup exports and schedule local backups from Settings → Sync.
+- Filter Clipboard History while items load, bind sequential paste and reset, and set clipboard limits, recognition and app exclusions.
+- Choose snippet variants and copy-only expansion.
+- Expand launcher keywords immediately or after Space, choose word matching and a delay, and confirm snippet deletion from the Actions panel.
+- Filter My Schedule, confirm meeting links, and choose which calendar, Todoist and media previews appear in Widget Previews and in what order.
+- Customize calculator highlighting, color conversions, REM/EM size, and stock and crypto searches.
+- Choose folders, exclusions and hidden files for File Search, browse saved screenshots, and customize emoji grid columns, skin tone and copy or paste behavior.
+- Set the screenshot grid to 3–6 columns, switch to All Media with the keyboard, and find emoji using your own keywords.
+- On macOS, turn on Spotlight content matches separately for Search Files and Root Search.
+- Follow your system’s appearance with separate light and dark themes, resize the interface, or open in compact mode with optional favorites.
+- On macOS, open AeroCast at login, toggle its menu bar icon, and choose the primary display or the display under the pointer. The launcher opens on the active Space.
+- Bind shortcuts to volume presets, playback, mute, desktop visibility, and app or power controls. Commands show platform requirements, and quitting apps or ending a session asks for confirmation.
+
 - AeroCast now has a folded orange “A” logo in the README.
 - Choose from 25 light and dark themes in Settings → Appearance, customize colors with hex codes, adjust background opacity, and enable glass blur on supported desktops.
 - Select **Rust** to use the warm charcoal and orange colors of the AeroGrid logo.

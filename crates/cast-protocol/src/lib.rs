@@ -9,6 +9,50 @@ use std::collections::BTreeMap;
 
 pub mod appearance;
 
+/// The launcher menu and the shortcut catalog share these destinations.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AppMenuEntry {
+    Feedback,
+    Manual,
+    Changelog,
+    About,
+    Settings,
+}
+
+impl AppMenuEntry {
+    pub const LINKS: [Self; 4] = [Self::Feedback, Self::Manual, Self::Changelog, Self::About];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Feedback => "Send Feedback",
+            Self::Manual => "Manual",
+            Self::Changelog => "Changelog",
+            Self::About => "About AeroCast",
+            Self::Settings => "Settings",
+        }
+    }
+
+    pub fn action(self) -> &'static str {
+        match self {
+            Self::Feedback => "feedback",
+            Self::Manual => "manual",
+            Self::Changelog => "changelog",
+            Self::About => "about",
+            Self::Settings => "search",
+        }
+    }
+
+    pub fn url(self) -> Option<&'static str> {
+        match self {
+            Self::Feedback => Some("https://github.com/accolver/aerocast/issues/new"),
+            Self::Manual => Some("https://github.com/accolver/aerocast#readme"),
+            Self::Changelog => Some("https://github.com/accolver/aerocast/commits/main/"),
+            Self::About => Some("https://github.com/accolver/aerocast"),
+            Self::Settings => None,
+        }
+    }
+}
+
 /// Monotonic overlay session identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SessionId(pub u64);
@@ -188,6 +232,9 @@ pub struct Accessory {
 pub struct DetailPane {
     pub markdown: String,
     pub metadata: Vec<MetadataEntry>,
+    /// Render literal text without inspecting links, colors or local paths.
+    #[serde(default)]
+    pub plain_text: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,11 +260,32 @@ pub struct ActionNode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionPanelModel {
+    #[serde(default)]
+    pub recorder: Option<ShortcutRecorder>,
     pub revision: u64,
     pub filter_query: String,
     pub actions: Vec<ActionNode>,
     pub selected_index: Option<usize>,
     pub target_item_id: Option<ItemId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutRecorder {
+    pub key: String,
+    pub title: String,
+    pub alias: bool,
+    pub current: Option<String>,
+    pub candidate: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShortcutEdit {
+    Start(ActionId),
+    Input(String),
+    Backspace,
+    Clear,
+    Save,
 }
 
 impl ActionPanelModel {
@@ -304,6 +372,11 @@ pub enum QueryDeleteUnit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum UiIntent {
+    EditShortcut {
+        session_id: SessionId,
+        revision: u64,
+        edit: ShortcutEdit,
+    },
     /// Apply against the state owner's current text, not the last painted frame.
     /// None is backspace.
     EditQuery {

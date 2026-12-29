@@ -1237,7 +1237,8 @@ impl BrainHost {
         let now = self.now_monotonic();
         let wall = self.now_wall();
         let intent = match self.state.focus_command(&key, origin, now, wall) {
-            Ok(intent) => intent,
+            Ok(Some(intent)) => intent,
+            Ok(None) => return crate::error("unavailable", "Command already open"),
             Err(message) => return crate::error("unavailable", message),
         };
         self.workers.revoke_activation();

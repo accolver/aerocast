@@ -11,6 +11,8 @@ max-item-mb = 10
 max-total-mb = 250
 retention-days = 30
 default-action = "paste"      # "paste" (default) or "copy"
+recognize-types = true        # show link, color and file icons and link hosts
+auto-ocr = true               # macOS Vision, for newly captured images
 allow-unknown-source = true   # set false to require attributed owners (disables Wayland & macOS)
 excluded-apps = ["com.example.PrivateEditor"]
 ```
@@ -21,6 +23,30 @@ Use `allow-apps` to explicitly override defaults. Unknown keys or invalid types 
 the clipboard config (failing closed at startup or keeping the previous valid policy
 on reload). Public IPC never exposes history or accepts history mutations, even when
 `allow-cli-clipboard = true`.
+
+In **Settings → Clipboard**, choose a preset or search for `retention 14`,
+`max items 500`, `item size 5` or `total size 250`. Item sizes are in MB;
+the individual limit cannot exceed the total. Type `clipboard +com.example.editor`
+to exclude an application. Open the Excluded Apps actions to remove a custom
+entry. Turning off automatic recognition of image text does not erase existing
+OCR text or disable the explicit **Extract Text** action.
+
+## Sequential paste
+
+Bind **Paste Next Clipboard Item** and **Reset Clipboard Sequence** in the
+shortcut editor or in `~/.aerocast.toml`:
+
+```toml
+[hotkeys]
+"builtin.clipboard:paste-next" = "mod-shift-j"
+"builtin.clipboard:reset-sequence" = "mod-shift-k"
+```
+
+Each successful paste (or fallback copy) advances from newest to oldest,
+then wraps. Pins do not change this order. Reset, a new capture, deletion,
+lock or reload restarts at the newest item. Reset never writes the clipboard.
+Use the launcher or native hotkeys; direct CLI activation is disabled for
+these two commands.
 
 ## Usage, Type Filters & Actions
 

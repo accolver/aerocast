@@ -4,13 +4,22 @@ use cast_platform::hotkey::canonical;
 
 const ID: &str = "builtin.shortcuts";
 const TITLE: &str = "Manage Aliases & Hotkeys";
-const HELP: &str = "alias ff files · hotkey mod-shift-f files · unalias / unbind files · list";
+const HELP: &str =
+    "Search commands, actions, keys or aliases · Enter to record · list for assigned";
+
+#[derive(Default)]
+struct Target {
+    title: String,
+    primary: bool,
+    collision: Option<String>,
+    action_id: String,
+}
 
 struct Editor {
     config: AeroCastConfig,
     profile: cast_platform::OsProfile,
     family: &'static str,
-    targets: BTreeMap<String, String>,
+    targets: BTreeMap<String, Target>,
 }
 
 pub(super) fn plugin(
@@ -72,17 +81,48 @@ impl BuiltinPlugin for Editor {
         vec![row("manage", TITLE.into(), HELP.into(), "manage", TITLE)]
     }
 
-    fn set_shortcut_targets(
-        &mut self,
-        targets: &mut dyn Iterator<Item = (&StableCommandKey, &str)>,
-    ) {
-        self.targets = targets
-            .map(|(key, title)| (key.0.clone(), title.to_owned()))
-            .collect();
+    fn set_shortcut_targets(&mut self, targets: &mut dyn Iterator<Item = &CatalogEntry>) {
+        self.targets.clear();
+        // Match the resolver: exact commands first, then longest command
+        // prefix. A shorter, shadowed action must never edit the winner.
+        let mut entries: Vec<_> = targets.collect();
+        entries.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.stable_key.0.len()));
+        for entry in entries {
+            for (index, action) in entry.actions.iter().enumerate() {
+                let mut key = entry.stable_key.0.clone();
+                if index > 0 {
+                    key.push('#');
+                    key.push_str(&action.id.0);
+                }
+                let title = if entry.title == action.title {
+                    entry.title.clone()
+                } else {
+                    format!("{} · {}", entry.title, action.title)
+                };
+                let mut target = Target {
+                    title,
+                    primary: index == 0,
+                    action_id: action.id.0.clone(),
+                    collision: None,
+                };
+                if index > 0 && self.targets.contains_key(&key) {
+                    target.collision = Some(key);
+                    key = AeroCastConfig::scoped_hotkey(entry.stable_key.as_str(), &action.id.0);
+                }
+                self.targets.insert(key, target);
+            }
+        }
         // Allow stale bindings (removed apps, disabled providers) to be cleared.
         for key in self.config.hotkeys.keys().chain(self.config.aliases.keys()) {
-            self.targets.entry(key.clone()).or_default();
+            self.targets.entry(key.clone()).or_insert_with(|| Target {
+                title: key.strip_prefix("context:").unwrap_or_default().to_owned(),
+                ..Target::default()
+            });
         }
+    }
+
+    fn search_on_empty(&self) -> bool {
+        true
     }
 
     fn search_placeholder(&self, key: &StableCommandKey, action: &str) -> Option<&'static str> {
@@ -97,24 +137,36 @@ impl BuiltinPlugin for Editor {
     ) -> Result<Vec<CatalogEntry>, String> {
         let mut words = query.split_whitespace();
         let op = words.next().unwrap_or_default().to_ascii_lowercase();
-        let op = op.as_str();
-        let (table, value) = match op {
-            "alias" => ("aliases", words.next().ok_or(HELP)?.to_owned()),
-            "hotkey" => ("hotkeys", canonical(words.next().ok_or(HELP)?)?),
-            "unalias" => ("aliases", String::new()),
-            "unbind" => ("hotkeys", String::new()),
-            "list" => ("", String::new()),
-            _ => return Err(HELP.into()),
+        let (op, table, value) = match op.as_str() {
+            "alias" if words.clone().next().is_some() => (
+                "alias",
+                "aliases",
+                words.next().unwrap_or_default().to_owned(),
+            ),
+            "hotkey" if words.clone().next().is_some() => (
+                "hotkey",
+                "hotkeys",
+                canonical(words.next().unwrap_or_default())?,
+            ),
+            "unalias" => ("unalias", "aliases", String::new()),
+            "unbind" => ("unbind", "hotkeys", String::new()),
+            "list" => ("list", "", String::new()),
+            _ => {
+                words = query.split_whitespace();
+                ("browse", "", String::new())
+            }
         };
         let needle = words.collect::<Vec<_>>().join(" ").to_lowercase();
         let mut matches = Vec::new();
-        for (key, title) in &self.targets {
+        for (key, target) in &self.targets {
             if cancelled() {
                 return Ok(vec![]);
             }
             let alias = self.config.aliases.get(key);
             let hotkey = self.config.hotkeys.get(key);
+            let title = &target.title;
             if (title.is_empty() && !value.is_empty())
+                || (op == "alias" && !target.primary)
                 || (op == "unalias" && alias.is_none())
                 || (op == "unbind" && hotkey.is_none())
                 || (op == "list" && needle.is_empty() && alias.is_none() && hotkey.is_none())
@@ -123,25 +175,56 @@ impl BuiltinPlugin for Editor {
             }
             let name = title.to_lowercase();
             let id = key.to_lowercase();
-            if !name.contains(&needle) && !id.contains(&needle) {
+            let status = if target.collision.is_some() {
+                "Key collision · Context only"
+            } else if title.is_empty() {
+                "Unavailable"
+            } else if key.starts_with("context:") {
+                "Contextual"
+            } else if hotkey.is_some() {
+                "Assigned"
+            } else {
+                "Unassigned"
+            };
+            let chord = hotkey.and_then(|s| canonical(s).ok()).unwrap_or_default();
+            let text = format!(
+                "{name} {id} {} {chord} {} {} {}",
+                alias.map_or("", String::as_str).to_lowercase(),
+                status.to_lowercase(),
+                target.action_id.to_lowercase(),
+                target
+                    .collision
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_lowercase(),
+            );
+            if !needle.split_whitespace().all(|word| match word {
+                "assigned" => hotkey.is_some(),
+                "unassigned" => hotkey.is_none(),
+                "disabled" => title.is_empty(),
+                _ => text.contains(word),
+            }) {
                 continue;
             }
             matches.push((
                 (
                     id != needle && name != needle,
                     !name.starts_with(&needle),
+                    !target.primary,
                     title,
                     key,
                 ),
                 alias,
                 hotkey,
+                status,
             ));
         }
         matches.sort_unstable_by_key(|m| m.0);
         Ok(matches
             .into_iter()
             .take(limit)
-            .map(|((_, _, title, key), alias, hotkey)| {
+            .map(|((_, _, secondary, title, key), alias, hotkey, status)| {
+                let browse = op == "browse" && !title.is_empty();
                 let title = if title.is_empty() {
                     "Unavailable command"
                 } else {
@@ -152,25 +235,59 @@ impl BuiltinPlugin for Editor {
                     "hotkey" => format!("Set hotkey {value}"),
                     "unalias" => "Remove alias".into(),
                     "unbind" => "Remove hotkey".into(),
+                    _ if browse => "Assign Shortcut".into(),
                     _ => "Copy command key".into(),
                 };
-                let hint = if table == "hotkeys" && self.family == "linux" && !value.is_empty() {
-                    format!("Bind aerocast run hotkey:{value} in desktop settings · ")
-                } else {
-                    String::new()
-                };
-                let subtitle = format!(
-                    "{hint}{key} · Alias: {} · Hotkey: {}",
-                    alias.map_or("—", String::as_str),
-                    hotkey.map_or("—", String::as_str)
-                );
+                let mut subtitle = status.to_owned();
+                if let Some(chord) = hotkey {
+                    let chord = cast_config::shortcut_label(chord, self.config.general.show_hyper);
+                    subtitle.push_str(&format!(" · {chord}"));
+                }
+                if let Some(alias) = alias {
+                    subtitle.push_str(&format!(" · Alias: {alias}"));
+                }
+                subtitle.push_str(&format!(" · {key}"));
                 let mut result = row(
                     key,
-                    format!("{label} · {title}"),
+                    if table.is_empty() {
+                        title.to_string()
+                    } else {
+                        format!("{label} · {title}")
+                    },
                     subtitle,
-                    if table.is_empty() { "copy" } else { table },
+                    if browse {
+                        "record"
+                    } else if table.is_empty() {
+                        "copy"
+                    } else {
+                        table
+                    },
                     &label,
                 );
+                let mut add = |id: &str, title: &str| {
+                    result.actions.push(ActionNode {
+                        id: ActionId(id.into()),
+                        title: title.into(),
+                        shortcut: None,
+                        destructive: matches!(id, "remove-hotkey" | "remove-alias"),
+                        section: None,
+                    })
+                };
+                if table.is_empty() {
+                    if browse && !secondary {
+                        add("edit-alias", "Edit Alias");
+                    }
+                    if hotkey.is_some() {
+                        add("remove-hotkey", "Remove Shortcut");
+                    }
+                    add("reset-hotkey", "Reset Shortcut to Inherited Value");
+                    if alias.is_some() {
+                        add("remove-alias", "Remove Alias");
+                    }
+                    if browse {
+                        add("copy", "Copy Command Key");
+                    }
+                }
                 result.payload.insert("key".into(), key.clone());
                 result.payload.insert("value".into(), value.clone());
                 result
@@ -188,9 +305,15 @@ impl BuiltinPlugin for Editor {
         let (Some(key), Some(value)) = (payload.get("key"), payload.get("value")) else {
             return PluginActionOutcome::Error(HELP.into());
         };
-        if !self.targets.contains_key(key) {
+        if !self.targets.contains_key(key) && !(action == "hotkeys" && key.starts_with("context:"))
+        {
             return PluginActionOutcome::Error("Unknown command".into());
         }
+        let action = match action {
+            "remove-hotkey" => "hotkeys",
+            "remove-alias" => "aliases",
+            other => other,
+        };
         match action {
             "copy" => PluginActionOutcome::CopyToClipboard {
                 text: key.clone(),
@@ -201,12 +324,40 @@ impl BuiltinPlugin for Editor {
             "hotkeys" | "aliases" => config_edit::edit_config_for(self.profile, |doc| {
                 write(doc, self.family, action, key, value)
             }),
+            "reset-hotkey" => config_edit::edit_config_for(self.profile, |doc| {
+                reset(doc, self.family, "hotkeys", key)
+            }),
             _ => PluginActionOutcome::Error(HELP.into()),
         }
     }
 }
 
-fn write(
+/// Remove one override, including an explicit unbind. An empty string would
+/// suppress the parent layer rather than restore it.
+pub(super) fn reset(
+    doc: &mut toml_edit::DocumentMut,
+    family: &str,
+    section: &str,
+    key: &str,
+) -> Result<(), String> {
+    let local = doc
+        .get_mut("os")
+        .and_then(|os| os.get_mut(family))
+        .and_then(|os| os.get_mut(section))
+        .and_then(toml_edit::Item::as_table_like_mut);
+    if local.is_some_and(|table| table.remove(key).is_some()) {
+        return Ok(());
+    }
+    if let Some(shared) = doc
+        .get_mut(section)
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        shared.remove(key);
+    }
+    Ok(())
+}
+
+pub(super) fn write(
     doc: &mut toml_edit::DocumentMut,
     family: &str,
     section: &str,
@@ -242,7 +393,86 @@ fn write(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reset_unbind_restores_shared_then_default_shortcut() {
+        let key = "builtin.clipboard:history";
+        let mut doc = format!("[hotkeys]\n'{key}'='ctrl-alt-c'\n[os.macos.hotkeys]\n'{key}'=''")
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        for expected in ["ctrl-alt-c", "mod-shift-v"] {
+            super::reset(&mut doc, "macos", "hotkeys", key).unwrap();
+            let cfg = cast_config::AeroCastConfig::parse_for_profile(
+                &doc.to_string(),
+                cast_platform::OsProfile::Macos,
+            )
+            .unwrap();
+            assert_eq!(cfg.hotkeys[key], expected);
+        }
+    }
+
     use super::*;
+    #[test]
+    fn browses_each_action_and_keeps_context_and_stale_bindings_manageable() {
+        let profile = cast_platform::OsProfile::Macos;
+        let config = AeroCastConfig::parse_for_profile(
+            "[hotkeys]\n'context:[builtin.files]copy' = 'ctrl-y'\n'gone:app' = 'ctrl-g'\n'example:tool#change' = 'ctrl-t'",
+            profile,
+        ).unwrap();
+        let mut editor = Editor {
+            config,
+            profile,
+            family: profile.family(),
+            targets: BTreeMap::new(),
+        };
+        let mut entry = row("tool", "Example".into(), String::new(), "run", "Run");
+        entry.stable_key = StableCommandKey::new("example", "tool");
+        let mut other = entry.actions[0].clone();
+        other.id = ActionId("change".into());
+        other.title = "Edit Item".into();
+        entry.actions.push(other);
+        editor.set_shortcut_targets(&mut [&entry].into_iter());
+        let find = |q| editor.search(q, 4096, &|| false).unwrap();
+        assert!(editor.search_on_empty());
+        let all = find("");
+        assert!(
+            all.iter()
+                .any(|r| r.payload["key"] == "context:[builtin.files]copy")
+        );
+        let tool = find("example:tool");
+        assert_eq!(tool.len(), 2);
+        assert_eq!(tool[0].payload["key"], "example:tool");
+        assert_eq!(tool[1].payload["key"], "example:tool#change");
+        assert_eq!(find("edit ctrl-t")[0].actions[0].id.0, "record");
+        assert_eq!(find("alias ex example:tool").len(), 1);
+        assert_eq!(find("gone:app")[0].actions[0].id.0, "copy");
+        assert_eq!(find("unbind gone:app")[0].actions[0].id.0, "hotkeys");
+
+        let mut exact = row("other", "Exact".into(), String::new(), "run", "Run");
+        exact.stable_key = StableCommandKey::new("example", "tool#change");
+        for pair in [[&entry, &exact], [&exact, &entry]] {
+            editor.set_shortcut_targets(&mut pair.into_iter());
+            let rows = editor.search("example:tool#change", 5, &|| false).unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].payload["key"], "example:tool#change");
+            assert_eq!(rows[1].payload["key"], "context:[example:tool]change");
+            assert!(
+                rows[1]
+                    .subtitle
+                    .as_deref()
+                    .unwrap()
+                    .contains("Key collision")
+            );
+            assert!(!rows[1].subtitle.as_deref().unwrap().contains("ctrl-t"));
+        }
+        entry.stable_key = StableCommandKey::new("example", "tool]");
+        exact.stable_key = StableCommandKey::new("example", "tool]#change");
+        editor.set_shortcut_targets(&mut [&entry, &exact].into_iter());
+        let rows = editor.search("example:tool]#change", 5, &|| false).unwrap();
+        assert_eq!(rows[0].payload["key"], "example:tool]#change");
+        assert_eq!(rows[1].actions[0].id.0, "record");
+        assert_eq!(rows[1].payload["key"], "context:[]13:example:tool]change");
+    }
+
     #[test]
     fn picks_live_target_and_updates_effective_layer() {
         let profile = cast_platform::OsProfile::Macos;
@@ -255,7 +485,15 @@ mod tests {
             targets: BTreeMap::new(),
         };
         let key = StableCommandKey::new("builtin.files", "search");
-        editor.set_shortcut_targets(&mut [(&key, "Search Files")].into_iter());
+        let mut entry = row(
+            "search",
+            "Search Files".into(),
+            String::new(),
+            "open",
+            "Open",
+        );
+        entry.stable_key = key.clone();
+        editor.set_shortcut_targets(&mut [&entry].into_iter());
         let mut doc = raw.parse().unwrap();
         for query in ["Hotkey Shift+Cmd+F files", "Alias ff files"] {
             let item = editor.search(query, 5, &|| false).unwrap().remove(0);

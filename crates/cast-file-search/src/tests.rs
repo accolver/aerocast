@@ -48,6 +48,44 @@ fn rejected_paths_do_not_consume_the_row_budget() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn scoped_search_filters_before_limit_and_respects_hidden_for_browsing() {
+    let root = tempfile::tempdir().unwrap();
+    let docs = root.path().join("Docs");
+    let other = root.path().join("Other");
+    std::fs::create_dir(&docs).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    for name in ["needle.tmp", ".needle", "needle.txt"] {
+        std::fs::write(docs.join(name), "").unwrap();
+    }
+    std::fs::write(other.join("needle.txt"), "").unwrap();
+    let mut options = FileSearchOptions {
+        scopes: vec![docs.clone()],
+        ignores: vec!["*.tmp".into()],
+        show_hidden: false,
+        search_contents: false,
+    };
+    let search = |query, options: &FileSearchOptions| {
+        linux_with_options(query, root.path(), 10, &|| false, options).unwrap()
+    };
+    assert_eq!(
+        search("needle", &options),
+        [docs.join("needle.txt").to_str().unwrap()]
+    );
+    assert!(search("~/Other/", &options).is_empty());
+    assert!(search("~/Docs/../Other/", &options).is_empty());
+    assert_eq!(search("~/Docs/", &options).len(), 1);
+    options.show_hidden = true;
+    assert_eq!(search("~/Docs/", &options).len(), 2);
+    assert_eq!(search("needle", &options).len(), 2);
+    options.ignores.push("needle.txt".into());
+    assert_eq!(
+        linux_with_options("needle", root.path(), 1, &|| false, &options).unwrap(),
+        [docs.join(".needle").to_str().unwrap()]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn follow_home_link_but_not_descendant_links() {
     use std::os::unix::fs::symlink;
     let root = tempfile::tempdir().unwrap();
@@ -61,7 +99,18 @@ fn follow_home_link_but_not_descendant_links() {
     std::fs::write(actual.join("needle"), "").unwrap();
     std::fs::write(external.join("needle"), "").unwrap();
     assert_eq!(
-        run(find("needle", &home), 10, &|| false).unwrap(),
+        run(
+            find(
+                "needle",
+                &FileSearchOptions {
+                    scopes: vec![home.clone()],
+                    ..Default::default()
+                }
+            ),
+            10,
+            &|| false
+        )
+        .unwrap(),
         [home.join("needle").to_str().unwrap()]
     );
 }
@@ -69,7 +118,14 @@ fn follow_home_link_but_not_descendant_links() {
 #[test]
 fn fd_uses_literal_full_paths_after_option_terminator() {
     let q = "-e $(touch pwn) ' []*.pdf";
-    let cmd = fd("fdfind", q, "/home/a user".as_ref());
+    let cmd = fd(
+        "fdfind",
+        q,
+        &FileSearchOptions {
+            scopes: vec!["/home/a user".into()],
+            ..Default::default()
+        },
+    );
     let args: Vec<_> = cmd
         .as_std()
         .get_args()
@@ -92,6 +148,30 @@ fn spotlight_predicate_cannot_be_terminated_by_user_text() {
     assert_eq!(
         args,
         ["-0", r#"kMDItemFSName == "*a\" || \* = \? \\test*"cd"#]
+    );
+}
+
+#[test]
+fn spotlight_contents_share_one_scoped_literal_query() {
+    let cmd = spotlight_in(r#"a"*?"#, Some(Path::new("/Users/a user")), true);
+    let args: Vec<_> = cmd.as_std().get_args().collect();
+    assert_eq!(
+        args,
+        [
+            "-onlyin",
+            "/Users/a user",
+            "-0",
+            r#"kMDItemFSName == "*a\"\*\?*"cd || kMDItemTextContent == "*a\"\*\?*"cd"#,
+        ]
+    );
+    assert_eq!(
+        rank_search_paths(
+            vec!["/Docs/a.txt".into(), "/Docs/my-note.txt".into()],
+            "note",
+            None,
+            1,
+        ),
+        ["/Docs/my-note.txt"]
     );
 }
 
@@ -248,7 +328,7 @@ fn rank_search_paths_prioritizes_user_files_over_library_and_system() {
     );
 
     // Spotlight `-onlyin` scope placement and limit truncation + name_rank ordering
-    let scoped_cmd = spotlight_in("voice", Some(home));
+    let scoped_cmd = spotlight_in("voice", Some(home), false);
     let args: Vec<_> = scoped_cmd
         .as_std()
         .get_args()
@@ -256,7 +336,12 @@ fn rank_search_paths_prioritizes_user_files_over_library_and_system() {
         .collect();
     assert_eq!(
         args,
-        ["-onlyin", "/Users/alice", "-0", r#"kMDItemFSName == "*voice*"cd"#]
+        [
+            "-onlyin",
+            "/Users/alice",
+            "-0",
+            r#"kMDItemFSName == "*voice*"cd"#
+        ]
     );
 
     let name_ordered = rank_search_paths(

@@ -7,22 +7,27 @@ use cast_platform::{
     ClipboardCapture, ClipboardSensitivity, KeychainBackend, KeychainError,
     clipboard::{Policy, Watch},
 };
-use cast_plugins_builtin::clipboard::{ID, row_with_default};
+use cast_plugins_builtin::clipboard::{ID, history_row};
 use cast_protocol::StableCommandKey;
 use cast_storage::{ClipboardItemKind, ClipboardLimits, KeyStateKind, StorageError};
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 use zeroize::Zeroize;
 mod pending;
-pub(super) use pending::Sensitive;
-use pending::Queue;
 #[cfg(test)]
 use pending::QUEUE_BYTES;
+use pending::Queue;
+pub(super) use pending::Sensitive;
 
 struct Keychain(bool);
 // Both database connections can be the first to provision the same master key.
 static KEY_INIT: Mutex<()> = Mutex::new(());
 
-pub(crate) fn unlock_secrets(db: &mut Store, epoch: u64, sender: &BrainSender) -> Result<(), String> {
+pub(crate) fn unlock_secrets(
+    db: &mut Store,
+    epoch: u64,
+    sender: &BrainSender,
+) -> Result<(), String> {
     let _guard = KEY_INIT.lock().unwrap();
     if epoch % 2 != 0 || sender.epoch() != epoch {
         return Err("session changed".into());
@@ -60,6 +65,8 @@ struct Session {
     db: Store,
     limits: ClipboardLimits,
     copy_default: bool,
+    recognize_types: bool,
+    sequence: Arc<AtomicUsize>,
 }
 
 fn wall() -> i64 {
@@ -74,18 +81,17 @@ impl Session {
         p: &Policy,
         mut limits: ClipboardLimits,
         copy_default: bool,
+        recognize_types: bool,
         disk: bool,
         mode: &Mutex<String>,
         cancelled: &dyn Fn() -> bool,
     ) -> Option<Self> {
         let now = wall();
         let mut persistent = disk.then(|| Store::open(&store_path()).ok()).flatten();
-        let state = persistent
-            .as_mut()
-            .map(|db| {
-                let _guard = KEY_INIT.lock().unwrap();
-                db.unlock_with_keychain(&Keychain(true), now)
-            });
+        let state = persistent.as_mut().map(|db| {
+            let _guard = KEY_INIT.lock().unwrap();
+            db.unlock_with_keychain(&Keychain(true), now)
+        });
         if cancelled() {
             return None;
         }
@@ -113,6 +119,8 @@ impl Session {
             db,
             limits,
             copy_default,
+            recognize_types,
+            sequence: Arc::default(),
         })
     }
 }
@@ -252,6 +260,9 @@ impl Watch for History {
 enum Reply {
     List(Vec<PrivateRow>),
     Copy(Zeroizing<String>),
+    Next(Zeroizing<String>, Arc<AtomicUsize>),
+    Reset,
+    Empty,
 }
 
 pub(crate) fn clipboard_kind_from_filter(filter: Option<&str>) -> Option<ClipboardItemKind> {
@@ -288,7 +299,7 @@ fn decode_clipboard_png(raw: &str) -> Option<Zeroizing<Vec<u8>>> {
 }
 
 fn action(
-    s: &Session,
+    s: &mut Session,
     key: &StableCommandKey,
     action: &str,
     filter_kind: Option<ClipboardItemKind>,
@@ -298,6 +309,17 @@ fn action(
         return Err(StorageError::Cancelled);
     }
     s.db.prune(wall(), s.limits)?;
+    if action == "reset-sequence" {
+        s.sequence = Arc::default();
+        return Ok(Reply::Reset);
+    }
+    if action == "paste-next" {
+        let offset = s.sequence.load(Ordering::Acquire);
+        return Ok(match s.db.clipboard_at_offset(offset)? {
+            Some(text) => Reply::Next(text, s.sequence.clone()),
+            None => Reply::Empty,
+        });
+    }
     if action != "open" && !action.starts_with("filter:") {
         let id = u128::from_str_radix(key.command_id().unwrap_or(""), 16)
             .map_err(|_| StorageError::Crypto)?
@@ -321,6 +343,9 @@ fn action(
             "clear" => s.db.clear_clipboard(false)?,
             _ => return Err(StorageError::Crypto),
         }
+        if matches!(action, "delete" | "clear") {
+            s.sequence = Arc::default();
+        }
     }
     let rows =
         s.db.list_previews_by_kind_until(filter_kind, s.limits.items, cancelled)?
@@ -329,13 +354,14 @@ fn action(
                 if cancelled() {
                     return Err(StorageError::Cancelled);
                 }
-                let item = row_with_default(
+                let item = history_row(
                     r.item_uid,
                     &r.preview,
                     r.source_app_id.as_deref(),
                     r.last_used_epoch_secs,
                     r.pinned,
                     s.copy_default,
+                    s.recognize_types,
                 );
                 Ok(PrivateRow {
                     item,
@@ -350,12 +376,37 @@ fn action(
 }
 
 impl BrainHost {
+    // Public IPC must not be able to read history into the system clipboard,
+    // including through command-action bindings or chord aliases.
+    pub(crate) fn private_history_command(&self, input: &str) -> bool {
+        let Ok(key) = crate::hotkeys::resolve(self.state.config(), input) else {
+            return false;
+        };
+        matches!(
+            key.as_str().split('#').next(),
+            Some("builtin.clipboard:paste-next" | "builtin.clipboard:reset-sequence")
+        ) || AeroCastConfig::context_hotkey(key.as_str()).is_some_and(|(_, action)| {
+            matches!(action, "paste-next" | "reset-sequence")
+                || self.state.private_owner().is_some()
+        })
+    }
+
     /// History never hands plaintext to the unacknowledged GPUI fallback.
     pub(super) fn write_history(
         &mut self,
         text: Zeroizing<String>,
         paste: bool,
         ticket: cast_core::QueryTicket,
+    ) {
+        self.write_history_step(text, paste, ticket, None);
+    }
+
+    fn write_history_step(
+        &mut self,
+        text: Zeroizing<String>,
+        paste: bool,
+        ticket: cast_core::QueryTicket,
+        sequence: Option<Arc<AtomicUsize>>,
     ) {
         let mut nonce = [0; 16];
         if getrandom::fill(&mut nonce).is_err() {
@@ -393,6 +444,11 @@ impl BrainHost {
                 None => backend.write_clipboard(&text, false, nonce).map(|_| false),
             };
             drop(text);
+            if result.is_ok()
+                && let Some(sequence) = sequence
+            {
+                sequence.fetch_add(1, Ordering::Release);
+            }
             if cancelled() {
                 return;
             }
@@ -468,6 +524,7 @@ impl BrainHost {
             return;
         }
         let p = Policy {
+            auto_ocr: cfg.auto_ocr,
             epoch: self.state.lock_epoch(),
             revision: self.workers.revision.load(Ordering::Acquire),
             cap: cfg.max_item_mb * 1024 * 1024,
@@ -480,6 +537,7 @@ impl BrainHost {
             ttl: i64::from(cfg.retention_days) * 86400,
         };
         let copy_default = cfg.default_action == "copy";
+        let recognize_types = cfg.recognize_types;
         self.state.reset_clipboard_session(key);
         let mode = h.mode.clone();
         *mode.lock().unwrap() = "initializing".into();
@@ -497,7 +555,15 @@ impl BrainHost {
             if cancelled() {
                 return;
             }
-            let db = Session::open(&policy, limits, copy_default, disk, &mode, &cancelled);
+            let db = Session::open(
+                &policy,
+                limits,
+                copy_default,
+                recognize_types,
+                disk,
+                &mode,
+                &cancelled,
+            );
             if !cancelled() {
                 *s = db;
             }
@@ -531,15 +597,17 @@ impl BrainHost {
                 && let Some(s) = session
                 && let Some((text, source)) = data.take()
             {
-                let _ =
-                    s.db.capture_until(&text, source.as_deref(), wall(), s.limits, &cancelled);
+                if s.db
+                    .capture_until(&text, source.as_deref(), wall(), s.limits, &cancelled)
+                    .is_ok()
+                {
+                    // Retire the cursor so an older in-flight write cannot advance it.
+                    s.sequence = Arc::default();
+                }
             }
         }));
     }
     pub(super) fn history_action(&mut self, key: StableCommandKey, op: String) {
-        let Some(ticket) = self.state.current_ticket() else {
-            return;
-        };
         let Some(policy) = self.workers.history.policy() else {
             self.state.show_toast(
                 ToastStyle::Warning,
@@ -548,9 +616,22 @@ impl BrainHost {
             );
             return;
         };
-        if op != "open" && self.state.private_owner() != Some(PluginId::new(ID)) {
+        let sequence = matches!(op.as_str(), "paste-next" | "reset-sequence");
+        if sequence && key != StableCommandKey::new(ID, &op) {
             return;
         }
+        if !sequence && op != "open" && self.state.private_owner() != Some(PluginId::new(ID)) {
+            return;
+        }
+        // Publish the filter immediately, then fill this exact frame even if
+        // the user typed before the encrypted history finished loading.
+        let opening = op == "open";
+        if opening {
+            self.state.show_private_list(PluginId::new(ID), vec![]);
+        }
+        let Some(ticket) = self.state.current_ticket() else {
+            return;
+        };
         let mutation = matches!(op.as_str(), "delete" | "clear" | "pin" | "unpin");
         let reserved = if mutation {
             let (reply, receive) = sync_channel(1);
@@ -571,7 +652,7 @@ impl BrainHost {
         };
         let sender = self.sender.clone();
         // Committed mutations must reconcile even after a subsequent edit.
-        let cancelled = self.action_cancellation(!mutation);
+        let cancelled = self.action_cancellation(!mutation && !opening);
         let mode = self.workers.history.mode.clone();
         let filter_kind = op
             .strip_prefix("filter:")
@@ -581,7 +662,7 @@ impl BrainHost {
                 return;
             }
             let reply = session
-                .as_ref()
+                .as_mut()
                 .ok_or(StorageError::NotUnlocked(KeyStateKind::Locked))
                 .and_then(|s| action(s, &key, &op, filter_kind, &cancelled));
             if cancelled() {
@@ -596,15 +677,18 @@ impl BrainHost {
                             + r.item.subtitle.as_ref().map_or(0, String::capacity)
                     })
                     .sum(),
-                Ok(Reply::Copy(text)) => text.capacity(),
+                Ok(Reply::Copy(text) | Reply::Next(text, _)) => text.capacity(),
+                Ok(Reply::Reset | Reply::Empty) => 0,
                 Err(_) => 0,
             };
             let result = sender
                 .sensitive
                 .keep(policy.epoch, policy.revision, reply, bytes);
             let update: Update = Box::new(move |brain| {
-                if cancelled() || (!mutation && (brain.script_modal()
-                    || brain.state.current_ticket() != Some(ticket))) {
+                if cancelled()
+                    || (!mutation && !opening
+                        && (brain.script_modal() || brain.state.current_ticket() != Some(ticket)))
+                {
                     return;
                 }
                 let reply = result
@@ -622,7 +706,7 @@ impl BrainHost {
                 }
                 match reply {
                     Ok(Reply::List(rows)) => {
-                        if mutation {
+                        if mutation || opening {
                             if !brain
                                 .state
                                 .reconcile_private_list(ticket, &PluginId::new(ID), rows)
@@ -639,6 +723,20 @@ impl BrainHost {
                                 None,
                             );
                         }
+                    }
+                    Ok(Reply::Next(text, cursor)) => {
+                        brain.write_history_step(text, true, ticket, Some(cursor));
+                    }
+                    Ok(Reply::Reset) => {
+                        brain.state.show_hud("Clipboard sequence reset");
+                        brain.state.hide(false, brain.now_monotonic());
+                    }
+                    Ok(Reply::Empty) => {
+                        brain.state.show_toast(
+                            ToastStyle::Warning,
+                            "Clipboard history is empty",
+                            None,
+                        );
                     }
                     Ok(Reply::Copy(mut text)) if op == "preview" => {
                         brain.state.push_detail(
@@ -762,7 +860,9 @@ fn clipboard_filter_and_png_decoder_handle_envelopes_and_types() {
     let b64 = BASE64_STANDARD.encode(fake_png);
     let envelope = format!("\0PNG 2×2\nJ:2:2:AAAA\n{b64}");
     assert_eq!(
-        decode_clipboard_png(&envelope).as_deref().map(Vec::as_slice),
+        decode_clipboard_png(&envelope)
+            .as_deref()
+            .map(Vec::as_slice),
         Some(fake_png.as_slice())
     );
     let direct = format!("\0PNG {b64}");
