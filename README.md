@@ -136,6 +136,7 @@ default-currency = "GBP"
 - [Clipboard History](./docs/CLIPBOARD.md)
 - [Text Snippets](./docs/snippets.md)
 - [Calendar](./docs/calendar.md)
+- [Connections experience](./docs/connections.md) and [direct OAuth connector architecture](./docs/oauth-connectors.md) (proposed)
 - [Settings Sync & Encrypted Backups](./docs/sync.md)
 - [System Commands](./docs/system-commands.md)
 - [Search App Menu Items](./docs/menu_items.md)

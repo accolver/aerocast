@@ -1,5 +1,8 @@
 # Connections · design proposal
 
+**Default: direct OAuth from the desktop.** See the [connector architecture](oauth-connectors.md)
+for the implementation plan, provider requirements and privacy guarantees.
+
 **Settings → Connections** answers “What can AeroCast see, and where will it appear?”
 The launcher command **Manage Connections** opens the same view. This is a design
 for future account access. Today's `.ics` files, subscribed feeds and one-off event
@@ -42,9 +45,9 @@ History. Never show event titles or mail in Settings.
 
 ## Implementation boundary
 
-Use a daemon-owned account registry keyed by provider and stable account ID.
-Keep selected calendar/folder IDs and display choices in preferences, secrets
-in the existing OS keychain. Connect native macOS calendars through EventKit
+Use a daemon-owned account registry keyed by issuer and stable account ID.
+Keep selected calendar/folder IDs and credentials in local encrypted storage
+protected by the OS keychain. Optionally connect native macOS calendars through EventKit
 in the signed app, without scripting Calendar.app. Explain that native full
 calendar access may allow writing even though this connector only reads.
 Use system-browser OAuth with PKCE and a single-use state for cloud providers.
@@ -62,7 +65,8 @@ reconnect with fewer permissions. Disconnect removes local credentials and
 caches immediately and attempts provider revocation; show a manual revocation
 link on failure.
 
-First release: native calendar reading and Google calendar selection. Next:
-separately consented mail headers, then Microsoft accounts. Verify that a
+First release: direct Google Calendar access. Next: separately consented Gmail
+headers, then Microsoft accounts. Native calendars are an independent option.
+Verify that a
 calendar-only account never requests mail, an interrupted sign-in adds no
 account, and disconnect during refresh cannot repopulate results.
