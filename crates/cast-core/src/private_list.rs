@@ -76,6 +76,9 @@ fn is_http_url(text: &str) -> bool {
 
 #[derive(Debug, Clone)]
 pub struct PrivateRow {
+    pub group: Option<String>,
+    pub image_request: Option<std::sync::Arc<()>>,
+    pub image_detail: Option<(Zeroizing<String>, usize)>,
     pub characters: usize,
     pub words: usize,
     pub pinned: bool,
@@ -184,6 +187,27 @@ impl ViewFrame {
         self.filter.map(ClipboardFilter::to_model)
     }
 
+    pub(super) fn private_sections(&self, items: &[ListItem]) -> Vec<ListSection> {
+        let mut sections: Vec<ListSection> = Vec::new();
+        let mut visible = items.iter().peekable();
+        for row in self.private.iter().flatten() {
+            // Filtering preserves storage order; walk both sequences once.
+            if !visible.peek().is_some_and(|item| item.id == row.item.id) {
+                continue;
+            }
+            let Some(item) = visible.next() else { break };
+            if let Some(section) = sections.last_mut().filter(|s| s.title == row.group) {
+                section.items.push(item.clone());
+            } else {
+                sections.push(ListSection {
+                    title: row.group.clone(),
+                    items: vec![item.clone()],
+                });
+            }
+        }
+        sections
+    }
+
     pub(super) fn detail_pane(&self, recognize_types: bool) -> Option<DetailPane> {
         let FrameKind::RootSearch { rendered_items, .. } = &self.kind else {
             return None;
@@ -194,22 +218,60 @@ impl ViewFrame {
             .as_ref()?
             .iter()
             .find(|r| r.item.id == item.id)?;
-        let markdown = if row.preview.starts_with("\0PNG ") {
+        let markdown = if let Some((detail, _)) = &row.image_detail {
+            detail.to_string()
+        } else if row.preview.starts_with("\0PNG ") {
             row.preview.to_string()
         } else {
             sanitize_bidi_and_controls(&row.preview)
         };
+        let subtitle = item.subtitle.as_deref().unwrap_or_default();
+        let (source, copied) = subtitle.rsplit_once(" · ").unwrap_or((subtitle, ""));
         let mut metadata = vec![MetadataEntry {
             label: "Source".into(),
-            value: item.subtitle.clone().unwrap_or_default(),
+            value: source.into(),
         }];
+        if let Some((_, bytes)) = &row.image_detail {
+            metadata.push(MetadataEntry {
+                label: "Size".into(),
+                value: format!("{} KB", bytes.div_ceil(1024)),
+            });
+        }
+        if !copied.is_empty() {
+            metadata.push(MetadataEntry {
+                label: "Copied".into(),
+                value: copied.into(),
+            });
+        }
         if !markdown.starts_with("\0PNG ") {
             metadata.push(MetadataEntry {
                 label: "Length".into(),
                 value: format!("{} characters · {} words", row.characters, row.words),
             });
         }
+        let index = self.selected_index?;
+        let nearby =
+            &rendered_items[index.saturating_sub(16)..rendered_items.len().min(index + 17)];
+        let mut visible = nearby.iter().peekable();
+        let mut thumbnails = BTreeMap::new();
+        for candidate in self.private.as_ref()? {
+            let Some(next) = visible.peek() else { break };
+            if next.id != candidate.item.id {
+                continue;
+            }
+            visible.next();
+            if candidate.preview.starts_with("\0PNG ")
+                && let Some(jpeg) = candidate
+                    .preview
+                    .lines()
+                    .nth(1)
+                    .filter(|s| s.starts_with("J:"))
+            {
+                thumbnails.insert(candidate.item.id.0.clone(), jpeg.to_owned());
+            }
+        }
         Some(DetailPane {
+            thumbnails,
             plain_text: !recognize_types && !markdown.starts_with("\0PNG "),
             markdown,
             metadata,
@@ -218,6 +280,52 @@ impl ViewFrame {
 }
 
 impl LauncherState {
+    /// Only the active image owns a strong request token. Moving away invalidates
+    /// outstanding work and drops any expanded preview, including on lock/pop.
+    pub fn request_clipboard_image(&mut self) -> Option<([u8; 16], std::sync::Weak<()>)> {
+        let OverlayState::Visible { stack, .. } = &mut self.overlay else {
+            return None;
+        };
+        let frame = stack.last_mut()?;
+        let rows = frame.private.as_mut()?;
+        let FrameKind::RootSearch { rendered_items, .. } = &frame.kind else {
+            return None;
+        };
+        let selected = frame.selected_index.and_then(|i| rendered_items.get(i));
+        let mut request = None;
+        for row in rows {
+            if !selected.is_some_and(|item| item.id == row.item.id) {
+                row.image_request = None;
+                row.image_detail = None;
+            } else if row.image_request.is_none() && row.preview.starts_with("\0PNG ") {
+                let uid = u128::from_str_radix(&row.item.id.0, 16).ok()?.to_be_bytes();
+                let token = std::sync::Arc::new(());
+                request = Some((uid, std::sync::Arc::downgrade(&token)));
+                row.image_request = Some(token);
+            }
+        }
+        request
+    }
+
+    pub fn apply_clipboard_image(
+        &mut self,
+        token: std::sync::Weak<()>,
+        detail: (Zeroizing<String>, usize),
+    ) {
+        let OverlayState::Visible { stack, .. } = &mut self.overlay else {
+            return;
+        };
+        if let Some(rows) = stack.last_mut().and_then(|f| f.private.as_mut())
+            && let Some(row) = rows.iter_mut().find(|r| {
+                r.image_request
+                    .as_ref()
+                    .is_some_and(|t| std::sync::Arc::downgrade(t).ptr_eq(&token))
+            })
+        {
+            row.image_detail = Some(detail);
+        }
+    }
+
     pub fn private_detail(&self) -> bool {
         let OverlayState::Visible { stack, .. } = &self.overlay else {
             return false;

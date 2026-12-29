@@ -2431,6 +2431,10 @@ impl LauncherState {
                             frame.completed_dir_path = None;
                             match &mut frame.kind {
                                 FrameKind::RootSearch { query: q, .. } => {
+                                    // Reset on edits, not on late provider updates after navigation.
+                                    if *q != query {
+                                        frame.selected_index = None;
+                                    }
                                     q.zeroize();
                                     *q = query;
                                     frame.query_gen = allocate_query(&mut self.next_query_gen);
@@ -2440,6 +2444,9 @@ impl LauncherState {
                                     root_changed = true;
                                 }
                                 FrameKind::List { query: q, .. } => {
+                                    if *q != query {
+                                        frame.selected_index = frame.selected_index.map(|_| 0);
+                                    }
                                     q.zeroize();
                                     *q = query.clone();
                                     frame.query_gen = allocate_query(&mut self.next_query_gen);
@@ -2474,23 +2481,12 @@ impl LauncherState {
                                             query,
                                         });
                                     } else {
-                                        let prev_id = frame
-                                            .selected_index
-                                            .and_then(|i| section_item_at(sections, i))
-                                            .map(|it| it.id.clone());
                                         *sections = filter_grid_sections(
                                             all_sections,
                                             q,
                                             filter.as_ref(),
                                         );
-                                        let total = section_item_count(sections);
-                                        frame.selected_index = if total == 0 {
-                                            None
-                                        } else {
-                                            prev_id
-                                                .and_then(|id| section_item_index(sections, &id))
-                                                .or(Some(0))
-                                        };
+                                        frame.selected_index = (section_item_count(sections) > 0).then_some(0);
                                     }
                                 }
                                 _ => {}
@@ -3638,7 +3634,9 @@ impl LauncherState {
                             search.settings_sections(rendered_items)
                         } else if rendered_items.is_empty() {
                             Vec::new()
-                        } else if f.private.is_none() && f.search.is_none() {
+                        } else if f.private.is_some() {
+                            f.private_sections(rendered_items)
+                        } else if f.search.is_none() {
                             let mut sections: Vec<ListSection> = Vec::new();
                             let mut seen_files = false;
                             let mut seen_favorites = false;
@@ -3781,7 +3779,16 @@ impl LauncherState {
                         frame_id: f.frame_id,
                         view_gen: f.view_gen,
                         title: title.clone(),
-                        submit_label: submit_label.clone(),
+                        submit_label: if f.owner_plugin.as_str() == "builtin.calendar" {
+                            match fields.iter().find(|field| field.id == "destination").map(|field| field.value.as_str()) {
+                                Some("google") => "Review in Google Calendar".into(),
+                                Some("ical") => "Open in Calendar".into(),
+                                Some("local") => "Save Event".into(),
+                                _ => submit_label.clone(),
+                            }
+                        } else {
+                            submit_label.clone()
+                        },
                         fields: fields.clone(),
                         focused_index: *focused_index,
                         validation_errors: validation_errors.clone(),
@@ -5048,6 +5055,9 @@ mod tests {
         assert!(state.show(None, SimInstant(1), SimWallTime(1000)));
 
         let mk = |id: &str, title: &str, preview: &str, pinned: bool| PrivateRow {
+            group: None,
+            image_request: None,
+            image_detail: None,
             characters: preview.len(),
             words: 1,
             pinned,
@@ -5178,6 +5188,30 @@ mod tests {
         );
         assert_eq!(ids(&state), vec!["txt1"]);
         assert!(state.assert_invariants().is_ok());
+
+        state.show_private_list(
+            PluginId::new("builtin.clipboard"),
+            vec![
+                mk("ab", "Image", "\0PNG 20×20\nJ:20:20:AAAA", true),
+                mk("cd", "Note", "note", true),
+            ],
+        );
+        let (_, token) = state.request_clipboard_image().unwrap();
+        assert!(state.request_clipboard_image().is_none());
+        state.handle_intent(
+            UiIntent::QueryChanged {
+                session_id: sid,
+                frame_id: fid,
+                query: "note".into(),
+            },
+            SimInstant(8),
+            SimWallTime(1000),
+        );
+        assert!(state.request_clipboard_image().is_none());
+        assert_eq!(token.strong_count(), 0);
+        state.apply_clipboard_image(token, (Zeroizing::new("stale".into()), 1024));
+        assert!(matches!(state.snapshot().active_view,
+            Some(ViewNode::List { detail_pane: Some(pane), .. }) if pane.markdown == "note"));
     }
 
     #[test]
@@ -5286,6 +5320,26 @@ mod tests {
             _ => panic!("expected list"),
         };
         assert_eq!(empty_count, 61, "empty root query must not truncate at 50");
+        let Some(ViewNode::List { view_gen, .. }) = state.snapshot().active_view else {
+            unreachable!()
+        };
+        state.handle_intent(
+            UiIntent::SelectIndex {
+                session_id: sid,
+                frame_id: fid,
+                view_gen,
+                index: 7,
+            },
+            SimInstant(1),
+            SimWallTime(1000),
+        );
+        assert!(matches!(
+            state.snapshot().active_view,
+            Some(ViewNode::List {
+                selected_index: Some(7),
+                ..
+            })
+        ));
 
         // Non-empty root query respects max_results (50)
         state.handle_intent(
@@ -5298,7 +5352,11 @@ mod tests {
             SimWallTime(1000),
         );
         let non_empty_count = match state.snapshot().active_view.unwrap() {
-            ViewNode::List { sections, .. } => sections.iter().map(|s| s.items.len()).sum::<usize>(),
+            ViewNode::List {
+                sections,
+                selected_index: Some(0),
+                ..
+            } => sections.iter().map(|s| s.items.len()).sum::<usize>(),
             _ => panic!("expected list"),
         };
         assert_eq!(non_empty_count, 50, "non-empty query must truncate to max_results");

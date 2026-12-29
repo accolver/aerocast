@@ -5,6 +5,34 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 #[derive(Default)]
+pub(super) struct RowImages(std::collections::BTreeMap<String, Option<Arc<RenderImage>>>);
+
+impl RowImages {
+    pub(super) fn retain(&mut self, snapshot: &UiSnapshot, window: &mut Window) {
+        self.0.retain(|id, image| {
+            let keep = snapshot.visible && matches!(&snapshot.active_view,
+                Some(ViewNode::List { detail_pane: Some(pane), .. }) if pane.thumbnails.contains_key(id));
+            if !keep && let Some(image) = image.take() {
+                let _ = window.drop_image(image);
+            }
+            keep
+        });
+    }
+
+    pub(super) fn get(
+        &mut self,
+        pane: &cast_protocol::DetailPane,
+        id: &str,
+    ) -> Option<Arc<RenderImage>> {
+        let jpeg = pane.thumbnails.get(id)?;
+        self.0
+            .entry(id.to_owned())
+            .or_insert_with(|| decode_jpeg_thumb(jpeg).map(|(_, _, image)| image))
+            .clone()
+    }
+}
+
+#[derive(Default)]
 pub(super) struct PreviewImageCache {
     key: Zeroizing<String>,
     image: Option<(u32, u32, Arc<RenderImage>)>,
@@ -110,8 +138,8 @@ fn decode_image_bytes(
     reader.limits(limits);
     let decoded = reader.decode().ok()?;
     let (orig_w, orig_h) = (decoded.width(), decoded.height());
-    let thumb = if orig_w > 512 || orig_h > 512 {
-        decoded.thumbnail(512, 512)
+    let thumb = if orig_w > 896 || orig_h > 896 {
+        decoded.thumbnail(896, 896)
     } else {
         decoded
     };
@@ -139,11 +167,12 @@ fn decode_jpeg_thumb(thumb_line: &str) -> Option<(u32, u32, Arc<RenderImage>)> {
     let mut parts = rest.splitn(3, ':');
     let w = parts.next()?.parse::<u32>().ok()?;
     let h = parts.next()?.parse::<u32>().ok()?;
-    if !(1..=512).contains(&w) || !(1..=512).contains(&h) {
+    if !(1..=896).contains(&w) || !(1..=896).contains(&h) {
         return None;
     }
     let jpeg_bytes = Zeroizing::new(STANDARD.decode(parts.next()?).ok()?);
-    let (_, _, render) = decode_image_bytes(&jpeg_bytes, image::ImageFormat::Jpeg, 512, 4 * 1024 * 1024)?;
+    let (_, _, render) =
+        decode_image_bytes(&jpeg_bytes, image::ImageFormat::Jpeg, 896, 4 * 1024 * 1024)?;
     Some((w, h, render))
 }
 
@@ -576,92 +605,60 @@ pub(super) fn pane(
         .flex()
         .flex_col()
         .flex_none()
-        .w(px(286.))
+        .w(gpui::relative(0.58))
         .p(px(16.))
         .pb(px(52.))
-        .gap(px(10.))
+        .gap(px(6.))
         .overflow_hidden()
         .text_sm();
-    for m in &pane.metadata {
-        col = col.child(div().text_xs().text_color(muted).child(m.value.clone()));
-    }
-
     let kind = if pane.plain_text {
         ClipboardPreviewKind::PlainText
     } else {
         classify_preview(value)
     };
-    match kind {
+    let mut info = pane.metadata.clone();
+    let kind_name = match &kind {
         ClipboardPreviewKind::Image {
             dimensions,
             has_ocr,
         } => {
-            // Styled Image preview banner (dimensions & OCR hint)
-            let mut banner = div()
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(8.0))
-                .bg(panel_bg)
-                .border_1()
-                .border_color(border)
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(accent_bg)
-                                .text_color(accent_fg)
-                                .text_xs()
-                                .child("IMAGE"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(panel_fg)
-                                .child(SharedString::from(if dimensions.is_empty() {
-                                    "PNG".to_owned()
-                                } else {
-                                    dimensions
-                                })),
-                        ),
-                );
-            if has_ocr {
-                banner = banner.child(
-                    div()
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .bg(rgb(theme.selection))
-                        .text_color(rgb(theme::readable(theme.text, theme.selection)))
-                        .text_xs()
-                        .child("OCR"),
-                );
-            }
-            col = col.child(banner);
-
+            info.insert(
+                1,
+                cast_protocol::MetadataEntry {
+                    label: "Dimensions".into(),
+                    value: dimensions.clone(),
+                },
+            );
+            if *has_ocr { "Image · OCR" } else { "Image" }
+        }
+        ClipboardPreviewKind::Color(_) => "Color",
+        ClipboardPreviewKind::Url { .. } => "Link",
+        ClipboardPreviewKind::File { .. } => "File",
+        ClipboardPreviewKind::PlainText => "Text",
+    };
+    info.insert(
+        1,
+        cast_protocol::MetadataEntry {
+            label: "Type".into(),
+            value: kind_name.into(),
+        },
+    );
+    match kind {
+        ClipboardPreviewKind::Image { .. } => {
             if let Some((w, h, render)) = cache.get_or_decode_envelope(value, |image| {
                 let _ = window.drop_image(image);
             }) {
-                let max_w = 254.0f32;
-                let max_h = 190.0f32;
+                let max_w = (f32::from(window.viewport_size().width) * 0.58 - 34.).max(1.);
+                let max_h = (f32::from(window.viewport_size().height) - 300.).max(72.);
                 let scale = (max_w / w as f32).min(max_h / h as f32).min(1.0);
                 let disp_w = (w as f32 * scale).max(16.0);
                 let disp_h = (h as f32 * scale).max(16.0);
-                col = col.child(
+                col = col.child(div().flex().justify_center().child(
                     img(render)
                         .w(px(disp_w))
                         .h(px(disp_h))
                         .rounded(px(6.0))
-                        .flex_shrink_0(),
+                        .flex_shrink_0()),
                 );
             } else if let Some(thumb_line) = value.split('\n').nth(1) {
                 if let Some(thumb) = legacy_thumbnail(thumb_line) {
@@ -863,7 +860,7 @@ pub(super) fn pane(
                 if let Some((w, h, render)) = cache.get_or_decode_file(&path, |image| {
                     let _ = window.drop_image(image);
                 }) {
-                    let max_w = 254.0f32;
+                    let max_w = (f32::from(window.viewport_size().width) * 0.58 - 34.).max(1.);
                     let max_h = 170.0f32;
                     let scale = (max_w / w as f32).min(max_h / h as f32).min(1.0);
                     let disp_w = (w as f32 * scale).max(16.0);
@@ -889,10 +886,46 @@ pub(super) fn pane(
         }
         ClipboardPreviewKind::PlainText => {
             cache.purge(window);
-            col = col.child(div().font_family("monospace").child(value.clone()));
+            col = col.child(
+                div()
+                    .id("clipboard-text")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .font_family("monospace")
+                    .child(value.clone()),
+            );
         }
     }
-    col
+    let mut information = div().flex().flex_col().flex_none().text_xs().child(
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .text_color(muted)
+            .child("Information"),
+    );
+    for (index, entry) in info.into_iter().enumerate() {
+        information = information.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(8.))
+                .py(px(4.))
+                .gap(px(10.))
+                .rounded(px(5.))
+                .when(index % 2 == 0, |d| d.bg(panel_bg))
+                .child(div().text_color(panel_muted).child(entry.label))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(panel_fg)
+                        .child(entry.value),
+                ),
+        );
+    }
+    col.child(information)
 }
 
 #[cfg(test)]

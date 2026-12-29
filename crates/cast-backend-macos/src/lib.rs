@@ -215,6 +215,23 @@ impl PlatformBackend for MacOsBackend {
         self.write_clipboard(text, false, echo_nonce)?;
         #[cfg(target_os = "macos")]
         {
+            // The launcher activates itself for keyboard input. Return focus only
+            // from our own overlay, never from an app the user switched to.
+            let origin = expected.clone();
+            if macos_native::on_main(move || macos_native::restore_paste_target(&origin))
+                == Some(true)
+            {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+                while std::time::Instant::now() < deadline {
+                    if self
+                        .frontmost_app()
+                        .is_some_and(|app| app.pid != std::process::id())
+                    {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
             Ok(capabilities::native::paste_to_origin_app(
                 self.frontmost_app(),
                 expected,
@@ -587,6 +604,28 @@ mod macos_native {
         info.pbi_start_tvsec
             .saturating_mul(1_000_000)
             .saturating_add(info.pbi_start_tvusec)
+    }
+
+    pub(super) fn restore_paste_target(origin: &FrontmostApp) -> bool {
+        use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+        let Some(current) = NSWorkspace::sharedWorkspace().frontmostApplication() else {
+            return false;
+        };
+        if current.processIdentifier() as u32 != std::process::id()
+            || origin.pid == std::process::id()
+            || origin.process_start_time == 0
+            || process_start_time_us(origin.pid) != origin.process_start_time
+        {
+            return false;
+        }
+        let Some(app) =
+            NSRunningApplication::runningApplicationWithProcessIdentifier(origin.pid as i32)
+        else {
+            return false;
+        };
+        app.bundleIdentifier()
+            .is_some_and(|id| id.to_string() == origin.app_id)
+            && app.activateWithOptions(NSApplicationActivationOptions::empty())
     }
 
     pub fn frontmost_app() -> Option<FrontmostApp> {

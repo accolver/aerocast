@@ -33,7 +33,8 @@ browser = "default" # or the exact name or app ID of an installed browser
 - **macOS EventKit (`calendar.eventkit`)**: queries macOS Calendar.app via static JXA
   (`osascript`, 2 s timeout, 2 MiB max, up to 500 events, cached 60 s). `"auto"` enables
   it on macOS (falling back gracefully if unavailable when local sources/feeds exist),
-  `"always"` surfaces errors directly, and `"off"` disables EventKit.
+  `"always"` surfaces errors directly, and `"off"` disables EventKit. Both enabled
+  modes skip Calendar.app when it is closed so refreshing an agenda does not launch it.
 - **Opt-in HTTPS `.ics` feeds (`calendar.feeds`)**: fetched on demand via `curl`
   (`https://` only, no embedded credentials, 5 s timeout, 4 MiB max, cached for 5 minutes).
 - Up to 16 combined local sources and HTTPS feeds may be configured.
@@ -125,14 +126,21 @@ Opens a native Form with:
 
 - **Title** (required, 1–512 chars)
 - **Date** (required, `YYYY-MM-DD`, defaults to today)
-- **Start Time** (required, 24-hour `HH:MM`)
+- **Start Time** (12- or 24-hour time, or All Day)
 - **Duration** (`15`, `30`, `45`, `60`, `90`, or `120` min)
+- **Add to** (Local .ics, Open in Calendar, or Google Calendar)
 - **Location** (optional)
 - **Notes** (optional)
 
-Submitting appends a validated `VEVENT` atomically (`0600`, no-symlink) to the first
+**Local .ics** appends a validated `VEVENT` atomically (`0600`, no-symlink) to the first
 configured local `calendar.sources` file, or `~/.local/share/aerocast/calendar.ics`
 when no local file is configured.
+
+**Open in Calendar** writes a single-event `.ics` in AeroCast's calendar cache
+and opens the system handler (normally Apple Calendar on macOS). Choose the calendar
+and confirm the import there. **Google Calendar** sends the event fields in a
+prefilled browser URL. Check the signed-in account and click Save in Google Calendar.
+Neither handoff appends a second copy to the local calendar or grants read access.
 
 ## Recognized Meeting Links
 

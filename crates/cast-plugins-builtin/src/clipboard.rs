@@ -436,7 +436,12 @@ pub fn history_row(
     ListItem {
         id: ItemId(id.clone()),
         stable_key: StableCommandKey::new(ID, &id),
-        title: if title.is_empty() {
+        title: if image {
+            format!(
+                "Image ({})",
+                cast_core::sanitize_bidi_and_controls(title.trim_start_matches("PNG "))
+            )
+        } else if title.is_empty() {
             "Whitespace".into()
         } else {
             cast_core::sanitize_bidi_and_controls(&title)

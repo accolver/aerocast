@@ -448,8 +448,14 @@ pub(crate) mod native {
 
     const MAX_STDERR_BYTES: usize = 4096;
 
-    const PASTE_APPLESCRIPT: &str =
-        r#"tell application "System Events" to keystroke "v" using command down"#;
+    const PASTE_APPLESCRIPT: &str = r#"on run argv
+        set targetID to (item 1 of argv) as integer
+        tell application "System Events"
+            set activeID to unix id of first application process whose frontmost is true
+            if activeID is not targetID then error "Paste target changed"
+            keystroke "v" using command down
+        end tell
+    end run"#;
 
     const SELECTED_TEXT_JXA: &str = r#"(() => {
   const se = Application("System Events");
@@ -779,10 +785,9 @@ end run"#;
             };
         };
         let pid_matches = front.pid == expected.pid;
-        let start_matches = expected.process_start_time == 0
-            || front.process_start_time == 0
-            || front.process_start_time == expected.process_start_time;
-        if !pid_matches || !start_matches {
+        let start_matches = expected.process_start_time != 0
+            && front.process_start_time == expected.process_start_time;
+        if !pid_matches || !start_matches || front.app_id != expected.app_id {
             return PasteOutcome::FallbackCopiedOnly {
                 reason: "Frontmost application changed — copied, press Cmd+V".into(),
             };
@@ -790,7 +795,7 @@ end run"#;
 
         match run_bounded(
             "/usr/bin/osascript",
-            ["-e", PASTE_APPLESCRIPT],
+            ["-e", PASTE_APPLESCRIPT, &expected.pid.to_string()],
             Duration::from_millis(1500),
             4096,
         ) {

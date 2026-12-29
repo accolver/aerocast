@@ -75,6 +75,7 @@ impl<T> Drop for Held<T> {
 #[derive(Default)]
 struct Slots {
     control: Option<Task>,
+    preview: Option<Task>,
     work: VecDeque<Task>,
 }
 #[derive(Default)]
@@ -86,7 +87,13 @@ impl Queue {
     pub(super) fn replace(&self, control: Task) {
         let mut slots = self.slots.lock().unwrap();
         slots.work.clear();
+        slots.preview = None;
         slots.control = Some(control);
+        self.wake.notify_one();
+    }
+    // Scrolling must not fill the limited slots needed by paste and capture.
+    pub(super) fn preview(&self, task: Task) {
+        self.slots.lock().unwrap().preview = Some(task);
         self.wake.notify_one();
     }
     pub(super) fn push(&self, task: Task) -> bool {
@@ -103,9 +110,13 @@ impl Queue {
         let (mut slots, _) = self
             .wake
             .wait_timeout_while(slots, Duration::from_millis(50), |s| {
-                s.control.is_none() && s.work.is_empty()
+                s.control.is_none() && s.work.is_empty() && s.preview.is_none()
             })
             .unwrap();
-        slots.control.take().or_else(|| slots.work.pop_front())
+        slots
+            .control
+            .take()
+            .or_else(|| slots.work.pop_front())
+            .or_else(|| slots.preview.take())
     }
 }

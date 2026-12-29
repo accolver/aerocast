@@ -275,6 +275,44 @@ fn split_full_png_envelope(value: &str) -> Option<(&str, &str)> {
     Some((&value[..split_idx], last))
 }
 
+/// Generate a larger preview for just the selected row, off the UI thread.
+/// Never forward the original clipboard payload to the renderer.
+pub fn image_detail(value: &str) -> Option<(Zeroizing<String>, usize)> {
+    let png = png_bytes(value)?;
+    let mut reader = ImageReader::with_format(Cursor::new(&*png), ImageFormat::Png);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().ok()?;
+    let thumb = image
+        .thumbnail(image.width().min(896), image.height().min(512))
+        .into_rgb8();
+    let mut jpeg = Zeroizing::new(Vec::new());
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut *jpeg, 90)
+        .encode(
+            thumb.as_raw(),
+            thumb.width(),
+            thumb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .ok()?;
+    let mut detail = Zeroizing::new(format!(
+        "\0PNG {}×{}\nJ:{}:{}:",
+        image.width(),
+        image.height(),
+        thumb.width(),
+        thumb.height()
+    ));
+    STANDARD.encode_string(&*jpeg, &mut detail);
+    if let Some(text) = ocr_text(value) {
+        detail.push_str("\nOCR:");
+        detail.push_str(text);
+    }
+    Some((detail, png.len()))
+}
+
 pub fn png_bytes(value: &str) -> Option<Zeroizing<Vec<u8>>> {
     let (_, png_b64) = split_full_png_envelope(value)?;
     let decoded = STANDARD.decode(png_b64).ok()?;

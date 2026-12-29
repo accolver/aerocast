@@ -110,7 +110,7 @@ impl Preferences {
                 CAL,
                 "eventkit",
                 "Apple Calendar",
-                "Read calendars through EventKit.",
+                "Read events while Calendar.app is open.",
                 &config.calendar.eventkit,
                 Choice(&["auto", "always", "off"]),
             ),

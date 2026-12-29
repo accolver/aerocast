@@ -5,7 +5,10 @@
 ### December 29, 2026
 
 - Fixed macOS `Ctrl+K` opening Actions (now `Cmd+K` only on macOS, `Ctrl+K` on Windows/Linux), made `Keyboard Navigation` searchable by `vim`/`emacs` regardless of the current value with a dropdown selector, and exposed AeroCast settings in global home search.
-- Icons and toggle knobs on the **Rust** theme's orange accent (and similar saturated accents) now render in white for clearer contrast, while pastel and bright accents keep dark icons.
+- The Rust theme now uses a lighter orange with black icons and toggle knobs.
+- Typing a new search selects the first result, even after scrolling down.
+- Clipboard History shows sharper image previews, source, copy time, and the paste destination when available.
+- Background calendar refreshes skip Calendar.app when it’s closed. The simpler event form can save locally, open an iCalendar import, or prepare a Google Calendar draft.
 - The macOS menu bar icon, macOS app icon, and Linux system tray and desktop icons now use AeroCast's folded-A logo instead of generic system placeholders.
 - Improved the **Rust** theme with the higher-contrast Forge Ember palette (warm sandstone secondary text, clearer borders, softer off-white primary text, and a brighter ember accent) and updated the AeroCast logo to match.
 - Replaced mismatched text and emoji placeholders with a uniform, theme-aware Lucide vector icon pack across launcher rows, grid tiles, Settings, and menus so all icons and backdrops share consistent dimensions.

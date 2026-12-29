@@ -277,6 +277,9 @@ fn clear_private_text(snapshot: &mut UiSnapshot) {
     }) = snapshot.active_view.as_mut()
     {
         pane.markdown.zeroize();
+        for jpeg in pane.thumbnails.values_mut() {
+            jpeg.zeroize();
+        }
         for m in &mut pane.metadata {
             m.value.zeroize();
         }
@@ -1091,6 +1094,7 @@ fn build_launcher_view(
             list_scroll_accum: 0.0,
             action_panel_scroll_accum: 0.0,
             preview_image: clipboard_preview::PreviewImageCache::default(),
+            clipboard_icons: Default::default(),
             app_menu: None,
             filter_menu_open: false,
             open_calendar: None,
@@ -1121,6 +1125,7 @@ struct LauncherView {
     list_scroll_accum: f32,
     action_panel_scroll_accum: f32,
     preview_image: clipboard_preview::PreviewImageCache,
+    clipboard_icons: clipboard_preview::RowImages,
     app_menu: Option<floating::Menu>,
     filter_menu_open: bool,
     open_calendar: Option<(FrameId, String, i16, i8)>,
@@ -1180,8 +1185,27 @@ impl LauncherView {
             || prev_frame != next_frame
             || next_snap.session_id != self.snapshot.session_id
             || next_snap.lock_epoch != self.snapshot.lock_epoch;
-        if reset_frame {
+        let query_changed = match (&self.snapshot.active_view, &next_snap.active_view) {
+            (Some(ViewNode::List { query: a, .. }), Some(ViewNode::List { query: b, .. }))
+            | (Some(ViewNode::Grid { query: a, .. }), Some(ViewNode::Grid { query: b, .. })) => {
+                a != b
+            }
+            _ => false,
+        };
+        if reset_frame || query_changed {
             self.scroll = results::Scroll::default();
+        }
+        self.clipboard_icons.retain(&next_snap, window);
+        if reset_frame
+            || !matches!(
+                &next_snap.active_view,
+                Some(ViewNode::List {
+                    detail_pane: Some(_),
+                    ..
+                })
+            )
+        {
+            self.preview_image.purge(window);
         }
         let dismiss_menus =
             reset_frame || next_snap.action_panel.is_some() || next_snap.confirmation.is_some();
@@ -2365,7 +2389,9 @@ impl Render for LauncherView {
                                     let row_muted = rgb(theme::readable(theme.muted, row_bg));
                                     let syntax = calculator::accent(item);
                                     let badge = vector_icons::backdrop_color(item, &theme, syntax);
-                                    let native_icon = view.icons.get_or_load(&item.icon, _window);
+                                    let native_icon = detail_pane.as_ref()
+                                        .and_then(|pane| view.clipboard_icons.get(pane, &item.id.0))
+                                        .or_else(|| view.icons.get_or_load(&item.icon, _window));
                                     let row_icon = vector_icons::render_list_icon(
                                         item,
                                         native_icon,
@@ -2426,12 +2452,9 @@ impl Render for LauncherView {
                                                             .text_color(row_text)
                                                             .child(SharedString::from(item.title.clone())),
                                                     )
-                                                    .when_some(item.subtitle.clone(), |d, sub| {
+                                                    .when_some(item.subtitle.clone().filter(|_| detail_pane.is_none()), |d, sub| {
                                                         d.child(
                                                             div()
-                                                                .when(detail_pane.is_some(), |d| {
-                                                                    d.max_w(px(160.)).truncate()
-                                                                })
                                                                 .truncate()
                                                                 .text_color(row_muted)
                                                                 .text_sm()
@@ -2965,6 +2988,11 @@ impl Render for LauncherView {
             }) => {
                 let fid = *frame_id;
                 let mb_submit = self.mailbox.clone();
+                let calendar = self
+                    .snapshot
+                    .breadcrumbs
+                    .last()
+                    .is_some_and(|b| b == "builtin.calendar");
                 let header = div()
                     .px(px(16.0))
                     .py(px(12.0))
@@ -2980,7 +3008,7 @@ impl Render for LauncherView {
                             .text_color(text_primary)
                             .child(SharedString::from(title.clone())),
                     )
-                    .child(
+                    .when(!calendar, |header| header.child(
                         div()
                             .id("form-submit-btn")
                             .px(px(12.0))
@@ -2999,7 +3027,7 @@ impl Render for LauncherView {
                                 }
                             })
                             .child(SharedString::from(submit_label.clone())),
-                    );
+                    ));
 
                 let mut fields_col = div()
                     .id("form-fields-scroll")
@@ -3010,7 +3038,7 @@ impl Render for LauncherView {
                     .pb(px(52.0))
                     .flex()
                     .flex_col()
-                    .gap(px(12.0));
+                    .gap(px(if calendar { 8.0 } else { 12.0 }));
 
                 for (idx, f) in fields.iter().enumerate() {
                     let is_focused = idx == *focused_index;
@@ -3280,9 +3308,6 @@ impl Render for LauncherView {
                             let today = form_pickers::local_today();
                             let today_str = form_pickers::format_date(today);
                             let tomorrow_str = form_pickers::step_date(&today_str, 1);
-                            let prev_day_str = form_pickers::step_date(&f.value, -1);
-                            let next_day_str = form_pickers::step_date(&f.value, 1);
-                            let plus_week_str = form_pickers::step_date(&f.value, 7);
                             let selected_date = form_pickers::parse_date_prefix(&f.value);
                             let open_cal = if self.snapshot.action_panel.is_none()
                                 && self.snapshot.confirmation.is_none()
@@ -3390,9 +3415,9 @@ impl Render for LauncherView {
                                     }),
                                 )
                                 .child(if open_cal.is_some() {
-                                    "Cal ▴"
+                                    "Calendar ▴"
                                 } else {
-                                    "Cal ▾"
+                                    "Calendar ▾"
                                 });
 
                             let main_row = div()
@@ -3441,11 +3466,8 @@ impl Render for LauncherView {
                                         .flex()
                                         .items_center()
                                         .gap(px(4.0))
-                                        .child(date_btn(cx, "prev", "‹", prev_day_str))
-                                        .child(date_btn(cx, "next", "›", next_day_str))
                                         .child(date_btn(cx, "today", "Today", today_str))
                                         .child(date_btn(cx, "tomorrow", "Tomorrow", tomorrow_str))
-                                        .child(date_btn(cx, "plus1w", "+1w", plus_week_str))
                                         .child(cal_btn),
                                 );
 
@@ -3636,8 +3658,6 @@ impl Render for LauncherView {
                             let is_all_day = form_pickers::is_all_day(&f.value);
                             let (clock_display, active_pm) =
                                 form_pickers::split_time_display(&f.value);
-                            let minus_15 = form_pickers::step_time(&f.value, -15);
-                            let plus_15 = form_pickers::step_time(&f.value, 15);
                             let am_val = form_pickers::set_meridiem(&f.value, false);
                             let pm_val = form_pickers::set_meridiem(&f.value, true);
                             let all_day_toggle_val = if is_all_day {
@@ -3767,70 +3787,10 @@ impl Render for LauncherView {
                                             "All Day",
                                             all_day_toggle_val,
                                             is_all_day,
-                                        ))
-                                        .child(time_btn(cx, "m15", "−15m", minus_15, false))
-                                        .child(time_btn(cx, "p15", "+15m", plus_15, false)),
+                                        )),
                                 );
 
-                            let mut presets_row = div().flex().flex_wrap().gap(px(4.0));
-                            for (p_i, preset) in form_pickers::TIME_PRESETS.iter().enumerate() {
-                                let selected = !is_all_day
-                                    && form_pickers::parse_time(&f.value)
-                                        == form_pickers::parse_time(preset);
-                                let chip_bg = if selected { theme.accent } else { theme.panel };
-                                let chip_fg = theme::readable(
-                                    if selected { 0xffffff } else { theme.text },
-                                    chip_bg,
-                                );
-                                let preset_val = (*preset).to_owned();
-                                let field_id = f.id.clone();
-                                presets_row = presets_row.child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "form-time-preset-{idx}-{p_i}"
-                                        )))
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded(px(5.0))
-                                        .bg(rgb(chip_bg))
-                                        .border_1()
-                                        .border_color(if selected {
-                                            rgb(theme.accent)
-                                        } else {
-                                            border
-                                        })
-                                        .text_xs()
-                                        .text_color(rgb(chip_fg))
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            gpui::MouseButton::Left,
-                                            cx.listener(move |view, _ev, _win, _cx| {
-                                                if let Some(sid) = view.snapshot.session_id {
-                                                    view.mailbox.emit(UiIntent::FormFocusField {
-                                                        session_id: sid,
-                                                        frame_id: fid,
-                                                        index: idx,
-                                                    });
-                                                    view.mailbox.emit(UiIntent::FormEditField {
-                                                        session_id: sid,
-                                                        frame_id: fid,
-                                                        field_id: field_id.clone(),
-                                                        value: preset_val.clone(),
-                                                    });
-                                                }
-                                            }),
-                                        )
-                                        .child(*preset),
-                                );
-                            }
-
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.0))
-                                .child(main_row)
-                                .child(presets_row)
-                                .into_any_element()
+                            main_row.into_any_element()
                         }
                         FormFieldKind::Password => {
                             let mb_focus = self.mailbox.clone();
@@ -3907,9 +3867,23 @@ impl Render for LauncherView {
                         div()
                             .flex()
                             .flex_col()
+                            .flex_none()
                             .gap(px(4.0))
-                            .child(label_row)
-                            .child(control)
+                            .child(if calendar {
+                                div()
+                                    .flex()
+                                    .gap(px(12.))
+                                    .items_center()
+                                    .child(label_row.w(px(82.)).flex_none())
+                                    .child(div().flex_1().min_w_0().child(control))
+                            } else {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(label_row)
+                                    .child(control)
+                            })
                             .when_some(err, |d, e| {
                                 d.child(
                                     div()
@@ -3954,7 +3928,9 @@ impl Render for LauncherView {
             .breadcrumbs
             .iter()
             .map(String::as_str)
-            .filter(|b| *b != "core.root")
+            .filter(|b| {
+                *b != "core.root" && !matches!(*b, "builtin.calendar" | "builtin.clipboard")
+            })
             .collect();
         let mut root = div()
             .when_some(theme.family.clone(), |d, family| d.font_family(family))

@@ -4,15 +4,6 @@ use jiff::civil::Date;
 use jiff::{Span, Zoned};
 
 pub const ALL_DAY_VALUE: &str = "all-day";
-pub const TIME_PRESETS: &[&str] = &[
-    "9:00 AM",
-    "10:00 AM",
-    "12:00 PM",
-    "2:00 PM",
-    "4:00 PM",
-    "6:00 PM",
-];
-
 const MONTH_NAMES: [&str; 12] = [
     "January",
     "February",

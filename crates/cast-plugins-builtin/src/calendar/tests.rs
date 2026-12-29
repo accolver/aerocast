@@ -275,6 +275,32 @@ END:VEVENT",
 }
 
 #[test]
+fn google_drafts_encode_fields_and_cross_midnight_with_exclusive_end() {
+    let mut form = ValidatedEventForm {
+        title: "R&D + Review",
+        date: Date::constant(2026, 12, 31),
+        time: Some(Time::constant(23, 45, 0, 0)),
+        duration_mins: 30,
+        notes: "one\ntwo #3",
+        location: "Room A & B",
+    };
+    let params = |form: &ValidatedEventForm<'_>| {
+        Url::parse(&google_event_url(form, TimeZone::UTC).unwrap())
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect::<BTreeMap<_, _>>()
+    };
+    let q = params(&form);
+    assert_eq!(q["dates"], "20261231T234500Z/20270101T001500Z");
+    assert_eq!(q["text"], form.title);
+    assert_eq!(q["location"], form.location);
+    assert_eq!(q["details"], form.notes);
+    form.time = None;
+    assert_eq!(params(&form)["dates"], "20261231/20270101");
+}
+
+#[test]
 fn calendar_create_event_push_form_and_submit_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("my-schedule.ics");
@@ -304,7 +330,15 @@ fn calendar_create_event_push_form_and_submit_round_trip() {
     let field_ids: Vec<&str> = fields.iter().map(|f| f.id.as_str()).collect();
     assert_eq!(
         field_ids,
-        vec!["title", "date", "time", "duration", "location", "notes"]
+        vec![
+            "title",
+            "date",
+            "time",
+            "duration",
+            "destination",
+            "location",
+            "notes"
+        ]
     );
     assert_eq!(fields[1].kind, FormFieldKind::DatePicker);
     assert_eq!(fields[1].value.len(), 10);
@@ -763,4 +797,27 @@ fn calendar_event_form_accepts_12h_am_pm_and_all_day() {
     assert!(raw.contains("DTEND:20260310T151500"));
     assert!(raw.contains("DTSTART;VALUE=DATE:20260311"));
     assert!(raw.contains("DTEND;VALUE=DATE:20260312"));
+
+    let mut handoff = all_day_vals;
+    handoff.insert("destination".into(), "google".into());
+    let PluginActionOutcome::OpenTarget { target, .. } =
+        calendar.submit_form(&key, &handoff, &|| false)
+    else {
+        panic!("expected Google draft")
+    };
+    assert_eq!(
+        Url::parse(&target).unwrap().host_str(),
+        Some("calendar.google.com")
+    );
+    handoff.insert("destination".into(), "ical".into());
+    let PluginActionOutcome::OpenTarget { target, .. } =
+        calendar.submit_form(&key, &handoff, &|| false)
+    else {
+        panic!("expected iCalendar import")
+    };
+    let import = std::fs::read_to_string(&target).unwrap();
+    std::fs::remove_file(&target).unwrap();
+    assert!(import.contains("SUMMARY:Company Offsite"));
+    assert!(!import.contains("Design Review"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
 }

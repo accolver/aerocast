@@ -347,6 +347,7 @@ fn action(
             s.sequence = Arc::default();
         }
     }
+    let today = jiff::Zoned::now().date();
     let rows =
         s.db.list_previews_by_kind_until(filter_kind, s.limits.items, cancelled)?
             .into_iter()
@@ -358,12 +359,29 @@ fn action(
                     r.item_uid,
                     &r.preview,
                     r.source_app_id.as_deref(),
-                    r.last_used_epoch_secs,
+                    r.created_epoch_secs,
                     r.pinned,
                     s.copy_default,
                     s.recognize_types,
                 );
+                let group = if r.pinned {
+                    "Pinned".to_owned()
+                } else if let Ok(ts) = jiff::Timestamp::from_second(r.created_epoch_secs) {
+                    let date = ts.to_zoned(jiff::tz::TimeZone::system()).date();
+                    if date == today {
+                        "Today".to_owned()
+                    } else if date.tomorrow().ok() == Some(today) {
+                        "Yesterday".to_owned()
+                    } else {
+                        date.to_string()
+                    }
+                } else {
+                    "Earlier".to_owned()
+                };
                 Ok(PrivateRow {
+                    group: Some(group),
+                    image_request: None,
+                    image_detail: None,
                     item,
                     preview: std::mem::take(&mut r.preview),
                     characters: r.characters,
@@ -376,6 +394,46 @@ fn action(
 }
 
 impl BrainHost {
+    pub(crate) fn sync_clipboard_image(&mut self) {
+        let Some((uid, token)) = self.state.request_clipboard_image() else {
+            return;
+        };
+        let Some(policy) = self.workers.history.policy() else {
+            return;
+        };
+        let sender = self.sender.clone();
+        self.workers.history.queue.preview(Box::new(move |session| {
+            if token.strong_count() == 0 {
+                return;
+            }
+            let Some(session) = session else { return };
+            let Ok(Some(raw)) = session.db.decrypt_clipboard_item(&uid) else {
+                return;
+            };
+            if token.strong_count() == 0 {
+                return;
+            }
+            let Some(detail) = cast_platform::clipboard::image_detail(&raw) else {
+                return;
+            };
+            let bytes = detail.0.capacity();
+            let Some(held) = sender
+                .sensitive
+                .keep(policy.epoch, policy.revision, detail, bytes)
+            else {
+                return;
+            };
+            let _ = sender.tx.try_send(Box::new(move |brain| {
+                if token.strong_count() > 0
+                    && let Some(detail) = held.take()
+                {
+                    brain.state.apply_clipboard_image(token, detail);
+                    brain.publish_snapshot();
+                }
+            }));
+        }));
+    }
+
     // Public IPC must not be able to read history into the system clipboard,
     // including through command-action bindings or chord aliases.
     pub(crate) fn private_history_command(&self, input: &str) -> bool {
@@ -719,7 +777,23 @@ impl BrainHost {
                     return;
                 }
                 match reply {
-                    Ok(Reply::List(rows)) => {
+                    Ok(Reply::List(mut rows)) => {
+                        if let Some(origin) = brain.state.paste_origin() {
+                            let name = cast_core::sanitize_bidi_and_controls(origin.name.trim());
+                            if !name.is_empty() {
+                                let title = format!(
+                                    "Paste to {}",
+                                    name.chars().take(32).collect::<String>()
+                                );
+                                for row in &mut rows {
+                                    if let Some(action) =
+                                        row.item.actions.iter_mut().find(|a| a.id.0 == "paste")
+                                    {
+                                        action.title.clone_from(&title);
+                                    }
+                                }
+                            }
+                        }
                         if mutation || opening {
                             if !brain
                                 .state

@@ -38,6 +38,23 @@ fn rich_fallback_paths_and_binary_fail_closed() {
 }
 
 #[test]
+fn selected_image_detail_is_bounded_and_preserves_ocr_without_original_png() {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(1024, 512, image::Rgb([15, 33, 22]))
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    let value = decode_with_ocr("image/png", bytes.get_ref(), 65536, |_| {
+        Some("Agenda".into())
+    })
+    .unwrap();
+    let (detail, size) = image_detail(&value).unwrap();
+    assert!(detail.starts_with("\0PNG 1024×512\nJ:896:448:"));
+    assert_eq!(size, png_bytes(&value).unwrap().len());
+    assert_eq!(ocr_text(&detail), Some("Agenda"));
+    assert!(png_bytes(&detail).is_none());
+}
+
+#[test]
 fn image_envelopes_round_trip_without_text_spoofing() {
     let mut bytes = std::io::Cursor::new(Vec::new());
     image::RgbImage::from_pixel(32, 16, image::Rgb([13, 52, 87]))

@@ -238,6 +238,9 @@ pub struct Accessory {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetailPane {
+    /// Nearby clipboard rows only. Private thumbnails never cross the wire.
+    #[serde(skip)]
+    pub thumbnails: BTreeMap<String, String>,
     pub markdown: String,
     pub metadata: Vec<MetadataEntry>,
     /// Render literal text without inspecting links, colors or local paths.

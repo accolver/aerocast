@@ -229,7 +229,7 @@ fn create_command() -> CatalogEntry {
         plugin_id: PluginId::new(ID),
         stable_key: StableCommandKey::new(ID, "create"),
         title: CREATE_TITLE.into(),
-        subtitle: Some("Add a new event to your local calendar".into()),
+        subtitle: Some("Local .ics, Apple Calendar or Google Calendar".into()),
         keywords: vec![
             "calendar".into(),
             "event".into(),
@@ -274,7 +274,7 @@ fn default_event_date_time(now: &Zoned) -> (String, String) {
 fn create_event_form(default_date: &str, default_time: &str) -> PluginActionOutcome {
     PluginActionOutcome::PushForm {
         title: CREATE_TITLE.into(),
-        submit_label: "Create Event".into(),
+        submit_label: "Continue".into(),
         fields: vec![
             FormField {
                 id: "title".into(),
@@ -315,6 +315,20 @@ fn create_event_form(default_date: &str, default_time: &str) -> PluginActionOutc
                     ],
                 },
                 value: "30".into(),
+                required: true,
+            },
+            FormField {
+                id: "destination".into(),
+                label: "Add to".into(),
+                placeholder: String::new(),
+                kind: FormFieldKind::Dropdown {
+                    options: vec![
+                        ("local".into(), "Local .ics".into()),
+                        ("ical".into(), "Open in Calendar".into()),
+                        ("google".into(), "Google Calendar".into()),
+                    ],
+                },
+                value: "local".into(),
                 required: true,
             },
             FormField {
@@ -550,6 +564,8 @@ function run(argv) {
     return "[]";
   }
   var app = Application("Calendar");
+  // Apple events such as calendars() implicitly launch their target.
+  if (!app.running()) return "[]";
   var startDate = new Date(nowMs);
   var endDate = new Date(untilMs);
   var out = [];
@@ -842,7 +858,7 @@ impl BuiltinPlugin for Calendar {
                 CommandContribution {
                     id: "create".into(),
                     title: CREATE_TITLE.into(),
-                    subtitle: Some("Add a new event to your local calendar".into()),
+                    subtitle: Some("Local .ics, Apple Calendar or Google Calendar".into()),
                     mode: CommandMode::View,
                     keywords: create_command().keywords,
                     prefix: None,
@@ -1044,8 +1060,30 @@ impl BuiltinPlugin for Calendar {
             Ok(form) => form,
             Err(errors) => return PluginActionOutcome::FormValidationErrors(errors),
         };
-        match self.create_event_from_form(&validated, Timestamp::now(), cancelled) {
-            Ok(()) => PluginActionOutcome::Done {
+        let destination = values.get("destination").map_or("local", String::as_str);
+        if destination == "google" {
+            return match google_event_url(&validated, TimeZone::system()) {
+                Ok(target) => PluginActionOutcome::OpenTarget {
+                    target,
+                    hide_overlay: true,
+                },
+                Err(e) => PluginActionOutcome::Error(e),
+            };
+        }
+        if !matches!(destination, "local" | "ical") {
+            return PluginActionOutcome::Error("Choose a calendar destination".into());
+        }
+        match self.create_event_from_form(
+            &validated,
+            Timestamp::now(),
+            cancelled,
+            destination == "ical",
+        ) {
+            Ok(Some(target)) => PluginActionOutcome::OpenTarget {
+                target,
+                hide_overlay: true,
+            },
+            Ok(None) => PluginActionOutcome::Done {
                 hide_overlay: false,
                 hud: Some("Event created".into()),
                 toast: None,
@@ -1062,6 +1100,40 @@ struct ValidatedEventForm<'a> {
     duration_mins: i64,
     location: &'a str,
     notes: &'a str,
+}
+
+fn google_event_url(form: &ValidatedEventForm<'_>, zone: TimeZone) -> Result<String, String> {
+    let dates = if let Some(time) = form.time {
+        let start = jiff::civil::DateTime::from_parts(form.date, time)
+            .to_zoned(zone)
+            .map_err(|e| e.to_string())?
+            .timestamp();
+        let end = start
+            .checked_add(form.duration_mins.minutes())
+            .map_err(|e| e.to_string())?;
+        let utc = |t: Timestamp| {
+            t.to_zoned(TimeZone::UTC)
+                .strftime("%Y%m%dT%H%M%SZ")
+                .to_string()
+        };
+        format!("{}/{}", utc(start), utc(end))
+    } else {
+        let end = form.date.checked_add(1.day()).map_err(|e| e.to_string())?;
+        format!(
+            "{}/{}",
+            form.date.strftime("%Y%m%d"),
+            end.strftime("%Y%m%d")
+        )
+    };
+    let mut url = Url::parse("https://calendar.google.com/calendar/r/eventedit")
+        .map_err(|e| e.to_string())?;
+    url.query_pairs_mut()
+        .append_pair("action", "TEMPLATE")
+        .append_pair("text", form.title)
+        .append_pair("dates", &dates)
+        .append_pair("location", form.location)
+        .append_pair("details", form.notes);
+    Ok(url.into())
 }
 
 fn parse_event_time_field(raw: &str) -> Result<Option<Time>, ()> {
@@ -1240,7 +1312,8 @@ impl Calendar {
         form: &ValidatedEventForm<'_>,
         stamp: Timestamp,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<(), String> {
+        open_import: bool,
+    ) -> Result<Option<String>, String> {
         if self.backend.is_session_locked() {
             self.clear_session();
             return Err("Session locked".into());
@@ -1265,6 +1338,16 @@ impl Calendar {
             return Err("Cancelled".into());
         }
 
+        if open_import {
+            // Import only this event, never the user's entire local calendar.
+            let path = dirs::cache_dir()
+                .ok_or("Cannot find cache directory")?
+                .join("aerocast/calendar")
+                .join(format!("event-{}.ics", stamp.as_nanosecond()));
+            let content = ics::append_vevent(None, &vevent)?;
+            write_calendar_atomic(&path, &content)?;
+            return Ok(Some(path.to_string_lossy().into_owned()));
+        }
         let target = self.target_write_path()?;
         let existing = read_existing_calendar_file(&target)?;
         let updated = ics::append_vevent(existing.as_deref(), &vevent)?;
@@ -1279,7 +1362,7 @@ impl Calendar {
         }
         write_calendar_atomic(&target, &updated)?;
         self.clear_session();
-        Ok(())
+        Ok(None)
     }
 
     fn load_feed(

@@ -101,6 +101,7 @@ impl BrainHost {
         self.sync_extension_frames();
         self.sync_search();
         self.workers.sync_ticket(self.state.active_action_ticket());
+        self.sync_clipboard_image();
         let mut snapshot = self.state.snapshot();
         self.script_snapshot(&mut snapshot);
         self.mailbox.publish(BrainToUi::Snapshot(snapshot));

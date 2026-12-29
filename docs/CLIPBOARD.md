@@ -1,5 +1,15 @@
 # Clipboard History (FR-4)
 
+Enter pastes to the application active before opening AeroCast. If the target
+cannot be verified or automatic paste is unavailable, the item is copied instead.
+Use Cmd+Enter (Ctrl+Enter on Linux) to copy only. The `default-action = "copy"`
+preference swaps those shortcuts. The source is the best available app at capture
+time, which can differ from the writer for background copies.
+
+The history list uses compact previews. Selecting an image requests a larger
+preview (up to 896 × 512) from the private history worker. Moving away discards
+the larger preview. Paste uses the stored PNG, not the preview.
+
 Clipboard history is **off by default**. Opt in explicitly in `~/.aerocast.toml` and
 reload AeroCast, then check `aerocast doctor` for sleep monitor and watcher status.
 

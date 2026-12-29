@@ -48,8 +48,7 @@ pub(super) fn readable(fg: u32, bg: u32) -> u32 {
 }
 
 /// Picks white or black foreground for icons and graphical badges on an accent fill.
-/// Uses a perceptual luminance threshold (`<= 0.35`) so saturated accents like Rust's
-/// orange (`#f97316`) render crisp white icons while bright/pastel accents stay black.
+/// Dark fills use white icons; brighter fills such as Rust use black.
 pub(super) fn icon_fg(bg: u32) -> u32 {
     if luminance(bg) <= 0.35 {
         0xffffff
@@ -352,9 +351,9 @@ mod tests {
     }
 
     #[test]
-    fn icon_fg_uses_white_on_rust_orange_and_black_on_bright_pastels() {
+    fn icon_fg_uses_black_on_rust_and_bright_pastels() {
         let rust = Theme::resolve("rust", None);
-        assert_eq!(icon_fg(rust.accent), 0xffffff);
+        assert_eq!(icon_fg(rust.accent), 0);
         assert_eq!(icon_fg(Theme::resolve("dark", None).accent), 0xffffff);
         assert_eq!(icon_fg(0x000000), 0xffffff);
         assert_eq!(icon_fg(Theme::resolve("gruvbox-dark", None).accent), 0);
