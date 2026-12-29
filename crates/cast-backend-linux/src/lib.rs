@@ -186,6 +186,18 @@ impl Default for LinuxBackend {
 }
 
 impl cast_platform::FileSearchBackend for LinuxBackend {
+    fn search_files_with_options(
+        &self,
+        query: &str,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+        options: &cast_platform::FileSearchOptions,
+    ) -> Result<Vec<String>, PlatformError> {
+        let home = dirs::home_dir()
+            .ok_or_else(|| PlatformError::Failed("No home directory".into()))?;
+        cast_file_search::linux_with_options(query, &home, limit, cancelled, options)
+    }
+
     fn search_files(
         &self,
         query: &str,

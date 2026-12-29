@@ -184,7 +184,7 @@ impl ViewFrame {
         self.filter.map(ClipboardFilter::to_model)
     }
 
-    pub(super) fn detail_pane(&self) -> Option<DetailPane> {
+    pub(super) fn detail_pane(&self, recognize_types: bool) -> Option<DetailPane> {
         let FrameKind::RootSearch { rendered_items, .. } = &self.kind else {
             return None;
         };
@@ -209,7 +209,11 @@ impl ViewFrame {
                 value: format!("{} characters · {} words", row.characters, row.words),
             });
         }
-        Some(DetailPane { markdown, metadata })
+        Some(DetailPane {
+            plain_text: !recognize_types && !markdown.starts_with("\0PNG "),
+            markdown,
+            metadata,
+        })
     }
 }
 

@@ -7,8 +7,10 @@ fn clipboard_launcher_private_search_copy_and_purge() {
     let mock = Arc::new(MockPlatformBackend::default());
     let backend: Arc<dyn PlatformBackend> = mock.clone();
     let (mut state, plugins) = index_catalog(
-        AeroCastConfig::parse_for_profile("[clipboard]\nenabled=true", OsProfile::LinuxX11)
-            .unwrap(),
+        AeroCastConfig::parse_for_profile(
+            "[clipboard]\nenabled=true\n[hotkeys]\n'builtin.clipboard:paste-next'='ctrl-alt-j'",
+            OsProfile::LinuxX11,
+        ).unwrap(),
         &backend,
         vec![],
         &HashMap::new(),
@@ -29,6 +31,10 @@ fn clipboard_launcher_private_search_copy_and_purge() {
         sender: sender.clone(),
     };
     brain.init_history();
+    assert!(brain.private_history_command("hotkey:ctrl-alt-j"));
+    assert!(brain.private_history_command("builtin.clipboard:paste-next#paste-next"));
+    assert!(brain.private_history_command("context:[builtin.clipboard]reset-sequence"));
+    assert!(!brain.private_history_command("builtin.clipboard:history"));
     for (text, source, sensitivity) in [
         ("hidden", "BiTwArDeN", ClipboardSensitivity::Normal),
         ("secret", "editor", ClipboardSensitivity::Concealed),
@@ -186,6 +192,26 @@ fn clipboard_launcher_private_search_copy_and_purge() {
         mock.clipboard.lock().unwrap().as_deref(),
         Some("visible private phrase")
     );
+    // Command bindings use the same activation path as Enter. A failed
+    // clipboard write must leave the newest item at the head of the sequence.
+    for (op, fail, expected) in [
+        ("paste-next", true, "visible private phrase"),
+        ("paste-next", false, "second private phrase"),
+        ("reset-sequence", false, "second private phrase"),
+        ("paste-next", false, "second private phrase"),
+        ("paste-next", false, "visible private phrase"),
+    ] {
+        *mock.fail_clipboard_write.lock().unwrap() = fail;
+        assert!(matches!(
+            brain.run_command(&format!("builtin.clipboard:{op}"), None),
+            IpcResponse::Ok { .. }
+        ));
+        next(&mut brain);
+        if op == "paste-next" {
+            next(&mut brain);
+        }
+        assert_eq!(mock.clipboard.lock().unwrap().as_deref(), Some(expected));
+    }
     sender.session_event(true, &mailbox);
     next(&mut brain);
     assert_eq!(mailbox.read_latest().1, UiSnapshot::hidden(1));

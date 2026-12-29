@@ -230,6 +230,7 @@ pub(super) fn parse(
     let mut fields = Vec::new();
     let mut depth = 0;
     let mut calendar = false;
+    let mut cancellation = false;
     for line in &lines {
         if cancelled() {
             return Ok(vec![]);
@@ -240,10 +241,13 @@ pub(super) fn parse(
         if field.is("BEGIN") {
             if field.value.eq_ignore_ascii_case("VCALENDAR") {
                 calendar = true;
+                cancellation = false;
             }
             if depth > 0 || field.value.eq_ignore_ascii_case("VEVENT") {
                 depth += 1;
             }
+        } else if depth == 0 && field.is("METHOD") {
+            cancellation = field.value.trim().eq_ignore_ascii_case("CANCEL");
         } else if field.is("END") && depth > 0 {
             depth -= 1;
             if depth == 0 {
@@ -260,7 +264,8 @@ pub(super) fn parse(
                             .or_default()
                             .insert(original.timestamp());
                     }
-                    if !get("STATUS").is_some_and(|p| p.value.eq_ignore_ascii_case("CANCELLED"))
+                    if !cancellation
+                        && !get("STATUS").is_some_and(|p| p.value.trim().eq_ignore_ascii_case("CANCELLED"))
                         && let Some(event) = Event::from_fields(&fields, local)
                     {
                         events.push((uid.filter(|_| replacement.is_none()), event));

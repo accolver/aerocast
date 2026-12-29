@@ -1,6 +1,6 @@
 # Settings Sync & Encrypted Backups
 
-`builtin.sync` and `aerocast backup` provide two explicit, user-triggered ways to
+`builtin.sync` and `aerocast backup` provide two ways to
 back up and synchronize portable AeroCast configuration across machines:
 
 1. **Encrypted Settings Bundles (`.aerocast-backup`)** — single-file, passphrase-encrypted
@@ -8,7 +8,22 @@ back up and synchronize portable AeroCast configuration across machines:
 2. **Manual Git Settings Sync** — per-device bare Git repository sync with explicit
    scope selection via `[sync] include`.
 
-No background timer, startup fetch, or automatic upload runs without your explicit action.
+In **Settings → Sync**, export or restore a bundle, schedule local backups, or
+choose a local bare Git repository and toggle each Git scope. Git transfers are manual.
+
+### Scheduled local backups
+
+Choose **Back up daily** or **Back up weekly** and enter a passphrase. AeroCast
+stores the passphrase in its encrypted device store protected by the system
+keychain. Keep a separate copy of the passphrase for recovery on another machine.
+Only the frequency is configured in `[sync]` as `backup-frequency` (`off` by
+default, `daily`, or `weekly`).
+
+While AeroCast is running and unlocked it checks whether the backup is due,
+including after restart. It replaces one encrypted `latest.aerocast-backup` beside
+`store.db` at most once per interval. The Sync section shows the path and status.
+**Stop scheduled backups** forgets the stored passphrase and keeps the file.
+Use **Import Settings Bundle** with that path and its passphrase to restore.
 
 ---
 

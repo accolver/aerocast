@@ -2,12 +2,44 @@
 
 Search for `screenshot` in the launcher. Press Enter on one of these commands:
 
+- **Search Screenshots** — browse recent images in a keyboard-controlled grid. Type part of a filename, use the arrow keys to move, and press Page Up/Down to jump three rows. Press Enter to open a file or Cmd/Ctrl+Enter to copy its path.
 - **Capture Screenshot of Region** — drag to select an area. Escape cancels.
 - **Capture Screen** — save the main display on macOS or the desktop on Linux, which can include multiple monitors.
 - **Annotate Screenshot** — select an area, then use Preview’s Markup tools on macOS or the Linux editor’s drawing tools. Save your edits in the editor. The original capture is saved before the editor opens, even if you quit without editing.
 - **Copy Text from Screen (OCR)** — select an area to recognize text locally and send it to the system clipboard. A blank result leaves the clipboard alone.
 
 Saved PNGs go to `AeroCast` under the system Pictures directory (usually `~/Pictures/AeroCast`). The folder may be synced by your own backup or cloud software.
+
+## Gallery preferences
+
+In Settings, type `Screenshot Grid Columns 5` to select 3–6 columns.
+By default, the gallery looks for image filenames containing “Screenshot”,
+“Screen Shot”, “Screen Capture” or common spelling variants. Press **Cmd+P**
+on macOS or **Alt+P** on Linux to switch between Screenshots and All Media.
+Use `Screenshot All Media true` to start in All Media, which also shows
+renamed images, photos and videos in the same folders.
+
+The default folders are `~/Pictures/AeroCast` and `~/Pictures/Screenshots`. To change
+the folders, type `Screenshot Search Scopes ~/Pictures/AeroCast;~/Desktop`
+in Settings, or use `Screenshot Search Scopes reset` to restore defaults.
+This changes where the gallery looks, not where captures are saved.
+It checks up to 2,048 directory entries per folder, newest matches first,
+skipping hidden files, subfolders and symlinks. Images include PNG, JPEG,
+WebP, HEIC/HEIF, GIF, AVIF, BMP and TIFF. All Media also includes MOV, MP4,
+M4V, WebM, MKV and AVI.
+
+Redirected Pictures folders, cloud storage and network shares must be added
+explicitly. The default scan skips symlinked folders and folders on a different
+device from your home directory. Browsing uses filenames and metadata, with
+file-type badges instead of thumbnails. AeroCast does not request photo
+downloads. Opening a file may cause its storage provider to download it.
+
+```toml
+[plugins."builtin.screenshots".preferences]
+scopes = "~/Pictures/AeroCast;~/Desktop"
+grid-columns = "3"
+all-media = "false"
+```
 
 ## Platform setup
 

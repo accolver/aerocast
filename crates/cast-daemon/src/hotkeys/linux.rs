@@ -56,12 +56,7 @@ fn bindings(cfg: &AeroCastConfig, available: impl Fn(&str) -> bool) -> Vec<Bindi
 }
 
 fn plan(state: &LauncherState) -> Vec<Binding> {
-    let live: BTreeSet<_> = state
-        .catalog_entries()
-        .filter(|e| !e.actions.is_empty())
-        .map(|e| e.stable_key.as_str())
-        .collect();
-    bindings(state.config(), |k| live.contains(k))
+    bindings(state.config(), |key| state.hotkey_available(key))
 }
 
 fn trigger(chord: &str) -> String {
@@ -146,6 +141,10 @@ pub(crate) fn start(state: &LauncherState, sender: BrainSender, backend: Arc<dyn
             let Some(request) = activate(&binding, brain.state.config()) else {
                 return error("invalid_hotkey", "Binding changed");
             };
+            if brain.state.capture_registered_shortcut(&binding.chord) {
+                brain.publish_snapshot();
+                return IpcResponse::Ok { message: None, data: None };
+            }
             brain.handle_ipc(request, origin, profile)
         });
         if let IpcResponse::Error { message, .. } = result {

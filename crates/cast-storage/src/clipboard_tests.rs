@@ -36,6 +36,27 @@ fn clipboard_quota_ttl_and_tampered_lengths() {
 }
 
 #[test]
+fn clipboard_sequence_wraps_by_capture_order_regardless_of_pins() {
+    let mut db = Store::memory().unwrap();
+    db.unlock_with_keychain(&MemKeychain::empty(), 0);
+    let limits = ClipboardLimits {
+        items: 10,
+        bytes: 4096,
+        ttl: 60,
+    };
+    assert!(db.clipboard_at_offset(0).unwrap().is_none());
+    let first = db.capture("first", None, 1, limits).unwrap();
+    db.capture("next", None, 1, limits).unwrap();
+    assert!(db.pin(&first, true, limits).unwrap());
+    for (offset, expected) in ["next", "first", "next"].into_iter().enumerate() {
+        assert_eq!(
+            db.clipboard_at_offset(offset).unwrap().unwrap().as_str(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn clipboard_byte_pin_headroom_and_same_second_duplicate() {
     let mut db = Store::memory().unwrap();
     db.unlock_with_keychain(&MemKeychain::empty(), 0);

@@ -33,12 +33,32 @@ pub struct AutoExpander {
 }
 
 impl AutoExpander {
-    pub fn launcher_match(&self, query: &str, origin: Option<&FrontmostApp>) -> Option<String> {
+    pub fn launcher_match(
+        &self,
+        query: &str,
+        origin: Option<&FrontmostApp>,
+        config: &cast_config::SnippetsConfig,
+    ) -> Option<String> {
         if !self.enabled || self.is_app_excluded(origin?) {
             return None;
         }
-        let keyword = query.strip_suffix(' ')?;
-        self.entries.iter().find(|(key, _)| key == keyword).map(|(_, body)| body.clone())
+        let input = match config.expand_trigger.as_str() {
+            "delimiter" => query.strip_suffix(' ')?,
+            "immediate" => query,
+            _ => return None,
+        };
+        // Entries are ordered longest first. A query prefix is search context,
+        // not template text: never forward it to the destination application.
+        self.entries.iter().find_map(|(keyword, body)| {
+            let prefix = input.strip_suffix(keyword.as_str())?;
+            let matches = match config.word_boundary.as_str() {
+                "exact" => prefix.is_empty(),
+                "word" => is_clean_boundary(prefix.chars().next_back()),
+                "anywhere" => true,
+                _ => false,
+            };
+            matches.then(|| body.clone())
+        })
     }
 
     /// Creates a disabled expander with no entries.
@@ -52,11 +72,7 @@ impl AutoExpander {
     }
 
     /// Creates a configured expander with sorted `(keyword, template)` entries.
-    pub fn new(
-        entries: Vec<(String, String)>,
-        excluded_apps: Vec<String>,
-        enabled: bool,
-    ) -> Self {
+    pub fn new(entries: Vec<(String, String)>, excluded_apps: Vec<String>, enabled: bool) -> Self {
         let mut expander = Self {
             entries: Vec::new(),
             excluded_apps: normalize_exclusions(excluded_apps),
@@ -182,12 +198,7 @@ impl AutoExpander {
         clipboard: Option<&str>,
         selection: Option<&str>,
     ) -> Result<Expansion, &'static str> {
-        self.expand_matched_at(
-            matched,
-            clipboard,
-            selection,
-            jiff::Zoned::now().datetime(),
-        )
+        self.expand_matched_at(matched, clipboard, selection, jiff::Zoned::now().datetime())
     }
 
     /// Deterministic expansion variant taking an explicit `DateTime`.
@@ -296,6 +307,51 @@ mod tests {
     }
 
     #[test]
+    fn snippet_launcher_boundaries_delimiters_and_exclusions() {
+        let mut cfg = AeroCastConfig::parse_for_profile(
+            "[snippets]\nauto-expand=true\nexpand-excluded-apps=['Other App']",
+            OsProfile::LinuxX11,
+        )
+        .unwrap();
+        let expander = AutoExpander::from_config(
+            &cfg,
+            OsProfile::LinuxX11,
+            vec![
+                ("sig".into(), "short".into()),
+                (";sig".into(), "long".into()),
+            ],
+        );
+        let app = editor_app();
+        let matches =
+            |q, cfg: &AeroCastConfig| expander.launcher_match(q, Some(&app), &cfg.snippets);
+        assert_eq!(matches(";sig ", &cfg).as_deref(), Some("long"));
+        assert!(matches(";sig", &cfg).is_none());
+        assert!(matches("notes sig ", &cfg).is_none());
+        cfg.snippets.word_boundary = "word".into();
+        assert_eq!(matches("notes sig ", &cfg).as_deref(), Some("short"));
+        assert!(matches("ésig ", &cfg).is_none());
+        assert!(matches("_sig ", &cfg).is_none());
+        cfg.snippets.word_boundary = "anywhere".into();
+        assert_eq!(matches("ésig ", &cfg).as_deref(), Some("short"));
+        assert!(
+            expander
+                .launcher_match("sig ", None, &cfg.snippets)
+                .is_none()
+        );
+        for name in ["other app", "BitWarden"] {
+            let excluded = FrontmostApp {
+                name: name.into(),
+                ..editor_app()
+            };
+            assert!(
+                expander
+                    .launcher_match("sig ", Some(&excluded), &cfg.snippets)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn matches_at_start_whitespace_and_punctuation_boundaries_only() {
         let mut cfg = AeroCastConfig::default_for_profile(OsProfile::LinuxX11);
         cfg.snippets.auto_expand = true;
@@ -316,8 +372,8 @@ mod tests {
         assert_eq!(m.template, "123 Main St");
 
         // After whitespace
-        let m = type_str(&mut exp, "hello ;addr", Some(&app), false)
-            .expect("should match after space");
+        let m =
+            type_str(&mut exp, "hello ;addr", Some(&app), false).expect("should match after space");
         assert_eq!(m.keyword, ";addr");
 
         // After punctuation

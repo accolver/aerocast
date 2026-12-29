@@ -16,6 +16,15 @@ feeds = ["https://calendar.example.com/private/basic.ics"]
 
 [plugins."builtin.calendar".preferences]
 days = "30"       # lookahead window in days, clamped to 1–365
+disable-local = "false"
+disable-feeds = "false"
+hide-all-day = "false"
+hide-ongoing = "false"
+meetings-only = "false"
+confirm-join = "false"
+auto-join = "false"
+join-before = "0" # minutes, 0–15
+browser = "default" # or the exact name or app ID of an installed browser
 ```
 
 - **Local `.ics` files (`calendar.sources` or `plugins."builtin.calendar".preferences.sources`)**:
@@ -31,14 +40,84 @@ days = "30"       # lookahead window in days, clamped to 1–365
 
 ## Commands
 
-### Upcoming Calendar Events (`builtin.calendar:search`)
+### My Schedule (`builtin.calendar:search`)
 
 Lists ongoing and upcoming events ordered by start time in your system time zone,
 with relative time badges (`Now`, `In Xm`, `In Xh`, `Tomorrow`, `In Xd`). Type words
 to match title, location, or description (case-insensitive):
 
-- Press **Enter** on a row with a verified meeting link to **Join Meeting** in your default browser.
+- Press **Enter** on a row with a verified meeting link to **Join Meeting** in your selected browser. An unavailable or ambiguous browser prompts you to change the setting.
 - Press **Enter** on other rows to **Copy Event** (title, time, and location).
+
+In **Settings → Calendar**, switch individual files or feeds on and off, pause
+all remote feeds, hide local files, change the
+lookahead, or filter out ongoing and all-day events. On macOS the Apple Calendar
+setting overrides `calendar.eventkit` through the plugin preference `eventkit`.
+**Confirm Before Joining** shows the verified host and waits for another Enter.
+**Hide Local Calendars** only affects reading; Create Calendar Event keeps its
+configured destination.
+
+### Auto-Join Meetings
+
+Enable **Settings → Calendar → Auto-Join Meetings** and set **Auto-Join Lead
+Time**. AeroCast opens the verified link in your meeting browser. The meeting
+service may still ask you to enter the call. **Confirm Before Joining** takes
+priority and leaves joining manual.
+
+While unlocked, AeroCast checks enabled My Schedule sources every 15 seconds.
+It rechecks the invitation before opening it and skips all-day events, ended
+calls, conflicting links, and meetings more than a minute past the requested
+join time. Each start time gets at most one automatic attempt per daemon run,
+even across a settings reload. Assign **Toggle Auto-Join Meetings** under the
+AeroCast Settings command in Shortcuts.
+
+### Desktop Widgets and Widget Previews (`builtin.widgets:preview`)
+
+Open **Widget Previews** from the launcher. Use **Settings → Widgets** to
+enable each preview. Under **Widget Order**, move any widget to the top;
+the others keep their relative order, even when disabled. If no widgets are
+available, the launcher hides the command. Widget data stays out of root search.
+
+- **Next Event** shows the first matching event, including an ongoing event
+  until its hide time. **My Schedule** shows the remaining matches, or all
+  matches when Next Event is off. Together they show up to ten events. Both
+  require **Calendar → My Schedule**. Widget filters narrow Calendar settings.
+- **Today for Todoist** is off by default. Enable Todoist, connect your account,
+  and keep **My Tasks** enabled. Opening the preview uses My Tasks to load up
+  to 500 active tasks from Todoist, then shows up to ten due on today's local
+  date. Filtering by text or `@label` is local. Enter opens the task in Todoist.
+  Use **My Tasks** to complete or reschedule it.
+- **Now Playing** is off by default. It needs **System → Play/Pause Media** and
+  `playerctl` on Linux or `nowplaying-cli` on macOS. The player must publish
+  track metadata. Enter toggles playback on the active player. Windows does
+  not support this preview.
+
+Turn on **Settings → Widgets → Show Desktop Widgets** to keep an independent
+panel visible when the launcher closes. Drag the AeroCast heading to move it.
+**Widget Refresh** sets the desktop update interval and how long previews reuse
+calendar data. The panel's **Refresh** button (`R`) refreshes immediately;
+**Open Widgets** (`Enter`) opens the interactive previews. Locking the session
+clears the panel and stops updates until unlock. Closing the window pauses
+updates until a manual refresh, settings reload or unlock.
+
+In **Shortcuts**, bind **Toggle Desktop Widgets** under AeroCast Settings and
+**Refresh Desktop Widgets** under Widget Previews. With the desktop panel off,
+reopen Widget Previews to refresh tasks and media.
+
+```toml
+[plugins."builtin.widgets".preferences]
+desktop = "false"
+next-event = "true"
+schedule = "true"
+today = "false"
+now-playing = "false"
+order = "next-event,schedule,today,now-playing"
+refresh = "5"        # minutes
+show-before = "1440" # minutes before start
+hide-after = "15"    # minutes after start, or sooner if the event ends
+show-all-day = "false"
+meetings-only = "false"
+```
 
 ### Create Calendar Event (`builtin.calendar:create`)
 

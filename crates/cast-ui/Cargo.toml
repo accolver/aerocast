@@ -10,6 +10,7 @@ linux-wayland = ["gpui/wayland", "gpui_platform/wayland"]
 linux-x11 = ["gpui_platform/x11"]
 
 [dependencies]
+cast-config.workspace = true
 cast-protocol.workspace = true
 cast-script.workspace = true
 gpui.workspace = true
@@ -23,6 +24,7 @@ smallvec = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
+cast-backend-macos.workspace = true
 objc2.workspace = true
 objc2-app-kit.workspace = true
 objc2-foundation.workspace = true

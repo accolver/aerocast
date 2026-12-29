@@ -6,11 +6,19 @@ from the search bar—all native actions are resolved from a closed table in the
 
 ## Available Commands
 
+Use `builtin.system:<id>` for bindings, for example `builtin.system:volume-25`.
+Commands stay listed across profiles. An **Unavailable** subtitle flags incompatible
+platforms; missing helpers or denied permissions are reported when you run the command.
+
 ### Session, Power & Desktop
 
 - **Lock Screen** — locks the current desktop session and triggers lock-epoch state purge.
 - **Sleep** *(destructive confirmation)* — suspends the machine.
 - **Sleep Display** — turns off / sleeps the display without suspending the machine.
+- **Restart Computer** (`restart-computer`), **Shut Down** (`shut-down`) and **Log Out** (`log-out`, macOS) require confirmation. Restart Computer is separate from Restart AeroCast.
+- **Show Desktop** (`show-desktop`) — on macOS, sends the default ⌘F11 shortcut; run again to restore. On Linux X11, use **Restore Windows** (`restore-windows`) to exit desktop mode.
+- **Hide All Apps** (`hide-all-apps`), **Unhide All Apps** (`unhide-all-apps`) and **Quit All Apps** (`quit-all-apps`) target regular macOS apps except Finder and AeroCast. Quit requires confirmation and asks apps to exit normally; an app may prompt to save or decline.
+- **Toggle Dock Auto-Hide** (`toggle-dock`, macOS) and **Toggle Notification Banners** (`toggle-notifications`, GNOME) switch desktop preferences.
 - **Empty Trash** *(destructive confirmation)* — permanently empties the OS Trash.
 - **Toggle Dark Mode** — switches between light and dark system appearance.
 - **Toggle Hidden Files** — toggles visibility of hidden dotfiles in Finder (macOS) or GTK file chooser (GNOME).
@@ -29,6 +37,9 @@ from the search bar—all native actions are resolved from a closed table in the
 
 - **Switch Audio Input** / **Switch Audio Output** — opens searchable device lists to set the default microphone or speakers/headphones.
 - **Volume Control** — sets default output volume (`0–100%`).
+- **Set Volume to N%** (`volume-N`) — direct presets at 0, 10, 20, 25, 30, 40, 50, 60, 70, 75, 80, 90 and 100 percent.
+- **Toggle Mute** (`toggle-mute`) switches output mute independently of volume. **Toggle Microphone Mute** (`toggle-microphone`, Linux) switches the default input.
+- **Play Media**, **Pause Media**, **Play/Pause Media**, **Next Track** and **Previous Track** (`media-play`, `media-pause`, `media-play-pause`, `media-next`, `media-previous`) control the current player.
 - **Process Killer** — lists `SIGTERM` and `SIGKILL` separately per process, refreshed every 2 s while preserving selected process identity across CPU reordering. Both signals require confirmation. PID 0, PID 1, and AeroCast itself are excluded.
 
 ### AeroCast Management & Settings
@@ -47,6 +58,8 @@ from the search bar—all native actions are resolved from a closed table in the
 
 ### Linux
 
+- **Playback, desktop and power**: `playerctl` with an MPRIS player, `wmctrl` with an X11 window manager supporting Show Desktop, GNOME `gsettings` (`org.gnome.desktop.notifications show-banners`), and `systemctl reboot` / `poweroff`.
+
 - **Session & Power**: `loginctl lock-session <watched-session-id>`, `systemctl suspend`, `xset dpms force off` (X11) or `busctl --user` `org.gnome.Mutter.DisplayConfig` `PowerSaveMode` (GNOME Wayland).
 - **Desktop & Trash**: `gio trash --empty`; GNOME `gsettings` (`org.gnome.desktop.interface color-scheme`, `org.gtk.Settings.FileChooser show-hidden`, `org.gnome.desktop.background show-desktop-icons`); KDE Plasma 6 `kreadconfig6` + `plasma-apply-colorscheme` (Breeze schemes).
 - **Disks & Battery**: `lsblk -rn -o NAME,RM,MOUNTPOINT`, `udisksctl unmount -b <disk>` (fallback `gio mount -e <disk>`), `/sys/class/power_supply`.
@@ -54,6 +67,8 @@ from the search bar—all native actions are resolved from a closed table in the
 - **Processes**: `/proc` + Linux `pidfd` verification (no numeric-PID fallback).
 
 ### macOS
+
+- **Playback and apps**: `nowplaying-cli` on `PATH` for media controls; `osascript` with AppKit for visibility and normal quit requests. Desktop and session shortcuts use System Events.
 
 - **Session, Desktop & Trash**: `/usr/bin/osascript` (Automation / Accessibility permissions may be required), `/usr/bin/pmset` (`sleepnow`, `displaysleepnow`, `-g batt`), `/usr/bin/defaults` (`com.apple.finder` `AppleShowAllFiles` / `CreateDesktop`) + `/usr/bin/killall Finder`.
 - **Disks & Connectivity**: `/usr/sbin/diskutil` (`list -plist external physical`, `eject`), `blueutil --power` (Bluetooth), `/usr/sbin/networksetup` (`en0` Wi-Fi).

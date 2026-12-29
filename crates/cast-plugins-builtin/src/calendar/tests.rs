@@ -47,6 +47,7 @@ fn fixture(events: &str) -> (tempfile::TempDir, Calendar) {
     (
         dir,
         Calendar {
+            display: DisplayOptions::default(),
             sources: vec![path],
             feeds: vec![],
             eventkit: EventKitMode::Off,
@@ -69,6 +70,66 @@ fn rows(calendar: &Calendar, query: &str, limit: usize) -> Vec<CatalogEntry> {
             TimeZone::UTC,
         )
         .unwrap()
+}
+
+#[test]
+fn explicit_meeting_browser_requires_a_unique_installed_app() {
+    let backend = Arc::new(cast_platform::MockPlatformBackend::with_apps(vec![
+        InstalledApp {
+            app_id: "org.mozilla.firefox".into(),
+            name: "Firefox".into(),
+            path: "/mock/firefox".into(),
+            keywords: vec![],
+        },
+    ]));
+    let mut config = AeroCastConfig::default_for_profile(backend.profile());
+    config
+        .plugin_overrides
+        .entry(ID.into())
+        .or_default()
+        .preferences
+        .insert("browser".into(), "Firefox".into());
+    let mut calendar = configured(&config, backend.clone());
+    let payload = BTreeMap::from([(
+        "meeting".into(),
+        "https://meet.google.com/abc-defg-hij".into(),
+    )]);
+    let join =
+        |calendar: &Calendar| calendar.execute(&command().stable_key, "join", &payload, None);
+    assert!(matches!(join(&calendar), PluginActionOutcome::Done { .. }));
+    calendar.display.browser = Some("Unknown".into());
+    assert!(matches!(join(&calendar), PluginActionOutcome::Error(_)));
+    assert_eq!(backend.opened_with.lock().unwrap().len(), 1);
+    assert!(backend.opened.lock().unwrap().is_empty());
+}
+
+#[test]
+fn schedule_filters_before_limit_and_confirms_the_verified_host() {
+    let (_dir, mut calendar) = fixture(concat!(
+        "BEGIN:VEVENT\nDTSTART:20260301T130000Z\nDTEND:20260301T140000Z\nSUMMARY:In progress\nEND:VEVENT\n",
+        "BEGIN:VEVENT\nDTSTART:20260301T133500Z\nSUMMARY:No link\nEND:VEVENT\n",
+        "BEGIN:VEVENT\nDTSTART:20260301T134500Z\nSUMMARY:Call\nLOCATION:https://meet.google.com/abc-defg-hij\nEND:VEVENT",
+    ));
+    calendar.display.hide_ongoing = true;
+    assert_eq!(rows(&calendar, "", 1)[0].title, "No link");
+    calendar.display.meetings_only = true;
+    calendar.display.confirm_join = true;
+    let row = rows(&calendar, "", 1).pop().unwrap();
+    assert_eq!(row.title, "Call");
+    let PluginActionOutcome::PushDetailWithActions {
+        markdown,
+        actions,
+        payload,
+        ..
+    } = calendar.execute(&row.stable_key, "join", &row.payload, None)
+    else {
+        panic!("expected confirmation")
+    };
+    assert!(markdown.contains("meet.google.com"));
+    assert!(
+        matches!(calendar.execute(&row.stable_key, &actions[0].id.0, &payload, None),
+        PluginActionOutcome::OpenTarget { target, .. } if target == "https://meet.google.com/abc-defg-hij")
+    );
 }
 
 #[test]
@@ -123,7 +184,10 @@ fn calendar_expanded_conference_links_accept_valid_and_reject_invalid() {
         "https://discord.com/channels/123456789/987654321",
         "https://facetime.apple.com/join#v=1&p=abc&k=def",
     ] {
-        assert!(meeting(valid).is_some(), "expected valid meeting URL: {valid}");
+        assert!(
+            meeting(valid).is_some(),
+            "expected valid meeting URL: {valid}"
+        );
     }
 
     for invalid in [
@@ -184,11 +248,29 @@ END:VEVENT",
     assert_eq!(results[0].category, "Now");
     assert!(results[0].subtitle.as_ref().unwrap().starts_with("Now · "));
     assert_eq!(results[1].category, "In 12m");
-    assert!(results[1].subtitle.as_ref().unwrap().starts_with("In 12m · "));
+    assert!(
+        results[1]
+            .subtitle
+            .as_ref()
+            .unwrap()
+            .starts_with("In 12m · ")
+    );
     assert_eq!(results[2].category, "In 2h");
-    assert!(results[2].subtitle.as_ref().unwrap().starts_with("In 2h · "));
+    assert!(
+        results[2]
+            .subtitle
+            .as_ref()
+            .unwrap()
+            .starts_with("In 2h · ")
+    );
     assert_eq!(results[3].category, "Tomorrow");
-    assert!(results[3].subtitle.as_ref().unwrap().starts_with("Tomorrow · "));
+    assert!(
+        results[3]
+            .subtitle
+            .as_ref()
+            .unwrap()
+            .starts_with("Tomorrow · ")
+    );
     assert_eq!(results[4].category, "In 4d");
 }
 
@@ -202,6 +284,7 @@ fn calendar_create_event_push_form_and_submit_round_trip() {
     cfg.calendar.eventkit = "off".into();
 
     let cal = Calendar {
+        display: DisplayOptions::default(),
         sources: vec![path.clone()],
         feeds: vec![],
         eventkit: EventKitMode::Off,
@@ -313,7 +396,13 @@ fn calendar_create_event_push_form_and_submit_round_trip() {
     let listed = rows(&cal, "Architecture", 10);
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].title, "Architecture, Sync; Q2");
-    assert!(listed[0].subtitle.as_ref().unwrap().contains("03-05 09:30–10:15"));
+    assert!(
+        listed[0]
+            .subtitle
+            .as_ref()
+            .unwrap()
+            .contains("03-05 09:30–10:15")
+    );
     assert_eq!(
         listed[0].payload.get("meeting").map(String::as_str),
         Some("https://whereby.com/aerocast-arch")
@@ -520,8 +609,20 @@ END:VEVENT",
         ["SingleAllDay", "WindowsTZ", "WindowsTZ", "MozillaTZ"]
     );
     // Date-only UNTIL=20260303 must include the 2026-03-03 09:00 EST (14:00 UTC) instance.
-    assert!(results[2].subtitle.as_ref().unwrap().contains("03-03 14:00"));
-    assert!(results[3].subtitle.as_ref().unwrap().contains("03-04 15:00"));
+    assert!(
+        results[2]
+            .subtitle
+            .as_ref()
+            .unwrap()
+            .contains("03-03 14:00")
+    );
+    assert!(
+        results[3]
+            .subtitle
+            .as_ref()
+            .unwrap()
+            .contains("03-04 15:00")
+    );
 }
 
 #[test]
@@ -575,6 +676,7 @@ fn calendar_fails_closed_when_session_locked() {
     .unwrap();
     let backend = Arc::new(cast_platform::MockPlatformBackend::default());
     let calendar = Calendar {
+        display: DisplayOptions::default(),
         sources: vec![path],
         feeds: vec![],
         eventkit: EventKitMode::Off,
@@ -623,6 +725,7 @@ fn calendar_event_form_accepts_12h_am_pm_and_all_day() {
     let path = dir.path().join("events.ics");
     let backend = Arc::new(cast_platform::MockPlatformBackend::default());
     let calendar = Calendar {
+        display: DisplayOptions::default(),
         sources: vec![path.clone()],
         feeds: vec![],
         eventkit: EventKitMode::Off,

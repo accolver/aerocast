@@ -63,6 +63,290 @@ fn entry(path: &str) -> CatalogEntry {
 }
 
 #[test]
+fn opted_in_root_contact_uses_the_live_result_instead_of_the_search_command() {
+    let mut state = launcher();
+    let owner = PluginId::new("builtin.contacts");
+    state
+        .configure_plugins([test_manifest(owner.as_str())], &HashMap::new())
+        .unwrap();
+    state.show(None, NOW, WALL);
+    let mut contact = entry("Sam");
+    contact.plugin_id = owner.clone();
+    contact.stable_key = StableCommandKey::new(owner.as_str(), "search");
+    contact.payload = BTreeMap::from([("contact".into(), "live-row".into())]);
+    let ticket = state.current_ticket().unwrap();
+    state.handle_intent(
+        UiIntent::QueryChanged {
+            session_id: ticket.session,
+            frame_id: ticket.frame,
+            query: "Sam".into(),
+        },
+        NOW,
+        WALL,
+    );
+    let ticket = state.current_ticket().unwrap();
+    state.set_root_file_results(ticket, vec![contact.clone()]);
+    assert!(state.root_file_results.is_empty());
+    state.config.search.include_contacts = true;
+    assert!(state.set_root_file_results(ticket, vec![contact]));
+    let item = &state.root_file_results[0].item;
+    let effects = state.handle_intent(
+        UiIntent::Activate {
+            session_id: ticket.session,
+            frame_id: ticket.frame,
+            target_item_id: item.id.clone(),
+            action_id: item.actions[0].id.clone(),
+        },
+        NOW,
+        WALL,
+    );
+    assert!(
+        matches!(effects.as_slice(), [CoreEffect::ExecutePluginAction { plugin_id, payload, .. }]
+        if plugin_id == &owner && payload["contact"] == "live-row")
+    );
+}
+
+#[test]
+fn search_sensitivity_preserves_exact_aliases_and_limits_description_matches() {
+    let mut state = launcher();
+    let mut demo = entry("Terminal");
+    demo.subtitle = Some("Shell prompt".into());
+    state
+        .config
+        .aliases
+        .insert(demo.stable_key.0.clone(), "termapp".into());
+    state
+        .set_plugin_entries(&demo.plugin_id.clone(), vec![demo], WALL)
+        .unwrap();
+    let mut finds = |level: &str, query: &str| {
+        state.config.search.sensitivity = level.to_owned();
+        let ticket = state.current_ticket().unwrap();
+        state.handle_intent(
+            UiIntent::QueryChanged {
+                session_id: ticket.session,
+                frame_id: ticket.frame,
+                query: query.into(),
+            },
+            NOW,
+            WALL,
+        );
+        state.ranked.iter().any(|item| item.title == "Terminal")
+    };
+    assert!(finds("high", "termapp"));
+    assert!(!finds("high", "trm"));
+    assert!(finds("medium", "trml"));
+    assert!(!finds("medium", "shell"));
+    assert!(finds("low", "prompt"));
+}
+
+#[test]
+fn hotkey_secondary_resolves_exact_action_before_changing_views() {
+    let mut state = launcher();
+    let mut row = entry("demo#script");
+    row.actions.push(ActionNode {
+        id: ActionId("remove".into()),
+        title: "Remove".into(),
+        destructive: true,
+        shortcut: None,
+        section: None,
+    });
+    state
+        .set_plugin_entries(&row.plugin_id.clone(), vec![row], WALL)
+        .unwrap();
+    let session = state.snapshot().session_id;
+    assert!(
+        state
+            .focus_hotkey("builtin.scripts:demo#script#missing", None, NOW, WALL)
+            .is_err()
+    );
+    assert_eq!(state.snapshot().session_id, session);
+    let key = "builtin.scripts:demo#script#remove";
+    assert!(state.hotkey_available(key));
+    let intent = state.focus_hotkey(key, None, NOW, WALL).unwrap().unwrap();
+    assert_eq!(state.snapshot().session_id, session);
+    assert!(state.handle_intent(intent, NOW, WALL).is_empty());
+    assert!(state.snapshot().confirmation.is_some());
+    assert!(state.focus_hotkey("context:run", None, NOW, WALL).is_err());
+}
+
+#[test]
+fn hotkey_context_uses_only_focused_row_and_preserves_payload() {
+    let mut state = launcher();
+    state.push_search_view(PluginId::new("builtin.scripts"), "Search".into(), true);
+    let ticket = state.active_search().unwrap().0;
+    assert!(state.finish_search(ticket, Ok(vec![entry("one"), entry("two")])));
+    for key in [
+        "context:[builtin.calc]run",
+        "context:[builtin.scripts:two]run",
+        "context:missing",
+    ] {
+        assert!(state.focus_hotkey(key, None, NOW, WALL).is_err());
+        assert!(state.snapshot().action_panel.is_none());
+    }
+    for key in [
+        "context:run",
+        "context:[builtin.scripts]run",
+        "context:[builtin.scripts:one]run",
+    ] {
+        let intent = state.focus_hotkey(key, None, NOW, WALL).unwrap().unwrap();
+        assert!(matches!(
+            state.handle_intent(intent, NOW, WALL).as_slice(),
+            [CoreEffect::ExecutePluginAction { payload, .. }] if payload["path"] == "one"
+        ));
+    }
+    state.hide(false, NOW);
+    assert!(state.focus_hotkey("context:run", None, NOW, WALL).is_err());
+    assert!(!state.is_visible());
+}
+
+#[test]
+fn hotkey_settings_scopes_distinguish_rows_with_the_same_action_and_key() {
+    let mut state = launcher();
+    let owner = PluginId::new("builtin.settings");
+    state
+        .configure_plugins([test_manifest(owner.as_str())], &HashMap::new())
+        .unwrap();
+    assert!(state.show(None, NOW, WALL));
+    state.push_search_view(owner.clone(), "Settings".into(), true);
+    let ticket = state.active_search().unwrap().0;
+    let rows = ["clipboard.enabled", "general.example"].map(|path| {
+        let mut row = entry(path);
+        row.plugin_id = owner.clone();
+        row.stable_key = StableCommandKey::new(owner.as_str(), "search");
+        row.payload.insert("setting".into(), path.into());
+        row.actions[0].id = ActionId("set:true".into());
+        row
+    });
+    assert!(state.finish_search(ticket, Ok(rows.into())));
+    let key = "context:[builtin.settings:clipboard.enabled]set:true";
+    let OverlayState::Visible { stack, .. } = &state.overlay else {
+        panic!()
+    };
+    assert_eq!(
+        stack
+            .last()
+            .unwrap()
+            .context_hotkey_key(&ActionId("set:true".into())),
+        key
+    );
+    assert!(
+        state
+            .focus_hotkey(
+                "context:[builtin.settings:general.example]set:true",
+                None,
+                NOW,
+                WALL
+            )
+            .is_err()
+    );
+    let intent = state.focus_hotkey(key, None, NOW, WALL).unwrap().unwrap();
+    assert!(matches!(
+        state.handle_intent(intent, NOW, WALL).as_slice(),
+        [CoreEffect::ExecutePluginAction { payload, .. }] if payload["setting"] == "clipboard.enabled"
+    ));
+}
+
+#[test]
+fn hotkey_system_choices_cannot_switch_targets() {
+    use cast_platform::system::SystemAction;
+    let mut state = launcher();
+    state.system_choices(
+        state.active_root_query().unwrap().0,
+        vec![
+            ("Sleep".into(), SystemAction::Sleep),
+            ("Restart".into(), SystemAction::RestartComputer),
+        ],
+    );
+    assert!(state.focus_hotkey("context:1", None, NOW, WALL).is_err());
+    assert!(state.snapshot().confirmation.is_none());
+    let intent = state
+        .focus_hotkey("context:[builtin.system]0", None, NOW, WALL)
+        .unwrap()
+        .unwrap();
+    assert!(state.handle_intent(intent, NOW, WALL).is_empty());
+    assert!(state.snapshot().confirmation.is_some());
+}
+
+#[test]
+fn hotkey_keeps_live_todoist_form_and_resumes_only_its_own_draft() {
+    let config = AeroCastConfig::parse_for_profile(
+        "[plugins.\"builtin.todoist\"]\nenabled = true",
+        OsProfile::Macos,
+    )
+    .unwrap();
+    let mut state = LauncherState::new(config, BackendCapabilities::all());
+    let provider = PluginId::new("builtin.todoist");
+    state
+        .configure_plugins([test_manifest(provider.as_str())], &HashMap::new())
+        .unwrap();
+    let rows = ["quick-add", "create-task"].map(|name| {
+        let mut row = entry(name);
+        row.plugin_id = provider.clone();
+        row.stable_key = StableCommandKey::new(provider.as_str(), name);
+        row.actions[0].id = ActionId("open".into());
+        row
+    });
+    let key = rows[0].stable_key.clone();
+    state
+        .set_plugin_entries(&provider, rows.into(), WALL)
+        .unwrap();
+    assert!(state.show(None, NOW, WALL));
+    let session_id = state.snapshot().session_id.unwrap();
+    let frame_id = state
+        .push_form_view(
+            provider,
+            key.clone(),
+            "Quick Add".into(),
+            "Add".into(),
+            vec![FormField {
+                id: "text".into(),
+                label: "Task".into(),
+                placeholder: String::new(),
+                kind: FormFieldKind::Text,
+                value: String::new(),
+                required: true,
+            }],
+        )
+        .unwrap();
+    state.handle_intent(
+        UiIntent::FormEditField {
+            session_id,
+            frame_id,
+            field_id: "text".into(),
+            value: "Call Sam tomorrow".into(),
+        },
+        NOW,
+        WALL,
+    );
+    let before = state.snapshot();
+    let other = "builtin.todoist:create-task";
+    assert!(
+        state
+            .focus_hotkey(key.as_str(), None, NOW, WALL)
+            .unwrap()
+            .is_none()
+    );
+    assert!(state.focus_hotkey(other, None, NOW, WALL).is_err());
+    assert_eq!(state.snapshot(), before);
+
+    state.hide(false, NOW);
+    assert!(state.focus_hotkey(other, None, NOW, WALL).is_err());
+    assert!(!state.is_visible());
+    assert!(
+        state
+            .focus_hotkey(key.as_str(), None, NOW, WALL)
+            .unwrap()
+            .is_none()
+    );
+    let restored = state.snapshot();
+    assert_ne!(restored.session_id, Some(session_id));
+    assert!(
+        matches!(restored.active_view, Some(ViewNode::Form { fields, .. })
+        if fields[0].value == "Call Sam tomorrow")
+    );
+}
+
+#[test]
 fn queued_key_edits_compose_without_intervening_snapshots() {
     let mut state = launcher();
     let (ticket, _) = state.active_root_query().unwrap();
@@ -187,13 +471,36 @@ fn edit(state: &mut LauncherState, query: &str) {
 #[test]
 fn stale_keyboard_target_cannot_run_after_selection_or_reranking() {
     let mut s = launcher();
-    s.set_plugin_entries(&PluginId::new("builtin.scripts"), vec![entry("aa"), entry("ab")], WALL).unwrap();
-    let Some(ViewNode::List { frame_id, view_gen, .. }) = s.snapshot().active_view else { panic!() };
+    s.set_plugin_entries(
+        &PluginId::new("builtin.scripts"),
+        vec![entry("aa"), entry("ab")],
+        WALL,
+    )
+    .unwrap();
+    let Some(ViewNode::List {
+        frame_id, view_gen, ..
+    }) = s.snapshot().active_view
+    else {
+        panic!()
+    };
     let session_id = s.snapshot().session_id.unwrap();
     let enter = UiIntent::ActivateSelection {
-        session_id, frame_id, view_gen, target_item_id: first(&s).id, action_id: ActionId("run".into()),
+        session_id,
+        frame_id,
+        view_gen,
+        target_item_id: first(&s).id,
+        action_id: ActionId("run".into()),
     };
-    s.handle_intent(UiIntent::MoveSelection {session_id, frame_id, view_gen, delta: 1}, NOW, WALL);
+    s.handle_intent(
+        UiIntent::MoveSelection {
+            session_id,
+            frame_id,
+            view_gen,
+            delta: 1,
+        },
+        NOW,
+        WALL,
+    );
     assert!(s.handle_intent(enter.clone(), NOW, WALL).is_empty());
     edit(&mut s, "aa");
     assert!(s.handle_intent(enter, NOW, WALL).is_empty());
@@ -392,7 +699,12 @@ fn detail_panel_and_enter_copy_once_and_reject_stale_frames() {
         );
     }
     assert_eq!(s.snapshot().action_panel.unwrap().filter_query, "co");
-    let run = s.snapshot().action_panel.unwrap().run_selected(session_id).unwrap();
+    let run = s
+        .snapshot()
+        .action_panel
+        .unwrap()
+        .run_selected(session_id)
+        .unwrap();
     let panel = s.handle_intent(run, NOW, WALL);
     for effects in [direct, panel] {
         assert!(

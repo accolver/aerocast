@@ -45,6 +45,55 @@ fn snippets_catalog_indexes_only_names_and_reloads_atomically() {
 }
 
 #[test]
+fn snippet_choices_use_only_validated_options_and_keep_body_private() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("choices.toml");
+    let snippet = "[[snippets]]\nid='reply'\nname='Reply'\ntext='PRIVATE {choice} {cursor}'\n";
+    std::fs::write(&file, format!("{snippet}choices=['Yes','No']")).unwrap();
+    let plugin = provider(&file);
+    let row = plugin.root_items().remove(0);
+    assert!(!format!("{row:?}").contains("PRIVATE"));
+    for (action, expected) in [("paste", "Yes"), ("choice:1", "No")] {
+        assert!(matches!(
+            plugin.execute(&row.stable_key, action, &row.payload, None),
+            PluginActionOutcome::InsertTemplate { template } if template == format!("PRIVATE {expected} {{cursor}}")
+        ));
+    }
+    assert!(matches!(
+        plugin.execute(&row.stable_key, "choice:2", &row.payload, None),
+        PluginActionOutcome::Error(_)
+    ));
+    std::fs::write(&file, format!("{snippet}choices=['Yes','{{clipboard}}']")).unwrap();
+    assert!(provider(&file).root_items().is_empty());
+}
+
+#[test]
+fn snippets_delete_preserves_unrelated_changes_and_refuses_stale_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("snippets.toml");
+    let first = "[[snippets]]\nid='reply'\nname='Reply'\ntext='private'\n";
+    let second = "# keep\n[[snippets]]\nid='other'\nname='Other'\ntext='also private'\n";
+    std::fs::write(&file, first).unwrap();
+    let plugin = provider(&file);
+    let row = plugin.root_items().remove(0);
+    let delete = || plugin.execute(&row.stable_key, "delete-snippet", &row.payload, None);
+    let changed = first.replace("private", "edited");
+    std::fs::write(&file, &changed).unwrap();
+    assert!(matches!(delete(), PluginActionOutcome::Error(_)));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), changed);
+    std::fs::write(&file, format!("{first}{second}")).unwrap();
+    assert!(matches!(delete(), PluginActionOutcome::ReloadConfig));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), second);
+    let plugin = provider(&file);
+    let row = plugin.root_items().remove(0);
+    assert!(matches!(
+        plugin.execute(&row.stable_key, "delete-snippet", &row.payload, None),
+        PluginActionOutcome::ReloadConfig
+    ));
+    assert!(provider(&file).root_items().is_empty());
+}
+
+#[test]
 fn snippets_reject_invalid_files_without_staging_partial_entries() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("snippets.toml");

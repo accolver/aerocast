@@ -586,7 +586,12 @@ pub(super) fn pane(
         col = col.child(div().text_xs().text_color(muted).child(m.value.clone()));
     }
 
-    match classify_preview(value) {
+    let kind = if pane.plain_text {
+        ClipboardPreviewKind::PlainText
+    } else {
+        classify_preview(value)
+    };
+    match kind {
         ClipboardPreviewKind::Image {
             dimensions,
             has_ocr,

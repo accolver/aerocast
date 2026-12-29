@@ -1,18 +1,34 @@
-//! In-launcher editor for a small, typed set of AeroCast preferences.
+//! Keyboard-first, grouped editor for AeroCast and provider preferences.
 use super::*;
 use cast_calc::currency;
 use cast_protocol::appearance::{self, COLORS, PRESETS};
 use toml_edit::{DocumentMut, Item, Table, Value};
+mod appearance_controls;
+mod clipboard_snippets;
+mod integrations;
+mod launcher;
+pub(super) mod media;
 
 const ID: &str = "builtin.settings";
 const HINT: &str = "Find a setting, or type “currency EUR” or “max results 30”";
 
 struct Settings {
+    launcher: launcher::Controls,
     profile: cast_platform::OsProfile,
     family: &'static str,
     options: Vec<Setting>,
     appearance: Appearance,
-    providers: BTreeMap<String, (String, bool)>,
+    backups: sync::Controls,
+    media: media::Preferences,
+    integrations: integrations::Preferences,
+    providers: BTreeMap<String, Provider>,
+}
+
+struct Provider {
+    name: String,
+    description: String,
+    enabled: bool,
+    active: bool,
 }
 
 struct Setting {
@@ -25,6 +41,8 @@ enum Kind {
     Toggle(bool),
     Currency(String),
     MaxResults(usize),
+    Limit(usize, usize, usize, &'static [usize], &'static str),
+    Exclusions(Vec<String>, Vec<String>),
     Choice(String, &'static [&'static str]),
 }
 
@@ -34,7 +52,11 @@ pub(super) fn plugin(
     providers: &[Box<dyn BuiltinPlugin>],
 ) -> Box<dyn BuiltinPlugin> {
     Box::new(Settings {
+        launcher: launcher::Controls::new(config),
         appearance: Appearance::new(config),
+        backups: sync::Controls::new(config, backend.clone()),
+        media: media::Preferences::new(config, backend.profile()),
+        integrations: integrations::Preferences::new(config),
         profile: backend.profile(),
         family: backend.profile().family(),
         providers: providers
@@ -42,26 +64,122 @@ pub(super) fn plugin(
             .map(|p| {
                 let manifest = p.manifest();
                 let id = manifest.id.as_str();
-                (id.to_owned(), (manifest.name, config.is_plugin_enabled(id)))
+                let enabled = config.is_plugin_enabled(id);
+                (
+                    id.to_owned(),
+                    Provider {
+                        name: manifest.name,
+                        description: manifest.description,
+                        enabled,
+                        active: enabled,
+                    },
+                )
             })
             .collect(),
         options: vec![
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Setting {
                 path: "general.start-at-login",
                 title: "Open at Login",
                 kind: Kind::Toggle(config.general.start_at_login),
             },
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Setting {
                 path: "general.show-tray-icon",
-                title: "Show Tray Icon",
+                title: if cfg!(target_os = "macos") {
+                    "Show in Menu Bar"
+                } else {
+                    "Show Tray Icon"
+                },
                 kind: Kind::Toggle(config.general.show_tray_icon),
+            },
+            #[cfg(target_os = "macos")]
+            Setting {
+                path: "general.display",
+                title: "Launcher Display",
+                kind: Kind::Choice(
+                    match config.general.display {
+                        cast_config::LauncherDisplay::Primary => "primary",
+                        cast_config::LauncherDisplay::Pointer => "pointer",
+                    }
+                    .into(),
+                    &["primary", "pointer"],
+                ),
             },
             Setting {
                 path: "general.dismiss-on-blur",
                 title: "Dismiss on Blur",
                 kind: Kind::Toggle(config.general.dismiss_on_blur),
+            },
+            Setting {
+                path: "general.show-hyper",
+                title: "Show Hyper in Shortcuts",
+                kind: Kind::Toggle(config.general.show_hyper),
+            },
+            #[cfg(target_os = "macos")]
+            Setting {
+                path: "general.auto-switch-input-source",
+                title: "Switch Keyboard Input Source",
+                kind: Kind::Toggle(config.general.auto_switch_input_source),
+            },
+            Setting {
+                path: "general.navigation-mode",
+                title: "Keyboard Navigation",
+                kind: Kind::Choice(
+                    config.general.navigation_mode.as_str().into(),
+                    &cast_config::NavigationMode::CHOICES,
+                ),
+            },
+            Setting {
+                path: "general.escape-behavior",
+                title: "Escape in Main Search",
+                kind: Kind::Choice(
+                    match config.general.escape_behavior {
+                        cast_config::EscapeBehavior::Clear => "clear",
+                        cast_config::EscapeBehavior::Hide => "hide",
+                    }
+                    .into(),
+                    &["clear", "hide"],
+                ),
+            },
+            Setting {
+                path: "general.page-navigation",
+                title: "Page Navigation",
+                kind: Kind::Toggle(config.general.page_navigation),
+            },
+            Setting {
+                path: "general.clear-query-after-hide-secs",
+                title: "Clear Search After Hiding",
+                kind: Kind::Limit(
+                    config.general.clear_query_after_hide_secs as usize,
+                    0,
+                    86400,
+                    &[0, 15, 30, 60, 90, 300, 900],
+                    "Seconds to remember the query. Choose 0 to clear it immediately.",
+                ),
+            },
+            Setting {
+                path: "search.search-history",
+                title: "Search History",
+                kind: Kind::Toggle(config.search.search_history),
+            },
+            Setting {
+                path: "search.include-files",
+                title: "Include Files in Root Search",
+                kind: Kind::Toggle(config.search.include_files),
+            },
+            Setting {
+                path: "search.include-contacts",
+                title: "Include Contacts in Root Search",
+                kind: Kind::Toggle(config.search.include_contacts),
+            },
+            Setting {
+                path: "search.sensitivity",
+                title: "Root Search Sensitivity",
+                kind: Kind::Choice(
+                    config.search.sensitivity.clone(),
+                    &["low", "medium", "high"],
+                ),
             },
             Setting {
                 path: "search.default-currency",
@@ -86,21 +204,14 @@ pub(super) fn plugin(
                 title: "Show Calculator",
                 kind: Kind::Toggle(config.search.show_calculator),
             },
-            Setting {
-                path: "clipboard.enabled",
-                title: "Clipboard History",
-                kind: Kind::Toggle(config.clipboard.enabled),
-            },
-            Setting {
-                path: "clipboard.default-action",
-                title: "Clipboard Default Action",
-                kind: Kind::Choice(config.clipboard.default_action.clone(), &["copy", "paste"]),
-            },
-        ],
+        ]
+        .into_iter()
+        .chain(clipboard_snippets::rows(config, backend.profile()))
+        .collect(),
     })
 }
 
-fn action(id: &str, title: &str) -> ActionNode {
+pub(super) fn action(id: &str, title: &str) -> ActionNode {
     ActionNode {
         id: ActionId(id.into()),
         title: title.into(),
@@ -110,7 +221,7 @@ fn action(id: &str, title: &str) -> ActionNode {
     }
 }
 
-fn entry(title: &str, subtitle: &str, mut actions: Vec<ActionNode>) -> CatalogEntry {
+pub(super) fn entry(title: &str, subtitle: &str, mut actions: Vec<ActionNode>) -> CatalogEntry {
     actions[0].shortcut = Some("Enter".into());
     CatalogEntry {
         plugin_id: PluginId::new(ID),
@@ -130,14 +241,20 @@ fn entry(title: &str, subtitle: &str, mut actions: Vec<ActionNode>) -> CatalogEn
 }
 
 fn command() -> CatalogEntry {
-    entry(
+    let mut command = entry(
         "AeroCast Settings",
         HINT,
         vec![
             action("search", "Edit Settings"),
             action("open", "Open Config File"),
+            action("toggle-desktop-widgets", "Toggle Desktop Widgets"),
+            action("toggle-auto-join", "Toggle Auto-Join Meetings"),
         ],
-    )
+    );
+    command
+        .actions
+        .extend(cast_protocol::AppMenuEntry::LINKS.map(|link| action(link.action(), link.label())));
+    command
 }
 
 struct Appearance {
@@ -175,6 +292,7 @@ impl Appearance {
             };
         let matches = |label: &str| query.split_whitespace().all(|q| label.contains(q));
         let custom = self.enabled && COLORS.iter().any(|k| self.prefs.contains_key(*k));
+        let follow = self.enabled && self.prefs.get("follow-system").is_some_and(|s| s == "on");
         let mut presets = Vec::new();
         for p in PRESETS {
             let mode = if p.light { "Light" } else { "Dark" };
@@ -190,12 +308,16 @@ impl Appearance {
         push(
             "preset",
             "Theme",
-            if custom {
+            if follow {
+                "Choose a fixed theme to stop following the system."
+            } else if custom {
                 "Presets reset custom colors."
             } else {
                 "Choose a light or dark palette."
             },
-            if custom {
+            if follow {
+                "System".into()
+            } else if custom {
                 format!("Custom · {}", self.preset.name)
             } else {
                 self.preset.name.into()
@@ -205,6 +327,7 @@ impl Appearance {
         if !self.enabled {
             return rows;
         }
+        self.window_controls(matches, &mut push);
         let glass = self.prefs.get("glass").is_some_and(|v| v == "on");
         let opacity = self
             .prefs
@@ -294,20 +417,45 @@ impl Setting {
                 .filter(|n| (5..=200).contains(n))
                 .map(Value::from),
             Kind::Choice(_, choices) => choices.contains(&raw).then(|| Value::from(raw)),
+            Kind::Limit(_, min, max, ..) => raw
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (*min..=*max).contains(n))
+                .map(|n| Value::from(n as i64)),
+            Kind::Exclusions(..) => None,
         }
         .ok_or_else(|| format!("Invalid value for {}", self.path))
     }
 
     fn row(&self, query: &str) -> Option<CatalogEntry> {
         let group = match self.path {
+            "general.navigation-mode"
+            | "general.escape-behavior"
+            | "general.page-navigation"
+            | "general.show-hyper"
+            | "general.auto-switch-input-source" => "Keyboard",
+            "general.clear-query-after-hide-secs"
+            | "search.include-files"
+            | "search.include-contacts"
+            | "search.sensitivity"
+            | "search.max-results"
+            | "search.search-history" => "Launcher",
+            "search.currency-refresh" | "search.default-currency" | "search.show-calculator" => {
+                "Calculator"
+            }
             p if p.starts_with("general.") => "General",
             p if p.starts_with("clipboard.") => "Clipboard",
+            p if p.starts_with("snippets.") => "Snippets",
             _ => "Search & Calculator",
         };
         let label = format!("{} {} {group}", self.title, self.path).to_lowercase();
         let matches = |text: &str| text.split_whitespace().all(|word| label.contains(word));
         let (filter, input) = if matches(query) {
             (query, "")
+        } else if matches!(self.kind, Kind::Exclusions(..))
+            && let Some((filter, _)) = query.split_once(" +")
+        {
+            (filter, &query[filter.len() + 1..])
         } else {
             query.rsplit_once(' ').unwrap_or(("", query))
         };
@@ -322,10 +470,38 @@ impl Setting {
                     "general.start-at-login" => {
                         "Start AeroCast in the background when you sign in."
                     }
+                    "general.show-tray-icon" if cfg!(target_os = "macos") => {
+                        "Access AeroCast from the menu bar."
+                    }
                     "general.show-tray-icon" => "Keep AeroCast in the system tray.",
                     "general.dismiss-on-blur" => "Hide the launcher when it loses focus.",
+                    "general.show-hyper" => {
+                        "Display Mod+Ctrl+Alt+Shift as Hyper without remapping keys."
+                    }
+                    "general.auto-switch-input-source" => {
+                        "Use an ASCII-capable keyboard in AeroCast and restore your input source on exit."
+                    }
+                    "general.page-navigation" => {
+                        "Move through results and actions with Page Up and Page Down."
+                    }
+                    "search.search-history" => {
+                        "Press ↑ in an empty launcher to recall the last app or command prefix. Cleared on lock."
+                    }
+                    "search.include-files" => "Show matching files alongside apps and commands.",
+                    "search.include-contacts" => {
+                        "Include up to five matching local contacts as you type."
+                    }
                     "search.show-calculator" => "Show calculation results as you type.",
                     "clipboard.enabled" => "Save copied items for later use.",
+                    "clipboard.allow-unknown-source" => {
+                        "Allow copies without a verified source, including Wayland and macOS."
+                    }
+                    "clipboard.auto-ocr" => "Read text in new clipboard images with macOS Vision.",
+                    "clipboard.recognize-types" => {
+                        "Show icons and details for links, colors and file paths."
+                    }
+                    "snippets.auto-expand" => "Expand typed keywords in the launcher search box.",
+                    "snippets.paste-on-expand" => "Paste when possible. Turn off to always copy.",
                     _ => self.path,
                 },
                 vec![action(
@@ -344,6 +520,28 @@ impl Setting {
                     .map(|c| set(c.code))
                     .collect(),
             ),
+            Kind::Limit(n, _, _, presets, hint) => {
+                let actions = if input.is_empty() {
+                    presets
+                        .iter()
+                        .filter(|v| *v != n && self.value(&v.to_string()).is_ok())
+                        .map(|v| set(&v.to_string()))
+                        .collect()
+                } else {
+                    if filter.is_empty() {
+                        return None;
+                    }
+                    self.value(input).ok()?;
+                    vec![set(input)]
+                };
+                (n.to_string(), *hint, actions)
+            }
+            Kind::Exclusions(apps, blocked) => {
+                if filter.is_empty() && !input.is_empty() {
+                    return None;
+                }
+                clipboard_snippets::exclusions(self.path, apps, blocked, input)?
+            }
             Kind::MaxResults(n) => {
                 let choices = if input.is_empty() {
                     [10, 25, 50, 100, 200]
@@ -364,8 +562,26 @@ impl Setting {
             Kind::Choice(current, choices) => (
                 current.clone(),
                 match self.path {
+                    "general.navigation-mode" => {
+                        "Vim: Ctrl+H/J/K/L · Emacs: Ctrl+B/F/P/N · Both enables both sets."
+                    }
+                    "general.escape-behavior" => {
+                        "Clear the search first or hide the launcher immediately."
+                    }
+                    "general.display" => {
+                        "Open on the primary display or the one under the pointer."
+                    }
                     "search.currency-refresh" => "Choose when to update exchange rates.",
+                    "search.sensitivity" => {
+                        "Low includes descriptions. Medium uses fuzzy matching. High requires literal text."
+                    }
                     "clipboard.default-action" => "Copy or paste when you select a history item.",
+                    "snippets.expand-trigger" => {
+                        "Delimiter waits for Space. Immediate uses the final keyword character."
+                    }
+                    "snippets.word-boundary" => {
+                        "Match the whole query, a word after punctuation or space, or any suffix."
+                    }
                     _ => self.path,
                 },
                 choices
@@ -379,47 +595,78 @@ impl Setting {
         };
         actions.first()?;
         let mut row = entry(self.title, hint, actions);
+        if input.is_empty() {
+            row.actions
+                .push(action("reset-setting", "Reset to Inherited Value"));
+        }
         row.payload.insert("group".into(), group.into());
         row.payload.insert("current".into(), current);
         row.payload.insert("setting".into(), self.path.into());
         Some(row)
     }
 
-    fn write(&self, doc: &mut DocumentMut, family: &str, mut value: Value) -> Result<(), String> {
-        let (section, key) = self.path.split_once('.').expect("static setting path");
-        // Respect the effective OS layer, without creating redundant overrides.
-        let root = doc.as_item_mut();
-        let layer = if root
-            .get("os")
-            .and_then(|os| os.get(family))
-            .and_then(|os| os.get(section))
-            .and_then(|table| table.get(key))
-            .is_some()
-        {
-            &mut root["os"][family]
-        } else {
-            root
-        };
-        let group = layer
-            .as_table_like_mut()
-            .ok_or("Invalid config layer")?
-            .entry(section)
-            .or_insert(Item::Table(Table::new()));
-        let table = group
-            .as_table_like_mut()
-            .ok_or_else(|| format!("Expected a table at {section}"))?;
-        if let Some(old) = table.get_mut(key) {
-            let old = old
-                .as_value_mut()
-                .filter(|v| !v.is_array() && !v.is_inline_table())
-                .ok_or_else(|| format!("Expected a scalar at {}", self.path))?;
-            *value.decor_mut() = old.decor().clone();
-            *old = value;
-        } else {
-            table.insert(key, Item::Value(value));
-        }
-        Ok(())
+    fn write(&self, doc: &mut DocumentMut, family: &str, value: Value) -> Result<(), String> {
+        write_preference(doc, family, self.path, value)
     }
+}
+
+fn write_preference(
+    doc: &mut DocumentMut,
+    family: &str,
+    path: &str,
+    mut value: Value,
+) -> Result<(), String> {
+    let (section, key) = path.split_once('.').expect("static setting path");
+    // Respect the effective OS layer, without creating redundant overrides.
+    let root = doc.as_item_mut();
+    let layer = if root
+        .get("os")
+        .and_then(|os| os.get(family))
+        .and_then(|os| os.get(section))
+        .and_then(|table| table.get(key))
+        .is_some()
+    {
+        &mut root["os"][family]
+    } else {
+        root
+    };
+    let group = layer
+        .as_table_like_mut()
+        .ok_or("Invalid config layer")?
+        .entry(section)
+        .or_insert(Item::Table(Table::new()));
+    let table = group
+        .as_table_like_mut()
+        .ok_or_else(|| format!("Expected a table at {section}"))?;
+    if let Some(old) = table.get_mut(key) {
+        let old = old
+            .as_value_mut()
+            .filter(|v| v.is_array() == value.is_array() && !v.is_inline_table())
+            .ok_or_else(|| format!("Unexpected value type at {path}"))?;
+        *value.decor_mut() = old.decor().clone();
+        *old = value;
+    } else {
+        table.insert(key, Item::Value(value));
+    }
+    Ok(())
+}
+
+fn reset_search_history(query: &str) -> Option<CatalogEntry> {
+    if !query
+        .split_whitespace()
+        .all(|word| "launcher reset clear search history".contains(word))
+    {
+        return None;
+    }
+    let mut row = entry(
+        "Reset Search History",
+        "Forget the last saved search.",
+        vec![action("reset-search-history", "Clear Search History")],
+    );
+    row.payload.insert("group".into(), "Launcher".into());
+    row.payload
+        .insert("setting".into(), "search.reset-history".into());
+    Some(row)
 }
 
 fn set_enabled(doc: &mut DocumentMut, family: &str, id: &str, enabled: bool) -> Result<(), String> {
@@ -460,6 +707,27 @@ fn set_enabled(doc: &mut DocumentMut, family: &str, id: &str, enabled: bool) -> 
 }
 
 impl BuiltinPlugin for Settings {
+    fn register_extension_setting(
+        &mut self,
+        manifest: &PluginManifest,
+        enabled: bool,
+        active: bool,
+    ) {
+        self.providers.insert(
+            manifest.id.as_str().to_owned(),
+            Provider {
+                name: manifest.name.clone(),
+                description: manifest.description.clone(),
+                enabled,
+                active,
+            },
+        );
+    }
+
+    fn set_shortcut_targets(&mut self, targets: &mut dyn Iterator<Item = &CatalogEntry>) {
+        self.launcher.index(targets);
+    }
+
     fn manifest(&self) -> PluginManifest {
         let root = command();
         builtin_manifest(
@@ -498,7 +766,17 @@ impl BuiltinPlugin for Settings {
         limit: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<CatalogEntry>, String> {
+        let media_query = query.trim();
         let query = query.trim().to_ascii_lowercase();
+        if cancelled() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        if matches!(
+            query.split_whitespace().next(),
+            Some("commands" | "fallback")
+        ) {
+            return Ok(self.launcher.rows(&query, self.family, limit));
+        }
         let (general, other) = self.options.split_at(
             self.options
                 .partition_point(|s| s.path.starts_with("general.")),
@@ -507,12 +785,25 @@ impl BuiltinPlugin for Settings {
             .iter()
             .filter_map(|option| option.row(&query))
             .chain(self.appearance.rows(&query))
+            .chain(self.launcher.rows(&query, self.family, limit))
             .chain(other.iter().filter_map(|option| option.row(&query)))
+            .chain(reset_search_history(&query))
+            .chain(self.media.rows(media_query))
+            .chain(self.integrations.rows(&query))
+            .chain(self.backups.rows(&query))
             .take_while(|_| !cancelled())
-            .take(limit)
             .collect::<Vec<_>>();
-        for (id, (name, enabled)) in &self.providers {
-            if rows.len() >= limit || cancelled() {
+        for (
+            id,
+            Provider {
+                name,
+                description,
+                enabled,
+                active,
+            },
+        ) in &self.providers
+        {
+            if cancelled() {
                 break;
             }
             let label = format!("plugins {name} {id}").to_lowercase();
@@ -520,14 +811,25 @@ impl BuiltinPlugin for Settings {
                 continue;
             }
             let verb = if *enabled { "Disable" } else { "Enable" };
-            let mut row = entry(name, id, vec![action("toggle-plugin", verb)]);
+            let mut actions = vec![action("toggle-plugin", verb)];
+            if self.launcher.has_commands(id) {
+                actions.push(action(&format!("find-commands:{id}"), "Browse Commands"));
+            }
+            let hint = if *enabled && !*active {
+                "Inactive · Check extension permissions and dependencies"
+            } else if description.is_empty() {
+                id
+            } else {
+                description
+            };
+            let mut row = entry(name, hint, actions);
             row.payload.insert("provider".into(), id.clone());
             row.payload.insert("group".into(), "Plugins".into());
             row.payload
                 .insert("current".into(), if *enabled { "On" } else { "Off" }.into());
             rows.push(row);
         }
-        if rows.len() < limit && !cancelled() && "advanced open config file".contains(&query) {
+        if !cancelled() && "advanced open config file".contains(&query) {
             let mut row = entry(
                 "Open Config File",
                 "Edit advanced settings",
@@ -536,7 +838,34 @@ impl BuiltinPlugin for Settings {
             row.payload.insert("group".into(), "Advanced".into());
             rows.push(row);
         }
+        // Multiple providers contribute to some sections. Preserve row order within
+        // each section and group before core assigns positional payload IDs.
+        launcher::group_rows(&mut rows);
+        rows.truncate(limit);
         Ok(rows)
+    }
+
+    fn submit_form(
+        &self,
+        key: &StableCommandKey,
+        values: &BTreeMap<String, String>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> PluginActionOutcome {
+        self.backups.submit(key, values, cancelled)
+    }
+
+    fn execute_cancellable(
+        &self,
+        key: &StableCommandKey,
+        action: &str,
+        payload: &BTreeMap<String, String>,
+        query: Option<&str>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> PluginActionOutcome {
+        if action.starts_with("sync-") {
+            return self.backups.execute(key, action, cancelled);
+        }
+        self.execute(key, action, payload, query)
     }
 
     fn execute(
@@ -546,12 +875,41 @@ impl BuiltinPlugin for Settings {
         payload: &BTreeMap<String, String>,
         _: Option<&str>,
     ) -> PluginActionOutcome {
+        if action.starts_with("sync-") {
+            return self.backups.execute(key, action, &|| false);
+        }
         if key != &StableCommandKey::new(ID, "search") {
             return PluginActionOutcome::Error("Unknown settings command".into());
         }
+        if let Some(url) = cast_protocol::AppMenuEntry::LINKS
+            .into_iter()
+            .find(|link| link.action() == action)
+            .and_then(|link| link.url())
+        {
+            return PluginActionOutcome::OpenTarget {
+                target: url.into(),
+                hide_overlay: true,
+            };
+        }
+        if let Some(operation) = action.strip_prefix("launcher:") {
+            return config_edit::edit_config_for(self.profile, |doc| {
+                self.launcher.write(doc, self.family, operation, payload)
+            });
+        }
         match action {
+            "toggle-desktop-widgets" | "toggle-auto-join" => config_edit::edit_config_for(self.profile, |doc| {
+                self.integrations.toggle(doc, self.family, action)
+            }),
+            a if a.starts_with("integration:") => {
+                config_edit::edit_config_for(self.profile, |doc| {
+                    self.integrations.write(doc, self.family, payload, a)
+                })
+            }
+            a if a.starts_with("set-media:") => config_edit::edit_config_for(self.profile, |doc| {
+                media::write(doc, self.family, payload, a)
+            }),
             "toggle-plugin" => {
-                let Some((id, (_, enabled))) = payload
+                let Some((id, Provider { enabled, .. })) = payload
                     .get("provider")
                     .and_then(|id| self.providers.get_key_value(id))
                 else {
@@ -583,7 +941,17 @@ impl BuiltinPlugin for Settings {
                     && key == field
                     && (field == "preset"
                         || (self.appearance.enabled
-                            && (matches!(field, "glass" | "opacity") || COLORS.contains(&field))))
+                            && (matches!(
+                                field,
+                                "glass"
+                                    | "opacity"
+                                    | "follow-system"
+                                    | "light-theme"
+                                    | "dark-theme"
+                                    | "window-mode"
+                                    | "compact-favorites"
+                                    | "interface-size"
+                            ) || COLORS.contains(&field))))
                 {
                     if let Err(e) = themes::validate(field, value) {
                         return PluginActionOutcome::Error(e);
@@ -599,6 +967,24 @@ impl BuiltinPlugin for Settings {
                 else {
                     return PluginActionOutcome::Error("Unknown setting".into());
                 };
+                if action == "reset-setting" {
+                    let (section, key) = setting.path.split_once('.').expect("known setting");
+                    return config_edit::edit_config_for(self.profile, |doc| {
+                        shortcuts::reset(doc, self.family, section, key)
+                    });
+                }
+                if let Kind::Exclusions(apps, blocked) = &setting.kind {
+                    return config_edit::edit_config_for(self.profile, |doc| {
+                        clipboard_snippets::edit_apps(
+                            doc,
+                            self.family,
+                            setting.path,
+                            apps,
+                            blocked,
+                            action,
+                        )
+                    });
+                }
                 let Some(raw) = action.strip_prefix("set:") else {
                     return PluginActionOutcome::Error("Unknown settings action".into());
                 };
@@ -639,6 +1025,51 @@ mod tests {
         let config = AeroCastConfig::parse_for_profile(&text, OsProfile::LinuxX11).unwrap();
         assert!(config.is_plugin_enabled("builtin.notes"));
         assert!(!config.is_plugin_enabled("builtin.ai"));
+    }
+
+    #[test]
+    fn navigation_choices_round_trip_and_reject_unknown_modes() {
+        let profile = OsProfile::LinuxX11;
+        let plugin = settings();
+        let rows = plugin
+            .search("keyboard navigation", 100, &|| false)
+            .unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r.title == "Keyboard Navigation")
+            .unwrap();
+        assert_eq!(row.payload["current"], "default");
+        assert_eq!(
+            row.actions
+                .iter()
+                .filter(|a| a.id.0.starts_with("set:"))
+                .count(),
+            3
+        );
+        assert!(row.actions.iter().any(|a| a.id.0 == "reset-setting"));
+        for name in cast_config::NavigationMode::CHOICES {
+            let text = format!("[general]\nnavigation-mode = '{name}'");
+            let config = AeroCastConfig::parse_for_profile(&text, profile).unwrap();
+            assert_eq!(config.general.navigation_mode.as_str(), name);
+        }
+        assert!(
+            AeroCastConfig::parse_for_profile("[general]\nnavigation-mode = 'unknown'", profile)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn search_history_defaults_off_and_has_a_separate_reset_action() {
+        let rows = settings().search("search history", 100, &|| false).unwrap();
+        let toggle = rows.iter().find(|r| r.title == "Search History").unwrap();
+        assert_eq!(toggle.payload["current"], "Off");
+        assert_eq!(toggle.actions[0].id.0, "set:true");
+        let reset = rows
+            .iter()
+            .find(|r| r.title == "Reset Search History")
+            .unwrap();
+        assert_eq!(reset.actions[0].id.0, "reset-search-history");
+        assert_ne!(reset.payload["setting"], toggle.payload["setting"]);
     }
 
     #[test]

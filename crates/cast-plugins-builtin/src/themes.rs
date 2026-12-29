@@ -65,6 +65,12 @@ fn entry(action: &str, title: &str, subtitle: &str, accent: &str) -> CatalogEntr
 pub(super) fn validate(field: &str, input: &str) -> Result<(), String> {
     let valid = match field {
         "preset" => PRESETS.iter().any(|p| p.id == input),
+        "light-theme" | "dark-theme" => PRESETS
+            .iter()
+            .any(|p| p.id == input && p.light == (field == "light-theme")),
+        "follow-system" | "compact-favorites" => matches!(input, "on" | "off"),
+        "window-mode" => matches!(input, "compact" | "expanded"),
+        "interface-size" => matches!(input, "small" | "medium" | "large"),
         "opacity" => appearance::opacity(input).is_some(),
         "glass" => matches!(input, "on" | "off"),
         "density" => matches!(input, "compact" | "normal" | "spacious"),
@@ -83,7 +89,7 @@ pub(super) fn validate(field: &str, input: &str) -> Result<(), String> {
     }
 }
 
-fn table<'a>(parent: &'a mut Item, key: &str) -> Result<&'a mut Item, String> {
+pub(super) fn table<'a>(parent: &'a mut Item, key: &str) -> Result<&'a mut Item, String> {
     let child = if parent.is_inline_table() {
         Item::Value(toml_edit::InlineTable::new().into())
     } else {
@@ -102,7 +108,7 @@ fn table<'a>(parent: &'a mut Item, key: &str) -> Result<&'a mut Item, String> {
     Ok(item)
 }
 
-fn write_scalar(table: &mut dyn toml_edit::TableLike, key: &str, raw: &str) {
+pub(super) fn write_scalar(table: &mut dyn toml_edit::TableLike, key: &str, raw: &str) {
     let mut next = toml_edit::Value::from(raw);
     if let Some(old) = table.get(key).and_then(Item::as_value) {
         *next.decor_mut() = old.decor().clone();
@@ -127,6 +133,18 @@ pub(super) fn apply(
     input: &str,
 ) -> Result<(), String> {
     validate(field, input)?;
+    // Explicit palette edits switch back to the fixed theme, keeping both system choices.
+    if (field == "preset" || COLORS.contains(&field))
+        && (os_prefs_has(doc, family, "follow-system")
+            || doc
+                .get("plugins")
+                .and_then(|p| p.get(ID))
+                .and_then(|p| p.get("preferences"))
+                .and_then(|p| p.get("follow-system"))
+                .is_some())
+    {
+        apply(doc, family, "follow-system", "off")?;
+    }
     if field == "glass" && input == "on" {
         // A previously saved opaque surface would completely hide the blur.
         let root = if os_prefs_has(doc, family, "opacity") {
@@ -182,6 +200,12 @@ pub(super) fn apply(
                 "size",
                 "opacity",
                 "glass",
+                "follow-system",
+                "light-theme",
+                "dark-theme",
+                "window-mode",
+                "compact-favorites",
+                "interface-size",
             ]
         } else {
             &COLORS

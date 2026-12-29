@@ -27,6 +27,17 @@ impl Command {
     }
 }
 use Command::*;
+macro_rules! preset {
+    ($level:literal) => {
+        (
+            concat!("volume-", stringify!($level)),
+            concat!("Set Volume to ", stringify!($level), "%"),
+            "Set the default output volume",
+            Perform(SystemAction::Volume($level)),
+        )
+    };
+}
+
 pub(super) const COMMANDS: &[(&str, &str, &str, Command)] = &[
     (
         "lock",
@@ -45,6 +56,66 @@ pub(super) const COMMANDS: &[(&str, &str, &str, Command)] = &[
         "Sleep Display",
         "Put the display to sleep",
         Perform(SystemAction::SleepDisplay),
+    ),
+    (
+        "restart-computer",
+        "Restart Computer",
+        "Restart the operating system",
+        Perform(SystemAction::RestartComputer),
+    ),
+    (
+        "shut-down",
+        "Shut Down",
+        "Power off this computer",
+        Perform(SystemAction::ShutDown),
+    ),
+    (
+        "log-out",
+        "Log Out",
+        "End the current macOS session",
+        Perform(SystemAction::LogOut),
+    ),
+    (
+        "show-desktop",
+        "Show Desktop",
+        "Reveal the desktop (macOS or X11)",
+        Perform(SystemAction::ShowDesktop),
+    ),
+    (
+        "restore-windows",
+        "Restore Windows",
+        "Leave Show Desktop mode (X11)",
+        Perform(SystemAction::RestoreWindows),
+    ),
+    (
+        "hide-all-apps",
+        "Hide All Apps",
+        "Hide open apps except Finder and AeroCast (macOS)",
+        Perform(SystemAction::HideAllApps),
+    ),
+    (
+        "unhide-all-apps",
+        "Unhide All Apps",
+        "Show hidden apps except Finder and AeroCast (macOS)",
+        Perform(SystemAction::UnhideAllApps),
+    ),
+    (
+        "quit-all-apps",
+        "Quit All Apps",
+        "Ask open apps except Finder and AeroCast to quit (macOS)",
+        Perform(SystemAction::QuitAllApps),
+    ),
+    (
+        "toggle-dock",
+        "Toggle Dock Auto-Hide",
+        "Show or automatically hide the Dock (macOS)",
+        Perform(SystemAction::ToggleDock),
+    ),
+    (
+        "toggle-notifications",
+        "Toggle Notification Banners",
+        "Turn Do Not Disturb on or off (GNOME)",
+        Perform(SystemAction::ToggleNotifications),
     ),
     (
         "empty-trash",
@@ -112,6 +183,61 @@ pub(super) const COMMANDS: &[(&str, &str, &str, Command)] = &[
         "Set output volume from 0 to 100%",
         Volume,
     ),
+    preset!(0),
+    preset!(10),
+    preset!(20),
+    preset!(25),
+    preset!(30),
+    preset!(40),
+    preset!(50),
+    preset!(60),
+    preset!(70),
+    preset!(75),
+    preset!(80),
+    preset!(90),
+    preset!(100),
+    (
+        "toggle-mute",
+        "Toggle Mute",
+        "Mute or unmute the default audio output",
+        Perform(SystemAction::ToggleMute),
+    ),
+    (
+        "toggle-microphone",
+        "Toggle Microphone Mute",
+        "Mute or unmute the default audio input (Linux)",
+        Perform(SystemAction::ToggleMicrophone),
+    ),
+    (
+        "media-play",
+        "Play Media",
+        "Resume playback",
+        Perform(SystemAction::MediaPlay),
+    ),
+    (
+        "media-pause",
+        "Pause Media",
+        "Pause playback",
+        Perform(SystemAction::MediaPause),
+    ),
+    (
+        "media-play-pause",
+        "Play/Pause Media",
+        "Toggle playback",
+        Perform(SystemAction::MediaPlayPause),
+    ),
+    (
+        "media-next",
+        "Next Track",
+        "Skip media forward",
+        Perform(SystemAction::MediaNext),
+    ),
+    (
+        "media-previous",
+        "Previous Track",
+        "Skip media backward",
+        Perform(SystemAction::MediaPrevious),
+    ),
     (
         "processes",
         "Process Killer",
@@ -143,6 +269,36 @@ pub(super) const COMMANDS: &[(&str, &str, &str, Command)] = &[
         Export,
     ),
 ];
+/// Keep stable keys discoverable even when the current desktop cannot run them.
+pub(super) fn unavailable(
+    command: &Command,
+    profile: cast_platform::OsProfile,
+) -> Option<&'static str> {
+    use SystemAction::*;
+    use cast_platform::OsProfile::*;
+    match command {
+        Perform(
+            LogOut | HideAllApps | UnhideAllApps | QuitAllApps | ToggleDock | EjectAllDisks,
+        ) if profile != Macos => Some("Unavailable: requires macOS"),
+        Perform(ShowDesktop) if !matches!(profile, Macos | LinuxX11) => {
+            Some("Unavailable: requires macOS or X11")
+        }
+        Perform(RestoreWindows) if profile != LinuxX11 => Some("Unavailable: requires X11"),
+        Perform(ToggleNotifications) if !matches!(profile, LinuxX11 | LinuxWaylandGnome) => {
+            Some("Unavailable: requires GNOME")
+        }
+        Perform(ToggleMicrophone) if matches!(profile, Macos | Windows) => {
+            Some("Unavailable: requires Linux audio controls")
+        }
+        // Confetti is handled by the overlay, without a native system backend.
+        Perform(Confetti) => None,
+        Perform(_) | Devices(_) | Processes | Command::Volume if profile == Windows => {
+            Some("Unavailable: requires Linux or macOS")
+        }
+        _ => None,
+    }
+}
+
 pub fn command(id: &str) -> Option<Command> {
     COMMANDS
         .iter()
@@ -346,7 +502,31 @@ mod tests {
     }
 
     #[test]
+    fn system_requirements_distinguish_native_actions_from_overlay_commands() {
+        for (id, profile, unsupported) in [
+            ("confetti", OsProfile::Windows, false),
+            ("volume-50", OsProfile::Windows, true),
+            ("show-desktop", OsProfile::LinuxWaylandGnome, true),
+            ("show-desktop", OsProfile::LinuxX11, false),
+            ("quit-all-apps", OsProfile::LinuxX11, true),
+            ("quit-all-apps", OsProfile::Macos, false),
+        ] {
+            assert_eq!(
+                unavailable(&command(id).unwrap(), profile).is_some(),
+                unsupported,
+                "{id} on {profile:?}"
+            );
+        }
+    }
+
+    #[test]
     fn new_system_commands_are_registered_with_expected_actions_and_safety() {
+        let mut ids = std::collections::HashSet::new();
+        for (id, _, _, cmd) in COMMANDS {
+            assert!(ids.insert(id), "duplicate binding {id}");
+            assert_eq!(command(id).as_ref(), Some(cmd));
+        }
+        assert_eq!(command("volume-101"), None);
         let cases = [
             ("sleep-display", SystemAction::SleepDisplay, false),
             (
@@ -362,6 +542,16 @@ mod tests {
             ("eject-all-disks", SystemAction::EjectAllDisks, true),
             ("toggle-bluetooth", SystemAction::ToggleBluetooth, false),
             ("toggle-wifi", SystemAction::ToggleWifi, false),
+            ("volume-25", SystemAction::Volume(25), false),
+            ("volume-100", SystemAction::Volume(100), false),
+            ("media-play-pause", SystemAction::MediaPlayPause, false),
+            ("toggle-mute", SystemAction::ToggleMute, false),
+            ("hide-all-apps", SystemAction::HideAllApps, false),
+            ("unhide-all-apps", SystemAction::UnhideAllApps, false),
+            ("quit-all-apps", SystemAction::QuitAllApps, true),
+            ("log-out", SystemAction::LogOut, true),
+            ("shut-down", SystemAction::ShutDown, true),
+            ("restart-computer", SystemAction::RestartComputer, true),
             ("confetti", SystemAction::Confetti, false),
         ];
         for (id, action, destructive) in &cases {

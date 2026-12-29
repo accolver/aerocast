@@ -26,6 +26,7 @@ const TOOLS: &[(&str, &str)] = &[
 ];
 
 struct Dev {
+    inline_colors: bool,
     backend: Arc<dyn PlatformBackend>,
     excluded: Vec<String>,
     max_bytes: usize,
@@ -38,6 +39,11 @@ pub(super) fn plugin(
 ) -> Box<dyn BuiltinPlugin> {
     let cfg = &config.clipboard;
     Box::new(Dev {
+        inline_colors: config
+            .plugin_overrides
+            .get("builtin.calc")
+            .and_then(|p| p.preferences.get("colors"))
+            .is_none_or(|s| s != "false"),
         backend,
         excluded: cfg.excluded_apps.clone(),
         max_bytes: if cfg.enabled {
@@ -247,7 +253,11 @@ impl BuiltinPlugin for Dev {
         }
         let query = query.trim_start();
         let lower = query.to_ascii_lowercase();
-        let color = color::convert(lower.trim_end());
+        let color = if self.inline_colors {
+            color::convert(lower.trim_end())
+        } else {
+            None
+        };
         let (category, value) = if let Some((_, value)) = &color {
             ("Color", value.clone())
         } else {

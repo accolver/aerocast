@@ -21,6 +21,12 @@ id = "thanks"
 name = "Thank you"
 keyword = ";ty"
 text = "Thank you, {cursor}!"
+
+[[snippets]]
+id = "status"
+name = "Status update"
+text = "Status: {choice}. {cursor}"
+choices = ["In progress", "Ready for review", "Done"]
 ```
 
 ## Configuration (`~/.aerocast.toml`)
@@ -32,6 +38,10 @@ Customize the snippets file and opt-in keyword auto-expansion in `~/.aerocast.to
 [snippets]
 file = "~/dotfiles/snippets.toml"
 auto-expand = true                           # opt-in; default false
+expand-trigger = "delimiter"                 # delimiter (Space) or immediate
+word-boundary = "exact"                      # exact, word or anywhere
+expand-delay-ms = 0                          # 0–2000 ms, keyword expansion only
+paste-on-expand = true                       # false always copies for manual paste
 expand-excluded-apps = ["com.example.vault"] # merged with built-in password managers
 ```
 
@@ -39,13 +49,28 @@ expand-excluded-apps = ["com.example.vault"] # merged with built-in password man
   `;mtg` into the launcher's empty search box and press **Space**. Expansion
   requires a known origin app and skips password managers and apps listed in
   `expand-excluded-apps`. AeroCast does not monitor typing in other applications.
+- **Immediate** matches when you type the keyword's last character. **Delimiter**
+  waits for Space. A configured delay lets you keep typing to cancel a match
+  before AeroCast reads the clipboard or selection. Selecting a snippet manually
+  bypasses the delay.
+- **Exact** requires the entire search to match. **Word** also accepts a keyword
+  following whitespace or punctuation, but not a letter, number or underscore.
+  **Anywhere** accepts any matching suffix. The longest matching keyword wins;
+  only its expanded template is inserted, without the preceding search text.
 - For `{clipboard}` reads, explicitly enable `[clipboard] enabled = true` in
   `~/.aerocast.toml`. Templates without `{clipboard}` do not require it.
 - Disable indexing with `[plugins."builtin.snippets"] enabled = false`.
 
+**Settings → Snippets** controls keyword expansion and paste behavior.
+Search for `snippets +com.example.editor` to exclude an app from keyword
+expansion, or open the Excluded Apps actions to remove a custom entry.
+
 Run `aerocast reload-config` or restart the daemon after editing `snippets.toml`.
 Search by name, ID, keyword, or `"snippet"`, select an entry, and press **Enter**.
 Entries using `{clipboard}` are labeled; template bodies are not indexed in search.
+To remove an entry, open its Actions panel, choose **Delete Snippet…**, and
+confirm. AeroCast updates the snippets file and reloads it. If the selected
+entry changed on disk, reload and review it before deleting.
 
 ## Dynamic Placeholders
 
@@ -69,6 +94,10 @@ never recursively re-scanned:
 - `{time}` / `{time format="..."}` — local 24-hour `HH:MM:SS` or custom safe format
   (e.g. `{time format="%H:%M"}`).
 - `{uuid}` — generates a fresh random UUID v4 for each occurrence.
+- `{choice}` — with a `choices` array, **Enter** and keyword expansion use the
+  first option. Pick another option in the Actions panel. Use one marker and
+  2–16 nonempty labels (up to 128 bytes each, no braces or control characters).
+  Labels are visible as action titles; keep private text in the template.
 - `{argument}` / `{argument name="..."}` — substitutes unnamed or named arguments
   (empty string when absent).
 - Other braces and unknown placeholders remain literal.

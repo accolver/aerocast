@@ -2,26 +2,7 @@ use super::*;
 use gpui::{Div, MouseButton};
 use theme::Theme;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Entry {
-    Feedback,
-    Manual,
-    Changelog,
-    About,
-    Settings,
-}
-
-impl Entry {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Feedback => "Send Feedback",
-            Self::Manual => "Manual",
-            Self::Changelog => "Changelog",
-            Self::About => "About AeroCast",
-            Self::Settings => "Settings",
-        }
-    }
-}
+use cast_protocol::AppMenuEntry as Entry;
 
 #[derive(Default)]
 pub(super) struct Menu {
@@ -31,10 +12,10 @@ pub(super) struct Menu {
 
 impl Menu {
     fn entries(&self) -> impl Iterator<Item = Entry> + '_ {
-        use Entry::*;
         let query = self.query.to_lowercase();
-        [Feedback, Manual, Changelog, About, Settings]
+        Entry::LINKS
             .into_iter()
+            .chain([Entry::Settings])
             .filter(move |e| e.label().to_lowercase().contains(&query))
     }
     fn selected(&self) -> Option<Entry> {
@@ -173,14 +154,9 @@ impl LauncherView {
     fn choose_entry(&mut self, entry: Entry, cx: &mut Context<Self>) {
         self.app_menu = None;
         if let Some(session_id) = self.snapshot.session_id {
-            match entry {
-                Entry::Settings => self.mailbox.emit(UiIntent::OpenSettings { session_id }),
-                Entry::Feedback => cx.open_url("https://github.com/accolver/aerocast/issues/new"),
-                Entry::Manual => cx.open_url("https://github.com/accolver/aerocast#readme"),
-                Entry::Changelog => {
-                    cx.open_url("https://github.com/accolver/aerocast/commits/main/")
-                }
-                Entry::About => cx.open_url("https://github.com/accolver/aerocast"),
+            match entry.url() {
+                Some(url) => cx.open_url(url),
+                None => self.mailbox.emit(UiIntent::OpenSettings { session_id }),
             }
         }
         cx.notify();
@@ -193,7 +169,12 @@ impl LauncherView {
         cx.notify();
     }
 
-    pub(super) fn menu_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+    pub(super) fn menu_key(
+        &mut self,
+        event: &KeyDownEvent,
+        key: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let k = &event.keystroke;
         let modified = k.modifiers.platform || k.modifiers.control;
         if modified && !k.modifiers.shift && !k.modifiers.alt && matches!(k.key.as_str(), "," | "comma") {
@@ -207,15 +188,17 @@ impl LauncherView {
         let Some(menu) = &mut self.app_menu else {
             return false;
         };
-        match k.key.as_str() {
+        match key {
             "escape" => self.app_menu = None,
-            "k" if modified => {
+            "actions" => {
                 self.app_menu = None;
                 cx.notify();
                 return false;
             }
             "up" => menu.move_by(-1),
             "down" => menu.move_by(1),
+            "pageup" => menu.move_by(-8),
+            "pagedown" => menu.move_by(8),
             "enter" => {
                 if let Some(entry) = menu.selected() {
                     self.choose_entry(entry, cx)
@@ -365,6 +348,10 @@ impl LauncherView {
                     .text_color(rgb(theme::readable(t.muted, t.panel)))
                     .child("Actions")
                     .child(keycap(modifier, t))
+                    .when(
+                        !cfg!(target_os = "macos") && navigation::vim(self.mailbox.navigation_mode()),
+                        |d| d.child(keycap("Shift", t)),
+                    )
                     .child(keycap("K", t))
                     .on_mouse_down(
                         MouseButton::Left,

@@ -284,7 +284,67 @@ pub fn valid_file_search_path(path: &str) -> bool {
         })
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct FileSearchOptions {
+    pub scopes: Vec<std::path::PathBuf>,
+    pub ignores: Vec<String>,
+    pub show_hidden: bool,
+    /// Include Spotlight-indexed text for plain (non-path) queries on macOS.
+    pub search_contents: bool,
+}
+
+impl FileSearchOptions {
+    pub fn allows(&self, path: &std::path::Path, explicit_path: bool) -> bool {
+        if !self.scopes.is_empty() && !self.scopes.iter().any(|root| path.starts_with(root)) {
+            return false;
+        }
+        if path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            return false;
+        }
+        let relative = self
+            .scopes
+            .iter()
+            .find_map(|root| path.strip_prefix(root).ok())
+            .unwrap_or(path);
+        if !explicit_path
+            && !self.show_hidden
+            && relative.iter().any(|s| s.as_encoded_bytes().starts_with(b"."))
+        {
+            return false;
+        }
+        !self.ignores.iter().any(|rule| {
+            if std::path::Path::new(rule).is_absolute() {
+                path.starts_with(rule)
+            } else if let Some(suffix) = rule.strip_prefix('*') {
+                path.iter()
+                    .any(|s| s.as_encoded_bytes().ends_with(suffix.as_bytes()))
+            } else {
+                path.iter().any(|s| s == rule.as_str())
+            }
+        })
+    }
+}
+
 pub trait FileSearchBackend: Send + Sync {
+    fn search_files_with_options(
+        &self,
+        query: &str,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+        options: &FileSearchOptions,
+    ) -> Result<Vec<String>, PlatformError> {
+        // Adapters without native scope support may return a curated list for
+        // empty input. Preserve those explicit entries, subject to exclusions.
+        let explicit = query.is_empty() || query.starts_with(['/', '~']);
+        let mut paths = self.search_files(query, limit.max(400), cancelled)?;
+        paths.retain(|p| options.allows(p.as_ref(), explicit));
+        paths.truncate(limit);
+        Ok(paths)
+    }
+
     fn search_files(
         &self,
         query: &str,

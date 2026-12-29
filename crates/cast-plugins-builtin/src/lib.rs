@@ -68,6 +68,8 @@ mod ai;
 mod browser;
 mod calc_history;
 mod calendar;
+pub use calendar::auto_join::{AutoJoin, JoinedMeetings};
+pub use calendar::widgets::DesktopWidgets;
 mod camera;
 mod contacts;
 mod datetime;
@@ -88,6 +90,8 @@ mod shortcuts;
 mod store;
 pub mod sync;
 mod themes;
+mod todoist;
+pub use todoist::quick_add_form as todoist_quick_add_form;
 mod translate;
 mod uninstaller;
 mod windows;
@@ -118,7 +122,7 @@ pub fn builtins_with_snippets(
         Box::new(AppsPlugin {
             backend: Arc::clone(&backend),
         }),
-        Box::new(files::FilesPlugin(backend.clone())),
+        Box::new(files::FilesPlugin::new(backend.clone(), &config)),
         Box::new(clipboard::Clipboard(config.clipboard.enabled)),
         Box::new(QuicklinksPlugin {
             config: config.clone(),
@@ -127,7 +131,7 @@ pub fn builtins_with_snippets(
             config: config.clone(),
         }),
         Box::new(snippets),
-        Box::new(EmojiPlugin),
+        Box::new(EmojiPlugin::new(&config)),
         Box::new(AeroGridPlugin {
             config: config.clone(),
             client: [
@@ -156,6 +160,7 @@ pub fn builtins_with_snippets(
         ai::plugin,
         browser::plugin,
         calendar::plugin,
+        calendar::widgets::plugin,
         camera::plugin,
         contacts::plugin,
         datetime::plugin,
@@ -175,6 +180,7 @@ pub fn builtins_with_snippets(
         store::plugin,
         sync::plugin,
         themes::plugin,
+        todoist::plugin,
         translate::plugin,
         uninstaller::plugin,
         windows::plugin,
@@ -374,6 +380,19 @@ impl BuiltinPlugin for CalcPlugin {
     fn inline_query(&self, query: &str, wall_now: SimWallTime) -> Option<InlineProviderResult> {
         let res = self.1.eval(query, wall_now, &self.0)?;
         Some(inline_answer("builtin.calc", res))
+    }
+}
+
+/// The calculator badge carries the expression accent to the list renderer.
+pub fn style_calculation(config: &AeroCastConfig, answer: &mut InlineProviderResult) {
+    let pref = |key: &str| config.plugin_overrides.get("builtin.calc")?.preferences.get(key);
+    if pref("syntax").is_some_and(|s| s == "false") {
+        answer.item.icon = IconSpec::Symbol("=".into());
+    } else if let Some(color) = pref("syntax-color")
+        && cast_protocol::appearance::color(color).is_some()
+        && let IconSpec::Badge { accent, .. } = &mut answer.item.icon
+    {
+        accent.clone_from(color);
     }
 }
 
@@ -1060,7 +1079,11 @@ impl BuiltinPlugin for SystemPlugin {
             .chain(
                 system::COMMANDS
                     .iter()
-                    .map(|&(id, title, subtitle, _)| (id, title, subtitle)),
+                    .map(|&(id, title, subtitle, ref cmd)| {
+                        let subtitle =
+                            system::unavailable(cmd, self.backend.profile()).unwrap_or(subtitle);
+                        (id, title, subtitle)
+                    }),
             )
             .map(|(id, title, subtitle)| CatalogEntry {
                 stable_key: StableCommandKey::new("builtin.system", id),

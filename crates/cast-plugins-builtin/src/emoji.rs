@@ -5,7 +5,124 @@ const ID: &str = "builtin.emoji";
 const DATA: &str = include_str!("../data/emoji.tsv");
 const COMMAND: &str = "⌘\tcommand key\tcmd\tmac\tapple\tmod";
 
-pub struct EmojiPlugin;
+pub struct EmojiPlugin {
+    columns: u8,
+    tone: Option<char>,
+    paste: bool,
+    keywords: BTreeMap<String, Vec<String>>,
+}
+
+// Preserve the public default picker used by standalone catalog clients.
+#[allow(non_upper_case_globals)]
+pub const EmojiPlugin: EmojiPlugin = EmojiPlugin {
+    columns: 6,
+    tone: None,
+    paste: false,
+    keywords: BTreeMap::new(),
+};
+
+fn glyphs() -> &'static std::collections::HashSet<&'static str> {
+    static GLYPHS: std::sync::OnceLock<std::collections::HashSet<&str>> =
+        std::sync::OnceLock::new();
+    GLYPHS.get_or_init(|| {
+        rows()
+            .filter_map(|r| r.split_once('\t').map(|p| p.0))
+            .collect()
+    })
+}
+
+pub(super) fn custom_keywords(raw: &str) -> Option<BTreeMap<String, Vec<String>>> {
+    let mut keywords = BTreeMap::<String, Vec<String>>::new();
+    if raw.is_empty() {
+        return Some(keywords);
+    }
+    if raw.len() > 2048 || raw.chars().any(char::is_control) || raw.split(';').count() > 64 {
+        return None;
+    }
+    for pair in raw.split(';') {
+        let (glyph, values) = pair.split_once('=')?;
+        let glyph = glyph.trim();
+        if !glyphs().contains(glyph) {
+            return None;
+        }
+        let aliases = keywords.entry(glyph.to_owned()).or_default();
+        for value in values.split(',').map(str::trim) {
+            if value.is_empty() || value.len() > 64 || value.contains('=') || aliases.len() >= 16 {
+                return None;
+            }
+            aliases.push(value.to_lowercase());
+        }
+    }
+    Some(keywords)
+}
+
+impl EmojiPlugin {
+    pub(super) fn new(config: &AeroCastConfig) -> Self {
+        use settings::media::pref;
+        Self {
+            columns: pref(config, ID, "grid-columns")
+                .parse()
+                .ok()
+                .filter(|n| (2..=8).contains(n))
+                .unwrap_or(6),
+            tone: match pref(config, ID, "skin-tone") {
+                "light" => Some('🏻'),
+                "medium-light" => Some('🏼'),
+                "medium" => Some('🏽'),
+                "medium-dark" => Some('🏾'),
+                "dark" => Some('🏿'),
+                _ => None,
+            },
+            paste: pref(config, ID, "default-action") == "paste",
+            keywords: custom_keywords(pref(config, ID, "custom-keywords")).unwrap_or_default(),
+        }
+    }
+
+    fn output<'a>(&self, glyph: &'a str) -> &'a str {
+        let Some(tone) = self.tone else {
+            return glyph;
+        };
+        if glyph.chars().any(|c| ('🏻'..='🏿').contains(&c)) {
+            return glyph;
+        }
+        let mut chars = glyph.chars();
+        let Some(first) = chars.next() else {
+            return glyph;
+        };
+        let tail = chars.as_str().trim_start_matches('\u{fe0f}');
+        glyphs()
+            .get(format!("{first}{tone}{tail}").as_str())
+            .copied()
+            .unwrap_or(glyph)
+    }
+
+    fn configure(&self, mut row: CatalogEntry) -> CatalogEntry {
+        let base = &row.payload["glyph"];
+        if let Some(keywords) = self.keywords.get(base) {
+            row.keywords.extend(keywords.iter().cloned());
+        }
+        let output = self.output(base);
+        if output != base {
+            row.icon = IconSpec::Emoji(output.into());
+            if let Some(name) = row.title.strip_suffix(base) {
+                row.title = format!("{name}{output}");
+            }
+        }
+        row.actions.push(action(
+            "paste",
+            if row.category == "Emoji" {
+                "Paste Emoji"
+            } else {
+                "Paste Symbol"
+            },
+        ));
+        if self.paste {
+            row.actions.swap(0, 1);
+        }
+        row.actions[1].shortcut = Some("Mod+Enter".into());
+        row
+    }
+}
 
 fn rows() -> impl Iterator<Item = &'static str> {
     DATA.lines().chain([COMMAND])
@@ -179,7 +296,12 @@ fn grid_entry(row: &str) -> CatalogEntry {
     }
 }
 
-fn score_grid_row(row: &str, q_lower: &str, terms: &[&str]) -> Option<u32> {
+fn score_grid_row(
+    row: &str,
+    q_lower: &str,
+    terms: &[&str],
+    keywords: &BTreeMap<String, Vec<String>>,
+) -> Option<u32> {
     let mut fields = row.split('\t');
     let glyph = fields.next()?;
     let name = fields.next()?;
@@ -188,7 +310,16 @@ fn score_grid_row(row: &str, q_lower: &str, terms: &[&str]) -> Option<u32> {
         return Some(1000);
     }
     let (_, aliases) = identity(glyph);
-    let annotations: Vec<&str> = fields.chain(aliases.iter().copied()).collect();
+    let annotations: Vec<&str> = fields
+        .chain(aliases.iter().copied())
+        .chain(
+            keywords
+                .get(glyph)
+                .into_iter()
+                .flatten()
+                .map(String::as_str),
+        )
+        .collect();
     let codes: Vec<String> = glyph
         .chars()
         .map(|c| format!("u+{:04x}", c as u32))
@@ -267,6 +398,7 @@ impl BuiltinPlugin for EmojiPlugin {
             ],
         );
         manifest.capabilities.clipboard_write = true;
+        manifest.preferences = settings::media::specs(ID);
         manifest
     }
 
@@ -280,11 +412,7 @@ impl BuiltinPlugin for EmojiPlugin {
         limit: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<CatalogEntry>, String> {
-        if cancelled()
-            || limit == 0
-            || query.len() > 1024
-            || query.chars().any(char::is_control)
-        {
+        if cancelled() || limit == 0 || query.len() > 1024 || query.chars().any(char::is_control) {
             return Ok(Vec::new());
         }
         let trimmed = query.trim();
@@ -294,7 +422,7 @@ impl BuiltinPlugin for EmojiPlugin {
                 if cancelled() {
                     return Ok(Vec::new());
                 }
-                out.push(grid_entry(row));
+                out.push(self.configure(grid_entry(row)));
             }
             return Ok(out);
         }
@@ -308,7 +436,7 @@ impl BuiltinPlugin for EmojiPlugin {
             if idx & 127 == 0 && cancelled() {
                 return Ok(Vec::new());
             }
-            if let Some(score) = score_grid_row(row, &q_lower, &terms) {
+            if let Some(score) = score_grid_row(row, &q_lower, &terms, &self.keywords) {
                 hits.push((score, idx, row));
             }
         }
@@ -319,7 +447,7 @@ impl BuiltinPlugin for EmojiPlugin {
         Ok(hits
             .into_iter()
             .take(limit)
-            .map(|(_, _, row)| grid_entry(row))
+            .map(|(_, _, row)| self.configure(grid_entry(row)))
             .collect())
     }
 
@@ -346,7 +474,9 @@ impl BuiltinPlugin for EmojiPlugin {
             ],
             payload: BTreeMap::new(),
         };
-        std::iter::once(picker).chain(rows().map(entry)).collect()
+        std::iter::once(picker)
+            .chain(rows().map(|r| self.configure(entry(r))))
+            .collect()
     }
 
     fn execute(
@@ -357,13 +487,12 @@ impl BuiltinPlugin for EmojiPlugin {
         _fallback_text: Option<&str>,
     ) -> PluginActionOutcome {
         if key.plugin_id() == Some(ID)
-            && ((key.command_id() == Some("grid")
-                && matches!(action_id, "open" | "grid" | "run"))
+            && ((key.command_id() == Some("grid") && matches!(action_id, "open" | "grid" | "run"))
                 || (key.command_id() == Some("picker") && action_id == "grid"))
         {
             return PluginActionOutcome::PushGrid {
                 placeholder: "Search emojis…".into(),
-                columns: 6,
+                columns: self.columns,
             };
         }
         // Resolve the canonical sequence from the bundle, not user-supplied text.
@@ -375,8 +504,17 @@ impl BuiltinPlugin for EmojiPlugin {
         });
         match glyph {
             Some(g)
-                if action_id == "copy" && *key == StableCommandKey::new(ID, &identity(g).0) =>
+                if matches!(action_id, "copy" | "paste")
+                    && *key == StableCommandKey::new(ID, &identity(g).0) =>
             {
+                let g = self.output(g);
+                if action_id == "paste" {
+                    return PluginActionOutcome::PasteToOrigin {
+                        text: g.into(),
+                        hud: None,
+                        hide_overlay: true,
+                    };
+                }
                 PluginActionOutcome::CopyToClipboard {
                     text: g.into(),
                     concealed: false,
@@ -392,6 +530,75 @@ impl BuiltinPlugin for EmojiPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_keywords_match_catalog_and_grid_without_changing_glyph_identity() {
+        let mut config = AeroCastConfig::default_for_profile(cast_platform::OsProfile::Macos);
+        config
+            .plugin_overrides
+            .entry(ID.into())
+            .or_default()
+            .preferences
+            .insert(
+                "custom-keywords".into(),
+                "🚀=LaunchDay,redeploy;✅=shipcheck".into(),
+            );
+        let plugin = EmojiPlugin::new(&config);
+        let rocket = plugin
+            .root_items()
+            .into_iter()
+            .find(|r| r.stable_key.command_id() == Some("rocket"))
+            .unwrap();
+        assert!(rocket.keywords.iter().any(|kw| kw == "launchday"));
+        let result = plugin.search("REDEPLOY rocket", 5, &|| false).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].stable_key, rocket.stable_key);
+        assert_eq!(
+            plugin.search("shipcheck", 1, &|| false).unwrap()[0].payload["glyph"],
+            "✅"
+        );
+        for invalid in ["unlisted=tag", "🚀=", "🚀=one,,two", "🚀=one\ntwo"] {
+            assert!(custom_keywords(invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn preferences_apply_to_base_glyphs_and_preserve_explicit_tones() {
+        let mut config = AeroCastConfig::default_for_profile(cast_platform::OsProfile::Macos);
+        config
+            .plugin_overrides
+            .entry(ID.into())
+            .or_default()
+            .preferences = BTreeMap::from([
+            ("skin-tone".into(), "medium".into()),
+            ("default-action".into(), "paste".into()),
+            ("grid-columns".into(), "4".into()),
+        ]);
+        let plugin = EmojiPlugin::new(&config);
+        assert_eq!(plugin.output("👩‍💻"), "👩🏽‍💻");
+        assert_eq!(plugin.output("👩🏻‍💻"), "👩🏻‍💻");
+        assert_eq!(plugin.output("🚀"), "🚀");
+        let row = plugin
+            .search("👍", 10, &|| false)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.payload["glyph"] == "👍")
+            .unwrap();
+        assert_eq!(row.actions[0].id.0, "paste");
+        assert_eq!(row.actions[1].id.0, "copy");
+        assert!(
+            matches!(plugin.execute(&row.stable_key, "paste", &row.payload, None), PluginActionOutcome::PasteToOrigin { text, .. } if text == "👍🏽")
+        );
+        assert!(matches!(
+            plugin.execute(
+                &StableCommandKey::new(ID, "grid"),
+                "open",
+                &BTreeMap::new(),
+                None
+            ),
+            PluginActionOutcome::PushGrid { columns: 4, .. }
+        ));
+    }
 
     #[test]
     fn grid_command_opens_six_column_grid() {
@@ -463,6 +670,10 @@ mod tests {
         assert_eq!(by_code[0].icon, IconSpec::Emoji("🚀".into()));
 
         let by_annotation = EmojiPlugin.search("cancer", 10, &|| false).unwrap();
-        assert!(by_annotation.iter().any(|e| e.icon == IconSpec::Emoji("🦀".into())));
+        assert!(
+            by_annotation
+                .iter()
+                .any(|e| e.icon == IconSpec::Emoji("🦀".into()))
+        );
     }
 }

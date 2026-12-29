@@ -25,15 +25,20 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 mod clipboard_preview;
+mod calculator;
+mod shortcut_recorder;
 mod form_pickers;
 mod results;
 mod settings;
+mod desktop_widgets;
+pub use desktop_widgets::{DesktopAction, DesktopPanel};
 mod floating;
 mod icons;
 #[cfg(target_os = "macos")]
 mod macos_blur;
 mod markdown;
 mod motion;
+mod navigation;
 mod theme;
 
 fn effective_window_background(
@@ -56,8 +61,7 @@ const OVERLAY_HEIGHT: f32 = 470.0;
 const OVERLAY_TOP_FRACTION: f32 = 0.13;
 const LINUX_APP_ID: &str = "io.aerocast.AeroCast";
 
-fn overlay_bounds(cx: &App) -> Bounds<Pixels> {
-    let target = size(px(OVERLAY_WIDTH), px(OVERLAY_HEIGHT));
+fn overlay_bounds(cx: &App, target: gpui::Size<Pixels>) -> Bounds<Pixels> {
     let Some(display) = cx.primary_display() else {
         return Bounds::centered(None, target, cx);
     };
@@ -70,6 +74,8 @@ fn overlay_bounds(cx: &App) -> Bounds<Pixels> {
 }
 
 mod script_editor;
+#[cfg(target_os = "macos")]
+mod mac_display;
 
 /// Runtime presentation options for the GPUI overlay shell.
 #[derive(Debug, Clone, Copy)]
@@ -166,10 +172,20 @@ impl ConfettiOverlay {
 }
 
 struct MailboxState {
+    desktop_panel: Option<DesktopPanel>,
+    desktop_changed: bool,
     waiter: Option<std::task::Waker>,
     pending_edits: std::collections::HashMap<String, VecDeque<zeroize::Zeroizing<String>>>,
     pending_focus: VecDeque<usize>,
     theme: theme::Theme,
+    light_theme: Option<theme::Theme>,
+    navigation_mode: cast_config::NavigationMode,
+    show_hyper: bool,
+    #[cfg(target_os = "macos")]
+    auto_switch_input_source: bool,
+    page_navigation: bool,
+    #[cfg(target_os = "macos")]
+    launcher_display: cast_config::LauncherDisplay,
     revision: u64,
     snapshot: UiSnapshot,
     purged: bool,
@@ -353,10 +369,20 @@ impl UiMailbox {
         Self {
             script_edit: None,
             latest: Arc::new(Mutex::new(MailboxState {
+                desktop_panel: None,
+                desktop_changed: false,
                 waiter: None,
                 pending_edits: Default::default(),
                 pending_focus: Default::default(),
                 theme: theme::Theme::resolve("dark", None),
+                light_theme: None,
+                navigation_mode: Default::default(),
+                show_hyper: false,
+                #[cfg(target_os = "macos")]
+                auto_switch_input_source: false,
+                page_navigation: true,
+                #[cfg(target_os = "macos")]
+                launcher_display: Default::default(),
                 revision: 0,
                 snapshot: initial,
                 purged: false,
@@ -386,6 +412,7 @@ impl UiMailbox {
                 state.reconcile_edits(&mut snap);
                 clear_private_text(&mut state.snapshot);
                 if snap.lock_epoch > epoch {
+                    state.desktop_changed |= state.desktop_panel.take().is_some();
                     state.clipboard.drain(..).for_each(|mut s| s.zeroize());
                     state.confetti_epoch = None;
                 }
@@ -397,6 +424,7 @@ impl UiMailbox {
                     return;
                 }
                 state.purged = true;
+                state.desktop_changed |= state.desktop_panel.take().is_some();
                 state.pending_edits.clear();
                 state.pending_focus.clear();
                 clear_private_text(&mut state.snapshot);
@@ -594,6 +622,7 @@ impl UiMailbox {
             use std::task::Poll;
             let mut state = self.latest.lock().expect("mailbox lock");
             if state.revision != revision
+                || state.desktop_changed
                 || !state.clipboard.is_empty()
                 || state.activated_copy.is_some()
                 || timer
@@ -718,6 +747,7 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                 };
 
             let mut last_gen = initial_gen;
+            let mut widgets = None;
             let mut was_visible = initial_snap.visible;
             drop(initial_snap);
             loop {
@@ -752,6 +782,7 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                 mb_poll
                     .wait_for_work(last_gen, delay.map(|d| cx.background_executor().timer(d)))
                     .await;
+                desktop_widgets::sync(cx, &mb_poll, &mut widgets).await;
 
                 // Drain UI-assisted clipboard writes BEFORE closing any Wayland surface so the
                 // active focus serial is still valid for `wl_data_device.set_selection`.
@@ -838,6 +869,8 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                                     }
                                     view.has_been_active = false;
                                     view.last_shown_at = Some(Instant::now());
+                                    #[cfg(target_os = "macos")]
+                                    mb_poll.place_launcher(window);
                                     cx.activate(true);
                                     window.activate_window();
                                     view.focus_handle.focus(window, cx);
@@ -845,8 +878,12 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                                         view.has_been_active = true;
                                     }
                                 }
+                                #[cfg(target_os = "macos")]
+                                if !now_visible && was_visible && widgets.is_some() {
+                                    mac_display::hide_launcher(window);
+                                }
                             });
-                            if !now_visible && was_visible {
+                            if !now_visible && was_visible && !(cfg!(target_os = "macos") && widgets.is_some()) {
                                 cx.hide();
                             }
                         });
@@ -867,11 +904,13 @@ async fn open_overlay_window(
     overlay_opts: OverlayOptions,
     layer_shell_supported: &mut bool,
 ) -> Option<WindowHandle<LauncherView>> {
+    let theme = mailbox.latest.lock().expect("mailbox lock").theme.clone();
     let window_background = effective_window_background(
-        &mailbox.latest.lock().expect("mailbox lock").theme,
+        &theme,
         #[cfg(target_os = "macos")]
         macos_blur::MacBlurState::Unapplied,
     );
+    let target = theme.overlay_size(&snapshot, false);
     #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
     if *layer_shell_supported {
         let mb_clone = mailbox.clone();
@@ -881,7 +920,7 @@ async fn open_overlay_window(
                 window_background,
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(OVERLAY_WIDTH), px(OVERLAY_HEIGHT)),
+                    target,
                     cx,
                 ))),
                 titlebar: None,
@@ -924,7 +963,7 @@ async fn open_overlay_window(
     let _ = layer_shell_supported;
     let mb_clone = mailbox.clone();
     let task = cx.update(|cx| {
-        let bounds = overlay_bounds(cx);
+        let bounds = overlay_bounds(cx, target);
         let kind = if cfg!(target_os = "linux") {
             WindowKind::Normal
         } else {
@@ -934,8 +973,8 @@ async fn open_overlay_window(
             window_background,
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
-            focus: true,
-            show: true,
+            focus: !cfg!(target_os = "macos") || snapshot.visible,
+            show: !cfg!(target_os = "macos") || snapshot.visible,
             kind,
             is_movable: true,
             is_resizable: false,
@@ -945,6 +984,8 @@ async fn open_overlay_window(
             ..Default::default()
         };
         cx.open_window(options, move |window, cx| {
+            #[cfg(target_os = "macos")]
+            mb_clone.place_launcher(window);
             build_launcher_view(window, cx, mb_clone, snapshot, overlay_opts)
         })
     });
@@ -974,6 +1015,13 @@ fn build_launcher_view(
     });
 
     cx.new(|cx| {
+        cx.observe_window_appearance(window, |_: &mut LauncherView, _, cx| cx.notify())
+            .detach();
+        #[cfg(target_os = "macos")]
+        cx.observe_window_activation(window, |view: &mut LauncherView, window, _| {
+            view.update_input_source(view.snapshot.visible && window.is_window_active());
+        })
+        .detach();
         if overlay_opts.dismiss_on_blur {
             cx.observe_window_activation(window, |view: &mut LauncherView, window, cx| {
                 let active = window.is_window_active();
@@ -1021,6 +1069,11 @@ fn build_launcher_view(
         let initially_visible = snapshot.visible;
 
         LauncherView {
+            #[cfg(target_os = "macos")]
+            input_source: cast_backend_macos::input_source::Session::new(
+                initially_visible && window.is_window_active() && mailbox.auto_switch_input_source(),
+            ),
+            requested_size: None,
             background: None,
             #[cfg(target_os = "macos")]
             mac_blur: macos_blur::MacBlurState::Unapplied,
@@ -1031,6 +1084,8 @@ fn build_launcher_view(
             last_shown_at: initially_visible.then(Instant::now),
             icons: icons::IconCache::default(),
             scroll: results::Scroll::default(),
+            settings_nav: gpui::ScrollHandle::new(),
+            settings_group: None,
             list_scroll_accum: 0.0,
             action_panel_scroll_accum: 0.0,
             preview_image: clipboard_preview::PreviewImageCache::default(),
@@ -1046,6 +1101,9 @@ fn build_launcher_view(
 }
 
 struct LauncherView {
+    #[cfg(target_os = "macos")]
+    input_source: cast_backend_macos::input_source::Session,
+    requested_size: Option<gpui::Size<Pixels>>,
     background: Option<gpui::WindowBackgroundAppearance>,
     #[cfg(target_os = "macos")]
     mac_blur: macos_blur::MacBlurState,
@@ -1056,6 +1114,8 @@ struct LauncherView {
     last_shown_at: Option<Instant>,
     icons: icons::IconCache,
     scroll: results::Scroll,
+    settings_nav: gpui::ScrollHandle,
+    settings_group: Option<usize>,
     list_scroll_accum: f32,
     action_panel_scroll_accum: f32,
     preview_image: clipboard_preview::PreviewImageCache,
@@ -1069,6 +1129,11 @@ struct LauncherView {
 }
 
 impl LauncherView {
+    #[cfg(target_os = "macos")]
+    fn update_input_source(&mut self, active: bool) {
+        self.input_source.update(active && self.mailbox.auto_switch_input_source());
+    }
+
     fn apply_snapshot(
         &mut self,
         next_snap: UiSnapshot,
@@ -1076,6 +1141,8 @@ impl LauncherView {
         confetti_seq: u64,
         confetti_epoch: Option<u64>,
     ) {
+        #[cfg(target_os = "macos")]
+        self.update_input_source(next_snap.visible && window.is_window_active());
         if next_snap.lock_epoch > self.snapshot.lock_epoch {
             self.icons.purge(window);
             self.preview_image.purge(window);
@@ -1270,7 +1337,7 @@ impl LauncherView {
             return;
         };
 
-        let key = event.keystroke.key.as_str();
+        let key = navigation::resolve(self.mailbox.navigation_mode(), &event.keystroke);
         let mods = &event.keystroke.modifiers;
         let mod_pressed = mods.platform || mods.control;
 
@@ -1300,12 +1367,22 @@ impl LauncherView {
             return;
         }
 
+        if let Some(panel) = &self.snapshot.action_panel
+            && shortcut_recorder::consume(panel, session_id, event, &self.mailbox)
+        {
+            return;
+        }
         if let (Some(send), Some(view)) = (&self.mailbox.script_edit, &self.snapshot.active_view) {
             if script_editor::consume(send, session_id, view, &event.keystroke) {
                 return;
             }
         }
-        if self.snapshot.action_panel.is_none() && self.menu_key(event, _cx) {
+        if matches!(key, "pageup" | "pagedown")
+            && !self.mailbox.latest.lock().expect("mailbox lock").page_navigation
+        {
+            return;
+        }
+        if self.snapshot.action_panel.is_none() && self.menu_key(event, key, _cx) {
             return;
         }
         // 2. ActionPanel modal takes exclusive keyboard ownership (I6)
@@ -1344,14 +1421,18 @@ impl LauncherView {
                     session_id,
                     delta: 1,
                 }),
-                "n" if mods.control => self.mailbox.emit(UiIntent::ActionPanelMove {
-                    session_id,
-                    delta: 1,
-                }),
-                "p" if mods.control => self.mailbox.emit(UiIntent::ActionPanelMove {
-                    session_id,
-                    delta: -1,
-                }),
+                "pageup" | "pagedown" => {
+                    let size = self.mailbox.latest.lock().expect("mailbox lock").theme.size;
+                    self.mailbox.emit(UiIntent::ActionPanelMove {
+                        session_id,
+                        delta: navigation::page_delta(
+                            key,
+                            ap.selected_index,
+                            ap.actions.len(),
+                            navigation::panel_rows(size),
+                        ),
+                    });
+                }
                 "enter" => {
                     if let Some(intent) = ap.run_selected(session_id) {
                         self.mailbox.emit(intent);
@@ -1364,7 +1445,7 @@ impl LauncherView {
                     delete_query(true, QueryDeleteUnit::Word)
                 }
                 "backspace" => edit(true, None),
-                "k" if mod_pressed => {
+                "actions" => {
                     if let Some(frame_id) = self.active_frame_id() {
                         self.mailbox.emit(UiIntent::ToggleActionPanel {
                             session_id,
@@ -1717,7 +1798,7 @@ impl LauncherView {
             _cx.notify();
         }
 
-        if key == "k" && mod_pressed {
+        if key == "actions" {
             if let Some(frame_id) = self.active_frame_id() {
                 self.mailbox.emit(UiIntent::ToggleActionPanel {
                     session_id,
@@ -1783,17 +1864,17 @@ impl LauncherView {
                     view_gen: *view_gen,
                     delta: -cols,
                 }),
-                "n" if mods.control => self.mailbox.emit(UiIntent::MoveSelection {
+                "pagedown" => self.mailbox.emit(UiIntent::MoveSelection {
                     session_id,
                     frame_id: *frame_id,
                     view_gen: *view_gen,
-                    delta: cols,
+                    delta: 3 * cols,
                 }),
-                "p" if mods.control => self.mailbox.emit(UiIntent::MoveSelection {
+                "pageup" => self.mailbox.emit(UiIntent::MoveSelection {
                     session_id,
                     frame_id: *frame_id,
                     view_gen: *view_gen,
-                    delta: -cols,
+                    delta: -3 * cols,
                 }),
                 "enter" => {
                     if let Some(item) = selected_index.and_then(|i| results::item_at(sections, i)) {
@@ -1878,7 +1959,7 @@ impl LauncherView {
             }
             return;
         }
-        if self.settings_key(event) {
+        if self.settings_key(event, key) {
             return;
         }
         if let Some(ViewNode::List {
@@ -1902,17 +1983,16 @@ impl LauncherView {
                     view_gen: *view_gen,
                     delta: -1,
                 }),
-                "n" if mods.control => self.mailbox.emit(UiIntent::MoveSelection {
+                "pageup" | "pagedown" => self.mailbox.emit(UiIntent::MoveSelection {
                     session_id,
                     frame_id: *frame_id,
                     view_gen: *view_gen,
-                    delta: 1,
-                }),
-                "p" if mods.control => self.mailbox.emit(UiIntent::MoveSelection {
-                    session_id,
-                    frame_id: *frame_id,
-                    view_gen: *view_gen,
-                    delta: -1,
+                    delta: navigation::page_delta(
+                        key,
+                        *selected_index,
+                        sections.iter().map(|s| s.items.len()).sum(),
+                        8,
+                    ),
                 }),
                 "enter" => {
                     if let Some(item) = selected_index.and_then(|i| results::item_at(sections, i)) {
@@ -2098,7 +2178,19 @@ fn mod_key_label() -> &'static str {
 impl Render for LauncherView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         motion::sync_preference(cx);
-        let theme = self.mailbox.latest.lock().expect("mailbox lock").theme.clone();
+        let theme = self.mailbox.window_theme(_window.appearance());
+        if self.snapshot.visible {
+            let mut target = theme.overlay_size(&self.snapshot, self.app_menu.is_some());
+            if let Some(display) = _window.display(cx) {
+                target = target.min(&display.visible_bounds().size);
+            }
+            if self.requested_size != Some(target) {
+                self.requested_size = Some(target);
+                if _window.viewport_size() != target {
+                    _window.resize(target);
+                }
+            }
+        }
         _window.set_rem_size(px(theme.size));
         let appearance = effective_window_background(
             &theme,
@@ -2194,7 +2286,7 @@ impl Render for LauncherView {
                     .flex_1().flex().flex_col().gap(px(2.0)).p(px(8.0))
                     .on_scroll(cx.listener(Self::on_list_scroll));
                 if layout.rows == 0 {
-                    if !*is_loading && let Some(empty) = empty_state {
+                    if !*is_loading && !theme.compact_home(&self.snapshot) && let Some(empty) = empty_state {
                         list_col = list_col.items_center().justify_center().child(
                             div()
                                 .flex()
@@ -2269,7 +2361,8 @@ impl Render for LauncherView {
                                     let row_bg = if selected { theme.selection } else { theme.bg };
                                     let row_text = rgb(theme::readable(theme.text, row_bg));
                                     let row_muted = rgb(theme::readable(theme.muted, row_bg));
-                                    let badge = match &item.icon {
+                                    let syntax = calculator::accent(item);
+                                    let badge = syntax.unwrap_or_else(|| match &item.icon {
                                         IconSpec::Badge { accent, .. }
                                             if item.stable_key.plugin_id().is_some_and(|id| {
                                                 matches!(
@@ -2283,7 +2376,7 @@ impl Render for LauncherView {
                                             theme::color(accent).unwrap_or(theme.accent)
                                         }
                                         _ => theme.accent,
-                                    };
+                                    });
                                     let native_icon = view.icons.get_or_load(&item.icon, _window);
                                     let badge_label = match &item.icon {
                                         IconSpec::Emoji(e) => e.clone(),
@@ -2372,7 +2465,7 @@ impl Render for LauncherView {
                                                                 .truncate()
                                                                 .text_color(row_muted)
                                                                 .text_sm()
-                                                                .child(SharedString::from(sub)),
+                                                                .child(calculator::expression(sub, syntax, row_bg)),
                                                         )
                                                     }),
                                             )
@@ -4226,6 +4319,9 @@ fn render_action_panel(
     mailbox: UiMailbox,
     session_id: cast_protocol::SessionId,
 ) -> gpui::Div {
+    if let Some(recorder) = &ap.recorder {
+        return shortcut_recorder::render(recorder, ap.revision, session_id, theme, mailbox);
+    }
     let mut col = div()
         .absolute()
         .occlude()
@@ -4247,7 +4343,7 @@ fn render_action_panel(
 
     // Keep selection visible even for large, filtered system pickers.
     let start = ap.selected_index.unwrap_or(0).saturating_sub(4);
-    let visible = if theme.size > 17. { 6 } else { 8 };
+    let visible = navigation::panel_rows(theme.size);
     for (i, act) in ap.actions.iter().enumerate().skip(start).take(visible) {
         if let Some(section) = &act.section
             && (i == start || ap.actions[i - 1].section != act.section)
@@ -4300,7 +4396,8 @@ fn render_action_panel(
                 })
                 .child(
                     div().flex().items_center().gap(px(8.)).min_w_0()
-                        .when_some(act.id.0.strip_prefix("preset:"), |d, id| {
+                        .when_some(["preset:", "light-theme:", "dark-theme:"].iter()
+                            .find_map(|prefix| act.id.0.strip_prefix(*prefix)), |d, id| {
                             let colors = cast_protocol::appearance::lookup(id).colors;
                             d.child(div().flex().rounded(px(4.)).overflow_hidden()
                                 .border_1().border_color(rgb(theme.border))
@@ -4323,6 +4420,7 @@ fn render_action_panel(
         ));
     }
     col.child(floating::search_line(&ap.filter_query, theme))
+        .when_some(shortcut_recorder::assign(ap, session_id, theme, mailbox), |col, button| col.child(button))
 }
 
 fn render_confirmation_dialog(

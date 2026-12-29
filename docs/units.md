@@ -23,7 +23,8 @@ the first `in` means inches. Decimal quantities use a period.
 
 - **Height:** Feet and inches accept straight quotes, primes, or words
   (`6 ft 2 in`). Mixed output copies decimal feet.
-- **CSS and print:** `em` and `rem` assume 16 px. Specify the applicable
+- **CSS and print:** `em` and `rem` default to 16 px. Change **REM / EM Base**
+  in **Settings → Calculator** (1–512 px), or specify the applicable
   parent or root font size with `at 20px`. Physical lengths use 96 px per
   inch unless overridden with `at 300ppi` or `@ 300dpi`. A point is 1/72 inch.
 - **Durations:** Write components largest first. `m` means minutes in

@@ -415,7 +415,7 @@ fn answer(input: &str, result: Decimal, symbol: &str) -> CalcResult {
     }
 }
 
-pub(super) fn eval(input: &str) -> Option<CalcResult> {
+pub(super) fn eval(input: &str, font_px: u16) -> Option<CalcResult> {
     let (value, rest) = number(input)?;
     let rest = rest.replace('@', " at ");
     let words: Vec<_> = rest.split_whitespace().collect();
@@ -457,12 +457,12 @@ pub(super) fn eval(input: &str) -> Option<CalcResult> {
                 .checked_div(amount.checked_mul(rate)?)?;
             return compound::duration(input, seconds, &to);
         }
-        return compound::css(input, value, &from, &to, Some((amount, &unit)));
+        return compound::css(input, value, &from, &to, font_px, Some((amount, &unit)));
     }
     if let Some((result, symbol)) = convert(value, &from, &to) {
         return Some(answer(input, result, symbol));
     }
-    compound::css(input, value, &from, &to, None)
+    compound::css(input, value, &from, &to, font_px, None)
         .or_else(|| compound::mixed(input, value, &from, &to))
         .or_else(|| rates::eval(input, value, &from, &to))
 }
@@ -527,7 +527,7 @@ mod tests {
             ("1 nm in meters", "0.000000001 m"),
         ] {
             assert_eq!(
-                eval(input).unwrap_or_else(|| panic!("{input}")).formatted,
+                eval(input, 16).unwrap_or_else(|| panic!("{input}")).formatted,
                 expected,
                 "{input}"
             );

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
 mod shortcuts;
+pub use shortcuts::shortcut_label;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AeroCastConfig {
@@ -34,7 +35,27 @@ pub struct AeroCastConfig {
 pub struct SnippetsConfig {
     pub file: String,
     pub auto_expand: bool,
+    #[serde(default = "default_trigger")]
+    pub expand_trigger: String,
+    #[serde(default = "default_boundary")]
+    pub word_boundary: String,
+    #[serde(default)]
+    pub expand_delay_ms: u16,
+    #[serde(default = "default_on")]
+    pub paste_on_expand: bool,
     pub expand_excluded_apps: Vec<String>,
+}
+
+fn default_on() -> bool {
+    true
+}
+
+fn default_trigger() -> String {
+    "delimiter".into()
+}
+
+fn default_boundary() -> String {
+    "exact".into()
 }
 
 impl SnippetsConfig {
@@ -71,10 +92,62 @@ pub struct CalendarConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncConfig {
     pub include: Vec<String>,
+    #[serde(default = "backup_off")]
+    pub backup_frequency: String,
+}
+
+fn backup_off() -> String {
+    "off".into()
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EscapeBehavior {
+    #[default]
+    Clear,
+    Hide,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NavigationMode {
+    #[default]
+    Default,
+    Vim,
+    Emacs,
+    Both,
+}
+
+impl NavigationMode {
+    pub const CHOICES: [&'static str; 4] = ["default", "vim", "emacs", "both"];
+
+    pub fn as_str(self) -> &'static str {
+        Self::CHOICES[self as usize]
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LauncherDisplay {
+    #[default]
+    Primary,
+    Pointer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeneralConfig {
+    #[serde(default)]
+    pub auto_switch_input_source: bool,
+    #[serde(default)]
+    pub show_hyper: bool,
+    #[serde(default)]
+    pub display: LauncherDisplay,
+    #[serde(default)]
+    pub navigation_mode: NavigationMode,
+    #[serde(default)]
+    pub escape_behavior: EscapeBehavior,
+    #[serde(default = "default_on")]
+    pub page_navigation: bool,
     pub hotkey: String,
     pub theme: String,
     pub show_tray_icon: bool,
@@ -85,12 +158,26 @@ pub struct GeneralConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchConfig {
+    #[serde(default)]
+    pub search_history: bool,
+    #[serde(default = "default_on")]
+    pub include_files: bool,
+    #[serde(default)]
+    pub include_contacts: bool,
+    #[serde(default = "default_sensitivity")]
+    pub sensitivity: String,
+    #[serde(default)]
+    pub disabled_commands: std::collections::BTreeSet<String>,
     pub currency_refresh: String,
     pub default_currency: String,
     pub max_results: usize,
     pub show_calculator: bool,
     pub excluded_apps: Vec<String>,
     pub fallback_commands: Vec<String>,
+}
+
+fn default_sensitivity() -> String {
+    "medium".into()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +193,10 @@ pub struct IpcConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardConfig {
     pub enabled: bool,
+    #[serde(default = "default_on")]
+    pub auto_ocr: bool,
+    #[serde(default = "default_on")]
+    pub recognize_types: bool,
     pub max_items: usize,
     pub max_item_mb: usize,
     pub max_total_mb: usize,
@@ -186,14 +277,25 @@ impl AeroCastConfig {
         Self {
             config_version: 1,
             general: GeneralConfig {
+                navigation_mode: NavigationMode::default(),
+                escape_behavior: EscapeBehavior::default(),
+                page_navigation: true,
                 hotkey: "alt-space".into(),
                 theme: "dark".into(),
                 show_tray_icon: true,
-                start_at_login: profile.family() != "linux",
+                start_at_login: !matches!(profile.family(), "linux" | "macos"),
+                display: LauncherDisplay::Primary,
+                auto_switch_input_source: false,
+                show_hyper: false,
                 dismiss_on_blur: true,
                 clear_query_after_hide_secs: 30,
             },
             search: SearchConfig {
+                search_history: false,
+                include_files: true,
+                include_contacts: false,
+                sensitivity: default_sensitivity(),
+                disabled_commands: Default::default(),
                 currency_refresh: "off".into(),
                 default_currency: "USD".into(),
                 max_results: 50,
@@ -208,6 +310,8 @@ impl AeroCastConfig {
                 allow_cli_clipboard: false,
             },
             clipboard: ClipboardConfig {
+                auto_ocr: true,
+                recognize_types: true,
                 enabled: false,
                 max_items: 1000,
                 max_item_mb: 10,
@@ -237,6 +341,10 @@ impl AeroCastConfig {
             aliases,
             hotkeys,
             snippets: SnippetsConfig {
+                expand_trigger: default_trigger(),
+                word_boundary: default_boundary(),
+                expand_delay_ms: 0,
+                paste_on_expand: true,
                 file: "~/.config/aerocast/snippets.toml".into(),
                 auto_expand: false,
                 expand_excluded_apps: Vec::new(),
@@ -254,6 +362,7 @@ impl AeroCastConfig {
                 feeds: Vec::new(),
             },
             sync: SyncConfig {
+                backup_frequency: backup_off(),
                 include: vec![
                     "config".into(),
                     "snippets".into(),
@@ -391,6 +500,20 @@ impl AeroCastConfig {
             }
         }
 
+        // A suggested alias must never displace an existing user binding or
+        // undo an explicit empty-string removal on either layer.
+        const TASK_SEARCH: &str = "builtin.todoist:search";
+        let defines_alias = |layer: &toml::Value| {
+            layer.get("aliases").and_then(|a| a.get(TASK_SEARCH)).is_some()
+        };
+        if cfg.is_plugin_enabled("builtin.todoist")
+            && !defines_alias(&raw)
+            && !raw.get("os").and_then(|os| os.get(profile.family())).is_some_and(defines_alias)
+            && !cfg.aliases.values().any(|a| a.eq_ignore_ascii_case("t"))
+            && !cfg.quicklinks.iter().filter_map(|q| q.alias.as_ref()).any(|a| a.eq_ignore_ascii_case("t"))
+        {
+            cfg.aliases.insert(TASK_SEARCH.into(), "t".into());
+        }
         shortcuts::validate(&cfg, &mut errors);
         if !errors.is_empty() {
             return Err(ConfigError::Validation(errors));
@@ -402,12 +525,32 @@ impl AeroCastConfig {
         self.plugin_overrides
             .get(plugin_id)
             .map(|o| o.enabled)
-            .unwrap_or(true)
+            .unwrap_or(plugin_id != "builtin.todoist")
     }
 }
 
 fn apply_layer(cfg: &mut AeroCastConfig, table: &toml::map::Map<String, toml::Value>, errors: &mut Vec<String>) {
     if let Some(general_tbl) = table.get("general").and_then(|v| v.as_table()) {
+        if let Some(value) = general_tbl.get("display") {
+            match value.clone().try_into() {
+                Ok(display) => cfg.general.display = display,
+                Err(_) => errors.push("general.display must be primary or pointer".into()),
+            }
+        }
+        if let Some(value) = general_tbl.get("escape-behavior") {
+            match value.clone().try_into() {
+                Ok(behavior) => cfg.general.escape_behavior = behavior,
+                Err(_) => errors.push("general.escape-behavior must be clear or hide".into()),
+            }
+        }
+        if let Some(value) = general_tbl.get("navigation-mode") {
+            match value.clone().try_into::<NavigationMode>() {
+                Ok(mode) => cfg.general.navigation_mode = mode,
+                Err(_) => errors.push(
+                    "general.navigation-mode must be default, vim, emacs or both".into(),
+                ),
+            }
+        }
         if let Some(value) = general_tbl.get("hotkey") {
             match value.as_str() {
                 Some(s) => cfg.general.hotkey = s.to_string(),
@@ -419,6 +562,9 @@ fn apply_layer(cfg: &mut AeroCastConfig, table: &toml::map::Map<String, toml::Va
         }
         for (key, field) in [
             ("show-tray-icon", &mut cfg.general.show_tray_icon),
+            ("auto-switch-input-source", &mut cfg.general.auto_switch_input_source),
+            ("show-hyper", &mut cfg.general.show_hyper),
+            ("page-navigation", &mut cfg.general.page_navigation),
             ("start-at-login", &mut cfg.general.start_at_login),
         ] {
             if let Some(value) = general_tbl.get(key) {
@@ -440,6 +586,35 @@ fn apply_layer(cfg: &mut AeroCastConfig, table: &toml::map::Map<String, toml::Va
     }
 
     if let Some(search) = table.get("search").and_then(|v| v.as_table()) {
+        for (name, field) in [
+            ("search-history", &mut cfg.search.search_history),
+            ("include-files", &mut cfg.search.include_files),
+            ("include-contacts", &mut cfg.search.include_contacts),
+        ] {
+            if let Some(value) = search.get(name) {
+                match value.as_bool() {
+                    Some(enabled) => *field = enabled,
+                    None => errors.push(format!("search.{name} must be a boolean")),
+                }
+            }
+        }
+        if let Some(value) = search.get("sensitivity") {
+            match value.as_str() {
+                Some(level @ ("low" | "medium" | "high")) => cfg.search.sensitivity = level.into(),
+                _ => errors.push("search.sensitivity must be low, medium or high".into()),
+            }
+        }
+        if let Some(value) = search.get("disabled-commands") {
+            match value.as_array().and_then(|items| {
+                items.iter().map(|v| v.as_str().filter(|id| {
+                    *id != "builtin.settings:search" && !id.chars().any(char::is_control)
+                        && id.split_once(':').is_some_and(|(p, c)| !p.is_empty() && !c.is_empty())
+                }).map(str::to_owned)).collect::<Option<_>>()
+            }) {
+                Some(ids) => cfg.search.disabled_commands = ids,
+                None => errors.push("search.disabled-commands requires command IDs; Settings must remain accessible".into()),
+            }
+        }
         if let Some(value) = search.get("excluded-apps") {
             match value.as_array().and_then(|items| {
                 items.iter().map(|v| v.as_str().map(str::trim)
@@ -505,7 +680,8 @@ fn apply_layer(cfg: &mut AeroCastConfig, table: &toml::map::Map<String, toml::Va
     if let Some(clip) = table.get("clipboard").and_then(|v| v.as_table()) {
         for (key, value) in clip {
             let valid = match key.as_str() {
-                "enabled" | "allow-unknown-source" | "use-default-excluded-apps" => value.is_bool(),
+                "enabled" | "allow-unknown-source" | "use-default-excluded-apps"
+                | "auto-ocr" | "recognize-types" => value.is_bool(),
                 "max-items" | "max-total-mb" | "max-item-mb" | "retention-days" => {
                     value.is_integer()
                 }
@@ -533,6 +709,12 @@ fn apply_layer(cfg: &mut AeroCastConfig, table: &toml::map::Map<String, toml::Va
         }
         if let Some(b) = clip.get("enabled").and_then(|v| v.as_bool()) {
             cfg.clipboard.enabled = b;
+        }
+        if let Some(b) = clip.get("auto-ocr").and_then(|v| v.as_bool()) {
+            cfg.clipboard.auto_ocr = b;
+        }
+        if let Some(b) = clip.get("recognize-types").and_then(|v| v.as_bool()) {
+            cfg.clipboard.recognize_types = b;
         }
         if let Some(b) = clip.get("allow-unknown-source").and_then(|v| v.as_bool()) {
             cfg.clipboard.allow_unknown_source = b;
@@ -661,6 +843,30 @@ fn apply_layer(cfg: &mut AeroCastConfig, table: &toml::map::Map<String, toml::Va
                 match file_val.as_str() {
                     Some(path) if !path.trim().is_empty() => cfg.snippets.file = path.to_string(),
                     _ => errors.push("snippets.file must be a nonempty path".into()),
+                }
+            }
+            if let Some(value) = tbl.get("expand-trigger") {
+                match value.as_str() {
+                    Some(mode @ ("delimiter" | "immediate")) => cfg.snippets.expand_trigger = mode.into(),
+                    _ => errors.push("snippets.expand-trigger must be delimiter or immediate".into()),
+                }
+            }
+            if let Some(value) = tbl.get("word-boundary") {
+                match value.as_str() {
+                    Some(mode @ ("exact" | "word" | "anywhere")) => cfg.snippets.word_boundary = mode.into(),
+                    _ => errors.push("snippets.word-boundary must be exact, word or anywhere".into()),
+                }
+            }
+            if let Some(value) = tbl.get("expand-delay-ms") {
+                match value.as_integer() {
+                    Some(ms @ 0..=2000) => cfg.snippets.expand_delay_ms = ms as u16,
+                    _ => errors.push("snippets.expand-delay-ms must be 0–2000".into()),
+                }
+            }
+            if let Some(value) = tbl.get("paste-on-expand") {
+                match value.as_bool() {
+                    Some(b) => cfg.snippets.paste_on_expand = b,
+                    None => errors.push("snippets.paste-on-expand must be a boolean".into()),
                 }
             }
             if let Some(auto_val) = tbl.get("auto-expand") {
@@ -798,6 +1004,14 @@ fn apply_layer(cfg: &mut AeroCastConfig, table: &toml::map::Map<String, toml::Va
 
     if let Some(sync) = table.get("sync") {
         if let Some(sync_tbl) = sync.as_table() {
+            if let Some(frequency) = sync_tbl.get("backup-frequency") {
+                match frequency.as_str() {
+                    Some(value @ ("off" | "daily" | "weekly")) => {
+                        cfg.sync.backup_frequency = value.into();
+                    }
+                    _ => errors.push("sync.backup-frequency must be off, daily or weekly".into()),
+                }
+            }
             if let Some(inc_val) = sync_tbl.get("include") {
                 match inc_val.as_array() {
                     Some(items) => {

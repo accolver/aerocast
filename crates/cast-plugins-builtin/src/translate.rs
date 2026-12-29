@@ -339,7 +339,11 @@ impl BuiltinPlugin for Translate {
 }
 
 // Bound both pipes and lifetime, including children of Apertium's shell pipeline.
-fn run(mut cmd: Command, input: &[u8], cancelled: &dyn Fn() -> bool) -> std::io::Result<Vec<u8>> {
+pub(super) fn run(
+    mut cmd: Command,
+    input: &[u8],
+    cancelled: &dyn Fn() -> bool,
+) -> std::io::Result<Vec<u8>> {
     use std::io::Error;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())

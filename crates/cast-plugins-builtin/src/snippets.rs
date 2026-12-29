@@ -2,7 +2,13 @@
 use super::*;
 use jiff::{Span, civil::DateTime};
 use serde::Deserialize;
-use std::{borrow::Cow, collections::HashSet, fs::File, io::Read};
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    fs::File,
+    io::{Read, Write},
+    path::Path,
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 const ID: &str = "builtin.snippets";
@@ -13,9 +19,11 @@ const LIMIT: usize = 1024 * 1024;
 pub struct SnippetsPlugin {
     #[serde(default)]
     snippets: Vec<Snippet>,
+    #[serde(skip)]
+    source: Option<PathBuf>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Snippet {
     id: String,
@@ -23,6 +31,36 @@ struct Snippet {
     text: String,
     #[serde(default)]
     keyword: Option<String>,
+    #[serde(default)]
+    choices: Vec<String>,
+}
+
+impl Snippet {
+    fn template(&self, index: usize) -> Option<String> {
+        if self.choices.is_empty() {
+            return (index == 0).then(|| self.text.clone());
+        }
+        Some(self.text.replacen("{choice}", self.choices.get(index)?, 1))
+    }
+
+    fn actions(&self) -> Vec<ActionNode> {
+        (0..self.choices.len().max(1))
+            .map(|i| ActionNode {
+                id: ActionId(if i == 0 {
+                    "paste".into()
+                } else {
+                    format!("choice:{i}")
+                }),
+                title: self.choices.get(i).map_or_else(
+                    || "Insert Snippet".into(),
+                    |label| format!("Insert: {}", cast_core::sanitize_bidi_and_controls(label)),
+                ),
+                shortcut: (i == 0).then(|| "Enter".into()),
+                destructive: false,
+                section: None,
+            })
+            .collect()
+    }
 }
 
 impl SnippetsPlugin {
@@ -39,7 +77,7 @@ impl SnippetsPlugin {
     pub fn auto_expand_entries(&self) -> Vec<(String, String)> {
         self.snippets
             .iter()
-            .filter_map(|s| s.keyword.as_ref().map(|kw| (kw.clone(), s.text.clone())))
+            .filter_map(|s| Some((s.keyword.clone()?, s.template(0)?)))
             .collect()
     }
 
@@ -53,6 +91,16 @@ impl SnippetsPlugin {
             Ok(m) if m.is_file() && m.len() <= LIMIT as u64 => {}
             _ => return None,
         }
+        let path = path.canonicalize().ok()?;
+        let mut plugin = Self::parse_toml(&Self::read_source(&path)?)?;
+        plugin.source = Some(path);
+        Some(plugin)
+    }
+
+    fn read_source(path: &Path) -> Option<String> {
+        if !path.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
         let mut src = String::new();
         File::open(path)
             .ok()?
@@ -62,7 +110,51 @@ impl SnippetsPlugin {
         if src.len() > LIMIT {
             return None;
         }
-        Self::parse_toml(&src)
+        Some(src)
+    }
+
+    fn delete(&self, snippet: &Snippet) -> Result<(), &'static str> {
+        const CHANGED: &str = "Snippets changed on disk. Reload and try again.";
+        const FAILED: &str = "Could not save the snippets file";
+        static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = WRITER.lock().map_err(|_| FAILED)?;
+        let path = self.source.as_deref().ok_or(FAILED)?;
+        let original = Self::read_source(path).ok_or(CHANGED)?;
+        let mut current = Self::parse_toml(&original).ok_or(CHANGED)?;
+        let index = current
+            .snippets
+            .iter()
+            .position(|s| s == snippet)
+            .ok_or(CHANGED)?;
+        current.snippets.remove(index);
+
+        // Preserve unrelated edits, including comments and ordering. Never
+        // render a parser diagnostic containing the user's private templates.
+        let mut doc = original
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|_| CHANGED)?;
+        let entries = doc.get_mut("snippets").ok_or(CHANGED)?;
+        if let Some(tables) = entries.as_array_of_tables_mut() {
+            tables.remove(index);
+        } else if let Some(array) = entries.as_array_mut() {
+            array.remove(index);
+        } else {
+            return Err(CHANGED);
+        }
+        let updated = doc.to_string();
+        if Self::parse_toml(&updated).ok_or(FAILED)?.snippets != current.snippets {
+            return Err(FAILED);
+        }
+        let mut file =
+            tempfile::NamedTempFile::new_in(path.parent().ok_or(FAILED)?).map_err(|_| FAILED)?;
+        file.write_all(updated.as_bytes())
+            .and_then(|_| file.as_file().sync_all())
+            .map_err(|_| FAILED)?;
+        if Self::read_source(path).as_ref() != Some(&original) {
+            return Err(CHANGED);
+        }
+        file.persist(path).map_err(|_| FAILED)?;
+        Ok(())
     }
 
     pub(crate) fn parse_toml(src: &str) -> Option<Self> {
@@ -89,6 +181,21 @@ impl SnippetsPlugin {
                 || s.text.matches("{cursor}").count() > 1
             {
                 return None;
+            }
+            if !s.choices.is_empty() {
+                let (before, after) = s.text.split_once("{choice}")?;
+                if !(2..=16).contains(&s.choices.len())
+                    || before.rsplit('}').next()?.contains('{')
+                    || after.contains("{choice}")
+                    || s.choices.iter().any(|v| {
+                        v.trim().is_empty()
+                            || v.len() > 128
+                            || v.contains(['{', '}'])
+                            || v.chars().any(char::is_control)
+                    })
+                {
+                    return None;
+                }
             }
             if let Some(kw) = &s.keyword {
                 let char_len = kw.chars().count();
@@ -145,9 +252,22 @@ impl BuiltinPlugin for SnippetsPlugin {
                 if s.text.contains("{clipboard}") {
                     subtitle_parts.push("Uses current clipboard".into());
                 }
+                if !s.choices.is_empty() {
+                    subtitle_parts.push(format!("{} choices", s.choices.len()));
+                }
                 let mut keywords = vec!["snippet".into(), "template".into(), s.id.clone()];
                 if let Some(kw) = &s.keyword {
                     keywords.push(kw.clone());
+                }
+                let mut actions = s.actions();
+                if self.source.is_some() {
+                    actions.push(ActionNode {
+                        id: ActionId("delete-snippet".into()),
+                        title: "Delete Snippet…".into(),
+                        shortcut: None,
+                        destructive: true,
+                        section: None,
+                    });
                 }
                 CatalogEntry {
                     stable_key: StableCommandKey::new(ID, &s.id),
@@ -161,13 +281,7 @@ impl BuiltinPlugin for SnippetsPlugin {
                     },
                     category: "Snippet".into(),
                     priority: 4,
-                    actions: vec![ActionNode {
-                        id: ActionId("paste".into()),
-                        title: "Insert Snippet".into(),
-                        shortcut: Some("Enter".into()),
-                        destructive: false,
-                        section: None,
-                    }],
+                    actions,
                     payload: BTreeMap::new(),
                 }
             })
@@ -181,16 +295,23 @@ impl BuiltinPlugin for SnippetsPlugin {
         _: &BTreeMap<String, String>,
         _: Option<&str>,
     ) -> PluginActionOutcome {
-        if action == "paste"
-            && key.plugin_id() == Some(ID)
+        if key.plugin_id() == Some(ID)
             && let Some(s) = self
                 .snippets
                 .iter()
                 .find(|s| Some(s.id.as_str()) == key.command_id())
         {
-            return PluginActionOutcome::InsertTemplate {
-                template: s.text.clone(),
-            };
+            if action == "delete-snippet" {
+                return match self.delete(s) {
+                    Ok(()) => PluginActionOutcome::ReloadConfig,
+                    Err(message) => PluginActionOutcome::Error(message.into()),
+                };
+            }
+            if let Some(index) = s.actions().iter().position(|a| a.id.0 == action)
+                && let Some(template) = s.template(index)
+            {
+                return PluginActionOutcome::InsertTemplate { template };
+            }
         }
         PluginActionOutcome::Error("Unknown snippet or action".into())
     }
@@ -543,9 +664,7 @@ mod tests {
             .text,
             "Thursday, Mar 07, 2024 03:04:05 PM (15) March Thu %"
         );
-        assert!(
-            expand_template_rich("{date format=\"%Z\"}", None, None, &args, now).is_err()
-        );
+        assert!(expand_template_rich("{date format=\"%Z\"}", None, None, &args, now).is_err());
         assert!(expand_template_rich("{date +999999y}", None, None, &args, now).is_err());
     }
 

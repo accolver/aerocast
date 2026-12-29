@@ -71,6 +71,11 @@ impl SystemActionsBackend for LinuxBackend {
         let native = Native(cancelled);
         let runner = Guarded::new(&native, cancelled);
         match action {
+            SystemAction::ShowDesktop | SystemAction::RestoreWindows
+                if self.profile != cast_platform::OsProfile::LinuxX11 =>
+            {
+                Err("Desktop visibility requires an X11 window manager with wmctrl".into())
+            }
             SystemAction::Signal(id, sig) => signal(id, *sig, cancelled),
             SystemAction::EjectDisk(mount) => {
                 // Resolve again at execution: the displayed mount may have disappeared.

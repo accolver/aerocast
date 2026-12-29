@@ -12,6 +12,8 @@ use toml::Value;
 use toml_edit::{DocumentMut, Item, Table};
 
 mod bundle;
+mod controls;
+pub(super) use controls::Controls;
 mod git;
 #[cfg(test)]
 mod tests;
@@ -73,8 +75,12 @@ pub(super) fn plugin(
     config: &AeroCastConfig,
     backend: Arc<dyn PlatformBackend>,
 ) -> Box<dyn BuiltinPlugin> {
+    Box::new(provider(config, backend))
+}
+
+fn provider(config: &AeroCastConfig, backend: Arc<dyn PlatformBackend>) -> SettingsSync {
     let profile = backend.profile();
-    Box::new(SettingsSync {
+    SettingsSync {
         repo: config
             .plugin_overrides
             .get(ID)
@@ -90,7 +96,7 @@ pub(super) fn plugin(
         config_path: None,
         #[cfg(test)]
         bundle_paths: None,
-    })
+    }
 }
 
 fn default_bundle_path() -> String {

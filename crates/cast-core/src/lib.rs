@@ -29,7 +29,9 @@ mod favorites;
 mod private_list;
 pub use private_list::PrivateRow;
 mod registry;
+mod search_history;
 mod search_view;
+mod shortcut_editor;
 mod scope;
 mod suggestions;
 mod system;
@@ -204,6 +206,7 @@ struct ViewFrame {
 
 #[derive(Debug, Clone)]
 struct ActionPanelState {
+    recorder: Option<cast_protocol::ShortcutRecorder>,
     revision: u64,
     system: HashMap<ActionId, cast_platform::system::SystemAction>,
     filter_query: String,
@@ -234,6 +237,8 @@ enum OverlayState {
     Visible {
         session_id: SessionId,
         origin_app: Option<FrontmostApp>,
+        // A pushed view belongs to this activation only if its frame ID matches.
+        catalog_target: Option<(FrameId, EntryId, ActionId)>,
         stack: Vec<ViewFrame>,
         action_panel: Option<ActionPanelState>,
         confirmation: Option<ConfirmationState>,
@@ -290,6 +295,7 @@ fn format_dir_autocomplete(path: &str, subtitle: Option<&str>) -> String {
 #[derive(Debug, Clone)]
 pub struct LauncherState {
     config: AeroCastConfig,
+    search_history: Option<search_history::Recall>,
     pub capabilities: BackendCapabilities,
     plugins: PluginRegistry,
     entries: SlotMap<EntryId, CatalogEntry>,
@@ -360,6 +366,7 @@ impl LauncherState {
     pub fn new(config: AeroCastConfig, capabilities: BackendCapabilities) -> Self {
         Self {
             config,
+            search_history: None,
             capabilities,
             plugins: PluginRegistry::default(),
             entries: SlotMap::with_key(),
@@ -504,6 +511,7 @@ impl LauncherState {
         self.overlay = OverlayState::Visible {
             session_id,
             origin_app,
+            catalog_target: None,
             stack,
             action_panel: None,
             confirmation: None,
@@ -748,6 +756,7 @@ impl LauncherState {
             let should_stash = preserve_state
                 && stack.last().is_some_and(|frame| {
                     matches!(frame.kind, FrameKind::Form { .. })
+                        && !frame.empty_task_form()
                         && !frame.is_extension
                         && frame.private.is_none()
                         && self.plugins.is_active(&frame.owner_plugin)
@@ -807,6 +816,7 @@ impl LauncherState {
     }
 
     pub fn on_session_locked(&mut self) -> Vec<CoreEffect> {
+        self.search_history = None;
         if self.session_locked {
             return Vec::new();
         }
@@ -1657,11 +1667,19 @@ impl LauncherState {
         if self.session_locked {
             return effects;
         }
+        if matches!(&self.overlay, OverlayState::Visible { action_panel: Some(panel), .. } if panel.recorder.is_some())
+            && !matches!(intent, UiIntent::Escape { .. } | UiIntent::BlurHide | UiIntent::EditShortcut { .. })
+        {
+            return effects;
+        }
         if self.handle_search_input(&intent) {
             return effects;
         }
 
         match intent {
+            UiIntent::EditShortcut { session_id, revision, edit } => {
+                return self.edit_shortcut(session_id, revision, edit).into_iter().collect();
+            }
             UiIntent::ActivateSelection { session_id, frame_id, view_gen, target_item_id, action_id } => {
                 let (selected_dir_autocomplete, open_completed_dir) = {
                     let OverlayState::Visible {
@@ -2216,7 +2234,9 @@ impl LauncherState {
                         let cleared_query = match &mut frame.kind {
                             FrameKind::RootSearch { query, .. } => {
                                 frame.completed_dir_path = None;
-                                if !query.is_empty() {
+                                if !query.is_empty()
+                                    && self.config.general.escape_behavior == cast_config::EscapeBehavior::Clear
+                                {
                                     query.zeroize();
                                     frame.query_gen = allocate_query(&mut self.next_query_gen);
                                     need_recompute = true;
@@ -2490,6 +2510,11 @@ impl LauncherState {
                 view_gen,
                 delta,
             } => {
+                if delta == -1 && let Some(query) = self.recall_search(session_id, frame_id, view_gen) {
+                    return self.handle_intent(UiIntent::QueryChanged {
+                        session_id, frame_id, query,
+                    }, now, wall_now);
+                }
                 if let OverlayState::Visible {
                     session_id: cur_sid,
                     stack,
@@ -2616,6 +2641,7 @@ impl LauncherState {
                         } else if !actions.is_empty() {
                             self.next_view_gen += 1;
                             *action_panel = Some(ActionPanelState {
+                                recorder: None,
                                 revision: self.next_view_gen,
                                 system: HashMap::new(),
                                 filter_query: String::new(),
@@ -2681,7 +2707,8 @@ impl LauncherState {
                 }
                 let key = StableCommandKey::new("builtin.settings", "search");
                 match self.focus_command(&key, None, now, wall_now) {
-                    Ok(run) => return self.handle_intent(run, now, wall_now),
+                    Ok(Some(run)) => return self.handle_intent(run, now, wall_now),
+                    Ok(None) => return effects,
                     Err(message) => self.show_toast(ToastStyle::Info, message, None),
                 }
             }
@@ -3035,6 +3062,19 @@ impl LauncherState {
                 };
 
                 if let Some((stable_key, item_title, is_destructive, query)) = resolved {
+                    if stable_key.as_str() == "builtin.settings:search"
+                        && (matches!(action_id.0.as_str(), "find-fallback" | "find-commands")
+                            || action_id.0.starts_with("find-commands:"))
+                    {
+                        let query = match action_id.0.as_str() {
+                            "find-fallback" => "fallback ".to_owned(),
+                            "find-commands" => "commands ".to_owned(),
+                            scoped => format!("commands {}: ", &scoped["find-commands:".len()..]),
+                        };
+                        return self.handle_intent(UiIntent::QueryChanged {
+                            session_id, frame_id, query,
+                        }, now, wall_now);
+                    }
                     if stable_key.plugin_id() == Some("builtin.settings")
                         && let Some(field) = action_id.0.strip_prefix("edit-color:")
                         && cast_protocol::appearance::COLORS.contains(&field)
@@ -3044,6 +3084,14 @@ impl LauncherState {
                         }, now, wall_now);
                     }
                     if let Some(effect) = self.search_action(&target_item_id, &action_id) {
+                        if stable_key.as_str() == "builtin.settings:search" && action_id.0 == "reset-search-history" {
+                            self.search_history = None;
+                            self.show_toast(ToastStyle::Info, "Search history cleared", None);
+                            return effects;
+                        }
+                        if self.open_shortcut_editor(&effect, &item_title) {
+                            return effects;
+                        }
                         if is_destructive {
                             self.request_confirmation(
                                 format!("Confirm {item_title}?"),
@@ -3184,11 +3232,21 @@ impl LauncherState {
                         .filter(|e| self.plugins.is_active(&e.plugin_id))
                         .cloned()
                     {
+                        if let OverlayState::Visible { catalog_target, .. } = &mut self.overlay {
+                            *catalog_target = Some((
+                                FrameId(self.next_frame_id),
+                                self.by_key[&stable_key],
+                                action_id.clone(),
+                            ));
+                        }
                         let needs_confirm = is_destructive
                             || entry
                                 .payload
                                 .get("needs_confirmation")
                                 .is_some_and(|v| v == "true");
+                        if !needs_confirm && target_item_id.0.starts_with("catalog:") {
+                            self.remember_search(&entry, &query);
+                        }
                         let exec_effect = CoreEffect::ExecutePluginAction {
                             plugin_id: entry.plugin_id,
                             stable_key: stable_key.clone(),
@@ -3607,7 +3665,11 @@ impl LauncherState {
                                     seen_suggestions = true;
                                     Some("Suggestions".to_string())
                                 } else if is_file {
-                                    Some("Files".to_string())
+                                    Some(if item.stable_key.plugin_id() == Some("builtin.contacts") {
+                                        "Contacts"
+                                    } else {
+                                        "Files"
+                                    }.to_string())
                                 } else if seen_files {
                                     Some("Commands".to_string())
                                 } else if seen_favorites || seen_suggestions {
@@ -3634,7 +3696,7 @@ impl LauncherState {
                             }]
                         },
                         selected_index: f.selected_index,
-                        detail_pane: f.detail_pane(),
+                        detail_pane: f.detail_pane(self.config.clipboard.recognize_types),
                         empty_state: Some(if let Some(search) = &f.search {
                             search.empty(query)
                         } else {
@@ -3733,9 +3795,10 @@ impl LauncherState {
                     active_view: active,
                     breadcrumbs: stack.iter().map(|f| f.owner_plugin.0.clone()).collect(),
                     action_panel: action_panel.as_ref().map(|ap| ActionPanelModel {
+                        recorder: ap.recorder.clone(),
                         revision: ap.revision,
                         filter_query: ap.filter_query.clone(),
-                        actions: ap.filtered_actions.clone(),
+                        actions: self.panel_actions(ap, stack.last()),
                         selected_index: ap.selected_index,
                         target_item_id: ap.target_item_id.clone(),
                     }),
@@ -5630,6 +5693,30 @@ mod tests {
     }
 
     #[test]
+    fn navigation_escape_preference_only_skips_root_query_clear() {
+        for (behavior, visible) in [("clear", true), ("hide", false)] {
+            let config = AeroCastConfig::parse_for_profile(
+                &format!("[general]\nescape-behavior = '{behavior}'"),
+                OsProfile::Macos,
+            ).unwrap();
+            let mut state = LauncherState::new(config, BackendCapabilities::GLOBAL_HOTKEYS);
+            assert!(state.show(None, SimInstant(1), SimWallTime(1)));
+            let snap = state.snapshot();
+            let session_id = snap.session_id.unwrap();
+            let Some(ViewNode::List { frame_id, .. }) = snap.active_view else { panic!() };
+            state.handle_intent(
+                UiIntent::QueryChanged { session_id, frame_id, query: "search".into() },
+                SimInstant(2), SimWallTime(2),
+            );
+            state.handle_intent(UiIntent::Escape { session_id }, SimInstant(3), SimWallTime(3));
+            assert_eq!(state.is_visible(), visible);
+            if visible {
+                assert!(matches!(state.snapshot().active_view, Some(ViewNode::List { query, .. }) if query.is_empty()));
+            }
+        }
+    }
+
+    #[test]
     fn escape_leaving_clipboard_history_clears_toast_while_detail_pop_preserves_it() {
         let mut state = LauncherState::new(
             AeroCastConfig::default_for_profile(OsProfile::Macos),
@@ -6979,7 +7066,7 @@ mod tests {
     }
 
     #[test]
-    fn form_validation_handles_multibyte_utf8_and_blank_tag_picker_and_focus_command_clears_stash()
+    fn form_validation_handles_multibyte_utf8_and_blank_tag_picker_and_focus_command_resumes_stash()
     {
         let cfg = AeroCastConfig::default_for_profile(OsProfile::Macos);
         let mut state = LauncherState::new(cfg, BackendCapabilities::all());
@@ -7075,16 +7162,16 @@ mod tests {
             _ => panic!("expected form"),
         }
 
-        // Hiding stashes the form; focus_command must clear the stash and open root search.
+        // Reopening the same command restores the draft without invoking the plugin.
         let _ = state.hide(false, SimInstant(300));
         assert!(state.stashed_form.is_some());
-        state
+        assert!(state
             .focus_command(&entry.stable_key, None, SimInstant(400), SimWallTime(1000))
-            .expect("focus_command must succeed even when a built-in form is stashed");
+            .unwrap().is_none());
         assert!(state.stashed_form.is_none());
         assert!(matches!(
             state.snapshot().active_view,
-            Some(ViewNode::List { .. })
+            Some(ViewNode::Form { .. })
         ));
         assert!(state.assert_invariants().is_ok());
     }

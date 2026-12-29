@@ -5,6 +5,15 @@ Press **⌘,** on macOS or **Ctrl+,** on Linux and Windows, then select
 through the swatches. Press **Enter** to apply your selection and **Esc** to
 back out.
 
+Turn on **Follow System** to switch automatically between **Light Theme**
+and **Dark Theme**. Choosing a fixed theme or editing a color turns this off
+without losing your two system choices.
+
+**Window Mode → Compact** starts with an empty search bar. Enable **Show
+Favorites in Compact Mode** to include pinned commands. Typing expands the
+launcher; clearing the search shrinks it again. **Interface Size** adjusts
+the window and text together.
+
 - **Dark:** AeroCast Dark, Rust, Forest, Plum, Tokyo Night, Catppuccin Mocha,
   Catppuccin Frappé, Nord, Dracula, One Dark, Gruvbox Dark, Solarized Dark,
   Rosé Pine, GitHub Dark and Everforest Dark.
@@ -51,6 +60,12 @@ Theme Editor writes to `~/.aerocast.toml` or the file specified by `AEROCAST_CON
 theme = "forest"
 
 [plugins."builtin.themes".preferences]
+follow-system = "off" # on or off
+light-theme = "tokyo-day"
+dark-theme = "forest"
+window-mode = "expanded" # expanded or compact
+compact-favorites = "off" # on or off
+interface-size = "medium" # small, medium or large
 opacity = "70"
 glass = "on"
 background = "#101F1D"

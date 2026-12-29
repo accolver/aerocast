@@ -13,7 +13,8 @@ fn setup(enabled: bool) -> (BrainHost, Updates, Arc<MockPlatformBackend>) {
         OsProfile::Macos,
     )
     .unwrap();
-    let (mut state, plugins) = index_catalog(cfg, &backend, vec![], &HashMap::new(), CatalogLoad::Startup).unwrap();
+    let (mut state, plugins) =
+        index_catalog(cfg, &backend, vec![], &HashMap::new(), CatalogLoad::Startup).unwrap();
     state.show(None, SimInstant(0), SimWallTime(0));
     let (sender, updates) = BrainSender::channel(0);
     let store = Arc::new(Mutex::new(None));
@@ -83,17 +84,54 @@ fn settings_shortcut_groups_rows_and_restores_the_selected_setting_after_reload(
     let session_id = brain.state.snapshot().session_id.unwrap();
     brain.handle_intent(UiIntent::OpenSettings { session_id });
     updates.recv_timeout(Duration::from_secs(3)).unwrap()(&mut brain);
-    let Some(ViewNode::List { settings: true, sections, frame_id, view_gen, .. }) =
-        brain.state.snapshot().active_view else { panic!("expected settings panel") };
-    let titles: Vec<_> = sections.iter().map(|s| s.title.as_deref().unwrap()).collect();
-    assert_eq!(titles, ["General", "Appearance", "Search & Calculator", "Clipboard", "Plugins", "Advanced"]);
-    let index = sections[0].items.len();
-    let old_item = sections[1].items[0].id.clone();
+    let Some(ViewNode::List {
+        settings: true,
+        sections,
+        frame_id,
+        view_gen,
+        ..
+    }) = brain.state.snapshot().active_view
+    else {
+        panic!("expected settings panel")
+    };
+    let titles: Vec<_> = sections
+        .iter()
+        .map(|s| s.title.as_deref().unwrap())
+        .collect();
+    assert!(titles.starts_with(&["General", "Launcher", "Shortcuts", "Keyboard", "Appearance"]));
+    for section in ["Calculator", "Clipboard", "Plugins", "Advanced"] {
+        assert!(titles.contains(&section), "{titles:?}");
+    }
+    assert_eq!(
+        titles
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        titles.len()
+    );
+    let index = sections
+        .iter()
+        .flat_map(|s| &s.items)
+        .position(|row| row.actions.iter().any(|a| a.id.0.starts_with("preset:")))
+        .unwrap();
+    let old_item = sections.iter().flat_map(|s| &s.items).nth(index).unwrap().id.clone();
     let session_id = brain.state.snapshot().session_id.unwrap();
-    brain.handle_intent(UiIntent::SelectIndex { session_id, frame_id, view_gen, index });
+    brain.handle_intent(UiIntent::SelectIndex {
+        session_id,
+        frame_id,
+        view_gen,
+        index,
+    });
     let mut config = brain.state.config().clone();
     config.general.theme = "forest".into();
-    let (staged, plugins) = index_catalog(config, &brain.backend, vec![], &HashMap::new(), CatalogLoad::Startup).unwrap();
+    let (staged, plugins) = index_catalog(
+        config,
+        &brain.backend,
+        vec![],
+        &HashMap::new(),
+        CatalogLoad::Startup,
+    )
+    .unwrap();
     commit_settings_reload(&mut brain, staged, plugins);
     let snapshot = brain.mailbox.read_latest().1;
     assert_eq!(snapshot.session_id, Some(session_id));
@@ -102,7 +140,7 @@ fn settings_shortcut_groups_rows_and_restores_the_selected_setting_after_reload(
     assert_eq!(refreshed_frame, frame_id);
     assert_ne!(refreshed_gen, view_gen);
     assert_eq!(selected_index, Some(index));
-    assert_eq!(sections[1].items[0].accessories[0].text, "Forest");
+    assert_eq!(sections.iter().flat_map(|s| &s.items).nth(index).unwrap().accessories[0].text, "Forest");
     assert_eq!(snapshot.toast.unwrap().title, "Config reloaded");
     brain.handle_intent(UiIntent::SelectIndex { session_id, frame_id, view_gen, index: 0 });
     brain.handle_intent(UiIntent::ToggleSelectionActionPanel {
@@ -118,7 +156,7 @@ fn settings_shortcut_groups_rows_and_restores_the_selected_setting_after_reload(
         session_id,
         frame_id,
         view_gen: refreshed_gen,
-        target_item_id: sections[1].items[0].id.clone(),
+        target_item_id: sections.iter().flat_map(|s| &s.items).nth(index).unwrap().id.clone(),
     });
     assert!(brain.state.snapshot().action_panel.is_some());
     brain.handle_intent(UiIntent::Escape { session_id });
@@ -152,11 +190,212 @@ fn commit_settings_reload(brain: &mut BrainHost, state: LauncherState, plugins: 
 }
 
 #[test]
+fn launcher_recorder_rejects_command_conflicts_before_saving() {
+    let (mut brain, updates, _) = setup(false);
+    let session_id = brain.state.snapshot().session_id.unwrap();
+    brain.handle_intent(UiIntent::OpenSettings { session_id });
+    updates.recv_timeout(Duration::from_secs(3)).unwrap()(&mut brain);
+    let launcher = list(&brain)
+        .1
+        .into_iter()
+        .find(|row| row.actions[0].id.0 == "record-launcher")
+        .unwrap();
+    activate(&mut brain, &launcher, launcher.actions[0].id.clone());
+    let snapshot = brain.state.snapshot();
+    let panel = snapshot.action_panel.unwrap();
+    assert_eq!(panel.recorder.unwrap().key, "general.hotkey");
+    brain.handle_intent(UiIntent::EditShortcut {
+        session_id: snapshot.session_id.unwrap(),
+        revision: panel.revision,
+        edit: cast_protocol::ShortcutEdit::Input("mod-shift-v".into()),
+    });
+    let editor = brain
+        .state
+        .snapshot()
+        .action_panel
+        .unwrap()
+        .recorder
+        .unwrap();
+    assert!(editor.error.unwrap().contains("builtin.clipboard:history"));
+}
+
+#[test]
+fn settings_shortcuts_open_an_action_catalog_and_escape_returns_to_settings() {
+    let (mut brain, updates, _) = setup(false);
+    let session_id = brain.state.snapshot().session_id.unwrap();
+    brain.handle_intent(UiIntent::OpenSettings { session_id });
+    updates.recv_timeout(Duration::from_secs(3)).unwrap()(&mut brain);
+    let command = list(&brain)
+        .1
+        .into_iter()
+        .find(|row| row.actions[0].id.0 == "manage-shortcuts")
+        .unwrap();
+    activate(&mut brain, &command, command.actions[0].id.clone());
+    assert_eq!(
+        brain.state.active_search().unwrap().1.as_str(),
+        "builtin.shortcuts"
+    );
+    updates.recv_timeout(Duration::from_secs(3)).unwrap()(&mut brain);
+    assert!(!list(&brain).1.is_empty());
+    let session_id = brain.state.snapshot().session_id.unwrap();
+    brain.handle_intent(UiIntent::Escape { session_id });
+    assert_eq!(
+        brain.state.active_search().unwrap().1.as_str(),
+        "builtin.settings"
+    );
+    assert!(!list(&brain).1.is_empty());
+}
+
+#[test]
+fn suggested_shortcuts_publish_the_destination_directly_from_hidden() {
+    let (mut brain, updates, _) = setup(false);
+    let config = AeroCastConfig::parse_for_profile(
+        r#"
+        [clipboard]
+        enabled = true
+        [plugins."builtin.todoist"]
+        enabled = true
+        [os.macos.hotkeys]
+        "builtin.clipboard:history" = "cmd+opt+ctrl+c"
+        "builtin.todoist:quick-add" = "cmd+opt+ctrl+t"
+    "#,
+        OsProfile::Macos,
+    )
+    .unwrap();
+    let (state, plugins) = index_catalog(
+        config,
+        &brain.backend,
+        vec![],
+        &HashMap::new(),
+        CatalogLoad::Startup,
+    )
+    .unwrap();
+    brain.state = state;
+    brain.plugins = plugins;
+    brain.sender.simulate_awake();
+    brain.init_history();
+    for key in ["t", "c"] {
+        assert!(!brain.state.is_visible());
+        let chord = format!("hotkey:ctrl+opt+cmd+{key}");
+        let response = brain.run_command(&chord, None);
+        assert!(
+            matches!(response, IpcResponse::Ok { .. }),
+            "{chord}: {response:?}"
+        );
+        let snapshot = brain.mailbox.read_latest().1;
+        match (key, snapshot.active_view) {
+            ("t", Some(ViewNode::Form { fields, .. })) => {
+                assert_eq!(fields.len(), 1);
+                assert_eq!(fields[0].id, "text");
+                assert!(fields[0].value.is_empty());
+            }
+            ("c", Some(ViewNode::List { .. })) => {
+                assert_eq!(
+                    brain.state.private_owner(),
+                    Some(PluginId::new("builtin.clipboard"))
+                );
+                query(&mut brain, "typed while loading");
+                updates.recv_timeout(Duration::from_secs(3)).unwrap()(&mut brain);
+                assert!(matches!(brain.state.snapshot().active_view,
+                    Some(ViewNode::List { query, .. }) if query == "typed while loading"));
+            }
+            _ => panic!("wrong initial view for {chord}"),
+        }
+        assert!(matches!(
+            brain.run_command(&chord, None),
+            IpcResponse::Ok { .. }
+        ));
+        assert_eq!(brain.state.snapshot().session_id, snapshot.session_id);
+        brain.handle_ipc(IpcRequest::Hide, None, OsProfile::Macos);
+    }
+}
+
+#[test]
+fn provider_commands_filter_survives_disabling_the_selected_command() {
+    let (mut brain, updates, _) = setup(true);
+    let session_id = brain.state.snapshot().session_id.unwrap();
+    brain.handle_intent(UiIntent::OpenSettings { session_id });
+    let finish =
+        |brain: &mut BrainHost| updates.recv_timeout(Duration::from_secs(3)).unwrap()(brain);
+    finish(&mut brain);
+    let action = ActionId("find-commands:builtin.files".into());
+    let plugin = list(&brain)
+        .1
+        .into_iter()
+        .find(|r| r.actions.iter().any(|a| a.id == action))
+        .unwrap();
+    activate(&mut brain, &plugin, action);
+    finish(&mut brain);
+    let key = "builtin.files:search";
+    let commands = list(&brain).1;
+    assert!(commands.iter().any(|r| r.subtitle.as_deref() == Some(key)));
+    let mut config = brain.state.config().clone();
+    config.search.disabled_commands.insert(key.into());
+    let (staged, plugins) = index_catalog(
+        config,
+        &brain.backend,
+        vec![],
+        &HashMap::new(),
+        CatalogLoad::Reload,
+    )
+    .unwrap();
+    brain
+        .state
+        .install_catalog(staged, brain.now_monotonic(), brain.now_wall());
+    brain.plugins = plugins;
+    brain.publish_snapshot();
+    finish(&mut brain);
+    assert_eq!(
+        brain.state.active_search().unwrap().2,
+        "commands builtin.files: "
+    );
+    assert!(
+        list(&brain)
+            .1
+            .iter()
+            .any(|r| r.subtitle.as_deref() == Some(key) && r.actions[0].title == "Enable")
+    );
+}
+
+#[test]
+fn disabled_command_leaves_catalog_but_is_still_editable() {
+    let (brain, _, _) = setup(true);
+    let mut config = brain.state.config().clone();
+    let id = "builtin.files:search";
+    config.search.disabled_commands.insert(id.into());
+    config.hotkeys.insert(id.into(), "ctrl-alt-mod-f".into());
+    let (staged, plugins) = index_catalog(
+        config,
+        &brain.backend,
+        vec![],
+        &HashMap::new(),
+        CatalogLoad::Startup,
+    )
+    .unwrap();
+    assert!(
+        !staged
+            .catalog_entries()
+            .any(|e| e.stable_key.as_str() == id)
+    );
+    assert!(!staged.hotkey_available(id));
+    let settings = &plugins[&PluginId::new("builtin.settings")];
+    let results = settings.search("commands disabled", 10, &|| false).unwrap();
+    assert!(
+        results
+            .iter()
+            .any(|r| r.payload["command"] == id && r.payload["current"] == "Off")
+    );
+}
+
+#[test]
 fn settings_lists_current_values_before_typing_and_after_clearing() {
     let (mut brain, updates, _) = setup(false);
     query(&mut brain, "AeroCast Settings");
-    let command = list(&brain).1.into_iter()
-        .find(|row| row.stable_key.plugin_id() == Some("builtin.settings")).unwrap();
+    let command = list(&brain)
+        .1
+        .into_iter()
+        .find(|row| row.stable_key.plugin_id() == Some("builtin.settings"))
+        .unwrap();
     activate(&mut brain, &command, command.actions[0].id.clone());
     for q in [None, Some("default currency"), Some("")] {
         if let Some(text) = q {
@@ -175,8 +414,14 @@ fn settings_lists_current_values_before_typing_and_after_clearing() {
 fn slow_inline_provider_cannot_stall_the_launcher() {
     struct Slow(Arc<dyn BuiltinPlugin>);
     impl BuiltinPlugin for Slow {
-        fn manifest(&self) -> PluginManifest { self.0.manifest() }
-        fn inline_query(&self, q: &str, wall: SimWallTime) -> Option<cast_plugin_api::InlineProviderResult> {
+        fn manifest(&self) -> PluginManifest {
+            self.0.manifest()
+        }
+        fn inline_query(
+            &self,
+            q: &str,
+            wall: SimWallTime,
+        ) -> Option<cast_plugin_api::InlineProviderResult> {
             std::thread::sleep(Duration::from_millis(400));
             self.0.inline_query(q, wall)
         }
@@ -213,7 +458,10 @@ fn only_accepted_calculations_enter_history_and_lock_resets_ans() {
 fn file_frame_opens_before_the_next_keystroke() {
     let (mut brain, _updates, _) = setup(true);
     let (root, items, _) = list(&brain);
-    let command = items.iter().find(|i| i.stable_key.as_str() == "builtin.files:search").unwrap();
+    let command = items
+        .iter()
+        .find(|i| i.stable_key.as_str() == "builtin.files:search")
+        .unwrap();
     activate(&mut brain, command, command.actions[0].id.clone());
     brain.handle_intent(UiIntent::EditQuery {
         session_id: brain.state.snapshot().session_id.unwrap(),
@@ -229,11 +477,17 @@ fn panel_opened_search_accepts_edits_from_the_last_painted_panel() {
     let (mut brain, _, _) = setup(true);
     let session_id = brain.state.snapshot().session_id.unwrap();
     let frame_id = list(&brain).0;
-    brain.handle_intent(UiIntent::ToggleActionPanel { session_id, frame_id });
+    brain.handle_intent(UiIntent::ToggleActionPanel {
+        session_id,
+        frame_id,
+    });
     let panel = brain.state.snapshot().action_panel.unwrap();
     brain.handle_intent(panel.run_selected(session_id).unwrap());
     brain.handle_intent(UiIntent::EditQuery {
-        session_id, frame_id, panel: true, insert: Some("doc".into()),
+        session_id,
+        frame_id,
+        panel: true,
+        insert: Some("doc".into()),
     });
     assert_eq!(brain.state.active_search().map(|s| s.2), Some("doc"));
 }
@@ -343,7 +597,14 @@ fn files_select_duplicate_basename_and_copy_exact_path_via_action_panel() {
         session_id,
         delta: 1,
     });
-    b.handle_intent(b.state.snapshot().action_panel.unwrap().run_selected(session_id).unwrap());
+    b.handle_intent(
+        b.state
+            .snapshot()
+            .action_panel
+            .unwrap()
+            .run_selected(session_id)
+            .unwrap(),
+    );
     updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut b);
     assert!(!b.state.is_visible());
     assert!(mock.opened.lock().unwrap().is_empty());

@@ -5,6 +5,10 @@ conversions only read memory. The subtitle shows the date of the ECB reference
 rates. **Search Currencies** lists the same rates by name or code. Press Enter
 on a result to copy the value.
 
+**Settings → Calculator → Stock & Crypto Markets** toggles `builtin.stocks`.
+Turning it off removes Search Stocks and disables cached inline crypto quotes.
+FX conversions have a separate refresh policy.
+
 ```toml
 [search]
 default-currency = "USD"

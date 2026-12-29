@@ -197,8 +197,8 @@ impl LauncherState {
         wall: SimWallTime,
         settings_rows: Option<Result<Vec<CatalogEntry>, String>>,
     ) {
-        let settings = self.settings_position();
-        let preserve_settings = if settings_rows.is_some() && settings.is_some() {
+        let settings = self.settings_positions();
+        let preserve_settings = if settings_rows.is_some() && !settings.is_empty() {
             self.active_search()
                 .map(|(ticket, _, query)| (ticket.session, ticket.frame, query.to_owned()))
         } else {
@@ -212,6 +212,7 @@ impl LauncherState {
         if self.config.clipboard != staged.config.clipboard {
             self.clipboard_index.clear();
         }
+        self.search_history = None;
         self.config = staged.config;
         self.plugins = staged.plugins;
         self.entries = staged.entries;
@@ -221,8 +222,8 @@ impl LauncherState {
         self.hud = None;
         if let Some(origin) = origin {
             self.show(origin, now, wall);
-            if let Some((placeholder, key)) = settings {
-                self.restore_settings(placeholder, key);
+            for position in settings {
+                self.restore_settings(position);
             }
             if let (Some((old_session, old_frame, query)), Some(rows)) =
                 (preserve_settings, settings_rows)

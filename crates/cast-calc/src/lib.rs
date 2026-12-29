@@ -29,6 +29,12 @@ pub fn eval(input: &str, _wall_now: SimWallTime) -> Option<CalcResult> {
 }
 
 pub fn eval_with_currency(input: &str, _wall_now: SimWallTime, currency: &str) -> Option<CalcResult> {
+    eval_with_defaults(input, currency, 16)
+}
+
+/// Resolve CSS relative lengths against the configured font size unless the
+/// expression supplies its own `at …px` context.
+pub fn eval_with_defaults(input: &str, currency: &str, font_px: u16) -> Option<CalcResult> {
     let trimmed = input.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_INPUT_LEN || is_iso_date(trimmed) {
         return None;
@@ -37,7 +43,7 @@ pub fn eval_with_currency(input: &str, _wall_now: SimWallTime, currency: &str) -
     if let Some(res) = eval_programmer_base(trimmed) {
         return Some(res);
     }
-    if let Some(res) = units::eval(trimmed) {
+    if let Some(res) = units::eval(trimmed, font_px.max(1)) {
         return Some(res);
     }
     if let Some(res) = currency::eval(trimmed, currency) {

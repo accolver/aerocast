@@ -9,7 +9,7 @@ mod rates;
 pub use rates::Rates;
 
 pub(super) fn rates(config: &AeroCastConfig) -> Rates {
-    Rates::new(&config.search.currency_refresh)
+    Rates::configured(config)
 }
 
 pub(super) fn plugins_with_rates(
@@ -26,9 +26,7 @@ pub(super) fn plugins_with_rates(
 }
 
 fn valid_symbol(s: &str) -> bool {
-    s.as_bytes()
-        .first()
-        .is_some_and(u8::is_ascii_alphanumeric)
+    s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && s.len() <= 24
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
@@ -123,13 +121,7 @@ impl Market {
         }
     }
 
-    fn row(
-        &self,
-        symbol: &str,
-        subtitle: String,
-        value: String,
-        currency: &str,
-    ) -> CatalogEntry {
+    fn row(&self, symbol: &str, subtitle: String, value: String, currency: &str) -> CatalogEntry {
         let (Self::Currencies(_, _, numbers) | Self::Stocks(_, _, numbers)) = self;
         CatalogEntry {
             title: format!("{symbol} = {} {currency}", numbers.display(&value)),
@@ -398,7 +390,12 @@ impl Market {
                 table.date()
             ));
         }
-        Some(self.row(symbol, subtitle, convert(price, source, target)?, target.code))
+        Some(self.row(
+            symbol,
+            subtitle,
+            convert(price, source, target)?,
+            target.code,
+        ))
     }
 }
 
@@ -406,6 +403,31 @@ impl Market {
 mod tests {
     use super::*;
     use cast_platform::{MockPlatformBackend, OsProfile};
+
+    #[test]
+    fn custom_font_base_preserves_explicit_context_and_copy_value() {
+        let config = AeroCastConfig::parse_for_profile(
+            "[plugins.'builtin.calc'.preferences]\nrem-base='20'\nsyntax-color='#F59E0B'",
+            OsProfile::Macos,
+        )
+        .unwrap();
+        let plugin = CalcPlugin("USD".into(), rates(&config));
+        for (query, title) in [
+            ("1.5rem in px", "= 30 px"),
+            ("40px to em", "= 2 em"),
+            ("40px to em at 10px", "= 4 em"),
+            ("96px in inches", "= 1 in"),
+        ] {
+            let mut answer = plugin.inline_query(query, SimWallTime(0)).unwrap();
+            let copy = answer.copy_value.clone();
+            style_calculation(&config, &mut answer);
+            assert_eq!(answer.item.title, title);
+            assert_eq!(answer.copy_value, copy);
+            assert!(
+                matches!(answer.item.icon, IconSpec::Badge { accent, .. } if accent == "#F59E0B")
+            );
+        }
+    }
 
     #[test]
     fn configured_currency_reaches_inline_search_and_copy() {

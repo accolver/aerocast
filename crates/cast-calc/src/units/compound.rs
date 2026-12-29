@@ -5,9 +5,10 @@ pub(super) fn css(
     value: Decimal,
     from: &str,
     to: &str,
+    font_px: u16,
     context: Option<(Decimal, &str)>,
 ) -> Option<CalcResult> {
-    let mut font = Decimal::from(16);
+    let mut font = Decimal::from(font_px);
     let mut ppi = Decimal::from(96);
     let relative = matches!(from, "rem" | "em") || matches!(to, "rem" | "em");
     let pixels = |unit: &str| matches!(unit, "px" | "pixel" | "pixels");

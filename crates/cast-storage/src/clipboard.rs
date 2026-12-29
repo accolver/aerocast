@@ -33,7 +33,11 @@ pub fn classify_clipboard_text(text: &str) -> ClipboardItemKind {
         return ClipboardItemKind::Image;
     }
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') || trimmed.contains('\0') {
+    if trimmed.is_empty()
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains('\0')
+    {
         return ClipboardItemKind::Text;
     }
     if is_color_string(trimmed) {
@@ -132,8 +136,7 @@ fn is_valid_rgb_args(inner: &str) -> bool {
     let Some((channels, alpha)) = split_color_args(inner) else {
         return false;
     };
-    channels.iter().all(|c| is_valid_rgb_channel(c))
-        && alpha.is_none_or(is_valid_alpha)
+    channels.iter().all(|c| is_valid_rgb_channel(c)) && alpha.is_none_or(is_valid_alpha)
 }
 
 fn is_valid_hue(tok: &str) -> bool {
@@ -192,6 +195,27 @@ pub struct ClipboardLimits {
 }
 
 impl Store {
+    /// Sequential paste follows capture order, independent of pins. Decrypt
+    /// only the selected item; no preview list crosses the worker boundary.
+    pub fn clipboard_at_offset(
+        &self,
+        offset: usize,
+    ) -> Result<Option<Zeroizing<String>>, StorageError> {
+        self.require_keys()?;
+        let uid: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT item_uid FROM clipboard_items
+             ORDER BY last_used_epoch_secs DESC, rowid DESC
+             LIMIT 1 OFFSET (?1 % max(1, (SELECT count(*) FROM clipboard_items)))",
+                params![offset as i64],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(uid) = uid else { return Ok(None) };
+        self.decrypt_clipboard_item(&uid.try_into().map_err(|_| StorageError::Crypto)?)
+    }
+
     /// Evictions and insertion commit together. Never trust the redundant size column.
     pub fn capture(
         &self,

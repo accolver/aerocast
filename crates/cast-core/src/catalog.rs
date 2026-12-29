@@ -1,7 +1,123 @@
 //! Scoped catalog identity, query tickets, ranking and inline result merging.
 use super::*;
 
+impl ViewFrame {
+    pub(super) fn empty_task_form(&self) -> bool {
+        matches!(&self.kind, FrameKind::Form { stable_key: Some(key), fields, .. }
+            if matches!(key.as_str(), "builtin.todoist:quick-add" | "builtin.todoist:create-task")
+                && !self.is_extension && fields.iter().all(|f| f.value.is_empty()))
+    }
+
+    fn hotkey_item(&self) -> Option<&ListItem> {
+        let index = self.selected_index?;
+        match &self.kind {
+            FrameKind::RootSearch { rendered_items, .. } => rendered_items.get(index),
+            FrameKind::List { sections, .. } | FrameKind::Grid { sections, .. } => {
+                section_item_at(sections, index)
+            }
+            _ => None,
+        }
+    }
+
+    fn hotkey_provider(&self) -> &str {
+        // Only the mixed root takes its provider from the item. Extension
+        // frames must never be able to claim another provider's shortcuts.
+        if self.owner_plugin.as_str() == "core.root"
+            && let Some(provider) = self
+                .hotkey_item()
+                .and_then(|item| item.stable_key.plugin_id())
+        {
+            return provider;
+        }
+        self.owner_plugin.as_str()
+    }
+
+    fn hotkey_setting(&self) -> Option<&str> {
+        self.search.as_ref()?.selected_setting(self.selected_index?)
+    }
+
+    pub(super) fn context_hotkey_key(&self, id: &ActionId) -> String {
+        let provider = self.hotkey_provider();
+        if provider == "builtin.settings"
+            && let Some(setting) = self.hotkey_setting()
+        {
+            return AeroCastConfig::scoped_hotkey(&format!("{provider}:{setting}"), &id.0);
+        }
+        AeroCastConfig::scoped_hotkey(provider, &id.0)
+    }
+
+    fn matches_hotkey_scope(&self, scope: &str) -> bool {
+        let provider = self.hotkey_provider();
+        let Some((owner, command)) = scope.split_once(':') else {
+            return provider == scope;
+        };
+        if provider != owner {
+            return false;
+        }
+        if owner == "builtin.settings" && self.search.is_some() {
+            return self.hotkey_setting() == Some(command);
+        }
+        let stable = match &self.kind {
+            FrameKind::Detail { stable_key, .. } => stable_key.as_ref(),
+            _ => self.hotkey_item().map(|item| &item.stable_key),
+        };
+        stable.is_some_and(|key| key.as_str() == scope)
+    }
+}
+
 impl LauncherState {
+    /// Keep the provider's local hints unless this exact action has a binding.
+    /// Only decorate the snapshot: dispatch always uses the original action.
+    pub(super) fn panel_actions(
+        &self,
+        panel: &ActionPanelState,
+        frame: Option<&ViewFrame>,
+    ) -> Vec<ActionNode> {
+        let mut actions = panel.filtered_actions.clone();
+        let Some(frame) = frame else { return actions };
+        let catalog = frame
+            .hotkey_item()
+            .filter(|item| {
+                frame.owner_plugin.as_str() == "core.root"
+                    && item.id.0.starts_with("catalog:")
+                    && panel.target_item_id.as_ref() == Some(&item.id)
+            })
+            .and_then(|item| self.by_key.get(&item.stable_key).copied());
+        for (key, chord) in &self.config.hotkeys {
+            let id = if let Some((scope, id)) = AeroCastConfig::context_hotkey(key) {
+                if !scope.is_none_or(|scope| {
+                    if panel.system.is_empty() {
+                        frame.matches_hotkey_scope(scope)
+                    } else {
+                        scope == "builtin.system"
+                    }
+                }) {
+                    continue;
+                }
+                ActionId(id.to_owned())
+            } else if let Some(target) = catalog
+                && let Some((entry, action)) = self.catalog_binding(key)
+                && entry == target
+            {
+                let Some(id) =
+                    action.or_else(|| self.entries[entry].actions.first().map(|a| a.id.clone()))
+                else {
+                    continue;
+                };
+                id
+            } else {
+                continue;
+            };
+            if let Some(action) = actions.iter_mut().find(|a| a.id == id) {
+                action.shortcut = Some(cast_config::shortcut_label(
+                    chord,
+                    self.config.general.show_hyper,
+                ));
+            }
+        }
+        actions
+    }
+
     pub fn catalog_entries(&self) -> impl Iterator<Item = &CatalogEntry> {
         self.entries.values()
     }
@@ -14,28 +130,239 @@ impl LauncherState {
     }
 
     /// Focus an exact catalog entry, including commands outside the ranked limit.
-    /// The caller submits the returned intent through normal activation so picker
-    /// navigation, confirmations and action payloads follow the same path as Enter.
+    /// Submit `Some(intent)` through normal activation. `None` means that the
+    /// target is already open or was restored and must not be invoked again.
     pub fn focus_command(
         &mut self,
         key: &StableCommandKey,
-        mut origin: Option<FrontmostApp>,
+        origin: Option<FrontmostApp>,
+        now: SimInstant,
+        wall: SimWallTime,
+    ) -> Result<Option<UiIntent>, &'static str> {
+        let id = *self.by_key.get(key).ok_or("Command not found")?;
+        self.focus_catalog_action(id, None, origin, now, wall)
+    }
+
+    pub(super) fn catalog_binding(&self, key: &str) -> Option<(EntryId, Option<ActionId>)> {
+        // Command IDs can contain '#'. Prefer the full existing key, then the
+        // longest matching command prefix with an actual action on that entry.
+        if let Some(&id) = self.by_key.get(&StableCommandKey(key.into())) {
+            return Some((id, None));
+        }
+        key.rmatch_indices('#').find_map(|(split, _)| {
+            let &id = self.by_key.get(&StableCommandKey(key[..split].into()))?;
+            let action = self.entries[id]
+                .actions
+                .iter()
+                .find(|a| a.id.0 == key[split + 1..])?;
+            Some((id, Some(action.id.clone())))
+        })
+    }
+
+    /// Context bindings stay registered even while the launcher is hidden.
+    pub fn hotkey_available(&self, key: &str) -> bool {
+        if key.starts_with("context:") {
+            return match AeroCastConfig::context_hotkey(key) {
+                None => false,
+                Some((None, _)) => true,
+                Some((Some(scope), _)) => {
+                    let provider = scope.split_once(':').map_or(scope, |(id, _)| id);
+                    (provider == "core.root" || self.plugins.is_active(&PluginId::new(provider)))
+                        && !self.config.search.disabled_commands.contains(scope)
+                }
+            };
+        }
+        self.catalog_binding(key).is_some_and(|(id, _)| {
+            let entry = &self.entries[id];
+            self.plugins.is_active(&entry.plugin_id) && !entry.actions.is_empty()
+        })
+    }
+
+    pub fn focus_hotkey(
+        &mut self,
+        key: &str,
+        origin: Option<FrontmostApp>,
+        now: SimInstant,
+        wall: SimWallTime,
+    ) -> Result<Option<UiIntent>, &'static str> {
+        if matches!(&self.overlay, OverlayState::Visible { action_panel: Some(panel), .. } if panel.recorder.is_some())
+        {
+            return Err("Finish recording the shortcut first");
+        }
+        if key.starts_with("context:") {
+            let (scope, action) =
+                AeroCastConfig::context_hotkey(key).ok_or("Invalid context hotkey")?;
+            return self.context_action(scope, action, now, wall).map(Some);
+        }
+        let (id, action) = self
+            .catalog_binding(key)
+            .ok_or("Command or action not found")?;
+        self.focus_catalog_action(id, action, origin, now, wall)
+    }
+
+    fn context_action(
+        &mut self,
+        scope: Option<&str>,
+        action: &str,
         now: SimInstant,
         wall: SimWallTime,
     ) -> Result<UiIntent, &'static str> {
-        let id = *self.by_key.get(key).ok_or("Command not found")?;
+        let OverlayState::Visible {
+            session_id,
+            stack,
+            action_panel,
+            confirmation,
+            ..
+        } = &self.overlay
+        else {
+            return Err("Open AeroCast and select an item first");
+        };
+        if self.session_locked || confirmation.is_some() {
+            return Err("Action unavailable during lock or confirmation");
+        }
+        let session_id = *session_id;
+        let frame = stack.last().ok_or("No active view")?;
+        let frame_id = frame.frame_id;
+        if let Some(target) = action_panel
+            .as_ref()
+            .and_then(|p| p.target_item_id.as_ref())
+            && !matches!(frame.kind, FrameKind::Detail { .. })
+            && frame.hotkey_item().is_none_or(|item| &item.id != target)
+        {
+            return Err("Selection changed; reopen the action panel");
+        }
+        if let Some(scope) = scope {
+            let matches = if action_panel.as_ref().is_some_and(|p| !p.system.is_empty()) {
+                scope == "builtin.system"
+            } else {
+                frame.matches_hotkey_scope(scope)
+            };
+            if !matches {
+                return Err("Action unavailable for the current selection");
+            }
+        }
+        let temporary = action_panel.is_none();
+        if temporary {
+            // Use the same target and dynamically appended actions as the UI.
+            self.handle_intent(
+                UiIntent::ToggleActionPanel {
+                    session_id,
+                    frame_id,
+                },
+                now,
+                wall,
+            );
+        }
+        let OverlayState::Visible { action_panel, .. } = &mut self.overlay else {
+            return Err("No active view");
+        };
+        let intent = action_panel.as_ref().and_then(|panel| {
+            let index = panel
+                .filtered_actions
+                .iter()
+                .position(|a| a.id.0 == action)?;
+            // System choices are targets themselves (e.g. processes), not
+            // operations on a shared item. Never switch targets by hotkey.
+            if !panel.system.is_empty() && panel.selected_index != Some(index) {
+                return None;
+            }
+            Some(UiIntent::ActionPanelClick {
+                session_id,
+                revision: panel.revision,
+                index,
+                action_id: panel.filtered_actions[index].id.clone(),
+            })
+        });
+        if temporary && intent.is_none() {
+            *action_panel = None;
+        }
+        intent.ok_or("Action unavailable for the current selection")
+    }
+
+    fn focus_catalog_action(
+        &mut self,
+        id: EntryId,
+        action: Option<ActionId>,
+        mut origin: Option<FrontmostApp>,
+        now: SimInstant,
+        wall: SimWallTime,
+    ) -> Result<Option<UiIntent>, &'static str> {
         let entry = &self.entries[id];
         if !self.plugins.is_active(&entry.plugin_id) || self.session_locked {
             return Err("Command unavailable");
         }
-        let action_id = entry.actions.first().ok_or("No primary action")?.id.clone();
+        let primary = &entry.actions.first().ok_or("No primary action")?.id;
+        let action_id = action.unwrap_or_else(|| primary.clone());
+        let same_form = |frame: &ViewFrame| {
+            !frame.is_extension
+                && frame.owner_plugin == entry.plugin_id
+                && &action_id == primary
+                && matches!(&frame.kind, FrameKind::Form { stable_key: Some(key), .. }
+                    if key == &entry.stable_key)
+        };
+        const FINISH_FORM: &str = "Finish or cancel the current form first";
         if let OverlayState::Visible {
-            origin_app, confirmation, ..
-        } = &self.overlay {
+            session_id,
+            origin_app,
+            confirmation,
+            stack,
+            catalog_target,
+            action_panel,
+            ..
+        } = &self.overlay
+        {
             if confirmation.is_some() {
                 return Err("Finish the current confirmation first");
             }
+            if stack.last().is_some_and(|frame| {
+                same_form(frame)
+                    || (frame.owner_plugin == entry.plugin_id
+                        && catalog_target
+                            .as_ref()
+                            .is_some_and(|(fid, command, action)| {
+                                *fid == frame.frame_id && *command == id && action == &action_id
+                            }))
+            }) {
+                return Ok(None);
+            }
+            if stack.iter().any(|frame| {
+                matches!(frame.kind, FrameKind::Form { .. }) && !frame.empty_task_form()
+            }) {
+                return Err(FINISH_FORM);
+            }
+            if action_id.0 == "open"
+                && self.catalog_prefix(&entry.stable_key).is_some()
+                && self
+                    .active_root_query()
+                    .and_then(|(_, query)| self.scope(query))
+                    .is_some_and(|(owner, _)| owner == &entry.plugin_id)
+            {
+                return Ok(None);
+            }
+            // A focused root item still needs its action executed (e.g. a
+            // volume command), but not a new session or a cleared query.
+            if action_panel.is_none()
+                && let [root] = stack.as_slice()
+                && let Some(item) = root.hotkey_item()
+                && item.id.0.starts_with("catalog:")
+                && item.stable_key == entry.stable_key
+            {
+                return Ok(Some(UiIntent::Activate {
+                    session_id: *session_id,
+                    frame_id: root.frame_id,
+                    target_item_id: item.id.clone(),
+                    action_id,
+                }));
+            }
             origin = origin_app.clone();
+        } else if let Some((_, draft)) = &self.stashed_form {
+            if !same_form(draft) {
+                return Err(FINISH_FORM);
+            }
+            return self
+                .show(origin, now, wall)
+                .then_some(None)
+                .ok_or("Show suppressed");
         }
         self.hide_after_action(now);
         if !self.show(origin, now, wall) {
@@ -44,16 +371,20 @@ impl LauncherState {
         let (ticket, _) = self.active_root_query().ok_or("No root session")?;
         let item = self.catalog_item(id);
         let target_item_id = item.id.clone();
-        if !self.ranked.iter().any(|existing| existing.id == target_item_id) {
+        if !self
+            .ranked
+            .iter()
+            .any(|existing| existing.id == target_item_id)
+        {
             self.ranked.push(item);
             self.render_ranked(false);
         }
-        Ok(UiIntent::Activate {
+        Ok(Some(UiIntent::Activate {
             session_id: ticket.session,
             frame_id: ticket.frame,
             target_item_id,
             action_id,
-        })
+        }))
     }
 
     /// Replaces all cached catalog entries belonging to `plugin_id` (`I11` enforced).
@@ -94,6 +425,14 @@ impl LauncherState {
             .retain(|key, _| key.plugin_id() != Some(plugin_id.as_str()));
         let mut ids = Vec::with_capacity(new_entries.len());
         for entry in new_entries {
+            if self
+                .config
+                .search
+                .disabled_commands
+                .contains(entry.stable_key.as_str())
+            {
+                continue;
+            }
             let key = entry.stable_key.clone();
             let title = entry.title.to_ascii_lowercase();
             let id = self.entries.insert(entry);
@@ -158,11 +497,7 @@ impl LauncherState {
     }
 
     /// Merge bounded root-level file search or path browsing rows without polluting the catalog or frecency.
-    pub fn set_root_file_results(
-        &mut self,
-        ticket: QueryTicket,
-        rows: Vec<CatalogEntry>,
-    ) -> bool {
+    pub fn set_root_file_results(&mut self, ticket: QueryTicket, rows: Vec<CatalogEntry>) -> bool {
         if !matches!(
             &self.overlay,
             OverlayState::Visible {
@@ -179,14 +514,23 @@ impl LauncherState {
         if active != ticket || self.scope(query).is_some() {
             return false;
         }
-        let files_plugin = PluginId::new("builtin.files");
-        if !self.plugins.is_active(&files_plugin) {
-            return false;
-        }
         let mut next = Vec::new();
         for row in rows.into_iter().take(50) {
-            if row.plugin_id != files_plugin
-                || row.stable_key.plugin_id() != Some(files_plugin.as_str())
+            let enabled = match row.plugin_id.as_str() {
+                "builtin.files" => self.config.search.include_files,
+                "builtin.contacts" => {
+                    self.config.search.include_contacts && !is_path_query(query.trim())
+                }
+                _ => false,
+            };
+            if !enabled
+                || !self.plugins.is_active(&row.plugin_id)
+                || self
+                    .config
+                    .search
+                    .disabled_commands
+                    .contains(row.stable_key.as_str())
+                || row.stable_key.plugin_id() != Some(row.plugin_id.as_str())
                 || row.actions.is_empty()
                 || row.actions[0].destructive
                 || row
@@ -197,6 +541,7 @@ impl LauncherState {
                 continue;
             }
             let tag_text = match &row.icon {
+                _ if row.plugin_id.as_str() == "builtin.contacts" => "Contact",
                 cast_protocol::IconSpec::FilePath { is_dir: true, .. } => "Folder",
                 _ => "File",
             };
@@ -335,6 +680,17 @@ impl LauncherState {
                 scope::score(&q_lower, &terms, &self.titles[id], entry)
             } else if q_lower.is_empty() {
                 Some(0)
+            } else if self.config.search.sensitivity == "high" {
+                // Strict matching keeps exact aliases, scoped pickers and empty search intact.
+                if self.titles[id].contains(&q_lower) {
+                    Some(100)
+                } else {
+                    entry
+                        .keywords
+                        .iter()
+                        .any(|k| k.to_ascii_lowercase().contains(&q_lower))
+                        .then_some(95)
+                }
             } else {
                 let title_score = fuzzy_score(&q_lower, &entry.title);
                 let kw_score = entry
@@ -353,8 +709,13 @@ impl LauncherState {
                         .then(|| {
                             let cat = entry.category.to_ascii_lowercase();
                             (cat.starts_with(&q_lower)
+                                || (self.config.search.sensitivity == "low"
+                                    && (cat.contains(&q_lower)
+                                        || entry.subtitle.as_ref().is_some_and(|s| {
+                                            s.to_ascii_lowercase().contains(&q_lower)
+                                        })))
                                 || cat.split_whitespace().any(|w| w.starts_with(&q_lower)))
-                                .then_some(-100i64)
+                            .then_some(-100i64)
                         })
                         .flatten()
                 })
@@ -387,7 +748,10 @@ impl LauncherState {
             } else {
                 (2u8, usize::MAX)
             };
-            scored.push((((tier, rank), descending, title_lower, &entry.stable_key), id));
+            scored.push((
+                ((tier, rank), descending, title_lower, &entry.stable_key),
+                id,
+            ));
         }
 
         // Canonical total ordering (I3)
@@ -441,11 +805,7 @@ impl LauncherState {
             .map(|r| r.item.clone());
         let mut items: Vec<_> = if path_mode {
             file_items
-                .chain(
-                    self.inline_results
-                        .values()
-                        .map(|(_, r)| r.item.clone()),
-                )
+                .chain(self.inline_results.values().map(|(_, r)| r.item.clone()))
                 .chain(self.ranked.iter().cloned())
                 .collect()
         } else {
@@ -457,6 +817,28 @@ impl LauncherState {
                 .chain(file_items)
                 .collect()
         };
+        // Filter before selection so Enter cannot activate an invisible command.
+        if q_trim.is_empty()
+            && self.plugins.is_active(&PluginId::new("builtin.themes"))
+            && let Some(plugin) = self.config.plugin_overrides.get("builtin.themes")
+            && plugin
+                .preferences
+                .get("window-mode")
+                .is_some_and(|v| v == "compact")
+        {
+            if plugin
+                .preferences
+                .get("compact-favorites")
+                .is_some_and(|v| v == "on")
+            {
+                let favorites = self.favorite_ranks(query);
+                items.retain(|i| {
+                    i.id.0.starts_with("catalog:") && favorites.contains_key(&i.stable_key)
+                });
+            } else {
+                items.clear();
+            }
+        }
         // 3. Multi-Fallback commands: show ALL configured fallback_commands in configured order
         //    whenever query is non-empty (at the bottom of root search, or as the primary section
         //    when no local/inline matches exist).
@@ -509,9 +891,11 @@ impl LauncherState {
                 // arrive before fallback commands.
                 let selected_stable = preserve_view_gen_on_tail_append
                     && match (&frame.kind, frame.selected_index, new_sel) {
-                        (FrameKind::RootSearch { rendered_items, .. }, Some(old_i), Some(new_i))
-                            if old_i == new_i =>
-                        {
+                        (
+                            FrameKind::RootSearch { rendered_items, .. },
+                            Some(old_i),
+                            Some(new_i),
+                        ) if old_i == new_i => {
                             rendered_items.get(old_i).map(|i| &i.id)
                                 == items.get(new_i).map(|i| &i.id)
                                 && rendered_items.len() <= items.len()

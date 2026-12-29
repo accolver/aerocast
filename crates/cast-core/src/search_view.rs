@@ -13,6 +13,14 @@ pub(super) struct Search {
 }
 
 impl Search {
+    pub(super) fn selected_setting(&self, index: usize) -> Option<&str> {
+        let payload = self.payloads.get(index)?;
+        payload
+            .get("setting")
+            .or_else(|| payload.get("provider"))
+            .map(String::as_str)
+    }
+
     // Keep the flattened order identical to the action payload indices.
     pub(super) fn settings_sections(&self, items: &[ListItem]) -> Vec<ListSection> {
         let mut sections: Vec<ListSection> = Vec::new();
@@ -62,33 +70,80 @@ impl Search {
     }
 }
 
+pub(super) struct SettingsPosition {
+    owner: PluginId,
+    placeholder: String,
+    key: Option<String>,
+    query: String,
+}
+
 impl LauncherState {
-    pub(super) fn settings_position(&self) -> Option<(String, Option<String>)> {
+    pub(super) fn settings_positions(&self) -> Vec<SettingsPosition> {
         let OverlayState::Visible { stack, .. } = &self.overlay else {
-            return None;
+            return vec![];
         };
-        let frame = stack.last()?;
-        if frame.owner_plugin.as_str() != "builtin.settings" {
-            return None;
-        }
-        let search = frame.search.as_ref()?;
-        let key = frame
-            .selected_index
-            .and_then(|i| search.payloads.get(i))
-            .and_then(|p| p.get("setting").or_else(|| p.get("provider")))
-            .cloned();
-        Some((
-            search.placeholder.clone(),
-            key.or_else(|| search.restore_setting.clone()),
-        ))
+        stack
+            .iter()
+            .skip(1)
+            .map_while(|frame| {
+                if !matches!(
+                    frame.owner_plugin.as_str(),
+                    "builtin.settings" | "builtin.shortcuts"
+                ) {
+                    return None;
+                }
+                let search = frame.search.as_ref()?;
+                let key = frame
+                    .selected_index
+                    .and_then(|i| search.payloads.get(i))
+                    .and_then(|p| {
+                        p.get("setting")
+                            .or_else(|| p.get("provider"))
+                            .or_else(|| p.get("key"))
+                    })
+                    .cloned()
+                    .or_else(|| search.restore_setting.clone());
+                // Preserve the command browser across enable/disable and reorder
+                // operations. Don't replay typed edit operands like "currency EUR".
+                let query = match &frame.kind {
+                    FrameKind::RootSearch { query, .. }
+                        if frame.owner_plugin.as_str() == "builtin.settings"
+                            && matches!(
+                                query.split_whitespace().next(),
+                                Some("commands" | "fallback")
+                            ) =>
+                    {
+                        query.clone()
+                    }
+                    _ => String::new(),
+                };
+                Some(SettingsPosition {
+                    owner: frame.owner_plugin.clone(),
+                    placeholder: search.placeholder.clone(),
+                    key,
+                    query,
+                })
+            })
+            .collect()
     }
 
-    pub(super) fn restore_settings(&mut self, placeholder: String, key: Option<String>) {
-        self.push_search_view(PluginId::new("builtin.settings"), placeholder, true);
+    pub(super) fn restore_settings(&mut self, position: SettingsPosition) {
+        let SettingsPosition {
+            owner,
+            placeholder,
+            key,
+            query,
+        } = position;
+        self.push_search_view(owner.clone(), placeholder, true);
         if let OverlayState::Visible { stack, .. } = &mut self.overlay
-            && let Some(search) = stack.last_mut().and_then(|f| f.search.as_mut())
+            && let Some(frame) = stack.last_mut()
+            && frame.owner_plugin == owner
+            && let Some(search) = frame.search.as_mut()
         {
             search.restore_setting = key;
+            if let FrameKind::RootSearch { query: text, .. } = &mut frame.kind {
+                *text = query;
+            }
         }
     }
 
@@ -111,7 +166,10 @@ impl LauncherState {
         else {
             return;
         };
-        if stack.len() != 1 || !self.plugins.is_active(&owner) {
+        let shortcuts_from_settings = stack.len() == 2
+            && stack[1].owner_plugin.as_str() == "builtin.settings"
+            && owner.as_str() == "builtin.shortcuts";
+        if (stack.len() != 1 && !shortcuts_from_settings) || !self.plugins.is_active(&owner) {
             return;
         }
         stack.push(ViewFrame {
@@ -290,7 +348,11 @@ impl LauncherState {
         match results {
             Err(e) => search.error = Some(e),
             Ok(rows) => {
-                for row in rows.into_iter().take(100) {
+                let limit = match f.owner_plugin.as_str() {
+                    "builtin.settings" | "builtin.shortcuts" => 4096,
+                    _ => 100,
+                };
+                for row in rows.into_iter().take(limit) {
                     if row.plugin_id != f.owner_plugin
                         || row.stable_key.plugin_id() != Some(f.owner_plugin.as_str())
                         || row.actions.is_empty()
@@ -323,10 +385,12 @@ impl LauncherState {
             .restore_setting
             .take()
             .and_then(|key| {
-                search
-                    .payloads
-                    .iter()
-                    .position(|p| p.get("setting").or_else(|| p.get("provider")) == Some(&key))
+                search.payloads.iter().position(|p| {
+                    p.get("setting")
+                        .or_else(|| p.get("provider"))
+                        .or_else(|| p.get("key"))
+                        == Some(&key)
+                })
             })
             .or_else(|| (!rendered_items.is_empty()).then_some(0));
         f.view_gen = ViewGen(self.next_view_gen);
@@ -347,6 +411,15 @@ impl LauncherState {
             .iter()
             .enumerate()
             .find(|(_, i)| &i.id == id)?;
+        if f.owner_plugin.as_str() == "builtin.settings" && action.0 == "manage-shortcuts" {
+            return Some(CoreEffect::ExecutePluginAction {
+                plugin_id: PluginId::new("builtin.shortcuts"),
+                stable_key: StableCommandKey::new("builtin.shortcuts", "manage"),
+                action_id: ActionId("manage".into()),
+                payload: BTreeMap::new(),
+                fallback_text: None,
+            });
+        }
         Some(CoreEffect::ExecutePluginAction {
             plugin_id: f.owner_plugin.clone(),
             stable_key: item.stable_key.clone(),

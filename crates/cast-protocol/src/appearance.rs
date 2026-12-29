@@ -63,6 +63,18 @@ pub fn lookup(id: &str) -> &'static Preset {
         .unwrap_or(&PRESETS[0])
 }
 
+pub fn system_preset(
+    prefs: &std::collections::BTreeMap<String, String>,
+    light: bool,
+) -> &'static Preset {
+    let key = if light { "light-theme" } else { "dark-theme" };
+    prefs
+        .get(key)
+        .map(|id| lookup(id))
+        .filter(|p| p.light == light)
+        .unwrap_or_else(|| lookup(if light { "light" } else { "dark" }))
+}
+
 pub fn color(s: &str) -> Option<u32> {
     let digits = s.strip_prefix('#')?;
     (digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit()))

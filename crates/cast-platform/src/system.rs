@@ -26,6 +26,16 @@ pub enum SystemAction {
     Lock,
     Sleep,
     SleepDisplay,
+    RestartComputer,
+    ShutDown,
+    LogOut,
+    ShowDesktop,
+    RestoreWindows,
+    HideAllApps,
+    UnhideAllApps,
+    QuitAllApps,
+    ToggleDock,
+    ToggleNotifications,
     EmptyTrash,
     DarkMode,
     ToggleHiddenFiles,
@@ -37,13 +47,27 @@ pub enum SystemAction {
     Confetti,
     Device(Direction, String),
     Volume(u8),
+    ToggleMute,
+    ToggleMicrophone,
+    MediaPlay,
+    MediaPause,
+    MediaPlayPause,
+    MediaNext,
+    MediaPrevious,
     Signal(ProcessId, Signal),
 }
 impl SystemAction {
     pub fn destructive(&self) -> bool {
         matches!(
             self,
-            Self::Sleep | Self::EmptyTrash | Self::EjectAllDisks | Self::Signal(..)
+            Self::Sleep
+                | Self::RestartComputer
+                | Self::ShutDown
+                | Self::LogOut
+                | Self::QuitAllApps
+                | Self::EmptyTrash
+                | Self::EjectAllDisks
+                | Self::Signal(..)
         )
     }
 }
@@ -145,6 +169,26 @@ pub fn devices(r: &impl Runner, os: Desktop, d: Direction) -> Result<Vec<String>
     names.dedup();
     Ok(names)
 }
+// Use native application objects rather than interpolating process names into scripts.
+// Only regular GUI apps are eligible; exclude Finder and the launcher itself.
+const MAC_APPS: &str = r#"
+ObjC.import('AppKit')
+function run(argv) {
+    const apps = $.NSWorkspace.sharedWorkspace.runningApplications
+    let failed = false
+    for (let i = 0; i < apps.count; i++) {
+        const app = apps.objectAtIndex(i)
+        if (app.activationPolicy !== 0 || app.processIdentifier === Number(argv[1]) ||
+            ObjC.unwrap(app.bundleIdentifier) === 'com.apple.finder' ||
+            ObjC.unwrap(app.localizedName) === 'AeroCast') continue
+        if (argv[0] === 'hide' && !app.isHidden && !app.hide) failed = true
+        if (argv[0] === 'unhide' && app.isHidden && !app.unhide) failed = true
+        if (argv[0] === 'quit' && !app.terminate) failed = true
+    }
+    if (failed) throw Error('Some applications declined the request')
+}
+"#;
+
 pub fn apply(r: &impl Runner, os: Desktop, action: &SystemAction) -> Result<(), String> {
     use SystemAction::*;
     let script = |s: &str| r.run("/usr/bin/osascript", &["-e", s]);
@@ -152,6 +196,78 @@ pub fn apply(r: &impl Runner, os: Desktop, action: &SystemAction) -> Result<(), 
         r#"tell application "System Events" to keystroke "q" using {control down, command down}"#;
     const TOGGLE: &str = r#"tell application "System Events" to tell appearance preferences to set dark mode to not dark mode"#;
     let output = match (os, action) {
+        (Desktop::Mac, RestartComputer) => script(r#"tell application "System Events" to restart"#),
+        (Desktop::Mac, ShutDown) => script(r#"tell application "System Events" to shut down"#),
+        (Desktop::Mac, LogOut) => script(r#"tell application "System Events" to log out"#),
+        (_, RestartComputer) => r.run("systemctl", &["reboot"]),
+        (_, ShutDown) => r.run("systemctl", &["poweroff"]),
+        (_, LogOut) => Err("Log Out requires macOS".into()),
+        (Desktop::Mac, HideAllApps | UnhideAllApps | QuitAllApps) => {
+            let operation = match action {
+                HideAllApps => "hide",
+                UnhideAllApps => "unhide",
+                QuitAllApps => "quit",
+                _ => unreachable!(),
+            };
+            r.run(
+                "/usr/bin/osascript",
+                &[
+                    "-l",
+                    "JavaScript",
+                    "-e",
+                    MAC_APPS,
+                    operation,
+                    &std::process::id().to_string(),
+                ],
+            )
+        }
+        (_, HideAllApps | UnhideAllApps | QuitAllApps) => {
+            Err("Application management requires macOS".into())
+        }
+        (Desktop::Mac, ShowDesktop) => {
+            script(r#"tell application "System Events" to key code 103 using command down"#)
+        }
+        (Desktop::Mac, RestoreWindows) => {
+            Err("Use Show Desktop again to restore windows on macOS".into())
+        }
+        (_, ShowDesktop) => r.run("wmctrl", &["-k", "on"]),
+        (_, RestoreWindows) => r.run("wmctrl", &["-k", "off"]),
+        (Desktop::Mac, ToggleDock) => script(
+            r#"tell application "System Events" to tell dock preferences to set autohide to not autohide"#,
+        ),
+        (_, ToggleDock) => Err("Dock auto-hide requires macOS".into()),
+        (Desktop::Gnome, ToggleNotifications) => {
+            let schema = "org.gnome.desktop.notifications";
+            let current = r.run("gsettings", &["get", schema, "show-banners"])?;
+            let next = match current.trim() {
+                "true" => "false",
+                "false" => "true",
+                _ => return Err("Unknown notification banner state".into()),
+            };
+            r.run("gsettings", &["set", schema, "show-banners", next])
+        }
+        (_, ToggleNotifications) => Err("Notification banner control requires GNOME".into()),
+        (Desktop::Mac, ToggleMute) => {
+            script("set volume output muted (not (output muted of (get volume settings)))")
+        }
+        (_, ToggleMute) => r.run("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "toggle"]),
+        (Desktop::Mac, ToggleMicrophone) => {
+            Err("Microphone mute requires PulseAudio or PipeWire".into())
+        }
+        (_, ToggleMicrophone) => r.run("pactl", &["set-source-mute", "@DEFAULT_SOURCE@", "toggle"]),
+        (_, MediaPlay | MediaPause | MediaPlayPause | MediaNext | MediaPrevious) => {
+            let mac = os == Desktop::Mac;
+            let verb = match action {
+                MediaPlay => "play",
+                MediaPause => "pause",
+                MediaPlayPause if mac => "togglePlayPause",
+                MediaPlayPause => "play-pause",
+                MediaNext => "next",
+                MediaPrevious => "previous",
+                _ => unreachable!(),
+            };
+            r.run(if mac { "nowplaying-cli" } else { "playerctl" }, &[verb])
+        }
         (Desktop::Mac, Lock) => script(LOCK),
         (Desktop::Mac, Sleep) => r.run("/usr/bin/pmset", &["sleepnow"]),
         (Desktop::Mac, SleepDisplay) => r.run("/usr/bin/pmset", &["displaysleepnow"]),
@@ -171,7 +287,13 @@ pub fn apply(r: &impl Runner, os: Desktop, action: &SystemAction) -> Result<(), 
             };
             r.run(
                 "/usr/bin/defaults",
-                &["write", "com.apple.finder", "AppleShowAllFiles", "-bool", next],
+                &[
+                    "write",
+                    "com.apple.finder",
+                    "AppleShowAllFiles",
+                    "-bool",
+                    next,
+                ],
             )?;
             r.run("/usr/bin/killall", &["Finder"])
         }
@@ -235,21 +357,48 @@ pub fn apply(r: &impl Runner, os: Desktop, action: &SystemAction) -> Result<(), 
         (_, Confetti) => Ok(String::new()),
         (_, Lock) => return Err("Lock requires resolved login session".into()),
         (_, Sleep) => r.run("systemctl", &["suspend"]),
-        (_, SleepDisplay) => r
-            .run("xset", &["dpms", "force", "off"])
-            .or_else(|_| r.run("busctl", &["--user", "call", "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig", "org.freedesktop.DBus.Properties", "Set", "ssv", "org.gnome.Mutter.DisplayConfig", "PowerSaveMode", "i", "1"])),
+        (_, SleepDisplay) => r.run("xset", &["dpms", "force", "off"]).or_else(|_| {
+            r.run(
+                "busctl",
+                &[
+                    "--user",
+                    "call",
+                    "org.gnome.Mutter.DisplayConfig",
+                    "/org/gnome/Mutter/DisplayConfig",
+                    "org.freedesktop.DBus.Properties",
+                    "Set",
+                    "ssv",
+                    "org.gnome.Mutter.DisplayConfig",
+                    "PowerSaveMode",
+                    "i",
+                    "1",
+                ],
+            )
+        }),
         (_, EmptyTrash) => r.run("gio", &["trash", "--empty"]),
         (Desktop::Gnome, ToggleHiddenFiles) => {
             let schema = "org.gtk.Settings.FileChooser";
-            let cur = r.run("gsettings", &["get", schema, "show-hidden"]).unwrap_or_default();
-            let next = if cur.trim() == "true" { "false" } else { "true" };
+            let cur = r
+                .run("gsettings", &["get", schema, "show-hidden"])
+                .unwrap_or_default();
+            let next = if cur.trim() == "true" {
+                "false"
+            } else {
+                "true"
+            };
             r.run("gsettings", &["set", schema, "show-hidden", next])
         }
         (_, ToggleHiddenFiles) => Err("Toggle hidden files unavailable on this desktop".into()),
         (Desktop::Gnome, ToggleDesktopIcons) => {
             let schema = "org.gnome.desktop.background";
-            let cur = r.run("gsettings", &["get", schema, "show-desktop-icons"]).unwrap_or_default();
-            let next = if cur.trim() == "true" { "false" } else { "true" };
+            let cur = r
+                .run("gsettings", &["get", schema, "show-desktop-icons"])
+                .unwrap_or_default();
+            let next = if cur.trim() == "true" {
+                "false"
+            } else {
+                "true"
+            };
             r.run("gsettings", &["set", schema, "show-desktop-icons", next])
         }
         (_, ToggleDesktopIcons) => Err("Toggle desktop icons unavailable on this desktop".into()),
@@ -265,7 +414,11 @@ pub fn apply(r: &impl Runner, os: Desktop, action: &SystemAction) -> Result<(), 
         (_, EjectAllDisks) => Err("Specify a removable volume to eject on Linux".into()),
         (_, ToggleBluetooth) => {
             let status = r.run("bluetoothctl", &["show"]).unwrap_or_default();
-            let next = if status.contains("Powered: yes") { "off" } else { "on" };
+            let next = if status.contains("Powered: yes") {
+                "off"
+            } else {
+                "on"
+            };
             r.run("bluetoothctl", &["power", next])
         }
         (_, ToggleWifi) => {
