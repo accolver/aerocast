@@ -177,6 +177,22 @@ fn activate_with(
     std::sync::mpsc::Receiver<Update>,
     Arc<MockPlatformBackend>,
 ) {
+    let (mut brain, updates, mock) = snippet_launcher(text, paste, capture, write_unavailable);
+    activate_snippet(&mut brain);
+    updates.recv_timeout(Duration::from_secs(3)).unwrap()(&mut brain);
+    (brain, updates, mock)
+}
+
+fn snippet_launcher(
+    text: &str,
+    paste: bool,
+    capture: Option<ClipboardCapture>,
+    write_unavailable: bool,
+) -> (
+    BrainHost,
+    std::sync::mpsc::Receiver<Update>,
+    Arc<MockPlatformBackend>,
+) {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("snippets.toml");
     std::fs::write(
@@ -225,7 +241,7 @@ fn activate_with(
     let (sender, updates) = BrainSender::channel(0);
     let mailbox = UiMailbox::new(state.snapshot(), |_| {});
     let store = Arc::new(Mutex::new(None));
-    let mut brain = BrainHost {
+    let brain = BrainHost {
         state,
         boot_instant: Instant::now(),
         backend,
@@ -235,6 +251,45 @@ fn activate_with(
         mailbox: mailbox.clone(),
         sender,
     };
+    (brain, updates, mock)
+}
+
+#[test]
+fn typed_keyword_and_space_expand_without_activating_search_links() {
+    let (mut brain, updates, mock) = snippet_launcher("test", false, None, false);
+    brain.plugins.remove(&PluginId::new("builtin.files"));
+    brain.workers.expander =
+        expander::AutoExpander::new(vec![(";sig".into(), "Signature".into())], vec![], true);
+    let snap = brain.state.snapshot();
+    let session_id = snap.session_id.unwrap();
+    let Some(ViewNode::List { frame_id, .. }) = snap.active_view else {
+        panic!()
+    };
+    brain.handle_intent(UiIntent::QueryChanged {
+        session_id,
+        frame_id,
+        query: ";sig ".into(),
+    });
+    assert!(updates.recv_timeout(Duration::from_millis(50)).is_err());
+    brain.handle_intent(UiIntent::QueryChanged {
+        session_id,
+        frame_id,
+        query: String::new(),
+    });
+    for c in ";sig ".chars() {
+        brain.handle_intent(UiIntent::EditQuery {
+            session_id,
+            frame_id,
+            panel: false,
+            insert: Some(c.to_string()),
+        });
+    }
+    updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut brain);
+    updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut brain);
+    assert_eq!(mock.clipboard.lock().unwrap().as_deref(), Some("Signature"));
+}
+
+fn activate_snippet(brain: &mut BrainHost) {
     let snap = brain.state.snapshot();
     let session_id = snap.session_id.unwrap();
     let Some(ViewNode::List { frame_id, .. }) = snap.active_view else {
@@ -256,8 +311,6 @@ fn activate_with(
         target_item_id: item.id.clone(),
         action_id: item.actions[0].id.clone(),
     });
-    updates.recv_timeout(Duration::from_secs(3)).unwrap()(&mut brain);
-    (brain, updates, mock)
 }
 
 #[test]

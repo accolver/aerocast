@@ -311,7 +311,19 @@ export const environment = {
   launchContext: undefined,
   raycastVersion: "1.80.0",
   textSize: "medium",
-  canAccess: () => true,
+  canAccess(feature) {
+    if (typeof feature === "string") return currentCapabilities.has(feature.toLowerCase());
+    if (feature === Clipboard.read || feature === Clipboard.readText || feature === getSelectedText) {
+      return currentCapabilities.has("clipboard_read");
+    }
+    if (feature === Clipboard.copy || feature === Clipboard.clear) return currentCapabilities.has("clipboard_write");
+    if (feature === Clipboard.paste) return currentCapabilities.has("clipboard_paste");
+    if (feature === Clipboard) return ["clipboard_read", "clipboard_write", "clipboard_paste"].some(c => currentCapabilities.has(c));
+    if (feature === getSelectedFinderItems) return currentCapabilities.has("filesystem_read");
+    if (feature === OAuth || feature === OAuth.PKCEClient) return currentCapabilities.has("oauth");
+    if (feature === launchCommand) return currentCapabilities.has("cross_plugin");
+    return feature === LocalStorage || feature === getPreferenceValues;
+  },
 };
 
 function sendToHost(msg) {
@@ -946,12 +958,14 @@ export class Cache {
 }
 
 export async function open(target, application) {
-  const appName =
-    typeof application === "string"
-      ? application
-      : application && typeof application === "object"
-        ? application.path || application.bundleId || application.name
-        : undefined;
+  // The daemon resolves a name or ID against installed apps. Never pass an
+  // application object's executable path, or silently drop a bad selection.
+  const appName = application && typeof application === "object"
+    ? application.bundleId || application.name
+    : application;
+  if (application != null && (typeof appName !== "string" || !appName.trim())) {
+    throw new TypeError("Expected an application name or bundle ID");
+  }
   await hostRequest("system.open", {
     target: String(target),
     application: appName ?? null,
@@ -1075,7 +1089,7 @@ class OAuthPKCEClient {
     const codeVerifier = String(pkce.codeVerifier);
     const codeChallenge = String(pkce.codeChallenge);
     const state = String(pkce.state);
-    const redirectURI = pkce.redirectURI || "aerocast://oauth/callback";
+    const redirectURI = pkce.redirectUri || pkce.redirectURI || "aerocast://oauth/callback";
 
     const req = {
       endpoint: String(options.endpoint || ""),
@@ -1112,8 +1126,13 @@ class OAuthPKCEClient {
       state,
       redirectMethod: this.redirectMethod,
     });
+    if (typeof res.redirectUri !== "string" || !res.redirectUri) {
+      throw new Error("OAuth host did not return the callback URI");
+    }
+    if (typeof request === "object") request.redirectURI = res.redirectUri;
     return {
       authorizationCode: String(res.authorizationCode || ""),
+      redirectURI: res.redirectUri,
     };
   }
 
@@ -2348,10 +2367,11 @@ export const __aerocast_runtime = {
     environment.supportPath = String(cfg.supportPath || "");
     environment.assetsPath = String(cfg.assetsPath || "");
     environment.appearance = String(cfg.appearance || "dark");
-    environment.canAccess = () => true;
   },
 
   configureCommand(cfg) {
+    unmountAllViews();
+    if (cfg.preferences) currentPreferences = { ...cfg.preferences };
     currentSessionId = cfg.sessionId;
     currentCommandId = String(cfg.commandId || "index");
     environment.commandName = currentCommandId;
@@ -2362,7 +2382,9 @@ export const __aerocast_runtime = {
   async mountCommand(sessionId, ComponentFn, launchProps) {
     unmountAllViews();
     currentSessionId = sessionId;
-    const rootEl = createElement(ComponentFn, launchProps);
+    const rootEl = ComponentFn.constructor?.name === "AsyncFunction"
+      ? await ComponentFn(launchProps)
+      : createElement(ComponentFn, launchProps);
     const view = createViewInstance(rootEl);
     viewStack.push(view);
     renderAndEmitView(view, "render_tree");
@@ -2443,9 +2465,10 @@ export const __aerocast_runtime = {
   handleUiIntent(intent) {
     if (!intent || typeof intent !== "object") return;
     const view = activeView();
-    if (!view) return;
+    if (!view || (intent.session_id != null && intent.session_id !== currentSessionId) ||
+        (intent.frame_id != null && intent.frame_id !== view.frameId)) return;
 
-    if (intent.kind === "select_index" && typeof intent.index === "number") {
+    if (intent.kind === "select_index" && Number.isSafeInteger(intent.index)) {
       if (intent.index >= 0 && intent.index < view.itemIds.length) {
         view.selectedIndex = intent.index;
         if (typeof view.onSelectionChange === "function") {
@@ -2453,7 +2476,7 @@ export const __aerocast_runtime = {
         }
         renderAndEmitView(view, "render_tree");
       }
-    } else if (intent.kind === "move_selection" && typeof intent.delta === "number") {
+    } else if (intent.kind === "move_selection" && Number.isSafeInteger(intent.delta)) {
       if (view.itemIds.length > 0) {
         const next = Math.max(
           0,

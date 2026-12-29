@@ -9,19 +9,27 @@
 //!   `.desktop` discovery, zero-shell launcher, `xdg-open`, `wl-copy`/GPUI UI-assisted clipboard)
 //!   and hosts the GPUI overlay (`LayerShell` with automatic `xdg_toplevel` fallback).
 
+#[cfg(target_os = "linux")]
+mod desktop;
 mod expander;
+mod extension_watch;
 mod extensions;
-#[allow(dead_code)] // Tier-2 stdio plugin host scaffold; wired when external stdio plugins are enabled.
-mod stdio_host;
-mod workers;
-mod hotkeys;
 #[cfg(test)]
 mod file_search_tests;
+mod hotkeys;
+#[allow(dead_code)]
+// Tier-2 stdio plugin host scaffold; wired when external stdio plugins are enabled.
+mod stdio_host;
+mod workers;
 use workers::{BrainSender, Workers};
 
 use cast_config::AeroCastConfig;
 use cast_core::{CoreEffect, FrecencyRecord, LauncherState};
-use cast_ipc::{default_socket_path, server::serve_unix};
+use cast_ipc::default_socket_path;
+#[cfg(unix)]
+use cast_ipc::server::serve_unix as serve_ipc;
+#[cfg(windows)]
+use cast_ipc::server::serve_windows as serve_ipc;
 use cast_platform::{OsProfile, PlatformBackend, SimInstant, SimWallTime};
 use cast_plugin_api::{BuiltinPlugin, PluginActionOutcome, PluginId, PluginManifest};
 use cast_plugins_builtin::{SnippetsPlugin, builtins_with_snippets};
@@ -56,9 +64,17 @@ fn error(code: &str, message: &str) -> IpcResponse {
 
 impl BrainHost {
     fn apply_theme(&self) {
+        #[cfg(target_os = "linux")]
+        desktop::apply(self);
         let config = self.state.config();
-        let prefs = config.plugin_overrides.get("builtin.themes")
-            .filter(|_| self.state.plugins().is_active(&PluginId::new("builtin.themes")))
+        let prefs = config
+            .plugin_overrides
+            .get("builtin.themes")
+            .filter(|_| {
+                self.state
+                    .plugins()
+                    .is_active(&PluginId::new("builtin.themes"))
+            })
             .map(|p| &p.preferences);
         self.mailbox.set_theme(&config.general.theme, prefs);
     }
@@ -76,6 +92,7 @@ impl BrainHost {
     }
 
     fn publish_snapshot(&mut self) {
+        self.sync_extension_frames();
         self.sync_search();
         self.workers.sync_ticket(self.state.active_action_ticket());
         let mut snapshot = self.state.snapshot();
@@ -88,7 +105,7 @@ impl BrainHost {
             return;
         };
         let wall = self.now_wall();
-        let results: Vec<_> = self
+        let providers: Vec<_> = self
             .plugins
             .iter()
             .filter(|(id, _)| {
@@ -100,22 +117,44 @@ impl BrainHost {
                             .any(|cmd| cmd.mode == cast_plugin_api::CommandMode::InlineProvider)
                     })
             })
-            .map(|(id, plugin)| {
-                let calculator = matches!(id.as_str(), "builtin.calc" | "builtin.math" | "builtin.calc-history");
-                let mut answer = if calculator && !self.state.config().search.show_calculator {
-                    None
-                } else {
-                    plugin.inline_query(query, wall)
-                };
-                if calculator
-                    && self.state.plugins().is_active(&PluginId::new("builtin.numbers"))
-                    && let Some(answer) = &mut answer
+            .map(|(id, plugin)| (id.clone(), plugin.clone()))
+            .collect();
+        let query = zeroize::Zeroizing::new(query.to_owned());
+        let show_calculator = self.state.config().search.show_calculator;
+        let format_numbers = self
+            .state
+            .plugins()
+            .is_active(&PluginId::new("builtin.numbers"));
+        let Some(mut results) = self.inline_with_budget(move |deadline| {
+            providers
+                .into_iter()
+                .map(|(id, plugin)| {
+                    let calculator = matches!(
+                        id.as_str(),
+                        "builtin.calc" | "builtin.math" | "builtin.calc-history"
+                    );
+                    let answer = if Instant::now() >= deadline || (calculator && !show_calculator) {
+                        None
+                    } else {
+                        plugin.inline_query(&query, wall)
+                    };
+                    (id, answer)
+                })
+                .collect::<Vec<_>>()
+        }) else {
+            return;
+        };
+        if format_numbers {
+            for (id, answer) in &mut results {
+                if matches!(
+                    id.as_str(),
+                    "builtin.calc" | "builtin.math" | "builtin.calc-history"
+                ) && let Some(answer) = answer
                 {
                     cast_plugins_builtin::format_answer(self.state.config(), answer);
                 }
-                (id.clone(), answer)
-            })
-            .collect();
+            }
+        }
         self.state.set_inline_results(ticket, results);
     }
 
@@ -127,9 +166,29 @@ impl BrainHost {
         let now = self.now_monotonic();
         let wall = self.now_wall();
         let previous = self.state.active_root_query().map(|(t, _)| t);
+        // Only a typed Space in the root search can trigger expansion. Programmatic
+        // queries (including deep links) must never read or replace the clipboard.
+        let expand = matches!(&intent, UiIntent::EditQuery {
+            panel: false, insert: Some(text), ..
+        } if text == " ");
         let effects = self.state.handle_intent(intent, now, wall);
         if self.state.active_root_query().map(|(t, _)| t) != previous {
-            self.evaluate_inline_providers();
+            if expand
+                && self
+                    .state
+                    .plugins()
+                    .is_active(&PluginId::new("builtin.snippets"))
+                && let Some((_, query)) = self.state.active_root_query()
+                && let Some(body) = self
+                    .workers
+                    .expander
+                    .launcher_match(query, self.state.snippet_origin())
+            {
+                self.workers.sync_ticket(self.state.active_action_ticket());
+                self.expand_template(body);
+            } else {
+                self.evaluate_inline_providers();
+            }
         }
         self.apply_effects(effects);
         self.publish_snapshot();
@@ -203,6 +262,11 @@ impl BrainHost {
                             "enabled": p.enabled,
                             "active": self.state.plugins().is_active(&p.manifest.id),
                             "authorized": p.is_authorized(),
+                            "password_preferences": if self.state.is_locked() || p.manifest.id.is_builtin() {
+                                Vec::new()
+                            } else {
+                                p.manifest.password_preference_names()
+                            },
                         })
                     })
                     .collect();
@@ -217,23 +281,21 @@ impl BrainHost {
                 if pid.is_builtin() {
                     return error("invalid_plugin", "Built-in plugins do not require grants");
                 }
-                let discovered = self
-                    .workers
-                    .extensions
-                    .get(&pid)
-                    .cloned()
-                    .or_else(|| {
-                        extensions::discover_for_config(self.state.config(), profile)
-                            .into_iter()
-                            .find(|ext| ext.manifest.id == pid)
-                    });
+                let discovered = self.workers.extensions.get(&pid).cloned().or_else(|| {
+                    extensions::discover_for_config(self.state.config(), profile)
+                        .into_iter()
+                        .find(|ext| ext.manifest.id == pid)
+                });
                 let Some(ext) = discovered else {
                     return error("not_found", &format!("Extension '{plugin_id}' not found"));
                 };
                 let cap_hash = ext.manifest.capabilities.canonical_hash();
-                let saved = self.store.lock().unwrap().as_ref().map(|db| {
-                    db.upsert_ext_grant(&plugin_id, &cap_hash, wall.epoch_secs())
-                });
+                let saved = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|db| db.upsert_ext_grant(&plugin_id, &cap_hash, wall.epoch_secs()));
                 match saved {
                     Some(Ok(())) => {}
                     Some(Err(e)) => return error("storage_error", &e.to_string()),
@@ -265,7 +327,13 @@ impl BrainHost {
                 }
                 self.workers.extensions.terminate(&pid);
                 if let Err(msg) = self.reload_catalog_inline() {
-                    return error("reload_failed", &msg);
+                    self.workers.invalidate();
+                    self.state.retire_extension(&pid, now, wall);
+                    self.publish_snapshot();
+                    return error(
+                        "reload_failed",
+                        &format!("Grant revoked; reload failed: {msg}"),
+                    );
                 }
                 IpcResponse::Ok {
                     message: Some(format!("revoked {plugin_id}")),
@@ -279,7 +347,11 @@ impl BrainHost {
                 };
                 match parsed {
                     cast_cli_args::ParsedDeeplink::OAuthCallback { state, code } => {
-                        match self.workers.extensions.complete_oauth_callback(&state, &code) {
+                        match self
+                            .workers
+                            .extensions
+                            .complete_oauth_callback(&state, &code)
+                        {
                             Ok(()) => {
                                 self.state.show_hud("OAuth authorization received");
                                 self.publish_snapshot();
@@ -292,7 +364,7 @@ impl BrainHost {
                         }
                     }
                     cast_cli_args::ParsedDeeplink::OpenSearch { query } => {
-                        self.state.clear_stashed_form();
+                        self.reset_for_deeplink();
                         if !self.state.show(origin, now, wall) {
                             return error("hidden", "Show suppressed");
                         }
@@ -325,7 +397,10 @@ impl BrainHost {
                             .find(|e| e.stable_key == key)
                             .cloned()
                         else {
-                            return error("not_found", &format!("Command '{stable_key}' not found"));
+                            return error(
+                                "not_found",
+                                &format!("Command '{stable_key}' not found"),
+                            );
                         };
                         if !self.state.plugins().is_active(&entry.plugin_id) {
                             return error(
@@ -336,7 +411,11 @@ impl BrainHost {
                         let Some(primary_action) = entry.actions.first() else {
                             return error("unavailable", "Command has no primary action");
                         };
-                        self.state.clear_stashed_form();
+                        let mut details = format!("Deeplink target: {stable_key}");
+                        if let Some(value) = &query {
+                            details.push_str(&format!("\nQuery: {value:?}"));
+                        }
+                        self.reset_for_deeplink();
                         if !self.state.show(origin, now, wall) {
                             return error("hidden", "Show suppressed");
                         }
@@ -349,7 +428,7 @@ impl BrainHost {
                         };
                         self.state.request_confirmation(
                             format!("Run {}?", entry.title),
-                            format!("Deeplink target: {stable_key}"),
+                            details,
                             "Run".into(),
                             primary_action.destructive,
                             pending_effect,
@@ -378,11 +457,30 @@ impl BrainHost {
                             );
                         }
                         let key = cast_protocol::StableCommandKey::new(&plugin_id, &command_id);
+                        let Some(destructive) = self
+                            .state
+                            .catalog_entries()
+                            .find(|e| {
+                                !pid.is_builtin() && e.plugin_id == pid && e.stable_key == key
+                            })
+                            .and_then(|e| e.actions.first())
+                            .map(|a| a.destructive)
+                        else {
+                            return error("not_found", "Unknown extension command");
+                        };
+                        let mut details = format!("Extension: {plugin_id}\nCommand: {command_id}");
+                        for (name, value) in &arguments {
+                            details.push_str(&format!("\n{name:?}: {value:?}"));
+                        }
+                        if let Some(value) = &fallback_text {
+                            details.push_str(&format!("\nFallback: {value:?}"));
+                        }
                         let mut payload = arguments;
                         if let Some(ctx) = launch_context {
+                            details.push_str(&format!("\nContext: {ctx:?}"));
                             payload.insert("__launch_context__".into(), ctx);
                         }
-                        self.state.clear_stashed_form();
+                        self.reset_for_deeplink();
                         if !self.state.show(origin, now, wall) {
                             return error("hidden", "Show suppressed");
                         }
@@ -395,9 +493,9 @@ impl BrainHost {
                         };
                         self.state.request_confirmation(
                             "Run Extension Command?".into(),
-                            format!("Extension: {plugin_id}\nCommand: {command_id}"),
+                            details,
                             "Run".into(),
-                            false,
+                            destructive,
                             pending_effect,
                             now,
                         );
@@ -411,7 +509,7 @@ impl BrainHost {
             }
             IpcRequest::RunCommand { stable_key, args } => {
                 if !args.is_empty() {
-                    return error("unsupported_args", "Command arguments are not supported");
+                    return self.run_extension_args(&stable_key, args, origin);
                 }
                 self.run_command(&stable_key, origin)
             }
@@ -471,6 +569,8 @@ enum CatalogLoad {
 }
 
 pub(crate) struct StagedCatalog {
+    extension_files: Option<extension_watch::Snapshot>,
+    favorites: Option<Vec<String>>,
     pub(crate) state: LauncherState,
     pub(crate) plugins: Providers,
     pub(crate) discovered: Vec<cast_ext_host::DiscoveredExtension>,
@@ -484,10 +584,12 @@ fn stage(
     mode: CatalogLoad,
 ) -> Result<StagedCatalog, String> {
     let discovered = extensions::discover_for_config(&config, backend.profile());
-    let manifests: Vec<PluginManifest> = discovered
-        .iter()
-        .map(|ext| ext.manifest.clone())
-        .collect();
+    let extension_files = config
+        .extensions
+        .auto_reload
+        .then(|| extension_watch::snapshot(&discovered));
+    let manifests: Vec<PluginManifest> =
+        discovered.iter().map(|ext| ext.manifest.clone()).collect();
     let grants = store
         .lock()
         .unwrap()
@@ -507,6 +609,14 @@ fn stage(
     let (state, plugins) =
         index_catalog_with_snippets(config, backend, manifests, &grants, snippets)?;
     Ok(StagedCatalog {
+        extension_files,
+        favorites: store
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(Store::load_favorites)
+            .transpose()
+            .map_err(|e| e.to_string())?,
         state,
         plugins,
         discovered,
@@ -514,6 +624,7 @@ fn stage(
     })
 }
 
+#[cfg(test)]
 fn index_catalog(
     config: AeroCastConfig,
     backend: &Arc<dyn PlatformBackend>,
@@ -538,6 +649,19 @@ fn index_catalog_with_snippets(
     grants: &HashMap<String, [u8; 32]>,
     snippets: SnippetsPlugin,
 ) -> Result<(LauncherState, Providers), String> {
+    for manifest in &manifests {
+        if let Some(overrides) = config.plugin_overrides.get(manifest.id.as_str())
+            && let Some(name) = manifest
+                .password_preference_names()
+                .into_iter()
+                .find(|name| overrides.preferences.contains_key(*name))
+        {
+            return Err(format!(
+                "Remove plaintext password preference {name} for {} from config; use aerocast plugin set-password",
+                manifest.id.as_str()
+            ));
+        }
+    }
     let mut state = LauncherState::new(config.clone(), backend.capabilities());
     let mut plugins = Providers::new();
     let builtins = builtins_with_snippets(backend.clone(), config, snippets);
@@ -549,7 +673,17 @@ fn index_catalog_with_snippets(
     state.configure_plugins(manifests, grants)?;
     plugins.retain(|id, _| state.plugins().is_active(id));
     for (id, plugin) in &plugins {
-        state.set_plugin_entries(id, plugin.root_items(), SimWallTime(0))?;
+        let mut entries = plugin.root_items();
+        if id.as_str() == "builtin.apps" {
+            let excluded = &state.config().search.excluded_apps;
+            entries.retain(|entry| {
+                !entry
+                    .payload
+                    .get("app_id")
+                    .is_some_and(|app| excluded.contains(app))
+            });
+        }
+        state.set_plugin_entries(id, entries, SimWallTime(0))?;
     }
     let active_external_manifests: Vec<PluginManifest> = state
         .plugins()
@@ -562,12 +696,41 @@ fn index_catalog_with_snippets(
         state.set_plugin_entries(&manifest.id, entries, SimWallTime(0))?;
     }
     if let Some(editor) = plugins.get_mut(&PluginId::new("builtin.shortcuts")) {
-        Arc::get_mut(editor).expect("unpublished provider").set_shortcut_targets(
-            &mut state.root_catalog_entries().filter(|e| !e.actions.is_empty())
-                .map(|e| (&e.stable_key, e.title.as_str())),
-        );
+        Arc::get_mut(editor)
+            .expect("unpublished provider")
+            .set_shortcut_targets(
+                &mut state
+                    .root_catalog_entries()
+                    .filter(|e| !e.actions.is_empty())
+                    .map(|e| (&e.stable_key, e.title.as_str())),
+            );
     }
     Ok((state, plugins))
+}
+
+#[test]
+fn excluded_apps_are_absent_from_catalog_and_command_lookup() {
+    let backend: Arc<dyn PlatformBackend> =
+        Arc::new(cast_platform::MockPlatformBackend::with_apps(
+            ["org.hidden", "org.visible"]
+                .map(|id| cast_platform::InstalledApp {
+                    app_id: id.into(),
+                    name: id.into(),
+                    path: format!("/apps/{id}").into(),
+                    keywords: vec![],
+                })
+                .into(),
+        ));
+    let mut cfg = AeroCastConfig::default_for_profile(OsProfile::Macos);
+    cfg.search.excluded_apps = vec!["org.hidden".into()];
+    let (state, _) =
+        index_catalog(cfg, &backend, vec![], &HashMap::new(), CatalogLoad::Startup).unwrap();
+    let keys: Vec<_> = state
+        .catalog_entries()
+        .filter(|e| e.plugin_id.as_str() == "builtin.apps")
+        .map(|e| e.stable_key.as_str())
+        .collect();
+    assert_eq!(keys, ["builtin.apps:org.visible"]);
 }
 
 #[test]
@@ -590,7 +753,14 @@ fn staged_catalog_updates_quicklinks_and_removes_disabled_providers() {
             OsProfile::Macos,
         )
         .unwrap();
-        index_catalog(config, &backend, vec![], &HashMap::new(), CatalogLoad::Reload).unwrap()
+        index_catalog(
+            config,
+            &backend,
+            vec![],
+            &HashMap::new(),
+            CatalogLoad::Reload,
+        )
+        .unwrap()
     };
     let (mut state, first) = make("https://old.example", true);
     let calc = PluginId::new("builtin.calc");
@@ -626,6 +796,15 @@ fn dispatch(
             #[cfg(not(target_os = "linux"))]
             let linux: Option<serde_json::Value> = None;
             let app_count = backend.discover_apps().map(|apps| apps.len()).unwrap_or(0);
+            #[cfg(target_os = "linux")]
+            let desktop = {
+                let mut status = desktop::status();
+                status["hotkeys"] = hotkeys::linux::status().into();
+                status["hotkeys_active"] = hotkeys::linux::active().into();
+                status
+            };
+            #[cfg(not(target_os = "linux"))]
+            let desktop = serde_json::Value::Null;
             let capabilities = backend.capabilities();
             sender.request(move |brain| IpcResponse::Ok {
                 message: None,
@@ -634,7 +813,7 @@ fn dispatch(
                     "capabilities": format!("{capabilities:?}"), "hotkey": brain.state.config().general.hotkey,
                     "command_hotkeys": brain.state.config().hotkeys,
                     "apps_discovered": app_count, "socket": default_socket_path().display().to_string(),
-                    "zero_boot_lazy_plugins": true, "linux": linux,
+                    "zero_boot_lazy_plugins": true, "linux": linux, "desktop": desktop,
                     "clipboard":brain.history_status(),
                 })),
             })
@@ -642,7 +821,10 @@ fn dispatch(
         _ => {
             let origin = if matches!(
                 req,
-                IpcRequest::Show | IpcRequest::Toggle | IpcRequest::OpenDeeplink { .. } | IpcRequest::RunCommand { .. }
+                IpcRequest::Show
+                    | IpcRequest::Toggle
+                    | IpcRequest::OpenDeeplink { .. }
+                    | IpcRequest::RunCommand { .. }
             ) {
                 backend.frontmost_app()
             } else {
@@ -676,10 +858,12 @@ fn main() {
         {
             Arc::new(cast_backend_linux::LinuxBackend::new())
         }
-        #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
+        #[cfg(windows)]
         {
-            Arc::new(cast_platform::MockPlatformBackend::default())
+            Arc::new(cast_backend_windows::WindowsBackend::new())
         }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        compile_error!("AeroCast requires a macOS, Linux, or Windows desktop backend");
     };
 
     let config = load_config(backend.profile()).unwrap_or_else(|e| {
@@ -698,15 +882,17 @@ fn main() {
         }
     };
     let StagedCatalog {
+        extension_files,
+        favorites,
         mut state,
         plugins,
         discovered,
         auto_expand,
     } = staged;
+    if let Some(keys) = favorites {
+        state.set_favorites(keys);
+    }
     if let Some(st) = store.lock().unwrap().as_ref() {
-        if let Ok(keys) = st.load_favorites() {
-            state.set_favorites(keys);
-        }
         if let Ok(raw) = st.load_frecency() {
             let map = raw
                 .into_iter()
@@ -773,14 +959,14 @@ fn main() {
         mailbox: mailbox.clone(),
     };
     brain.workers.extensions.set_discovered(discovered);
+    brain.watch_extensions(extension_files);
     brain.workers.extensions.update_policy(brain.state.config());
-    brain.workers.expander = expander::AutoExpander::from_config(
-        brain.state.config(),
-        backend.profile(),
-        auto_expand,
-    );
+    brain.workers.expander =
+        expander::AutoExpander::from_config(brain.state.config(), backend.profile(), auto_expand);
     brain.apply_theme();
     brain.start_history();
+    #[cfg(target_os = "linux")]
+    hotkeys::linux::start(&brain.state, sender.clone(), backend.clone());
     std::thread::spawn(move || {
         loop {
             let next = brain.script_tick();
@@ -799,7 +985,12 @@ fn main() {
     });
     sender.watch(backend.clone(), mailbox.clone());
     #[cfg(target_os = "macos")]
-    hotkeys::mac::start(&mailbox, sender.clone(), backend.clone(), config.general.hotkey.clone());
+    hotkeys::mac::start(
+        &mailbox,
+        sender.clone(),
+        backend.clone(),
+        config.general.hotkey.clone(),
+    );
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -809,7 +1000,7 @@ fn main() {
             let sock = default_socket_path();
             tracing::info!("AeroCast IPC listening at {}", sock.display());
             if let Err(e) =
-                serve_unix(sock, move |req| dispatch(&sender, &backend, &store, req)).await
+                serve_ipc(sock, move |req| dispatch(&sender, &backend, &store, req)).await
             {
                 tracing::error!("IPC server error: {e}");
             }

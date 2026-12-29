@@ -85,7 +85,7 @@ manifest = {
     "manifest_version": 3,
     "name": "AeroCast Browser",
     "version": "1.0",
-    "permissions": ["nativeMessaging"],
+    "permissions": ["nativeMessaging", "alarms"],
     "optional_permissions": ["tabs", "bookmarks", "history"],
     "incognito": "not_allowed",
     "action": {"default_popup": "popup.html"},

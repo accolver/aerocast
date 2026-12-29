@@ -18,6 +18,7 @@ members = [
     "crates/cast-backend-linux",
     "crates/cast-file-search",
     "crates/cast-backend-macos",
+    "crates/cast-backend-windows",
     "crates/cast-ui",
     "crates/cast-daemon",
     "xtask",
@@ -45,6 +46,7 @@ cast-ipc = { path = "crates/cast-ipc" }
 cast-launch = { path = "crates/cast-launch" }
 cast-backend-linux = { path = "crates/cast-backend-linux" }
 cast-backend-macos = { path = "crates/cast-backend-macos" }
+cast-backend-windows = { path = "crates/cast-backend-windows" }
 cast-ui = { path = "crates/cast-ui" }
 
 # Core / serialization / utilities

@@ -65,10 +65,10 @@ without exposing item contents or app names.
   - **Synthetic paste**: verifies the origin app PID and process start time, then dispatches `Cmd+V` via static AppleScript (`osascript`, requires **Accessibility** permission). If focus changed or permission is missing, falls back cleanly to copy-only (`Copied — press Cmd+V / Ctrl+V`).
 - **Linux X11**:
   - Captures via XFixes `CLIPBOARD` owner notifications with `WM_CLASS` attribution and `TARGETS` checks. Writes use `xclip` (text fallback `xsel`).
-  - **Synthetic paste**: verifies frontmost app identity when available and sends `Ctrl+V` via `xdotool`; falls back to copy-only if `xdotool` is unavailable or focus changed.
+  - **Paste**: copies the item and prompts you to press `Ctrl+V`. AeroCast cannot verify the recipient of simulated keys.
 - **Linux Wayland**:
   - Captures via `ext-data-control` or `wlr-data-control` (first seat). Because Wayland exposes no source app identity, sensitivity markers (including KDE password hints) are enforced. Writes use `wl-copy`.
-  - **Synthetic paste**: sends `Ctrl+V` via `wtype` when available, falling back to copy-only otherwise.
+  - **Paste**: copies the item for manual `Ctrl+V`.
 - **GNOME Wayland**: no clipboard watcher without a private Shell bridge.
 
 Clipboard history never falls back to unacknowledged GPUI clipboard writes or X11

@@ -224,12 +224,118 @@ where
     }
 }
 
-fn make_host(tmp: &TempDir) -> (ExtensionHost, mpsc::Receiver<ExtensionEvent>, Arc<MockBridge>) {
+#[tokio::test]
+async fn default_host_denies_local_code_before_preparing_workers() {
+    let tmp = TempDir::new().unwrap();
+    let mut ext = write_raycast_ext(tmp.path(), "denied", "run", "view", "");
+    let cfg = ExtensionHostConfig::new(tmp.path().join("cache"), tmp.path().join("support"));
+    let (mut host, _rx) = ExtensionHost::new(cfg, Arc::new(MockBridge::default()));
+    for kind in [
+        cast_plugin_api::PluginRuntimeKind::NodeCompat,
+        cast_plugin_api::PluginRuntimeKind::Stdio,
+        cast_plugin_api::PluginRuntimeKind::QuickJs,
+    ] {
+        ext.manifest.runtime = kind;
+        assert!(
+            host.spawn_extension(&ext, BTreeMap::new(), CapabilitySet::default())
+                .await
+                .is_err()
+        );
+        assert!(!tmp.path().join("support").exists());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stdio_uses_requested_binary_and_guest_noise_cannot_extend_deadlines() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let mut ext = write_raycast_ext(tmp.path(), "native", "first", "view", "");
+    ext.manifest.runtime = cast_plugin_api::PluginRuntimeKind::Stdio;
+    let mut second = ext.manifest.commands[0].clone();
+    second.id = "second".into();
+    ext.manifest.commands.push(second);
+    fs::create_dir(ext.root_dir.join("bin")).unwrap();
+    for cmd in ["first", "second"] {
+        let path = ext.root_dir.join("bin").join(cmd);
+        fs::write(
+            &path,
+            format!("#!/bin/sh\necho {cmd} > selected\nwhile :; do echo; sleep 0.05; done\n"),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    for (idle, command) in [(500, 5000), (5000, 500)] {
+        let mut cfg =
+            ExtensionHostConfig::new(tmp.path().join("cache"), tmp.path().join("support"));
+        cfg.allow_unsandboxed_local = true;
+        cfg.max_idle = Duration::from_millis(idle);
+        cfg.command_timeout = Duration::from_millis(command);
+        let (mut host, mut rx) = ExtensionHost::new(cfg, Arc::new(MockBridge::default()));
+        for cmd in ["first", "second"] {
+            host.invoke_command(
+                &ext,
+                SessionId(1),
+                cmd,
+                BTreeMap::new(),
+                None,
+                None,
+                BTreeMap::new(),
+                CapabilitySet::default(),
+            )
+            .await
+            .unwrap();
+            let marker = ext.root_dir.join("selected");
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while fs::read_to_string(&marker).unwrap_or_default().trim() != cmd {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            fs::remove_file(marker).unwrap();
+        }
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            recv_matching(&mut rx, |ev| matches!(ev, ExtensionEvent::Exited { .. })),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn trusted_local_still_rejects_unsupported_runtimes_and_invalid_budgets() {
+    let tmp = TempDir::new().unwrap();
+    let mut ext = write_raycast_ext(tmp.path(), "policy", "run", "view", "");
+    let mut cfg = ExtensionHostConfig::new(tmp.path().join("cache"), tmp.path().join("support"));
+    cfg.allow_unsandboxed_local = true;
+    cfg.memory_limit_mb = 1025;
+    let (mut host, _rx) = ExtensionHost::new(cfg, Arc::new(MockBridge::default()));
+    assert!(matches!(
+        host.spawn_extension(&ext, BTreeMap::new(), CapabilitySet::default())
+            .await,
+        Err(cast_ext_host::HostError::InvalidPolicy)
+    ));
+    ext.manifest.runtime = cast_plugin_api::PluginRuntimeKind::QuickJs;
+    assert!(matches!(
+        host.spawn_extension(&ext, BTreeMap::new(), CapabilitySet::default())
+            .await,
+        Err(cast_ext_host::HostError::UnsupportedRuntime(_))
+    ));
+}
+
+fn make_host(
+    tmp: &TempDir,
+) -> (
+    ExtensionHost,
+    mpsc::Receiver<ExtensionEvent>,
+    Arc<MockBridge>,
+) {
     let bridge = Arc::new(MockBridge::default());
-    let cfg = ExtensionHostConfig::new(
-        tmp.path().join("runtime-cache"),
-        tmp.path().join("support"),
-    );
+    let mut cfg =
+        ExtensionHostConfig::new(tmp.path().join("runtime-cache"), tmp.path().join("support"));
+    cfg.allow_unsandboxed_local = true;
     let (host, rx) = ExtensionHost::new(cfg, Arc::clone(&bridge) as Arc<dyn HostBridge>);
     (host, rx, bridge)
 }
@@ -422,10 +528,9 @@ async fn grid_renders_columns_and_items() {
     let evt = recv_matching(&mut rx, |e| matches!(e, ExtensionEvent::RenderTree { .. })).await;
     match evt {
         ExtensionEvent::RenderTree {
-            view:
-                ViewNode::Grid {
-                    columns, sections, ..
-                },
+            view: ViewNode::Grid {
+                columns, sections, ..
+            },
             ..
         } => {
             assert_eq!(columns, 4);
@@ -585,14 +690,18 @@ async fn no_view_command_clipboard_hud_storage_and_cache() {
         hud,
         ExtensionEvent::ShowHud { ref hud, .. } if hud.message == "Done val-from-ls:from-cache"
     ));
-    let _complete =
-        recv_matching(&mut rx, |e| matches!(e, ExtensionEvent::CommandComplete { .. })).await;
+    let _complete = recv_matching(&mut rx, |e| {
+        matches!(e, ExtensionEvent::CommandComplete { .. })
+    })
+    .await;
     assert_eq!(
         bridge.clipboard().as_deref(),
         Some("val-from-ls:from-cache")
     );
     assert_eq!(
-        bridge.storage_value(ext.manifest.id.as_str(), "k1").as_deref(),
+        bridge
+            .storage_value(ext.manifest.id.as_str(), "k1")
+            .as_deref(),
         Some("val-from-ls")
     );
 }
@@ -683,10 +792,9 @@ async fn use_navigation_push_and_pop_stack() {
     let (detail_frame, pop_action) = match pushed {
         ExtensionEvent::PushView {
             frame_id,
-            view:
-                ViewNode::Detail {
-                    markdown, actions, ..
-                },
+            view: ViewNode::Detail {
+                markdown, actions, ..
+            },
             ..
         } => {
             assert_eq!(markdown, "# Deep View");
@@ -725,6 +833,54 @@ async fn use_navigation_push_and_pop_stack() {
             ..
         } if frame_id == FrameId(root_frame.0)
     ));
+}
+
+#[tokio::test]
+async fn named_application_preserves_target_grants_and_reserved_reveal() {
+    if !NodeCompatRuntimeHost::default().is_available() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let ext = write_raycast_ext(
+        &tmp.path().join("exts"), "open-with", "viewer", "no-view",
+        r#"
+        import { open } from "@raycast/api";
+        export default async function Command({ arguments: args }) {
+          for (const [target, app] of [
+            ["https://denied.example/", "Viewer"],
+            ["https://user@example.org/", "Viewer"],
+            ["file:///etc/passwd", "Viewer"],
+            ["https://example.org/", "__reveal__"],
+            ["https://example.org/", "--args"],
+            [args.denied, "Viewer"],
+            [args.allowed, "Viewer"],
+            ["https://example.org", { name: "Viewer", path: "/apps/Viewer.app", bundleId: "org.example.viewer" }],
+          ]) {
+            try { await open(target, app); } catch {}
+          }
+        }
+        "#,
+    );
+    let (mut host, mut rx, bridge) = make_host(&tmp);
+    let allowed = tmp.path().join("granted");
+    std::fs::create_dir(&allowed).unwrap();
+    let allowed = allowed.canonicalize().unwrap().to_string_lossy().into_owned();
+    let args = BTreeMap::from([
+        ("allowed".into(), allowed.clone()),
+        ("denied".into(), tmp.path().to_string_lossy().into_owned()),
+    ]);
+    let caps = CapabilitySet {
+        network_domains: vec!["example.org".into()],
+        filesystem_read: vec![allowed.clone()],
+        ..Default::default()
+    };
+    host.invoke_command(&ext, SessionId(6), "viewer", args, None, None, BTreeMap::new(), caps)
+        .await.unwrap();
+    recv_matching(&mut rx, |e| matches!(e, ExtensionEvent::CommandComplete { .. })).await;
+    assert_eq!(bridge.state.lock().unwrap().opened, vec![
+        (allowed, Some("Viewer".into())),
+        ("https://example.org/".into(), Some("org.example.viewer".into())),
+    ]);
 }
 
 #[tokio::test]
@@ -914,18 +1070,26 @@ async fn sanitized_env_strips_parent_vars_and_reap_idle_cleans_workers() {
     .await
     .unwrap();
 
-    let _complete =
-        recv_matching(&mut rx, |e| matches!(e, ExtensionEvent::CommandComplete { .. })).await;
+    let _complete = recv_matching(&mut rx, |e| {
+        matches!(e, ExtensionEvent::CommandComplete { .. })
+    })
+    .await;
     assert_eq!(
-        bridge.storage_value(ext.manifest.id.as_str(), "ext_id").as_deref(),
+        bridge
+            .storage_value(ext.manifest.id.as_str(), "ext_id")
+            .as_deref(),
         Some("ext.env-check")
     );
     assert_eq!(
-        bridge.storage_value(ext.manifest.id.as_str(), "has_rt_dir").as_deref(),
+        bridge
+            .storage_value(ext.manifest.id.as_str(), "has_rt_dir")
+            .as_deref(),
         Some("yes")
     );
     assert_eq!(
-        bridge.storage_value(ext.manifest.id.as_str(), "leaked_cargo").as_deref(),
+        bridge
+            .storage_value(ext.manifest.id.as_str(), "leaked_cargo")
+            .as_deref(),
         Some("")
     );
 

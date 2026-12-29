@@ -64,7 +64,84 @@ fn queued_key_edits_compose_without_intervening_snapshots() {
     state.hide(false, NOW);
     state.show(None, NOW, WALL);
     state.handle_intent(edit(Some("stale")), NOW, WALL);
+    assert_eq!(state.active_root_query().unwrap().1, "abc");
+}
+
+#[test]
+fn clear_query_timeout_uses_elapsed_hidden_time_and_a_fresh_ticket() {
+    for (seconds, elapsed_ms, expected) in [
+        (2, 1_999, "文"),
+        (2, 2_000, ""),
+        (2, 2_001, ""),
+        (0, 0, ""),
+        (u64::MAX, 60_000, "文"),
+    ] {
+        let mut state = launcher();
+        state.config.general.clear_query_after_hide_secs = seconds;
+        edit(&mut state, "文");
+        let previous = state.active_root_query().unwrap().0;
+        state.hide(false, SimInstant(5_000));
+        assert!(state.snapshot().active_view.is_none());
+        assert!(state.show(None, SimInstant(5_000 + elapsed_ms), SimWallTime(0)));
+        let (ticket, query) = state.active_root_query().unwrap();
+        assert_ne!(ticket.session, previous.session);
+        assert_ne!(ticket.frame, previous.frame);
+        assert_ne!(ticket.generation, previous.generation);
+        assert_eq!(query, expected, "{seconds}s, {elapsed_ms}ms hidden");
+    }
+}
+
+#[test]
+fn clear_query_timeout_survives_blur_bounce_but_lock_purges_it() {
+    let mut state = launcher();
+    edit(&mut state, "private");
+    state.hide(true, NOW);
+    assert!(!state.show(None, SimInstant(150), WALL));
+    assert!(state.show(None, SimInstant(300), WALL));
+    assert_eq!(state.active_root_query().unwrap().1, "private");
+    state.hide(false, SimInstant(400));
+    state.on_session_locked();
+    state.on_session_unlocked();
+    assert!(state.show(None, SimInstant(500), WALL));
     assert_eq!(state.active_root_query().unwrap().1, "");
+}
+
+#[test]
+fn clear_query_timeout_duplicate_hide_does_not_restart_the_clock() {
+    let mut state = launcher();
+    edit(&mut state, "fresh");
+    state.hide(false, SimInstant(1_000));
+    state.hide(false, SimInstant(29_000));
+    assert!(state.show(None, SimInstant(31_000), WALL));
+    assert_eq!(state.active_root_query().unwrap().1, "");
+}
+
+#[test]
+fn clear_query_timeout_does_not_resume_a_subview_launcher_query() {
+    let mut state = launcher();
+    edit(&mut state, "Search Files");
+    state.push_search(PluginId::new("builtin.scripts"), "Find…".into());
+    assert!(state.active_search().is_some());
+    state.hide(false, NOW);
+    assert!(state.show(None, SimInstant(101), WALL));
+    assert_eq!(state.active_root_query().unwrap().1, "");
+}
+
+#[test]
+fn clear_query_timeout_reranks_the_new_catalog_without_reusing_results() {
+    let mut state = launcher();
+    let pid = PluginId::new("builtin.scripts");
+    state
+        .set_plugin_entries(&pid, vec![entry("Bravo old")], WALL)
+        .unwrap();
+    edit(&mut state, "bravo");
+    state.hide(false, NOW);
+    state
+        .set_plugin_entries(&pid, vec![entry("Alpha"), entry("Bravo new")], WALL)
+        .unwrap();
+    assert!(state.show(None, SimInstant(101), WALL));
+    assert_eq!(first(&state).title, "Bravo new");
+    assert_eq!(state.active_root_query().unwrap().1, "bravo");
 }
 
 fn first(state: &LauncherState) -> ListItem {

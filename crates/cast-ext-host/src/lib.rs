@@ -5,7 +5,7 @@
 //! Provides:
 //! - Safe, bounded, zero-execution extension discovery (`discovery`)
 //! - RFC 7636 OAuth 2.0 PKCE + pure-Rust RFC 6234 SHA-256 + loopback callback listener (`oauth`)
-//! - Sandboxed Node/Bun/Stdio worker supervisor with Unix process-group isolation,
+//! - Opt-in trusted local Node/Bun/Stdio workers (no OS sandbox), with Unix process groups,
 //!   sanitized environment, bounded JSON-RPC framing, and default-deny `CapabilitySet` guard (`host`)
 
 pub mod discovery;

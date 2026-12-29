@@ -1,26 +1,27 @@
 #![forbid(unsafe_code)]
 
-//! Thin CLI (`aerocast`) depending on `cast-cli-args`, `cast-protocol`, `cast-ipc`,
-//! `cast-plugin-api`, and `cast-storage`. Zero Tokio, zero GPUI, zero OS FFI.
+//! AeroCast CLI. Backup validation and persistence are shared with the launcher.
 
-use cast_cli_args::{parse_deeplink, BackupCliAction, Cli, CliCommand, ExitCode, PluginCliAction};
+use cast_cli_args::{
+    BackupCliAction, Cli, CliCommand, ExitCode, PluginCliAction, PluginTemplate, parse_deeplink,
+};
 use cast_ipc::{default_socket_path, send_request_sync};
-use cast_plugin_api::PluginManifest;
+use cast_plugin_api::{PluginManifest, PluginRuntimeKind};
+use cast_plugins_builtin::sync::run_backup;
 use cast_protocol::{IpcRequest, IpcResponse};
-use cast_storage::bundle::{decrypt_bundle, encrypt_bundle, SettingsBundle, BUNDLE_VERSION};
-use cast_storage::Store;
 use clap::Parser;
-use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 const MAX_PLUGIN_COPY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PLUGIN_COPY_DEPTH: usize = 32;
-const MAX_BACKUP_FILE_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_WORKSPACE_FILE_BYTES: u64 = 128 * 1024;
+
+mod install;
+mod password;
 
 fn main() {
     let cli = Cli::parse();
@@ -30,6 +31,25 @@ fn main() {
 
 fn run(cli: Cli) -> ExitCode {
     let config_override = cli.config.clone();
+    if config_override.is_some() && !matches!(&cli.command, CliCommand::Backup { .. }) {
+        eprintln!(
+            "--config selects a backup configuration only. Set AEROCAST_CONFIG when starting the daemon to use another configuration."
+        );
+        return ExitCode::Error;
+    }
+    let inspect = match &cli.command {
+        CliCommand::Plugin {
+            action: PluginCliAction::Inspect { id },
+        } => Some(id.clone()),
+        _ => None,
+    };
+    let human = matches!(
+        &cli.command,
+        CliCommand::Status { json: false }
+            | CliCommand::Plugin {
+                action: PluginCliAction::List { json: false }
+            }
+    );
     let req = match cli.command {
         CliCommand::Toggle => IpcRequest::Toggle,
         CliCommand::Show => IpcRequest::Show,
@@ -47,18 +67,24 @@ fn run(cli: Cli) -> ExitCode {
         }
         CliCommand::Plugin { action } => match action {
             PluginCliAction::List { .. } => IpcRequest::PluginList,
+            PluginCliAction::SetPassword { id, name } => {
+                return match password::set(&id, &name) {
+                    Ok(()) => ExitCode::Ok,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        ExitCode::Error
+                    }
+                };
+            }
             PluginCliAction::Init { name, template } => {
-                return scaffold_plugin(&name, &template);
+                return scaffold_plugin(&name, template);
             }
-            PluginCliAction::Inspect { id } => {
-                println!("Inspecting plugin '{id}' via daemon...");
-                IpcRequest::PluginList
-            }
+            PluginCliAction::Inspect { .. } => IpcRequest::PluginList,
             PluginCliAction::Verify { path } => {
                 return verify_plugin_manifest(&path);
             }
             PluginCliAction::Install { path } => {
-                return install_plugin(&path);
+                return install::run(&path, false);
             }
             PluginCliAction::Remove { id } => {
                 return remove_plugin(&id);
@@ -78,28 +104,56 @@ fn run(cli: Cli) -> ExitCode {
                 IpcRequest::PluginRevoke { plugin_id: id }
             }
             PluginCliAction::Dev { path } => {
-                return dev_plugin(&path);
+                return install::run(&path, true);
             }
         },
         CliCommand::Backup { action } => match action {
             BackupCliAction::Export { path } => {
-                return backup_export(&path, config_override.as_deref());
+                return backup(&path, config_override.as_deref(), true);
             }
             BackupCliAction::Import { path } => {
-                return backup_import(&path, config_override.as_deref());
+                return backup(&path, config_override.as_deref(), false);
             }
         },
     };
 
-    send_ipc_and_print(&req)
+    send_ipc_and_print(&req, inspect.as_deref(), human)
 }
 
-fn send_ipc_and_print(req: &IpcRequest) -> ExitCode {
+fn send_ipc_and_print(req: &IpcRequest, inspect: Option<&str>, human: bool) -> ExitCode {
     let sock = default_socket_path();
     match send_request_sync(&sock, req) {
         Ok(IpcResponse::Ok { message, data }) => {
             if let Some(d) = data {
-                println!("{}", serde_json::to_string_pretty(&d).unwrap_or_default());
+                if let Some(id) = inspect {
+                    let Some(plugin) = d
+                        .as_array()
+                        .and_then(|rows| rows.iter().find(|p| p["id"] == id))
+                    else {
+                        eprintln!("plugin '{id}' not found");
+                        return ExitCode::Error;
+                    };
+                    println!("{plugin:#}");
+                } else if human && let Some(rows) = d.as_array() {
+                    for row in rows {
+                        let status = if row["active"] == true {
+                            "active"
+                        } else {
+                            "inactive"
+                        };
+                        println!(
+                            "{}\t{}\t{status}",
+                            row["id"].as_str().unwrap_or_default(),
+                            row["name"].as_str().unwrap_or_default()
+                        );
+                    }
+                } else if human && let Some(fields) = d.as_object() {
+                    for (key, value) in fields {
+                        println!("{key}: {value}");
+                    }
+                } else {
+                    println!("{d:#}");
+                }
             } else if let Some(m) = message {
                 println!("{m}");
             }
@@ -129,7 +183,9 @@ fn notify_reload_config() {
             eprintln!("warning: daemon reload returned error [{code}]: {message}");
         }
         Err(e) => {
-            eprintln!("note: daemon not reachable for live reload ({e}); changes will apply on next start");
+            eprintln!(
+                "note: daemon not reachable for live reload ({e}); changes will apply on next start"
+            );
         }
     }
 }
@@ -148,31 +204,6 @@ fn config_path(cli_override: Option<&str>) -> Result<PathBuf, String> {
     }
     let home = dirs::home_dir().ok_or_else(|| "cannot determine home directory".to_string())?;
     Ok(home.join(".aerocast.toml"))
-}
-
-fn snippets_path() -> Result<PathBuf, String> {
-    let home = dirs::home_dir().ok_or_else(|| "cannot determine home directory".to_string())?;
-    Ok(home.join(".config/aerocast/snippets.toml"))
-}
-
-fn workspaces_dir() -> Result<PathBuf, String> {
-    let cfg = dirs::config_dir().ok_or_else(|| "cannot determine config directory".to_string())?;
-    Ok(cfg.join("aerocast/workspaces"))
-}
-
-fn store_path() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("Library/Application Support/io.aerocast/store.db")
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("aerocast/store.db")
-    }
 }
 
 fn validate_plugin_id(id: &str) -> Result<(), String> {
@@ -207,12 +238,42 @@ fn safe_install_dir_name(plugin_id: &str) -> Result<String, String> {
     Ok(raw.to_string())
 }
 
+fn unsupported_runtime(name: &str) -> String {
+    format!("unsupported plugin runtime {name:?}; use \"stdio\" or \"node-compat\"")
+}
+
+fn parse_cli_toml(raw: &str) -> Result<PluginManifest, String> {
+    PluginManifest::from_toml_str(raw).map_err(|err| {
+        // Unknown spellings (e.g. "quickjs") fail deserialization before the
+        // runtime enum can be checked. Don't recommend unavailable adapters.
+        if let Ok(table) = raw.parse::<toml::Table>()
+            && let Some(name) = table.get("runtime").and_then(toml::Value::as_str)
+            && !matches!(name, "stdio" | "node-compat" | "builtin")
+        {
+            return unsupported_runtime(name);
+        }
+        err.to_string()
+    })
+}
+
+fn validate_cli_manifest(manifest: PluginManifest) -> Result<PluginManifest, String> {
+    manifest.validate_external().map_err(|e| e.to_string())?;
+    match manifest.runtime {
+        PluginRuntimeKind::Stdio | PluginRuntimeKind::NodeCompat => Ok(manifest),
+        PluginRuntimeKind::Wasm => Err(unsupported_runtime("wasm")),
+        PluginRuntimeKind::QuickJs => Err(unsupported_runtime("quick-js")),
+        PluginRuntimeKind::ThemeOnly => Err(unsupported_runtime("theme-only")),
+        PluginRuntimeKind::Script => Err(unsupported_runtime("script")),
+        PluginRuntimeKind::Builtin => Err(unsupported_runtime("builtin")),
+    }
+}
+
 fn parse_external_manifest_in_dir(dir: &Path) -> Result<PluginManifest, String> {
     let toml_path = dir.join("plugin.toml");
     let pkg_path = dir.join("package.json");
     let manifest = if toml_path.is_file() {
         let raw = fs::read_to_string(&toml_path).map_err(|e| format!("read plugin.toml: {e}"))?;
-        PluginManifest::from_toml_str(&raw).map_err(|e| e.to_string())?
+        parse_cli_toml(&raw)?
     } else if pkg_path.is_file() {
         let raw = fs::read_to_string(&pkg_path).map_err(|e| format!("read package.json: {e}"))?;
         PluginManifest::from_raycast_package_json(&raw).map_err(|e| e.to_string())?
@@ -222,8 +283,7 @@ fn parse_external_manifest_in_dir(dir: &Path) -> Result<PluginManifest, String> 
             dir.display()
         ));
     };
-    manifest.validate_external().map_err(|e| e.to_string())?;
-    Ok(manifest)
+    validate_cli_manifest(manifest)
 }
 
 fn copy_dir_no_symlinks(
@@ -260,8 +320,9 @@ fn copy_dir_no_symlinks(
             if *total_bytes > MAX_PLUGIN_COPY_BYTES {
                 return Err("plugin package exceeds 64 MiB install limit".into());
             }
-            fs::copy(&src_path, &dst_path)
-                .map_err(|e| format!("copy {} -> {}: {e}", src_path.display(), dst_path.display()))?;
+            fs::copy(&src_path, &dst_path).map_err(|e| {
+                format!("copy {} -> {}: {e}", src_path.display(), dst_path.display())
+            })?;
         } else {
             return Err(format!(
                 "refusing to copy special file inside plugin package: {}",
@@ -272,84 +333,23 @@ fn copy_dir_no_symlinks(
     Ok(())
 }
 
-fn install_plugin(path: &str) -> ExitCode {
-    let src = Path::new(path);
-    if !src.is_dir() {
-        eprintln!("plugin source '{}' is not a directory", src.display());
-        return ExitCode::Error;
-    }
-    let src_canon = match fs::canonicalize(src) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("failed to resolve '{}': {e}", src.display());
-            return ExitCode::Error;
-        }
-    };
-    let manifest = match parse_external_manifest_in_dir(&src_canon) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("INVALID plugin manifest: {e}");
-            return ExitCode::Error;
-        }
-    };
-    let dir_name = match safe_install_dir_name(manifest.id.as_str()) {
-        Ok(n) => n,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::Error;
-        }
-    };
-    let root = match plugins_dir() {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::Error;
-        }
-    };
-    if let Err(e) = fs::create_dir_all(&root) {
-        eprintln!("failed to create {}: {e}", root.display());
-        return ExitCode::Error;
-    }
+fn plugin_database_path() -> Result<PathBuf, String> {
+    #[cfg(target_os = "macos")]
+    let path =
+        dirs::home_dir().map(|dir| dir.join("Library/Application Support/io.aerocast/store.db"));
+    #[cfg(not(target_os = "macos"))]
+    let path = dirs::data_local_dir().map(|dir| dir.join("aerocast/store.db"));
+    path.ok_or_else(|| "cannot locate plugin database".into())
+}
 
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let staging = root.join(format!(".{dir_name}.staging.{ts}"));
-    let mut total_bytes = 0u64;
-    if let Err(e) = copy_dir_no_symlinks(&src_canon, &staging, 0, &mut total_bytes) {
-        let _ = fs::remove_dir_all(&staging);
-        eprintln!("plugin install failed: {e}");
-        return ExitCode::Error;
+fn forget_plugin(id: &str) -> Result<(), String> {
+    let path = plugin_database_path()?;
+    if path.try_exists().map_err(|e| e.to_string())? {
+        cast_storage::Store::open(&path)
+            .and_then(|db| db.forget_extension(id))
+            .map_err(|e| e.to_string())?;
     }
-
-    let target = root.join(&dir_name);
-    if let Ok(meta) = fs::symlink_metadata(&target) {
-        let rm = if meta.file_type().is_symlink() || meta.file_type().is_file() {
-            fs::remove_file(&target)
-        } else {
-            fs::remove_dir_all(&target)
-        };
-        if let Err(e) = rm {
-            let _ = fs::remove_dir_all(&staging);
-            eprintln!("failed to replace existing plugin at {}: {e}", target.display());
-            return ExitCode::Error;
-        }
-    }
-
-    if let Err(e) = fs::rename(&staging, &target) {
-        let _ = fs::remove_dir_all(&staging);
-        eprintln!("failed to finalize plugin install at {}: {e}", target.display());
-        return ExitCode::Error;
-    }
-
-    println!(
-        "Installed plugin '{}' into {}",
-        manifest.id.as_str(),
-        target.display()
-    );
-    notify_reload_config();
-    ExitCode::Ok
+    Ok(())
 }
 
 fn remove_plugin(id: &str) -> ExitCode {
@@ -414,6 +414,14 @@ fn remove_plugin(id: &str) -> ExitCode {
             return ExitCode::Error;
         }
     };
+    if canonical_id.strip_prefix("ext.").unwrap_or(&canonical_id) != stripped {
+        eprintln!("plugin directory does not match requested ID");
+        return ExitCode::Error;
+    }
+    if let Err(e) = forget_plugin(&canonical_id) {
+        eprintln!("failed to clear plugin credentials: {e}");
+        return ExitCode::Error;
+    }
     let remove_res = if meta.file_type().is_symlink() || meta.file_type().is_file() {
         fs::remove_file(&target_path)
     } else {
@@ -424,7 +432,10 @@ fn remove_plugin(id: &str) -> ExitCode {
         return ExitCode::Error;
     }
 
-    println!("Removed plugin '{canonical_id}' from {}", target_path.display());
+    println!(
+        "Removed plugin '{canonical_id}' from {}",
+        target_path.display()
+    );
 
     let sock = default_socket_path();
     match send_request_sync(
@@ -445,420 +456,119 @@ fn remove_plugin(id: &str) -> ExitCode {
     ExitCode::Ok
 }
 
-fn dev_plugin(path: &str) -> ExitCode {
-    let src = Path::new(path);
-    if !src.is_dir() {
-        eprintln!("dev extension path '{}' is not a directory", src.display());
-        return ExitCode::Error;
-    }
-    let src_canon = match fs::canonicalize(src) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("failed to resolve '{}': {e}", src.display());
-            return ExitCode::Error;
-        }
-    };
-    let manifest = match parse_external_manifest_in_dir(&src_canon) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("INVALID dev plugin manifest: {e}");
-            return ExitCode::Error;
-        }
-    };
-    let dir_name = match safe_install_dir_name(manifest.id.as_str()) {
-        Ok(n) => n,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::Error;
-        }
-    };
-    let root = match plugins_dir() {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::Error;
-        }
-    };
-    if let Err(e) = fs::create_dir_all(&root) {
-        eprintln!("failed to create {}: {e}", root.display());
-        return ExitCode::Error;
-    }
-
-    let target = root.join(&dir_name);
-    if let Ok(meta) = fs::symlink_metadata(&target) {
-        let rm = if meta.file_type().is_symlink() || meta.file_type().is_file() {
-            fs::remove_file(&target)
-        } else {
-            fs::remove_dir_all(&target)
-        };
-        if let Err(e) = rm {
-            eprintln!("failed to replace existing plugin at {}: {e}", target.display());
-            return ExitCode::Error;
-        }
-    }
-
-    #[cfg(unix)]
+fn read_backup_passphrase() -> Result<Zeroizing<String>, String> {
+    let line = if let Ok(value) = std::env::var("AEROCAST_BACKUP_PASSPHRASE")
+        && !value.is_empty()
     {
-        if let Err(e) = std::os::unix::fs::symlink(&src_canon, &target) {
-            eprintln!("failed to link dev plugin at {}: {e}", target.display());
-            return ExitCode::Error;
+        Zeroizing::new(value)
+    } else if io::stdin().is_terminal() {
+        Zeroizing::new(
+            rpassword::prompt_password("Enter backup passphrase: ")
+                .map_err(|e| format!("failed to read hidden passphrase: {e}"))?,
+        )
+    } else {
+        let mut line = Zeroizing::new(String::with_capacity(4099));
+        io::stdin()
+            .lock()
+            .take(4099)
+            .read_line(&mut line)
+            .map_err(|e| format!("failed to read passphrase from stdin: {e}"))?;
+        if line.ends_with('\n') {
+            line.pop();
+            if line.ends_with('\r') {
+                line.pop();
+            }
         }
-        println!(
-            "Linked dev plugin '{}' -> {}",
-            target.display(),
-            src_canon.display()
-        );
-    }
-    #[cfg(not(unix))]
-    {
-        let mut total_bytes = 0u64;
-        if let Err(e) = copy_dir_no_symlinks(&src_canon, &target, 0, &mut total_bytes) {
-            let _ = fs::remove_dir_all(&target);
-            eprintln!("failed to install dev plugin: {e}");
-            return ExitCode::Error;
-        }
-        println!(
-            "Installed dev plugin '{}' into {}",
-            manifest.id.as_str(),
-            target.display()
-        );
-    }
-
-    notify_reload_config();
-    ExitCode::Ok
-}
-
-fn read_backup_passphrase() -> Result<String, String> {
-    if let Ok(val) = std::env::var("AEROCAST_BACKUP_PASSPHRASE") {
-        if !val.is_empty() {
-            return Ok(val);
-        }
-    }
-    let mut stderr = io::stderr();
-    let _ = write!(stderr, "Enter backup passphrase: ");
-    let _ = stderr.flush();
-    let mut line = String::new();
-    io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .map_err(|e| format!("failed to read passphrase from stdin: {e}"))?;
-    while line.ends_with('\n') || line.ends_with('\r') {
-        line.pop();
+        line
+    };
+    if line.len() > 4096 {
+        return Err("passphrase exceeds 4096 bytes".into());
     }
     if line.is_empty() {
-        return Err("passphrase must not be empty (set AEROCAST_BACKUP_PASSPHRASE or provide via stdin)".into());
+        return Err(
+            "passphrase must not be empty (set AEROCAST_BACKUP_PASSPHRASE or provide via stdin)"
+                .into(),
+        );
     }
     Ok(line)
 }
 
-fn is_safe_workspace_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 80
-        && name.trim() == name
-        && name
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '-'))
+fn backup(path: &str, cli_config: Option<&str>, export: bool) -> ExitCode {
+    let result = (|| {
+        let config = config_path(cli_config)?;
+        let passphrase = read_backup_passphrase()?;
+        run_backup(path, &config, &passphrase, export)
+    })();
+    match result {
+        Ok(summary) => {
+            println!("{summary}");
+            if !export {
+                notify_reload_config();
+            }
+            ExitCode::Ok
+        }
+        Err(err) => {
+            eprintln!(
+                "backup {} failed: {err}",
+                if export { "export" } else { "import" }
+            );
+            ExitCode::Error
+        }
+    }
 }
 
-fn backup_export(out_path: &str, cli_config: Option<&str>) -> ExitCode {
-    let passphrase = match read_backup_passphrase() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("backup export failed: {e}");
-            return ExitCode::Error;
-        }
-    };
-
-    let cfg_path = match config_path(cli_config) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("backup export failed: {e}");
-            return ExitCode::Error;
-        }
-    };
-    let config_toml = if cfg_path.is_file() {
-        match fs::read_to_string(&cfg_path) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                eprintln!("failed to read {}: {e}", cfg_path.display());
-                return ExitCode::Error;
-            }
-        }
-    } else {
-        None
-    };
-
-    let snip_path = match snippets_path() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("backup export failed: {e}");
-            return ExitCode::Error;
-        }
-    };
-    let snippets_toml = if snip_path.is_file() {
-        match fs::read_to_string(&snip_path) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                eprintln!("failed to read {}: {e}", snip_path.display());
-                return ExitCode::Error;
-            }
-        }
-    } else {
-        None
-    };
-
-    let mut workspaces = BTreeMap::new();
-    if let Ok(ws_dir) = workspaces_dir() {
-        if let Ok(entries) = fs::read_dir(&ws_dir) {
-            for entry in entries.take(1024).flatten() {
-                let p = entry.path();
-                let Ok(meta) = fs::symlink_metadata(&p) else {
-                    continue;
-                };
-                if !meta.file_type().is_file() || meta.len() > MAX_WORKSPACE_FILE_BYTES {
-                    continue;
-                }
-                if p.extension().and_then(|e| e.to_str()) != Some("json") {
-                    continue;
-                }
-                let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if !is_safe_workspace_name(stem) {
-                    continue;
-                }
-                if let Ok(content) = fs::read_to_string(&p) {
-                    workspaces.insert(stem.to_string(), content);
-                }
-            }
-        }
-    }
-
-    let db_path = store_path();
-    let favorites = if db_path.is_file() {
-        match Store::open(&db_path).and_then(|store| store.load_favorites()) {
-            Ok(favs) => favs,
-            Err(e) => {
-                eprintln!("warning: could not read favorites from {}: {e}", db_path.display());
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
-    };
-
-    let exported_epoch_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-
-    let bundle = SettingsBundle {
-        version: BUNDLE_VERSION,
-        exported_epoch_secs,
-        config_toml,
-        snippets_toml,
-        favorites,
-        workspaces,
-    };
-
-    let encrypted = match encrypt_bundle(&bundle, &passphrase) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            eprintln!("failed to encrypt backup bundle: {e}");
-            return ExitCode::Error;
-        }
-    };
-
-    let dest = Path::new(out_path);
-    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Err(e) = fs::create_dir_all(parent) {
-            eprintln!("failed to create {}: {e}", parent.display());
-            return ExitCode::Error;
-        }
-    }
-    if let Err(e) = fs::write(dest, &encrypted) {
-        eprintln!("failed to write {}: {e}", dest.display());
-        return ExitCode::Error;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dest, fs::Permissions::from_mode(0o600));
-    }
-
-    println!(
-        "Exported encrypted backup to {} (config={}, snippets={}, workspaces={}, favorites={})",
-        dest.display(),
-        bundle.config_toml.is_some(),
-        bundle.snippets_toml.is_some(),
-        bundle.workspaces.len(),
-        bundle.favorites.len()
-    );
-    ExitCode::Ok
-}
-
-fn backup_import(in_path: &str, cli_config: Option<&str>) -> ExitCode {
-    let passphrase = match read_backup_passphrase() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("backup import failed: {e}");
-            return ExitCode::Error;
-        }
-    };
-
-    let src = Path::new(in_path);
-    let file = match fs::File::open(src) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("failed to open {}: {e}", src.display());
-            return ExitCode::Error;
-        }
-    };
-    let mut bytes = Vec::new();
-    if let Err(e) = file
-        .take(MAX_BACKUP_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-    {
-        eprintln!("failed to read {}: {e}", src.display());
-        return ExitCode::Error;
-    }
-    if bytes.len() as u64 > MAX_BACKUP_FILE_BYTES {
-        eprintln!("backup file exceeds 8 MiB limit");
-        return ExitCode::Error;
-    }
-
-    let bundle = match decrypt_bundle(&bytes, &passphrase) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("failed to decrypt backup bundle: {e}");
-            return ExitCode::Error;
-        }
-    };
-
-    for name in bundle.workspaces.keys() {
-        if !is_safe_workspace_name(name) {
-            eprintln!("refusing to import unsafe workspace name '{name}'");
-            return ExitCode::Error;
-        }
-    }
-
-    if let Some(ref config_toml) = bundle.config_toml {
-        let cfg_path = match config_path(cli_config) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("backup import failed: {e}");
-                return ExitCode::Error;
-            }
-        };
-        if let Some(parent) = cfg_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            if let Err(e) = fs::create_dir_all(parent) {
-                eprintln!("failed to create {}: {e}", parent.display());
-                return ExitCode::Error;
-            }
-        }
-        if let Err(e) = fs::write(&cfg_path, config_toml) {
-            eprintln!("failed to write {}: {e}", cfg_path.display());
-            return ExitCode::Error;
-        }
-    }
-
-    if let Some(ref snippets_toml) = bundle.snippets_toml {
-        let snip_path = match snippets_path() {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("backup import failed: {e}");
-                return ExitCode::Error;
-            }
-        };
-        if let Some(parent) = snip_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            if let Err(e) = fs::create_dir_all(parent) {
-                eprintln!("failed to create {}: {e}", parent.display());
-                return ExitCode::Error;
-            }
-        }
-        if let Err(e) = fs::write(&snip_path, snippets_toml) {
-            eprintln!("failed to write {}: {e}", snip_path.display());
-            return ExitCode::Error;
-        }
-    }
-
-    if !bundle.workspaces.is_empty() {
-        let ws_dir = match workspaces_dir() {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("backup import failed: {e}");
-                return ExitCode::Error;
-            }
-        };
-        if let Err(e) = fs::create_dir_all(&ws_dir) {
-            eprintln!("failed to create {}: {e}", ws_dir.display());
-            return ExitCode::Error;
-        }
-        for (name, content) in &bundle.workspaces {
-            let dest = ws_dir.join(format!("{name}.json"));
-            if let Err(e) = fs::write(&dest, content) {
-                eprintln!("failed to write workspace {}: {e}", dest.display());
-                return ExitCode::Error;
-            }
-        }
-    }
-
-    if !bundle.favorites.is_empty() {
-        let db_path = store_path();
-        match Store::open(&db_path).and_then(|mut store| store.save_favorites(&bundle.favorites)) {
-            Ok(()) => {}
-            Err(e) => {
-                eprintln!("failed to restore favorites to {}: {e}", db_path.display());
-                return ExitCode::Error;
-            }
-        }
-    }
-
-    println!(
-        "Imported backup from {} (config={}, snippets={}, workspaces={}, favorites={})",
-        src.display(),
-        bundle.config_toml.is_some(),
-        bundle.snippets_toml.is_some(),
-        bundle.workspaces.len(),
-        bundle.favorites.len()
-    );
-    notify_reload_config();
-    ExitCode::Ok
-}
-
-fn scaffold_plugin(name: &str, template: &str) -> ExitCode {
+fn scaffold_plugin(name: &str, template: PluginTemplate) -> ExitCode {
     if name.is_empty()
+        || name.len() > 124
         || !name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
-        eprintln!("invalid plugin name '{name}' (use a-z, 0-9, '-', '_')");
+        eprintln!("invalid plugin name '{name}' (use 1–124 ASCII letters, digits, '-', '_')");
         return ExitCode::Error;
     }
-    let runtime = match template {
-        "stdio" => "stdio",
-        "wasm" => "wasm",
-        "ts" | "quickjs" => "quick-js",
-        "theme" => "theme-only",
-        other => {
-            eprintln!("unsupported template '{other}' (expected stdio|wasm|ts|theme)");
-            return ExitCode::Error;
-        }
+    let (runtime, entrypoint, source) = match template {
+        PluginTemplate::Stdio => ("stdio", "bin/main", include_str!("../templates/main.py")),
+        PluginTemplate::Js => (
+            "node-compat",
+            "src/main.js",
+            include_str!("../templates/main.js"),
+        ),
     };
     let dir = Path::new(name);
-    if dir.exists() {
-        eprintln!("directory '{name}' already exists");
-        return ExitCode::Error;
-    }
-    if let Err(e) = fs::create_dir_all(dir) {
-        eprintln!("failed to create directory: {e}");
+    if let Err(e) = fs::create_dir(dir) {
+        eprintln!("failed to create directory '{name}': {e}");
         return ExitCode::Error;
     }
     let manifest = format!(
-        "id = \"ext.{name}\"\nname = \"{name}\"\nversion = \"0.1.0\"\napi_version = 1\nruntime = \"{runtime}\"\ndescription = \"AeroCast plugin\"\n\n[[commands]]\nid = \"main\"\ntitle = \"{name}\"\nmode = \"view\"\n"
+        r#"id = "ext.{name}"
+name = "{name}"
+version = "0.1.0"
+api_version = 1
+runtime = "{runtime}"
+entrypoint = "{entrypoint}"
+description = "AeroCast plugin"
+
+[[commands]]
+id = "main"
+title = "{name}"
+mode = "no-view"
+"#
     );
-    if let Err(e) = fs::write(dir.join("plugin.toml"), manifest) {
-        eprintln!("failed to write plugin.toml: {e}");
+    let entry = dir.join(entrypoint);
+    let write = || -> io::Result<()> {
+        fs::create_dir(entry.parent().expect("template entrypoint has a parent"))?;
+        fs::write(&entry, source)?;
+        #[cfg(unix)]
+        if matches!(template, PluginTemplate::Stdio) {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&entry, fs::Permissions::from_mode(0o755))?;
+        }
+        fs::write(dir.join("plugin.toml"), manifest)
+    };
+    if let Err(e) = write() {
+        let _ = fs::remove_dir_all(dir);
+        eprintln!("failed to scaffold plugin '{name}': {e}");
         return ExitCode::Error;
     }
     println!("Scaffolded AeroCast plugin '{name}' (runtime={runtime}) in ./{name}/plugin.toml");
@@ -872,14 +582,18 @@ fn verify_plugin_manifest(path: &str) -> ExitCode {
     } else {
         p.to_path_buf()
     };
-    let pkg_path = p.join("package.json");
+    let pkg_path = if p.is_file() && p.ends_with("package.json") {
+        p.to_path_buf()
+    } else {
+        p.join("package.json")
+    };
 
     let parsed = if toml_path.exists()
         && toml_path.extension().and_then(|e| e.to_str()) == Some("toml")
     {
         fs::read_to_string(&toml_path)
             .map_err(|e| e.to_string())
-            .and_then(|s| PluginManifest::from_toml_str(&s).map_err(|e| e.to_string()))
+            .and_then(|s| parse_cli_toml(&s))
     } else if pkg_path.exists() {
         fs::read_to_string(&pkg_path)
             .map_err(|e| e.to_string())
@@ -888,10 +602,14 @@ fn verify_plugin_manifest(path: &str) -> ExitCode {
         Err(format!("no plugin.toml or package.json found at {path}"))
     };
 
-    match parsed {
+    match parsed.and_then(validate_cli_manifest) {
         Ok(m) => {
             let cap_hash = m.capabilities.canonical_hash();
-            let hex: String = cap_hash.iter().take(8).map(|b| format!("{b:02x}")).collect();
+            let hex: String = cap_hash
+                .iter()
+                .take(8)
+                .map(|b| format!("{b:02x}"))
+                .collect();
             println!(
                 "VALID plugin '{}' (runtime={:?}, commands={}, cap_hash={}...)",
                 m.id.as_str(),

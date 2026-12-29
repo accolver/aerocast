@@ -1,9 +1,9 @@
-//! Encrypted `.aerocast-backup` settings bundle format (`ACBK\x01`).
+//! Encrypted `.aerocast-backup` settings bundle format (`ACBK\x02`).
 //!
 //! Layout:
-//! - Magic: `b"ACBK\x01"` (5 bytes)
+//! - Magic: `b"ACBK\x02"` (5 bytes); v1 readable for migration
 //! - Salt: 32 random bytes
-//! - Rounds: `u32` little-endian (4 bytes; default `200_000`, accepted range `10_000..=5_000_000`)
+//! - Rounds: `u32` little-endian (v2: Argon2id v19, 64 MiB, 3 passes, 1 lane)
 //! - Nonce: 24 random bytes (`XNonce`)
 //! - Ciphertext: XChaCha20-Poly1305 AEAD ciphertext over UTF-8 JSON with the 65-byte header as AAD.
 
@@ -15,19 +15,20 @@ use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
 pub const BUNDLE_VERSION: u32 = 1;
-const MAGIC: &[u8; 5] = b"ACBK\x01";
+const MAGIC: &[u8; 5] = b"ACBK\x02";
+const LEGACY_MAGIC: &[u8; 5] = b"ACBK\x01";
 const SALT_LEN: usize = 32;
 const ROUNDS_LEN: usize = 4;
 const NONCE_LEN: usize = 24;
 const HEADER_LEN: usize = MAGIC.len() + SALT_LEN + ROUNDS_LEN + NONCE_LEN;
 const TAG_LEN: usize = 16;
-const DEFAULT_ROUNDS: u32 = 200_000;
+const ARGON_PASSES: u32 = 3;
 const MIN_ROUNDS: u32 = 10_000;
 const MAX_ROUNDS: u32 = 5_000_000;
 const MAX_BUNDLE_BYTES: usize = 8 * 1024 * 1024;
 const MIN_PASSPHRASE_CHARS: usize = 8;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsBundle {
     pub version: u32,
     pub exported_epoch_secs: i64,
@@ -37,16 +38,35 @@ pub struct SettingsBundle {
     pub workspaces: BTreeMap<String, String>,
 }
 
-fn derive_bundle_key(salt: &[u8; SALT_LEN], passphrase: &str, rounds: u32) -> Zeroizing<[u8; 32]> {
+impl std::fmt::Debug for SettingsBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SettingsBundle")
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
+}
+
+fn derive_bundle_key(
+    salt: &[u8; SALT_LEN],
+    passphrase: &str,
+) -> Result<Zeroizing<[u8; 32]>, StorageError> {
+    use argon2::{Algorithm, Argon2, Params, Version};
+    let params =
+        Params::new(64 * 1024, ARGON_PASSES, 1, Some(32)).map_err(|_| StorageError::Crypto)?;
+    let mut key = Zeroizing::new([0; 32]);
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(passphrase.as_bytes(), salt, &mut *key)
+        .map_err(|_| StorageError::Crypto)?;
+    Ok(key)
+}
+
+fn legacy_key(salt: &[u8; SALT_LEN], passphrase: &str, rounds: u32) -> Zeroizing<[u8; 32]> {
     let mut seed = Zeroizing::new(Vec::with_capacity(salt.len() + 4 + passphrase.len()));
     seed.extend_from_slice(salt);
     seed.extend_from_slice(&rounds.to_le_bytes());
     seed.extend_from_slice(passphrase.as_bytes());
 
-    let mut key = Zeroizing::new(blake3::derive_key(
-        "aerocast/v1/settings-bundle-kdf",
-        &seed,
-    ));
+    let mut key = Zeroizing::new(blake3::derive_key("aerocast/v1/settings-bundle-kdf", &seed));
 
     let mut step = Zeroizing::new(Vec::with_capacity(salt.len() + 4 + passphrase.len()));
     for round in 0..rounds {
@@ -89,11 +109,11 @@ pub fn encrypt_bundle(bundle: &SettingsBundle, passphrase: &str) -> Result<Vec<u
     let mut header = Vec::with_capacity(HEADER_LEN);
     header.extend_from_slice(MAGIC);
     header.extend_from_slice(&salt);
-    header.extend_from_slice(&DEFAULT_ROUNDS.to_le_bytes());
+    header.extend_from_slice(&ARGON_PASSES.to_le_bytes());
     header.extend_from_slice(&nonce);
     debug_assert_eq!(header.len(), HEADER_LEN);
 
-    let key = derive_bundle_key(&salt, passphrase, DEFAULT_ROUNDS);
+    let key = derive_bundle_key(&salt, passphrase)?;
     let cipher = XChaCha20Poly1305::new((&*key).into());
     let ciphertext = cipher
         .encrypt(
@@ -121,7 +141,8 @@ pub fn decrypt_bundle(bytes: &[u8], passphrase: &str) -> Result<SettingsBundle, 
     if bytes.len() < HEADER_LEN + TAG_LEN {
         return Err(StorageError::InvalidBundle("bundle is truncated".into()));
     }
-    if &bytes[..MAGIC.len()] != MAGIC {
+    let legacy = bytes.starts_with(LEGACY_MAGIC);
+    if !legacy && !bytes.starts_with(MAGIC) {
         return Err(StorageError::InvalidBundle(
             "invalid bundle magic header".into(),
         ));
@@ -142,18 +163,21 @@ pub fn decrypt_bundle(bytes: &[u8], passphrase: &str) -> Result<SettingsBundle, 
         bytes[rounds_start + 2],
         bytes[rounds_start + 3],
     ]);
-    if !(MIN_ROUNDS..=MAX_ROUNDS).contains(&rounds) {
-        return Err(StorageError::InvalidBundle(format!(
-            "bundle KDF rounds {rounds} outside allowed range {MIN_ROUNDS}..={MAX_ROUNDS}"
-        )));
-    }
+    let key = match (legacy, rounds) {
+        (true, MIN_ROUNDS..=MAX_ROUNDS) => legacy_key(&salt, passphrase, rounds),
+        (false, ARGON_PASSES) => derive_bundle_key(&salt, passphrase)?,
+        _ => {
+            return Err(StorageError::InvalidBundle(
+                "invalid bundle KDF rounds".into(),
+            ));
+        }
+    };
 
     let nonce_start = rounds_start + ROUNDS_LEN;
     let nonce = &bytes[nonce_start..HEADER_LEN];
     let header = &bytes[..HEADER_LEN];
     let ciphertext = &bytes[HEADER_LEN..];
 
-    let key = derive_bundle_key(&salt, passphrase, rounds);
     let cipher = XChaCha20Poly1305::new((&*key).into());
     let plaintext = Zeroizing::new(
         cipher
@@ -195,10 +219,25 @@ mod tests {
     }
 
     #[test]
+    fn backup_debug_redacts_contents() {
+        let debug = format!("{:?}", sample_bundle());
+        assert!(!debug.contains("builtin.clipboard"));
+    }
+
+    #[test]
+    fn reads_original_v1_export() {
+        let fixture = include_bytes!("legacy-test.acbk");
+        assert_eq!(
+            decrypt_bundle(fixture, "legacy-pass").unwrap(),
+            sample_bundle()
+        );
+    }
+
+    #[test]
     fn bundle_encrypt_decrypt_roundtrip() {
         let bundle = sample_bundle();
         let encrypted = encrypt_bundle(&bundle, "correct-horse-battery").unwrap();
-        assert!(encrypted.starts_with(MAGIC));
+        assert!(encrypted.starts_with(b"ACBK\x02"));
         assert!(encrypted.len() > HEADER_LEN + TAG_LEN);
 
         // Plaintext config must not appear verbatim in ciphertext

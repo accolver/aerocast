@@ -16,6 +16,74 @@ function flushMicrotasks() {
   return new Promise((r) => queueMicrotask(() => queueMicrotask(r)));
 }
 
+test("bare generic arrow and JSX text starting with parentheses coexist", () => {
+  const js = transformJsxTs("const id = <T>(x: T): T => x; const node = <Box>(ok)</Box>;");
+  assert.match(js, /createElement\(Box, null, "\(ok\)"\)/);
+  assert.equal(Function(js.split("\n").slice(1).join("\n").split("const node")[0] + "return id(42)")(), 42);
+});
+
+test("JSX rejects mismatched or unterminated closing tags", () => {
+  for (const src of ["<List></Grid>", "<><A /></B>", "<List>", "<A></A"]) {
+    assert.throws(() => transformJsx(src), SyntaxError);
+  }
+});
+
+test("JSX ignores comment-only children and preserves expressions ending in line comments", () => {
+  const js = transformJsx("<List>{// note\n}{1 // ok\n}</List>");
+  const el = Function("__aerocast_react", "List", `return ${js.split("\n").slice(1).join("\n")}`)(api, api.List);
+  assert.equal(el.props.children, 1);
+});
+
+test("enum lowering respects literals, comment delimiters and member expressions", () => {
+  const js = transformJsxTs(`
+    const example = "enum Fake { A }";
+    enum Flags { A = Math.max(1, 1 << 2), /* , */ B, Both = A | B, Path = "https://x,y}" }
+  `, "flags.ts");
+  assert.deepEqual(Function(js + "; return [example, Flags.B, Flags[5], Flags.Path]")(),
+    ["enum Fake { A }", 5, "Both", "https://x,y}"]);
+});
+
+test("capability checks reflect grants and fail closed after re-init", () => {
+  const runtime = api.__aerocast_runtime;
+  runtime.init({ capabilities: ["clipboard_read"] });
+  assert.equal(api.environment.canAccess("clipboard_read"), true);
+  assert.equal(api.environment.canAccess(api.Clipboard.readText), true);
+  assert.equal(api.environment.canAccess(api.Clipboard.copy), false);
+  assert.equal(api.environment.canAccess("DARK_MODE_TOGGLE"), false);
+  runtime.init({});
+  assert.equal(api.environment.canAccess("clipboard_read"), false);
+});
+
+test("OAuth token exchange uses the host's bound loopback URI", async () => {
+  const runtime = api.__aerocast_runtime;
+  const redirectUri = "http://127.0.0.1:34567/callback";
+  runtime.setEmitter(msg => runtime.handleHostResponse(msg.request_id, true,
+    msg.op === "oauth.pkce_create" ? { state: "s", codeVerifier: "v", codeChallenge: "c" }
+      : { authorizationCode: "ok", redirectUri }));
+  const client = new api.OAuth.PKCEClient({});
+  const req = await client.authorizationRequest({ endpoint: "https://example.com/" });
+  const result = await client.authorize(req);
+  assert.equal(result.authorizationCode, "ok");
+  assert.equal(req.redirectURI, redirectUri);
+  assert.equal(new URL(req.toURL()).searchParams.get("redirect_uri"), redirectUri);
+});
+
+test("selection ignores stale sessions, frames and fractional indices", async () => {
+  const runtime = api.__aerocast_runtime;
+  const selections = [];
+  let frame;
+  runtime.setEmitter(msg => { frame = msg.frame_id; });
+  await runtime.mountCommand(12, () => api.createElement(api.List,
+    { onSelectionChange: id => selections.push(id) },
+    ...["a", "b"].map(id => api.createElement(api.List.Item, { id, title: id }))), {});
+  const intent = { kind: "select_index", index: 1, session_id: 12, frame_id: frame };
+  for (const change of [{ session_id: 13 }, { frame_id: frame + 1 }, { index: 0.5 }, {}]) {
+    runtime.handleUiIntent({ ...intent, ...change });
+  }
+  assert.deepEqual(selections, ["b"]);
+  runtime.unmountAll();
+});
+
 test("jsx.mjs transforms JSX elements, fragments, spreads, comments, and TS generics", () => {
   const src = `
     import type { ReactNode } from "react";
@@ -60,7 +128,8 @@ test("jsx.mjs transforms JSX elements, fragments, spreads, comments, and TS gene
   assert.match(js, /"Find & run"/);
   assert.doesNotMatch(js, /ignore comment/);
   assert.match(js, /1 < 2 && 3 > 1/);
-  assert.match(js, /const Status = \{ Open: "open", Closed: "closed" \}/);
+  assert.doesNotMatch(js, /\benum Status/);
+  assert.match(js, /["']open["']/);
 });
 
 test("shim.mjs reconciles List, built-in search filtering, Detail pane, Dropdown, and CopyToClipboard", async () => {
@@ -309,7 +378,7 @@ test("shim.mjs Cache persists inside supportPath with capacity eviction and subs
   }
 });
 
-async function runLoaderSubprocess(bin, args, extDir, tsxContent, commandId = "hello") {
+async function runLoaderSubprocess(bin, args, extDir, tsxContent, commandId = "hello", queuedQuery = false) {
   mkdirSync(join(extDir, "src"), { recursive: true });
   const entry = join(extDir, "src", `${commandId}.tsx`);
   writeFileSync(entry, tsxContent, "utf8");
@@ -350,7 +419,9 @@ async function runLoaderSubprocess(bin, args, extDir, tsxContent, commandId = "h
         if (!line) continue;
         const msg = JSON.parse(line);
         received.push(msg);
-        if (msg.method === "render_tree") {
+        if (msg.method === "host_request") {
+          child.stdin.write(JSON.stringify({ method: "host_response", request_id: msg.request_id, ok: true, result: { text: "ready" } }) + "\n");
+        } else if (["render_tree", "command_complete", "error"].includes(msg.method)) {
           child.stdin.write(JSON.stringify({ method: "shutdown" }) + "\n");
         }
       }
@@ -365,7 +436,7 @@ async function runLoaderSubprocess(bin, args, extDir, tsxContent, commandId = "h
       JSON.stringify({
         method: "init",
         plugin_id: "ext.subproc",
-        preferences: { greeting: "Ahoy" },
+        preferences: { greeting: "Ahoy", enabled: "false" },
         capabilities: [],
         support_path: join(extDir, ".support"),
         assets_path: "",
@@ -382,8 +453,45 @@ async function runLoaderSubprocess(bin, args, extDir, tsxContent, commandId = "h
         launch_context: null,
       }) + "\n"
     );
+    if (queuedQuery) child.stdin.write(JSON.stringify({ method: "query_changed", session_id: 1, query: "ready" }) + "\n");
   });
 }
+
+test("loader awaits async views and orders early queries without blocking host responses", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "aerocast-queue-"));
+  try {
+    const { received } = await runLoaderSubprocess(process.execPath, [], dir, `
+      import { List, getSelectedText } from "@raycast/api";
+      export default async function Command() {
+        const text = await getSelectedText();
+        return <List><List.Item title={text}/></List>;
+      }
+    `, "hello", true);
+    assert.deepEqual(received.filter(m => m.method === "render_tree").map(m => m.view.query), ["", "ready"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("loader decodes checkbox preferences and applies command defaults", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "aerocast-prefs-"));
+  try {
+    writeFileSync(join(dir, "package.json"), JSON.stringify({
+      preferences: [{ name: "enabled", type: "checkbox", default: true }],
+      commands: [{ name: "hello", preferences: [{ name: "label", type: "textfield", default: "false" }] }],
+    }));
+    const { received } = await runLoaderSubprocess(process.execPath, [], dir, `
+      import { List, getPreferenceValues } from "@raycast/api";
+      export default function Command() {
+        const p = getPreferenceValues();
+        return <List><List.Item title={JSON.stringify([p.enabled, p.label])}/></List>;
+      }
+    `);
+    assert.equal(received.at(-1).view.sections[0].items[0].title, '[false,"false"]');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("loader.mjs executes a real .tsx Raycast extension end-to-end under Node", async () => {
   const dir = mkdtempSync(join(tmpdir(), "aerocast-node-ext-"));

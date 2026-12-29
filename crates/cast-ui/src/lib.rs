@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 mod clipboard_preview;
 mod form_pickers;
+mod results;
 mod floating;
 mod icons;
 mod markdown;
@@ -147,6 +148,9 @@ impl ConfettiOverlay {
 }
 
 struct MailboxState {
+    waiter: Option<std::task::Waker>,
+    pending_edits: std::collections::HashMap<String, VecDeque<zeroize::Zeroizing<String>>>,
+    pending_focus: VecDeque<usize>,
     theme: theme::Theme,
     revision: u64,
     snapshot: UiSnapshot,
@@ -155,6 +159,74 @@ struct MailboxState {
     activated_copy: Option<ActivatedCopy>,
     confetti_seq: u64,
     confetti_epoch: Option<u64>,
+}
+
+impl MailboxState {
+    fn wake(&mut self) {
+        if let Some(waker) = self.waiter.take() {
+            waker.wake();
+        }
+    }
+
+    fn reconcile_edits(&mut self, next: &mut UiSnapshot) {
+        let same_session = next.visible
+            && next.session_id == self.snapshot.session_id
+            && next.lock_epoch == self.snapshot.lock_epoch
+            && next.action_panel.is_none()
+            && next.confirmation.is_none();
+        let (
+            Some(ViewNode::Form {
+                frame_id: old,
+                fields: previous,
+                ..
+            }),
+            Some(ViewNode::Form {
+                frame_id,
+                fields,
+                focused_index,
+                ..
+            }),
+        ) = (&self.snapshot.active_view, &mut next.active_view)
+        else {
+            self.pending_edits.clear();
+            self.pending_focus.clear();
+            return;
+        };
+        if !same_session || old != frame_id {
+            self.pending_edits.clear();
+            self.pending_focus.clear();
+            return;
+        }
+        if previous
+            .iter()
+            .map(|f| &f.id)
+            .ne(fields.iter().map(|f| &f.id))
+        {
+            self.pending_focus.clear();
+        }
+        if let Some(i) = self.pending_focus.iter().position(|i| i == focused_index) {
+            self.pending_focus.drain(..=i);
+        }
+        if let Some(index) = self.pending_focus.back() {
+            *focused_index = *index;
+        }
+        self.pending_edits.retain(|id, queue| {
+            let Some(field) = fields.iter_mut().find(|f| &f.id == id) else {
+                return false;
+            };
+            // Snapshots can be coalesced. Retire through the first matching echo.
+            if let Some(i) = queue.iter().position(|v| **v == field.value) {
+                queue.drain(..=i);
+            }
+            if let Some(latest) = queue.back() {
+                field.value.zeroize();
+                field.value.push_str(latest);
+                true
+            } else {
+                false
+            }
+        });
+    }
 }
 
 struct ActivatedCopy {
@@ -245,6 +317,8 @@ pub struct UiMailbox {
 
 #[cfg(test)]
 mod snippet_tests;
+#[cfg(test)]
+mod audit_tests;
 
 impl UiMailbox {
     pub fn with_script_editor(
@@ -261,6 +335,9 @@ impl UiMailbox {
         Self {
             script_edit: None,
             latest: Arc::new(Mutex::new(MailboxState {
+                waiter: None,
+                pending_edits: Default::default(),
+                pending_focus: Default::default(),
                 theme: theme::Theme::resolve("dark", None),
                 revision: 0,
                 snapshot: initial,
@@ -288,6 +365,7 @@ impl UiMailbox {
                     clear_private_text(&mut snap);
                     return;
                 }
+                state.reconcile_edits(&mut snap);
                 clear_private_text(&mut state.snapshot);
                 if snap.lock_epoch > epoch {
                     state.clipboard.drain(..).for_each(|mut s| s.zeroize());
@@ -301,6 +379,8 @@ impl UiMailbox {
                     return;
                 }
                 state.purged = true;
+                state.pending_edits.clear();
+                state.pending_focus.clear();
                 clear_private_text(&mut state.snapshot);
                 state.snapshot = UiSnapshot::hidden(lock_epoch);
                 state.clipboard.drain(..).for_each(|mut s| s.zeroize());
@@ -312,6 +392,7 @@ impl UiMailbox {
                     text.zeroize();
                 } else {
                     state.clipboard.push_back(text);
+                    state.wake();
                 }
                 return;
             }
@@ -325,6 +406,7 @@ impl UiMailbox {
         }
         state.activated_copy = None;
         state.revision = state.revision.wrapping_add(1);
+        state.wake();
     }
 
     /// A focused write is revoked by any snapshot change. The callback reports
@@ -348,6 +430,7 @@ impl UiMailbox {
         state.activated_copy = Some(ActivatedCopy {
             text, cancelled: Box::new(cancelled), submitted: Box::new(submitted),
         });
+        state.wake();
         true
     }
 
@@ -385,8 +468,128 @@ impl UiMailbox {
         }
     }
 
+    // A key may arrive between an optimistic focus/edit and GPUI's next render.
+    fn sync_form_input(&self, painted: &mut UiSnapshot) {
+        let Some(ViewNode::Form {
+            frame_id,
+            fields,
+            focused_index,
+            ..
+        }) = &mut painted.active_view
+        else {
+            return;
+        };
+        let state = self.latest.lock().expect("mailbox lock");
+        if state.snapshot.session_id == painted.session_id
+            && state.snapshot.lock_epoch == painted.lock_epoch
+            && let Some(ViewNode::Form {
+                frame_id: current,
+                fields: latest,
+                focused_index: focus,
+                ..
+            }) = &state.snapshot.active_view
+            && current == frame_id
+            && let Some(new) = latest.get(*focus)
+            && let Some(index) = fields.iter().position(|f| f.id == new.id)
+        {
+            *focused_index = index;
+            let field = &mut fields[index];
+            if field.value != new.value {
+                field.value.zeroize();
+                field.value.push_str(&new.value);
+            }
+        }
+    }
+
     pub fn emit(&self, intent: UiIntent) {
+        if let UiIntent::FormEditField {
+            session_id,
+            frame_id,
+            ..
+        }
+        | UiIntent::FormMoveFocus {
+            session_id,
+            frame_id,
+            ..
+        }
+        | UiIntent::FormFocusField {
+            session_id,
+            frame_id,
+            ..
+        } = &intent
+        {
+            let mut state = self.latest.lock().expect("mailbox lock");
+            let snap = &mut state.snapshot;
+            if snap.visible
+                && snap.session_id == Some(*session_id)
+                && snap.action_panel.is_none()
+                && snap.confirmation.is_none()
+                && let Some(ViewNode::Form {
+                    frame_id: current,
+                    fields,
+                    focused_index,
+                    ..
+                }) = &mut snap.active_view
+                && current == frame_id
+                && !fields.is_empty()
+            {
+                if let UiIntent::FormEditField {
+                    field_id, value, ..
+                } = &intent
+                {
+                    if let Some(field) = fields.iter_mut().find(|f| &f.id == field_id) {
+                        field.value.zeroize();
+                        field.value.push_str(value);
+                        let edits = state.pending_edits.entry(field_id.clone()).or_default();
+                        if edits.len() >= 32 {
+                            edits.pop_front();
+                        }
+                        edits.push_back(zeroize::Zeroizing::new(value.clone()));
+                    }
+                } else {
+                    let index = match &intent {
+                        UiIntent::FormFocusField { index, .. } if *index < fields.len() => *index,
+                        UiIntent::FormMoveFocus { delta, .. } => (*focused_index as i64
+                            + i64::from(*delta))
+                        .rem_euclid(fields.len() as i64)
+                            as usize,
+                        _ => *focused_index,
+                    };
+                    if *focused_index != index {
+                        *focused_index = index;
+                        if state.pending_focus.len() >= 32 {
+                            state.pending_focus.pop_front();
+                        }
+                        state.pending_focus.push_back(index);
+                    }
+                }
+                state.revision = state.revision.wrapping_add(1);
+                state.wake();
+            }
+        }
         (self.intent_tx)(intent);
+    }
+
+    async fn wait_for_work(&self, revision: u64, timer: Option<impl Future<Output = ()>>) {
+        let mut timer = std::pin::pin!(timer);
+        std::future::poll_fn(|cx| {
+            use std::task::Poll;
+            let mut state = self.latest.lock().expect("mailbox lock");
+            if state.revision != revision
+                || !state.clipboard.is_empty()
+                || state.activated_copy.is_some()
+                || timer
+                    .as_mut()
+                    .as_pin_mut()
+                    .is_some_and(|t| t.poll(cx).is_ready())
+            {
+                state.waiter = None;
+                return Poll::Ready(());
+            }
+            state.waiter = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await
     }
 }
 
@@ -476,7 +679,7 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
         let (initial_gen, initial_snap) = mailbox.read_latest();
         let mb_poll = mailbox.clone();
 
-        // App-level 16ms mailbox watcher stays alive even when the Linux overlay window is closed.
+        // The mailbox also wakes the application when Linux has no window.
         cx.spawn(async move |cx: &mut AsyncApp| {
             let mut layer_shell_supported =
                 cfg!(all(target_os = "linux", feature = "linux-wayland"));
@@ -499,8 +702,36 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
             let mut was_visible = initial_snap.visible;
             drop(initial_snap);
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
+                let delay = open_win.and_then(|handle| {
+                    cx.update(|cx| {
+                        handle
+                            .update(cx, |view, _, _| {
+                                if !view.snapshot.visible {
+                                    None
+                                } else if view.confetti.is_some() {
+                                    Some(Duration::from_millis(16))
+                                } else if matches!(
+                                    view.snapshot.active_view,
+                                    Some(
+                                        ViewNode::List { .. }
+                                            | ViewNode::Grid { .. }
+                                            | ViewNode::Form { .. }
+                                    )
+                                ) {
+                                    Some(Duration::from_millis(
+                                        530 - (view.cursor_epoch.elapsed().as_millis() % 530)
+                                            as u64,
+                                    ))
+                                } else {
+                                    None
+                                }
+                            })
+                            .ok()
+                            .flatten()
+                    })
+                });
+                mb_poll
+                    .wait_for_work(last_gen, delay.map(|d| cx.background_executor().timer(d)))
                     .await;
 
                 // Drain UI-assisted clipboard writes BEFORE closing any Wayland surface so the
@@ -534,30 +765,7 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                         if let Some(handle) = open_win {
                             let updated = cx.update(|cx| {
                                 handle.update(cx, |view, window, cx| {
-                                    if next_snap.lock_epoch != view.snapshot.lock_epoch {
-                                        view.preview_image.purge(window);
-                                    }
-                                    let prev_frame = view.active_frame_id();
-                                    let next_frame = match &next_snap.active_view {
-                                        Some(ViewNode::List { frame_id, .. })
-                                        | Some(ViewNode::Grid { frame_id, .. })
-                                        | Some(ViewNode::Detail { frame_id, .. })
-                                        | Some(ViewNode::Form { frame_id, .. }) => Some(*frame_id),
-                                        None => None,
-                                    };
-                                    if !next_snap.visible
-                                        || next_snap.lock_epoch != view.snapshot.lock_epoch
-                                        || next_snap.session_id != view.snapshot.session_id
-                                        || prev_frame != next_frame
-                                        || next_snap.action_panel.is_some()
-                                        || next_snap.confirmation.is_some()
-                                    {
-                                        view.open_calendar = None;
-                                        view.app_menu = None;
-                                    }
-                                    clear_private_text(&mut view.snapshot);
-                                    view.snapshot = next_snap.clone();
-                                    view.sync_confetti(confetti_seq, confetti_epoch);
+                                    view.apply_snapshot(next_snap.clone(), window, confetti_seq, confetti_epoch);
                                     if !was_visible {
                                         window.activate_window();
                                         view.focus_handle.focus(window, cx);
@@ -602,60 +810,7 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                     if let Some(handle) = open_win {
                         cx.update(|cx| {
                             let _ = handle.update(cx, |view, window, cx| {
-                                if next_snap.lock_epoch > view.snapshot.lock_epoch {
-                                    view.icons.purge(window);
-                                    view.preview_image.purge(window);
-                                    view.confetti = None;
-                                }
-                                if !next_snap.visible {
-                                    view.has_been_active = false;
-                                    view.last_shown_at = None;
-                                    view.preview_image.purge(window);
-                                    view.confetti = None;
-                                }
-                                let prev_frame = view.active_frame_id();
-                                let next_frame = match &next_snap.active_view {
-                                    Some(ViewNode::List { frame_id, .. })
-                                    | Some(ViewNode::Grid { frame_id, .. })
-                                    | Some(ViewNode::Detail { frame_id, .. })
-                                    | Some(ViewNode::Form { frame_id, .. }) => Some(*frame_id),
-                                    None => None,
-                                };
-                                let has_filter = matches!(
-                                    &next_snap.active_view,
-                                    Some(
-                                        ViewNode::List {
-                                            filter: Some(_), ..
-                                        } | ViewNode::Grid {
-                                            filter: Some(_), ..
-                                        }
-                                    )
-                                );
-                                if !next_snap.visible
-                                    || next_snap.lock_epoch != view.snapshot.lock_epoch
-                                    || next_snap.session_id != view.snapshot.session_id
-                                    || next_snap.action_panel.is_some()
-                                    || next_snap.confirmation.is_some()
-                                    || prev_frame != next_frame
-                                    || !has_filter
-                                {
-                                    view.filter_menu_open = false;
-                                }
-                                if !next_snap.visible
-                                    || next_snap.lock_epoch != view.snapshot.lock_epoch
-                                    || next_snap.session_id != view.snapshot.session_id
-                                    || next_snap.action_panel.is_some()
-                                    || next_snap.confirmation.is_some()
-                                    || prev_frame != next_frame
-                                {
-                                    view.open_calendar = None;
-                                    view.app_menu = None;
-                                    view.list_scroll_accum = 0.0;
-                                }
-                                clear_private_text(&mut view.snapshot);
-                                view.snapshot = next_snap;
-                                view.sync_confetti(confetti_seq, confetti_epoch);
-                                view.reset_cursor();
+                                view.apply_snapshot(next_snap, window, confetti_seq, confetti_epoch);
                                 cx.notify();
                                 if now_visible && !was_visible {
                                     view.has_been_active = false;
@@ -790,7 +945,7 @@ fn build_launcher_view(
 
     cx.new(|cx| {
         if overlay_opts.dismiss_on_blur {
-            cx.observe_window_activation(window, |view: &mut LauncherView, window, _cx| {
+            cx.observe_window_activation(window, |view: &mut LauncherView, window, cx| {
                 let active = window.is_window_active();
                 tracing::debug!(
                     active,
@@ -801,10 +956,28 @@ fn build_launcher_view(
                 if active {
                     view.has_been_active = true;
                 } else if view.has_been_active && view.snapshot.visible {
-                    let within_show_grace = view
-                        .last_shown_at
-                        .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
-                    if !within_show_grace {
+                    let shown = view.last_shown_at;
+                    if let Some(delay) =
+                        shown.and_then(|t| Duration::from_millis(250).checked_sub(t.elapsed()))
+                    {
+                        cx.spawn_in(window, async move |weak, cx| {
+                            cx.background_executor().timer(delay).await;
+                            let _ = cx.update(|window, cx| {
+                                let _ = weak.update(cx, |view, _| {
+                                    if view.snapshot.visible
+                                        && view.last_shown_at == shown
+                                        && view.has_been_active
+                                        && !window.is_window_active()
+                                    {
+                                        view.has_been_active = false;
+                                        view.mailbox.emit(UiIntent::BlurHide);
+                                    }
+                                });
+                            });
+                        })
+                        .detach();
+                    } else {
+                        view.has_been_active = false;
                         view.mailbox.emit(UiIntent::BlurHide);
                     }
                 }
@@ -824,6 +997,8 @@ fn build_launcher_view(
             has_been_active: initially_visible && window.is_window_active(),
             last_shown_at: initially_visible.then(Instant::now),
             icons: icons::IconCache::default(),
+            scroll: results::Scroll::default(),
+            list_scroll_accum: 0.0,
             preview_image: clipboard_preview::PreviewImageCache::default(),
             app_menu: None,
             filter_menu_open: false,
@@ -832,7 +1007,6 @@ fn build_launcher_view(
             last_confetti_seq: confetti_seq,
             cursor_epoch: Instant::now(),
             cursor_visible: true,
-            list_scroll_accum: 0.0,
         }
     })
 }
@@ -844,6 +1018,8 @@ struct LauncherView {
     has_been_active: bool,
     last_shown_at: Option<Instant>,
     icons: icons::IconCache,
+    scroll: results::Scroll,
+    list_scroll_accum: f32,
     preview_image: clipboard_preview::PreviewImageCache,
     app_menu: Option<floating::Menu>,
     filter_menu_open: bool,
@@ -852,10 +1028,113 @@ struct LauncherView {
     last_confetti_seq: u64,
     cursor_epoch: Instant,
     cursor_visible: bool,
-    list_scroll_accum: f32,
 }
 
 impl LauncherView {
+    fn apply_snapshot(
+        &mut self,
+        next_snap: UiSnapshot,
+        window: &mut Window,
+        confetti_seq: u64,
+        confetti_epoch: Option<u64>,
+    ) {
+        if next_snap.lock_epoch > self.snapshot.lock_epoch {
+            self.icons.purge(window);
+            self.preview_image.purge(window);
+            self.confetti = None;
+        }
+        if !next_snap.visible {
+            self.has_been_active = false;
+            self.last_shown_at = None;
+            self.preview_image.purge(window);
+            self.confetti = None;
+        }
+        let prev_frame = self.active_frame_id();
+        let next_frame = match &next_snap.active_view {
+            Some(ViewNode::List { frame_id, .. })
+            | Some(ViewNode::Grid { frame_id, .. })
+            | Some(ViewNode::Detail { frame_id, .. })
+            | Some(ViewNode::Form { frame_id, .. }) => Some(*frame_id),
+            None => None,
+        };
+        let has_filter = matches!(
+            &next_snap.active_view,
+            Some(
+                ViewNode::List {
+                    filter: Some(_),
+                    ..
+                } | ViewNode::Grid {
+                    filter: Some(_),
+                    ..
+                }
+            )
+        );
+        let reset_frame = !next_snap.visible
+            || prev_frame != next_frame
+            || next_snap.session_id != self.snapshot.session_id
+            || next_snap.lock_epoch != self.snapshot.lock_epoch;
+        if reset_frame {
+            self.scroll = results::Scroll::default();
+        }
+        let dismiss_menus =
+            reset_frame || next_snap.action_panel.is_some() || next_snap.confirmation.is_some();
+        if dismiss_menus || !has_filter {
+            self.filter_menu_open = false;
+        }
+        if dismiss_menus {
+            self.open_calendar = None;
+            self.app_menu = None;
+            self.list_scroll_accum = 0.0;
+        }
+        clear_private_text(&mut self.snapshot);
+        self.snapshot = next_snap;
+        self.sync_confetti(confetti_seq, confetti_epoch);
+        self.reset_cursor();
+    }
+
+    fn on_list_scroll(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Rows handle the gesture before the virtual viewport's native scroll:
+        // selection drives the viewport, never two independent offsets.
+        cx.stop_propagation();
+        if self.app_menu.is_some()
+            || self.filter_menu_open
+            || self.snapshot.action_panel.is_some()
+            || self.snapshot.confirmation.is_some()
+        {
+            return;
+        }
+        let Some(ViewNode::List {
+            frame_id,
+            view_gen,
+            sections,
+            selected_index,
+            ..
+        }) = &self.snapshot.active_view
+        else {
+            return;
+        };
+        if ev.touch_phase == TouchPhase::Started {
+            self.list_scroll_accum = 0.0;
+        }
+        let delta_y = ev.delta.pixel_delta(window.line_height()).y.into();
+        let steps = accumulate_list_scroll(&mut self.list_scroll_accum, delta_y);
+        if steps == 0 {
+            return;
+        }
+        let len = sections.iter().map(|s| s.items.len()).sum();
+        if let (Some(session_id), Some(index)) = (
+            self.snapshot.session_id,
+            apply_list_scroll_index(*selected_index, len, steps),
+        ) {
+            self.mailbox.emit(UiIntent::SelectIndex {
+                session_id,
+                frame_id: *frame_id,
+                view_gen: *view_gen,
+                index,
+            });
+        }
+    }
+
     fn reset_cursor(&mut self) {
         self.cursor_epoch = Instant::now();
         self.cursor_visible = true;
@@ -1053,6 +1332,10 @@ impl LauncherView {
         }
 
         // 3b. Native Form view takes keyboard ownership before List/Grid shortcuts
+        if key == "tab" && self.open_calendar.take().is_some() {
+            _cx.notify();
+        }
+        self.mailbox.sync_form_input(&mut self.snapshot);
         if let Some(ViewNode::Form {
             frame_id,
             fields,
@@ -1405,7 +1688,6 @@ impl LauncherView {
         }) = &self.snapshot.active_view
         {
             let cols = (*columns).clamp(2, 8) as i32;
-            let flat_items: Vec<&ListItem> = sections.iter().flat_map(|s| s.items.iter()).collect();
             match key {
                 "right" => self.mailbox.emit(UiIntent::MoveSelection {
                     session_id,
@@ -1444,7 +1726,7 @@ impl LauncherView {
                     delta: -cols,
                 }),
                 "enter" => {
-                    if let Some(item) = selected_index.and_then(|i| flat_items.get(i)) {
+                    if let Some(item) = selected_index.and_then(|i| results::item_at(sections, i)) {
                         let action_idx = if mod_pressed && mods.shift {
                             2
                         } else {
@@ -1482,7 +1764,7 @@ impl LauncherView {
                         mods.shift,
                         cfg!(target_os = "macos"),
                     ) {
-                        if let Some(item) = flat_items.get(idx) {
+                        if let Some(item) = results::item_at(sections, idx) {
                             if let Some(action) = item.actions.first() {
                                 self.mailbox.emit(UiIntent::SelectIndex {
                                     session_id,
@@ -1519,7 +1801,6 @@ impl LauncherView {
             ..
         }) = &self.snapshot.active_view
         {
-            let flat_items: Vec<&ListItem> = sections.iter().flat_map(|s| s.items.iter()).collect();
             match key {
                 "down" => self.mailbox.emit(UiIntent::MoveSelection {
                     session_id,
@@ -1546,7 +1827,7 @@ impl LauncherView {
                     delta: -1,
                 }),
                 "enter" => {
-                    if let Some(item) = selected_index.and_then(|i| flat_items.get(i)) {
+                    if let Some(item) = selected_index.and_then(|i| results::item_at(sections, i)) {
                         let action_idx = if mod_pressed && mods.shift {
                             2
                         } else {
@@ -1566,7 +1847,7 @@ impl LauncherView {
                                 action_id: action.id.clone(),
                             });
                         }
-                    } else if flat_items.is_empty() && !mod_pressed {
+                    } else if !mod_pressed && sections.iter().all(|s| s.items.is_empty()) {
                         self.mailbox.emit(UiIntent::SubmitCurrentPath {
                             session_id,
                             frame_id: *frame_id,
@@ -1575,7 +1856,7 @@ impl LauncherView {
                     }
                 }
                 "tab" => {
-                    if let Some(item) = selected_index.and_then(|i| flat_items.get(i)) {
+                    if let Some(item) = selected_index.and_then(|i| results::item_at(sections, i)) {
                         self.mailbox.emit(UiIntent::AutocompleteSelection {
                             session_id,
                             frame_id: *frame_id,
@@ -1600,7 +1881,7 @@ impl LauncherView {
                         mods.shift,
                         cfg!(target_os = "macos"),
                     ) {
-                        if let Some(item) = flat_items.get(idx) {
+                        if let Some(item) = results::item_at(sections, idx) {
                             if let Some(action) = item.actions.first() {
                                 self.mailbox.emit(UiIntent::SelectIndex {
                                     session_id,
@@ -1752,19 +2033,20 @@ impl Render for LauncherView {
         let session_id = self.snapshot.session_id;
         let content = match &self.snapshot.active_view {
             Some(ViewNode::List {
-                frame_id,
-                view_gen,
                 search_placeholder,
                 query,
                 sections,
                 selected_index,
                 empty_state,
+                is_loading,
                 detail_pane,
                 filter,
                 ..
             }) => {
-                let items: Vec<&ListItem> = sections.iter().flat_map(|s| s.items.iter()).collect();
-                let search_focused = menu_closed && self.snapshot.action_panel.is_none()
+                let layout = results::Layout::new(sections, 1, *selected_index);
+                self.scroll.follow(*selected_index, layout.selected);
+                let search_focused = menu_closed
+                    && self.snapshot.action_panel.is_none()
                     && self.snapshot.confirmation.is_none();
                 let search_display = render_editable_text(
                     query,
@@ -1777,49 +2059,12 @@ impl Render for LauncherView {
                     18.0,
                 );
 
-                let scroll_frame = *frame_id;
-                let scroll_vgen = *view_gen;
-                let scroll_total = items.len();
-                let scroll_selected = *selected_index;
                 let mut list_col = div()
                     .id("list-scroll")
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .p(px(8.0))
-                    .on_scroll(cx.listener(
-                        move |view, ev: &ScrollEvent, window, _cx| {
-                            if scroll_total == 0
-                                || view.app_menu.is_some()
-                                || view.filter_menu_open
-                                || view.snapshot.action_panel.is_some()
-                                || view.snapshot.confirmation.is_some()
-                            {
-                                return;
-                            }
-                            if ev.touch_phase == TouchPhase::Started {
-                                view.list_scroll_accum = 0.0;
-                            }
-                            let delta_y: f32 =
-                                ev.delta.pixel_delta(window.line_height()).y.into();
-                            let steps =
-                                accumulate_list_scroll(&mut view.list_scroll_accum, delta_y);
-                            if let (Some(sid), Some(next)) = (
-                                view.snapshot.session_id,
-                                apply_list_scroll_index(scroll_selected, scroll_total, steps),
-                            ) {
-                                view.mailbox.emit(UiIntent::SelectIndex {
-                                    session_id: sid,
-                                    frame_id: scroll_frame,
-                                    view_gen: scroll_vgen,
-                                    index: next,
-                                });
-                            }
-                        },
-                    ));
-                if items.is_empty() {
-                    if let Some(empty) = empty_state {
+                    .flex_1().flex().flex_col().gap(px(2.0)).p(px(8.0))
+                    .on_scroll(cx.listener(Self::on_list_scroll));
+                if layout.rows == 0 {
+                    if !*is_loading && let Some(empty) = empty_state {
                         list_col = list_col.items_center().justify_center().child(
                             div()
                                 .flex()
@@ -1840,162 +2085,174 @@ impl Render for LauncherView {
                         );
                     }
                 } else {
-                    let mut flat: Vec<(usize, Option<&str>, Option<&str>, &ListItem)> = Vec::new();
-                    for sec in sections {
-                        let sec_title = sec.title.as_deref();
-                        for (i, item) in sec.items.iter().enumerate() {
-                            let is_first = (i == 0).then_some(sec_title).flatten();
-                            flat.push((flat.len(), is_first, sec_title, item));
-                        }
-                    }
-                    let has_titled_section = sections.iter().any(|s| s.title.is_some());
-                    let visible_rows = theme.visible_rows(has_titled_section);
-                    let sel = selected_index.unwrap_or(0);
-                    let start = sel.saturating_sub(visible_rows / 2);
-                    let end = (start + visible_rows).min(flat.len());
-                    let start = end.saturating_sub(visible_rows);
-
-                    for (win_idx, &(abs_idx, first_header, sec_title, item)) in
-                        flat[start..end].iter().enumerate()
-                    {
-                        let header_to_show = if win_idx == 0 {
-                            first_header.or(sec_title)
-                        } else {
-                            first_header
-                        };
-                        if let Some(title) = header_to_show {
-                            list_col = list_col.child(
-                                div()
-                                    .px(px(12.0))
-                                    .pt(px(if win_idx == 0 { 2.0 } else { 8.0 }))
-                                    .pb(px(2.0))
-                                    .text_xs()
-                                    .text_color(text_muted)
-                                    .child(SharedString::from(title.to_owned())),
-                            );
-                        }
-                        let selected = *selected_index == Some(abs_idx);
-                        let row_bg = if selected { theme.selection } else { theme.bg };
-                        let row_text = rgb(theme::readable(theme.text, row_bg));
-                        let row_muted = rgb(theme::readable(theme.muted, row_bg));
-                        let badge = match &item.icon {
-                            IconSpec::Badge { accent, .. }
-                                if item.stable_key.plugin_id().is_some_and(|id| {
-                                    matches!(
-                                        id,
-                                        "builtin.themes" | "builtin.dev" | "builtin.clipboard"
-                                    ) || !id.starts_with("builtin.")
-                                }) =>
-                            {
-                                theme::color(accent).unwrap_or(theme.accent)
-                            }
-                            _ => theme.accent,
-                        };
-                        let native_icon = self.icons.get_or_load(&item.icon, _window);
-                        let badge_label = match &item.icon {
-                            IconSpec::Emoji(e) => e.clone(),
-                            IconSpec::Badge { text, .. } => text.clone(),
-                            IconSpec::AppPath(_) => "APP".into(),
-                            IconSpec::FilePath { is_dir: true, .. } => "DIR".into(),
-                            IconSpec::FilePath { is_dir: false, .. } => "FILE".into(),
-                            IconSpec::Symbol(s) => s.clone(),
-                        };
-                        let accessory_text = item
-                            .accessories
-                            .first()
-                            .map(|a| a.text.clone())
-                            .unwrap_or_default();
-
-                        let mb_click = self.mailbox.clone();
-                        let click_item_id = item.id.clone();
-                        let click_action_id = item.actions.first().map(|a| a.id.clone());
-                        let click_frame = *frame_id;
-                        let click_vgen = *view_gen;
-
-                        list_col = list_col.child(
-                            div()
-                                .id(SharedString::from(format!("row-{abs_idx}")))
-                                .px(px(12.0))
-                                .py(px(theme.padding))
-                                .rounded(px(8.0))
-                                .bg(rgb(row_bg))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .on_mouse_down(gpui::MouseButton::Left, move |ev, _win, _cx| {
-                                    if let Some(sid) = session_id {
-                                        mb_click.emit(UiIntent::SelectIndex {
-                                            session_id: sid,
-                                            frame_id: click_frame,
-                                            view_gen: click_vgen,
-                                            index: abs_idx,
-                                        });
-                                        if ev.click_count >= 2 {
-                                            if let Some(aid) = &click_action_id {
-                                                mb_click.emit(UiIntent::ActivateSelection {
-                                                    session_id: sid,
-                                                    frame_id: click_frame,
-                                                    view_gen: click_vgen,
-                                                    target_item_id: click_item_id.clone(),
-                                                    action_id: aid.clone(),
-                                                });
-                                            }
-                                        }
-                                    }
-                                })
-                                .child(
-                                    div()
+                    let theme = theme.clone();
+                    let height = theme.row_height();
+                    let rows =
+                        gpui::uniform_list(
+                            "list-results",
+                            layout.rows,
+                            cx.processor(move |view, range: std::ops::Range<usize>, _window, cx| {
+                                let Some(ViewNode::List {
+                                    sections,
+                                    frame_id,
+                                    view_gen,
+                                    selected_index,
+                                    detail_pane,
+                                    ..
+                                }) = &view.snapshot.active_view
+                                else {
+                                    return Vec::new();
+                                };
+                                let mut rows = Vec::with_capacity(range.len());
+                                for index in range {
+                                    let Some(row) = layout.row(index, sections) else {
+                                        break;
+                                    };
+                                    let section = &sections[row.section];
+                                    let container = div()
+                                        .on_scroll(cx.listener(Self::on_list_scroll))
+                                        .w_full()
+                                        .h(px(height))
+                                        .overflow_hidden()
                                         .flex()
-                                        .min_w_0()
-                                        .items_center()
-                                        .gap(px(10.0))
-                                        .child(if let Some(icon_img) = native_icon {
-                                            img(icon_img)
-                                                .w(px(22.0))
-                                                .h(px(22.0))
-                                                .flex_shrink_0()
-                                                .into_any_element()
-                                        } else {
-                                            div()
-                                                .px(px(6.0))
-                                                .py(px(2.0))
-                                                .rounded(px(5.0))
-                                                .bg(rgb(badge))
-                                                .text_color(rgb(theme::readable(0xffffff, badge)))
+                                        .flex_col()
+                                        .justify_center();
+                                    if row.header {
+                                        rows.push(
+                                            container
+                                                .px(px(12.))
                                                 .text_xs()
-                                                .child(SharedString::from(badge_label))
-                                                .into_any_element()
-                                        })
-                                        .child(
-                                            div()
-                                                .when(detail_pane.is_some(), |d| {
-                                                    d.max_w(px(175.)).truncate()
-                                                })
-                                                .truncate()
-                                                .text_color(row_text)
-                                                .child(SharedString::from(item.title.clone())),
-                                        )
-                                        .when_some(item.subtitle.clone(), |d, sub| {
-                                            d.child(
+                                                .text_color(text_muted)
+                                                .child(SharedString::from(
+                                                    section.title.clone().unwrap_or_default(),
+                                                )),
+                                        );
+                                        continue;
+                                    }
+                                    let Some(item) = section.items.get(row.start) else {
+                                        break;
+                                    };
+                                    let abs_idx = row.absolute;
+                                    let selected = *selected_index == Some(abs_idx);
+                                    let row_bg = if selected { theme.selection } else { theme.bg };
+                                    let row_text = rgb(theme::readable(theme.text, row_bg));
+                                    let row_muted = rgb(theme::readable(theme.muted, row_bg));
+                                    let badge = match &item.icon {
+                                        IconSpec::Badge { accent, .. }
+                                            if item.stable_key.plugin_id().is_some_and(|id| {
+                                                matches!(
+                                                    id,
+                                                    "builtin.themes"
+                                                        | "builtin.dev"
+                                                        | "builtin.clipboard"
+                                                ) || !id.starts_with("builtin.")
+                                            }) =>
+                                        {
+                                            theme::color(accent).unwrap_or(theme.accent)
+                                        }
+                                        _ => theme.accent,
+                                    };
+                                    let native_icon = view.icons.get_or_load(&item.icon, _window);
+                                    let badge_label = match &item.icon {
+                                        IconSpec::Emoji(e) => e.clone(),
+                                        IconSpec::Badge { text, .. } => text.clone(),
+                                        IconSpec::AppPath(_) => "APP".into(),
+                                        IconSpec::FilePath { is_dir: true, .. } => "DIR".into(),
+                                        IconSpec::FilePath { is_dir: false, .. } => "FILE".into(),
+                                        IconSpec::Symbol(s) => s.clone(),
+                                    };
+                                    let mb_click = view.mailbox.clone();
+                                    let click_item_id = item.id.clone();
+                                    let click_action_id =
+                                        item.actions.first().map(|a| a.id.clone());
+                                    let click_frame = *frame_id;
+                                    let click_vgen = *view_gen;
+
+                                    rows.push(container.child(
+                                        div()
+                                            .id(SharedString::from(format!("row-{abs_idx}")))
+                                            .px(px(12.0))
+                                            .py(px(theme.padding))
+                                            .rounded(px(8.0))
+                                            .bg(rgb(row_bg))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .on_mouse_down(gpui::MouseButton::Left, move |ev, _win, _cx| {
+                                                if let Some(sid) = session_id {
+                                                    mb_click.emit(UiIntent::SelectIndex {
+                                                        session_id: sid,
+                                                        frame_id: click_frame,
+                                                        view_gen: click_vgen,
+                                                        index: abs_idx,
+                                                    });
+                                                    if ev.click_count >= 2 {
+                                                        if let Some(aid) = &click_action_id {
+                                                            mb_click.emit(UiIntent::ActivateSelection {
+                                                                session_id: sid,
+                                                                frame_id: click_frame,
+                                                                view_gen: click_vgen,
+                                                                target_item_id: click_item_id.clone(),
+                                                                action_id: aid.clone(),
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                            })
+                                            .child(
                                                 div()
-                                                    .when(detail_pane.is_some(), |d| {
-                                                        d.max_w(px(160.)).truncate()
+                                                    .flex()
+                                                    .min_w_0()
+                                                    .items_center()
+                                                    .gap(px(10.0))
+                                                    .child(if let Some(icon_img) = native_icon {
+                                                        img(icon_img)
+                                                            .w(px(22.0))
+                                                            .h(px(22.0))
+                                                            .flex_shrink_0()
+                                                            .into_any_element()
+                                                    } else {
+                                                        div()
+                                                            .px(px(6.0))
+                                                            .py(px(2.0))
+                                                            .rounded(px(5.0))
+                                                            .bg(rgb(badge))
+                                                            .text_color(rgb(theme::readable(0xffffff, badge)))
+                                                            .text_xs()
+                                                            .child(SharedString::from(badge_label))
+                                                            .into_any_element()
                                                     })
-                                                    .truncate()
-                                                    .text_color(row_muted)
-                                                    .text_sm()
-                                                    .child(SharedString::from(sub)),
+                                                    .child(
+                                                        div()
+                                                            .when(detail_pane.is_some(), |d| {
+                                                                d.max_w(px(175.)).truncate()
+                                                            })
+                                                            .truncate()
+                                                            .text_color(row_text)
+                                                            .child(SharedString::from(item.title.clone())),
+                                                    )
+                                                    .when_some(item.subtitle.clone(), |d, sub| {
+                                                        d.child(
+                                                            div()
+                                                                .when(detail_pane.is_some(), |d| {
+                                                                    d.max_w(px(160.)).truncate()
+                                                                })
+                                                                .truncate()
+                                                                .text_color(row_muted)
+                                                                .text_sm()
+                                                                .child(SharedString::from(sub)),
+                                                        )
+                                                    }),
                                             )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(row_muted)
-                                        .text_xs()
-                                        .child(SharedString::from(accessory_text)),
-                                ),
-                        );
-                    }
+                                            .child(render_accessories(item, row_muted, &theme)),
+                                    ));
+                                }
+                                rows
+                            }),
+                        )
+                        .track_scroll(&self.scroll.handle)
+                        .size_full();
+                    list_col = list_col.child(rows);
                 }
 
                 let filter_pill = filter.as_ref().map(|f| {
@@ -2068,8 +2325,6 @@ impl Render for LauncherView {
                     )
             }
             Some(ViewNode::Grid {
-                frame_id,
-                view_gen,
                 search_placeholder,
                 query,
                 columns,
@@ -2078,10 +2333,13 @@ impl Render for LauncherView {
                 selected_index,
                 empty_state,
                 filter,
+                ..
             }) => {
                 let cols = (*columns).clamp(2, 8) as usize;
-                let total_items: usize = sections.iter().map(|s| s.items.len()).sum();
-                let search_focused = menu_closed && self.snapshot.action_panel.is_none()
+                let layout = results::Layout::new(sections, cols, *selected_index);
+                self.scroll.follow(*selected_index, layout.selected);
+                let search_focused = menu_closed
+                    && self.snapshot.action_panel.is_none()
                     && self.snapshot.confirmation.is_none();
                 let search_display = render_editable_text(
                     query,
@@ -2127,16 +2385,14 @@ impl Render for LauncherView {
                     .id("grid-scroll")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_hidden()
                     .p(px(12.0))
                     .flex()
                     .flex_col()
                     .gap(px(10.0));
 
-                if total_items == 0 {
-                    let (empty_title, empty_desc) = if *is_loading {
-                        ("Loading…".to_owned(), String::new())
-                    } else if let Some(empty) = empty_state {
+                if layout.rows == 0 && !*is_loading {
+                    let (empty_title, empty_desc) = if let Some(empty) = empty_state {
                         (empty.title.clone(), empty.description.clone())
                     } else {
                         ("No Results".to_owned(), "Try a different query.".to_owned())
@@ -2161,173 +2417,174 @@ impl Render for LauncherView {
                                 )
                             }),
                     );
-                } else {
+                } else if layout.rows != 0 {
                     let tile_h = if cols <= 4 { 96.0 } else { 84.0 };
-                    let mut abs_idx = 0usize;
-                    for sec in sections {
-                        if let Some(sec_title) = &sec.title {
-                            grid_body = grid_body.child(
-                                div()
-                                    .px(px(4.0))
-                                    .text_xs()
-                                    .text_color(text_muted)
-                                    .child(SharedString::from(sec_title.clone())),
-                            );
-                        }
-                        for chunk in sec.items.chunks(cols) {
-                            let mut row_div = div().w_full().flex().gap(px(8.0));
-                            for item in chunk {
-                                let idx = abs_idx;
-                                abs_idx += 1;
-                                let selected = *selected_index == Some(idx);
-                                let tile_bg = if selected {
-                                    theme.selection
-                                } else {
-                                    theme.panel
+                    let theme = theme.clone();
+                    let rows = gpui::uniform_list(
+                        "grid-results",
+                        layout.rows,
+                        cx.processor(move |view, range: std::ops::Range<usize>, _window, _| {
+                            let Some(ViewNode::Grid {
+                                sections,
+                                frame_id,
+                                view_gen,
+                                selected_index,
+                                ..
+                            }) = &view.snapshot.active_view
+                            else {
+                                return Vec::new();
+                            };
+                            let mut rows = Vec::with_capacity(range.len());
+                            for index in range {
+                                let Some(row) = layout.row(index, sections) else {
+                                    break;
                                 };
-                                let tile_border = if selected { theme.accent } else { theme.border };
-                                let tile_text = rgb(theme::readable(theme.text, tile_bg));
-                                let tile_muted = rgb(theme::readable(theme.muted, tile_bg));
+                                let sec = &sections[row.section];
+                                let Some(chunk) = sec
+                                    .items
+                                    .get(row.start..(row.start + cols).min(sec.items.len()))
+                                else {
+                                    break;
+                                };
+                                let mut row_div = div().w_full().flex().gap(px(8.0));
+                                for (offset, item) in chunk.iter().enumerate() {
+                                    let idx = row.absolute + offset;
+                                    let selected = *selected_index == Some(idx);
+                                    let tile_bg = if selected {
+                                        theme.selection
+                                    } else {
+                                        theme.panel
+                                    };
+                                    let tile_border =
+                                        if selected { theme.accent } else { theme.border };
+                                    let tile_text = rgb(theme::readable(theme.text, tile_bg));
+                                    let tile_muted = rgb(theme::readable(theme.muted, tile_bg));
 
-                                let native_icon = self.icons.get_or_load(&item.icon, _window);
-                                let visual = if let Some(icon_img) = native_icon {
-                                    img(icon_img)
-                                        .w(px(34.0))
-                                        .h(px(34.0))
-                                        .flex_shrink_0()
-                                        .into_any_element()
-                                } else {
-                                    match &item.icon {
-                                        IconSpec::Emoji(e) => div()
-                                            .text_size(px(26.0))
-                                            .child(SharedString::from(e.clone()))
-                                            .into_any_element(),
-                                        IconSpec::Badge { text, accent } => {
-                                            let swatch =
-                                                theme::color(accent).unwrap_or(theme.accent);
-                                            div()
-                                                .w(px(36.0))
-                                                .h(px(36.0))
+                                    let native_icon = view.icons.get_or_load(&item.icon, _window);
+                                    let visual = if let Some(icon_img) = native_icon {
+                                        img(icon_img)
+                                            .w(px(34.0))
+                                            .h(px(34.0))
+                                            .flex_shrink_0()
+                                            .into_any_element()
+                                    } else {
+                                        match &item.icon {
+                                            IconSpec::Emoji(e) => div()
+                                                .text_size(px(26.0))
+                                                .child(SharedString::from(e.clone()))
+                                                .into_any_element(),
+                                            IconSpec::Badge { text, accent } => {
+                                                let swatch =
+                                                    theme::color(accent).unwrap_or(theme.accent);
+                                                div()
+                                                    .w(px(36.0))
+                                                    .h(px(36.0))
+                                                    .rounded(px(8.0))
+                                                    .bg(rgb(swatch))
+                                                    .border_1()
+                                                    .border_color(border)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_xs()
+                                                    .text_color(rgb(theme::readable(
+                                                        0xffffff, swatch,
+                                                    )))
+                                                    .child(SharedString::from(text.clone()))
+                                                    .into_any_element()
+                                            }
+                                            IconSpec::Symbol(s) => div()
+                                                .px(px(8.0))
+                                                .py(px(6.0))
                                                 .rounded(px(8.0))
-                                                .bg(rgb(swatch))
-                                                .border_1()
-                                                .border_color(border)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
+                                                .bg(rgb(theme.accent))
+                                                .text_color(rgb(theme::readable(
+                                                    0xffffff,
+                                                    theme.accent,
+                                                )))
+                                                .text_sm()
+                                                .child(SharedString::from(s.clone()))
+                                                .into_any_element(),
+                                            IconSpec::AppPath(_) => div()
+                                                .px(px(8.0))
+                                                .py(px(6.0))
+                                                .rounded(px(8.0))
+                                                .bg(rgb(theme.accent))
+                                                .text_color(rgb(theme::readable(
+                                                    0xffffff,
+                                                    theme.accent,
+                                                )))
                                                 .text_xs()
-                                                .text_color(rgb(theme::readable(0xffffff, swatch)))
-                                                .child(SharedString::from(text.clone()))
-                                                .into_any_element()
+                                                .child("APP")
+                                                .into_any_element(),
+                                            IconSpec::FilePath { is_dir, .. } => div()
+                                                .px(px(8.0))
+                                                .py(px(6.0))
+                                                .rounded(px(8.0))
+                                                .bg(rgb(theme.accent))
+                                                .text_color(rgb(theme::readable(
+                                                    0xffffff,
+                                                    theme.accent,
+                                                )))
+                                                .text_xs()
+                                                .child(if *is_dir { "DIR" } else { "FILE" })
+                                                .into_any_element(),
                                         }
-                                        IconSpec::Symbol(s) => div()
-                                            .px(px(8.0))
-                                            .py(px(6.0))
-                                            .rounded(px(8.0))
-                                            .bg(rgb(theme.accent))
-                                            .text_color(rgb(theme::readable(
-                                                0xffffff,
-                                                theme.accent,
-                                            )))
-                                            .text_sm()
-                                            .child(SharedString::from(s.clone()))
-                                            .into_any_element(),
-                                        IconSpec::AppPath(_) => div()
-                                            .px(px(8.0))
-                                            .py(px(6.0))
-                                            .rounded(px(8.0))
-                                            .bg(rgb(theme.accent))
-                                            .text_color(rgb(theme::readable(
-                                                0xffffff,
-                                                theme.accent,
-                                            )))
-                                            .text_xs()
-                                            .child("APP")
-                                            .into_any_element(),
-                                        IconSpec::FilePath { is_dir, .. } => div()
-                                            .px(px(8.0))
-                                            .py(px(6.0))
-                                            .rounded(px(8.0))
-                                            .bg(rgb(theme.accent))
-                                            .text_color(rgb(theme::readable(
-                                                0xffffff,
-                                                theme.accent,
-                                            )))
-                                            .text_xs()
-                                            .child(if *is_dir { "DIR" } else { "FILE" })
-                                            .into_any_element(),
-                                    }
-                                };
+                                    };
 
-                                let mb_click = self.mailbox.clone();
-                                let click_item_id = item.id.clone();
-                                let click_action_id = item.actions.first().map(|a| a.id.clone());
-                                let click_frame = *frame_id;
-                                let click_vgen = *view_gen;
+                                    let mb_click = view.mailbox.clone();
+                                    let click_item_id = item.id.clone();
+                                    let click_action_id =
+                                        item.actions.first().map(|a| a.id.clone());
+                                    let click_frame = *frame_id;
+                                    let click_vgen = *view_gen;
 
-                                row_div = row_div.child(
-                                    div()
-                                        .id(SharedString::from(format!("grid-tile-{idx}")))
-                                        .flex_1()
-                                        .min_w_0()
-                                        .h(px(tile_h))
-                                        .p(px(8.0))
-                                        .rounded(px(10.0))
-                                        .bg(rgb(tile_bg))
-                                        .border_1()
-                                        .border_color(rgb(tile_border))
-                                        .flex()
-                                        .flex_col()
-                                        .items_center()
-                                        .justify_center()
-                                        .gap(px(4.0))
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            gpui::MouseButton::Left,
-                                            move |ev, _win, _cx| {
-                                                if let Some(sid) = session_id {
-                                                    mb_click.emit(UiIntent::SelectIndex {
-                                                        session_id: sid,
-                                                        frame_id: click_frame,
-                                                        view_gen: click_vgen,
-                                                        index: idx,
-                                                    });
-                                                    if ev.click_count >= 2 {
-                                                        if let Some(aid) = &click_action_id {
-                                                            mb_click.emit(
-                                                                UiIntent::ActivateSelection {
-                                                                    session_id: sid,
-                                                                    frame_id: click_frame,
-                                                                    view_gen: click_vgen,
-                                                                    target_item_id: click_item_id
-                                                                        .clone(),
-                                                                    action_id: aid.clone(),
-                                                                },
-                                                            );
+                                    row_div = row_div.child(
+                                        div()
+                                            .id(SharedString::from(format!("grid-tile-{idx}")))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h(px(tile_h))
+                                            .p(px(8.0))
+                                            .rounded(px(10.0))
+                                            .bg(rgb(tile_bg))
+                                            .border_1()
+                                            .border_color(rgb(tile_border))
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(4.0))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                gpui::MouseButton::Left,
+                                                move |ev, _win, _cx| {
+                                                    if let Some(sid) = session_id {
+                                                        mb_click.emit(UiIntent::SelectIndex {
+                                                            session_id: sid,
+                                                            frame_id: click_frame,
+                                                            view_gen: click_vgen,
+                                                            index: idx,
+                                                        });
+                                                        if ev.click_count >= 2 {
+                                                            if let Some(aid) = &click_action_id {
+                                                                mb_click.emit(
+                                                                    UiIntent::ActivateSelection {
+                                                                        session_id: sid,
+                                                                        frame_id: click_frame,
+                                                                        view_gen: click_vgen,
+                                                                        target_item_id:
+                                                                            click_item_id.clone(),
+                                                                        action_id: aid.clone(),
+                                                                    },
+                                                                );
+                                                            }
                                                         }
                                                     }
-                                                }
-                                            },
-                                        )
-                                        .child(visual)
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .overflow_hidden()
-                                                .flex()
-                                                .justify_center()
-                                                .child(
-                                                    div()
-                                                        .truncate()
-                                                        .text_xs()
-                                                        .text_color(tile_text)
-                                                        .child(SharedString::from(
-                                                            item.title.clone(),
-                                                        )),
-                                                ),
-                                        )
-                                        .when_some(item.subtitle.clone(), |d, sub| {
-                                            d.child(
+                                                },
+                                            )
+                                            .child(visual)
+                                            .child(
                                                 div()
                                                     .w_full()
                                                     .overflow_hidden()
@@ -2336,20 +2593,58 @@ impl Render for LauncherView {
                                                     .child(
                                                         div()
                                                             .truncate()
-                                                            .text_size(px(10.0))
-                                                            .text_color(tile_muted)
-                                                            .child(SharedString::from(sub)),
+                                                            .text_xs()
+                                                            .text_color(tile_text)
+                                                            .child(SharedString::from(
+                                                                item.title.clone(),
+                                                            )),
                                                     ),
                                             )
-                                        }),
-                                );
+                                            .when(!item.accessories.is_empty(), |d| {
+                                                d.child(render_accessories(
+                                                    item, tile_muted, &theme,
+                                                ))
+                                            })
+                                            .when_some(item.subtitle.clone(), |d, sub| {
+                                                d.child(
+                                                    div()
+                                                        .w_full()
+                                                        .overflow_hidden()
+                                                        .flex()
+                                                        .justify_center()
+                                                        .child(
+                                                            div()
+                                                                .truncate()
+                                                                .text_size(px(10.0))
+                                                                .text_color(tile_muted)
+                                                                .child(SharedString::from(sub)),
+                                                        ),
+                                                )
+                                            }),
+                                    );
+                                }
+                                for _ in chunk.len()..cols {
+                                    row_div = row_div.child(div().flex_1().min_w_0());
+                                }
+                                let height = tile_h + if layout.titled { 28. } else { 10. };
+                                let mut container = div().w_full().h(px(height)).flex().flex_col();
+                                if row.header {
+                                    container = container.child(
+                                        div().h(px(18.)).text_xs().text_color(text_muted).child(
+                                            SharedString::from(
+                                                sec.title.clone().unwrap_or_default(),
+                                            ),
+                                        ),
+                                    );
+                                }
+                                rows.push(container.child(row_div));
                             }
-                            for _ in chunk.len()..cols {
-                                row_div = row_div.child(div().flex_1().min_w_0());
-                            }
-                            grid_body = grid_body.child(row_div);
-                        }
-                    }
+                            rows
+                        }),
+                    )
+                    .track_scroll(&self.scroll.handle)
+                    .size_full();
+                    grid_body = grid_body.child(rows);
                 }
 
                 div()
@@ -2888,8 +3183,7 @@ impl Render for LauncherView {
                                         .cursor_pointer()
                                         .on_mouse_down(
                                             gpui::MouseButton::Left,
-                                            cx.listener(move |view, _ev, _win, cx| {
-                                                cx.stop_propagation();
+                                            cx.listener(move |view, _ev, _win, _cx| {
                                                 if let Some(sid) = view.snapshot.session_id {
                                                     view.mailbox.emit(UiIntent::FormFocusField {
                                                         session_id: sid,
@@ -3031,6 +3325,7 @@ impl Render for LauncherView {
                                 let next_cid = f.id.clone();
 
                                 let mut cal_panel = div()
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .id(SharedString::from(format!("form-cal-panel-{idx}")))
                                     .p(px(10.0))
                                     .rounded(px(8.0))
@@ -3247,8 +3542,7 @@ impl Render for LauncherView {
                                         .cursor_pointer()
                                         .on_mouse_down(
                                             gpui::MouseButton::Left,
-                                            cx.listener(move |view, _ev, _win, cx| {
-                                                cx.stop_propagation();
+                                            cx.listener(move |view, _ev, _win, _cx| {
                                                 if let Some(sid) = view.snapshot.session_id {
                                                     view.mailbox.emit(UiIntent::FormFocusField {
                                                         session_id: sid,
@@ -3375,8 +3669,7 @@ impl Render for LauncherView {
                                         .cursor_pointer()
                                         .on_mouse_down(
                                             gpui::MouseButton::Left,
-                                            cx.listener(move |view, _ev, _win, cx| {
-                                                cx.stop_propagation();
+                                            cx.listener(move |view, _ev, _win, _cx| {
                                                 if let Some(sid) = view.snapshot.session_id {
                                                     view.mailbox.emit(UiIntent::FormFocusField {
                                                         session_id: sid,
@@ -3505,6 +3798,21 @@ impl Render for LauncherView {
         };
 
         let footer = self.floating_controls(&theme, cx);
+        let loading = matches!(
+            self.snapshot.active_view,
+            Some(
+                ViewNode::List {
+                    is_loading: true,
+                    ..
+                } | ViewNode::Grid {
+                    is_loading: true,
+                    ..
+                } | ViewNode::Detail {
+                    is_loading: true,
+                    ..
+                }
+            )
+        );
 
         let mut root = div()
             .when_some(theme.family.clone(), |d, family| d.font_family(family))
@@ -3522,12 +3830,30 @@ impl Render for LauncherView {
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|view, _ev, _win, cx| {
-                    if view.filter_menu_open {
+                    if view.open_calendar.take().is_some() || view.filter_menu_open {
                         view.filter_menu_open = false;
                         cx.notify();
                     }
                 }),
             )
+            .when(loading || !self.snapshot.breadcrumbs.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .px(px(16.))
+                        .pt(px(6.))
+                        .text_xs()
+                        .text_color(text_muted)
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .child(SharedString::from(self.snapshot.breadcrumbs.join("  ›  "))),
+                        )
+                        .when(loading, |d| d.child("Loading…")),
+                )
+            })
             .child(content)
             .child(div().h(px(44.0)).flex_shrink_0())
             .child(footer);
@@ -3614,6 +3940,14 @@ impl Render for LauncherView {
             ));
         }
         if let Some(toast) = &self.snapshot.toast {
+            use cast_protocol::ToastStyle;
+            let (mark, color) = match toast.style {
+                ToastStyle::Info => ("ⓘ", theme.accent),
+                ToastStyle::Success => ("✓", 0x16a34a),
+                ToastStyle::Warning => ("⚠", 0xd97706),
+                ToastStyle::Failure => ("✕", theme.error),
+                ToastStyle::Animated => ("…", theme.accent),
+            };
             root = root.child(
                 div()
                     .absolute()
@@ -3625,7 +3959,19 @@ impl Render for LauncherView {
                     .bg(rgb(theme.panel))
                     .text_color(panel_text)
                     .text_xs()
-                    .child(SharedString::from(toast.title.clone())),
+                    .border_l_2()
+                    .border_color(rgb(color))
+                    .max_w(px(480.))
+                    .flex()
+                    .flex_col()
+                    .child(SharedString::from(format!("{mark}  {}", toast.title)))
+                    .when_some(toast.message.clone(), |d, message| {
+                        d.child(
+                            div()
+                                .text_color(panel_muted)
+                                .child(SharedString::from(message)),
+                        )
+                    }),
             );
         }
         if let Some(hud) = &self.snapshot.hud {
@@ -3646,6 +3992,10 @@ impl Render for LauncherView {
                     .justify_center()
                     .text_sm()
                     .text_color(panel_text)
+                    .gap(px(6.))
+                    .when_some(hud.icon.clone(), |d, icon| {
+                        d.child(SharedString::from(icon))
+                    })
                     .child(SharedString::from(hud.message.clone())),
             );
         }
@@ -3698,6 +4048,27 @@ impl Render for LauncherView {
     }
 }
 
+fn render_accessories(item: &ListItem, muted: gpui::Rgba, theme: &theme::Theme) -> gpui::Div {
+    div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap(px(4.))
+        .text_xs()
+        .text_color(muted)
+        .children(item.accessories.iter().map(|accessory| {
+            div()
+                .truncate()
+                .when(accessory.tag, |d| {
+                    d.px(px(5.))
+                        .rounded(px(4.))
+                        .bg(rgb(theme.panel))
+                        .text_color(rgb(theme::readable(theme.text, theme.panel)))
+                })
+                .child(SharedString::from(accessory.text.clone()))
+        }))
+}
+
 fn render_action_panel(
     ap: &ActionPanelModel,
     theme: &theme::Theme,
@@ -3726,12 +4097,30 @@ fn render_action_panel(
     // Keep selection visible even for large, filtered system pickers.
     let start = ap.selected_index.unwrap_or(0).saturating_sub(4);
     for (i, act) in ap.actions.iter().enumerate().skip(start).take(8) {
+        if let Some(section) = &act.section
+            && (i == start || ap.actions[i - 1].section != act.section)
+        {
+            col = col.child(
+                div()
+                    .px(px(9.))
+                    .text_xs()
+                    .text_color(rgb(theme::readable(theme.muted, theme.panel)))
+                    .child(SharedString::from(section.clone())),
+            );
+        }
         let selected = ap.selected_index == Some(i);
-        let surface = if selected { theme.selection } else { theme.panel };
+        let surface = if selected {
+            theme.selection
+        } else {
+            theme.panel
+        };
         let hover = rgb(theme.selection);
         let mb = mailbox.clone();
         let intent = UiIntent::ActionPanelClick {
-            session_id, revision: ap.revision, index: i, action_id: act.id.clone(),
+            session_id,
+            revision: ap.revision,
+            index: i,
+            action_id: act.id.clone(),
         };
         col = col.child(
             div()
@@ -3741,12 +4130,28 @@ fn render_action_panel(
                 .cursor_pointer()
                 .when(selected, |d| d.bg(rgb(surface)))
                 .hover(move |d| d.bg(hover))
-                .on_mouse_down(gpui::MouseButton::Left, move |_, _, _| mb.emit(intent.clone()))
+                .on_mouse_down(gpui::MouseButton::Left, move |_, _, _| {
+                    mb.emit(intent.clone())
+                })
                 .flex()
                 .justify_between()
                 .text_sm()
-                .text_color(rgb(theme::readable(theme.text, surface)))
-                .child(div().truncate().child(SharedString::from(act.title.clone())))
+                .text_color(rgb(theme::readable(
+                    if act.destructive {
+                        theme.error
+                    } else {
+                        theme.text
+                    },
+                    surface,
+                )))
+                .when(act.destructive, |d| {
+                    d.border_l_2().border_color(rgb(theme.error))
+                })
+                .child(
+                    div()
+                        .truncate()
+                        .child(SharedString::from(act.title.clone())),
+                )
                 .when_some(act.shortcut.clone(), |d, sc| {
                     d.child(
                         div()
@@ -3840,12 +4245,24 @@ fn render_confirmation_dialog(
                                 .py(px(6.0))
                                 .rounded(px(6.0))
                                 .cursor_pointer()
-                                .bg(if c.focus == ConfirmFocus::Confirm {
+                                .bg(if !c.destructive {
+                                    rgb(if is_cancel_focused {
+                                        theme.bg
+                                    } else {
+                                        theme.accent
+                                    })
+                                } else if c.focus == ConfirmFocus::Confirm {
                                     rgb(0xdc2626)
                                 } else {
                                     rgb(0x3f1d24)
                                 })
-                                .text_color(rgb(0xf8fafc))
+                                .text_color(rgb(if c.destructive {
+                                    0xf8fafc
+                                } else if is_cancel_focused {
+                                    theme.text
+                                } else {
+                                    theme::readable(theme.text, theme.accent)
+                                }))
                                 .text_sm()
                                 .on_mouse_down(gpui::MouseButton::Left, move |_ev, _win, _cx| {
                                     if is_cancel_focused {

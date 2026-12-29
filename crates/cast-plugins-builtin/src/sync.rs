@@ -52,6 +52,8 @@ const SNIPPETS_BRANCH: &str = "refs/heads/aerocast-snippets";
 const SNIPPETS_REMOTE: &str = "refs/aerocast/remote-snippets";
 const WORKSPACES_BRANCH: &str = "refs/heads/aerocast-workspaces";
 const WORKSPACES_REMOTE: &str = "refs/aerocast/remote-workspaces";
+const FAVORITES_BRANCH: &str = "refs/heads/aerocast-favorites";
+const FAVORITES_REMOTE: &str = "refs/aerocast/remote-favorites";
 const MAX_EXTRA_GIT_BYTES: u64 = 512 * 1024;
 
 struct SettingsSync {
@@ -126,6 +128,8 @@ fn validate_bundle_form(
                 "Enter the backup passphrase".into()
             },
         );
+    } else if passphrase.len() > 4096 {
+        errors.insert("passphrase".into(), "Passphrase exceeds 4096 bytes".into());
     } else if is_export && passphrase.chars().count() < 8 {
         errors.insert(
             "passphrase".into(),
@@ -340,7 +344,7 @@ impl BuiltinPlugin for SettingsSync {
         };
         if is_export {
             match bundle::export_bundle(path, passphrase, &paths, cancelled) {
-                Ok(()) => PluginActionOutcome::Done {
+                Ok(_) => PluginActionOutcome::Done {
                     hide_overlay: false,
                     hud: Some("Encrypted backup exported".into()),
                     toast: None,
@@ -349,7 +353,7 @@ impl BuiltinPlugin for SettingsSync {
             }
         } else {
             match bundle::import_bundle(path, passphrase, self.profile, &paths, cancelled) {
-                Ok(()) => PluginActionOutcome::ReloadConfig,
+                Ok(_) => PluginActionOutcome::ReloadConfig,
                 Err(err) => PluginActionOutcome::Error(err),
             }
         }
@@ -492,6 +496,37 @@ fn merge(
     Ok(())
 }
 
+/// Run the same backup operation as the launcher, accepting CLI-relative paths.
+pub fn run_backup(
+    path: &str,
+    config: &Path,
+    passphrase: &str,
+    export: bool,
+) -> Result<String, String> {
+    let mut paths = bundle::BundlePaths::resolve("~/.config/aerocast/snippets.toml")?;
+    paths.config_path = std::path::absolute(config).map_err(|e| e.to_string())?;
+    let path = if path.starts_with("~/") || path.trim().is_empty() {
+        path.to_owned()
+    } else {
+        std::path::absolute(path)
+            .map_err(|e| e.to_string())?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "Invalid backup path")?
+    };
+    if export {
+        bundle::export_bundle(&path, passphrase, &paths, &|| false)
+    } else {
+        bundle::import_bundle(
+            &path,
+            passphrase,
+            OsProfile::current_default(),
+            &paths,
+            &|| false,
+        )
+    }
+}
+
 fn config_path() -> Result<PathBuf, String> {
     std::env::var_os("AEROCAST_CONFIG")
         .filter(|v| !v.is_empty())
@@ -500,11 +535,7 @@ fn config_path() -> Result<PathBuf, String> {
         .ok_or_else(|| "Cannot locate AeroCast configuration".into())
 }
 
-fn verify_local_at(
-    path: &Path,
-    profile: OsProfile,
-    local: &Settings,
-) -> Result<(), String> {
+fn verify_local_at(path: &Path, profile: OsProfile, local: &Settings) -> Result<(), String> {
     let raw = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -567,6 +598,9 @@ fn validate_git_snippets(src: &str) -> Result<(), String> {
 }
 
 fn validate_git_workspaces(workspaces: &BTreeMap<String, String>) -> Result<String, String> {
+    if workspaces.len() > bundle::MAX_WORKSPACES {
+        return Err("Too many workspaces".into());
+    }
     for (name, content) in workspaces {
         bundle::validate_workspace_json(name, content)?;
         if looks_like_secret_label(name) || contains_private_key_material(content) {
@@ -729,7 +763,12 @@ fn fetch_extra_branch(
     filename: &str,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<(String, String)>, String> {
-    let listing = run_extra_git(repo_path, &["ls-remote", "--refs", "origin", branch], "", cancelled)?;
+    let listing = run_extra_git(
+        repo_path,
+        &["ls-remote", "--refs", "origin", branch],
+        "",
+        cancelled,
+    )?;
     let mut matched = None;
     for line in listing.lines().filter(|l| !l.trim().is_empty()) {
         let (raw_oid, raw_ref) = line.split_once('\t').ok_or("Invalid Git listing")?;
@@ -760,7 +799,12 @@ fn fetch_extra_branch(
     )?;
     let commit = extra_oid(&run_extra_git(
         repo_path,
-        &["rev-parse", "--verify", "--quiet", &format!("{remote_ref}^{{commit}}")],
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{remote_ref}^{{commit}}"),
+        ],
         "",
         cancelled,
     )?)?;
@@ -815,6 +859,35 @@ fn publish_extra_branch(
     Ok(())
 }
 
+fn git_favorites(keys: &[String]) -> Result<String, String> {
+    bundle::validate_favorites(keys)?;
+    if keys.iter().any(|key| {
+        !key.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".:_-".contains(&b))
+    }) {
+        return Err("Only portable favorite command IDs can be synced to Git".into());
+    }
+    let json = serde_json::to_string(keys).map_err(|_| "Cannot serialize favorites")?;
+    if json.len() as u64 > MAX_EXTRA_GIT_BYTES {
+        return Err("Favorites exceed 512 KiB Git sync limit".into());
+    }
+    Ok(json)
+}
+
+#[derive(Default)]
+struct ExtraPlan {
+    writes: Vec<(PathBuf, String)>,
+    favorites: Option<Vec<String>>,
+    pushes: Vec<ExtraPush>,
+}
+
+struct ExtraPush {
+    branch: &'static str,
+    filename: &'static str,
+    text: String,
+    parent: Option<String>,
+}
+
 impl SettingsSync {
     fn includes(&self, scope: &str) -> bool {
         self.include.iter().any(|s| s.eq_ignore_ascii_case(scope))
@@ -839,95 +912,95 @@ impl SettingsSync {
         verify_local_at(&path, self.profile, local)
     }
 
-    fn sync_extra_scopes(
+    fn plan_extra_scopes(
         &self,
         repo_path: &Path,
         action: &str,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<bool, String> {
-        let mut reloaded = false;
+    ) -> Result<ExtraPlan, String> {
+        let mut plan = ExtraPlan::default();
         let paths = self.resolved_bundle_paths()?;
 
-        if self.includes("snippets") {
-            let local_snip =
-                bundle::read_regular_text_bounded(&paths.snippets_path, bundle::MAX_SNIPPETS_BYTES)?;
-            if let Some(ref text) = local_snip {
-                validate_git_snippets(text)?;
-            }
-            let remote = fetch_extra_branch(
-                repo_path,
+        // Without a common baseline, differing nonempty snapshots are ambiguous.
+        // Check every selected scope before publishing or replacing anything.
+        for (scope, branch, reference, filename) in [
+            (
+                "snippets",
                 SNIPPETS_BRANCH,
                 SNIPPETS_REMOTE,
                 "snippets.toml",
-                cancelled,
-            )?;
-            match action {
-                "export" => {
-                    if let Some(text) = local_snip {
-                        let parent = remote.as_ref().map(|(c, _)| c.as_str());
-                        if remote.as_ref().map(|(_, s)| s.as_str()) != Some(text.as_str()) {
-                            publish_extra_branch(
-                                repo_path,
-                                SNIPPETS_BRANCH,
-                                "snippets.toml",
-                                &text,
-                                parent,
-                                cancelled,
-                            )?;
-                        }
-                    }
+            ),
+            (
+                "favorites",
+                FAVORITES_BRANCH,
+                FAVORITES_REMOTE,
+                "favorites.json",
+            ),
+        ] {
+            if !self.includes(scope) {
+                continue;
+            }
+            let local = if scope == "snippets" {
+                let text = bundle::read_regular_text_bounded(
+                    &paths.snippets_path,
+                    bundle::MAX_SNIPPETS_BYTES,
+                )?;
+                if let Some(text) = &text {
+                    validate_git_snippets(text)?;
                 }
-                "import" => {
-                    if let Some((_, text)) = remote {
-                        validate_git_snippets(&text)?;
-                        if local_snip.as_deref() != Some(text.as_str()) {
-                            bundle::write_atomic_secure(&paths.snippets_path, text.as_bytes())?;
-                            reloaded = true;
-                        }
-                    }
+                text
+            } else {
+                let keys = bundle::load_favorites(&paths)?;
+                if keys.is_empty() && action != "export" {
+                    None
+                } else {
+                    Some(git_favorites(&keys)?)
                 }
-                _ => {
-                    if let Some((commit, remote_text)) = remote {
-                        validate_git_snippets(&remote_text)?;
-                        if local_snip.is_none() {
-                            bundle::write_atomic_secure(
-                                &paths.snippets_path,
-                                remote_text.as_bytes(),
-                            )?;
-                            reloaded = true;
-                        } else if let Some(local_text) = local_snip
-                            && local_text != remote_text
-                        {
-                            publish_extra_branch(
-                                repo_path,
-                                SNIPPETS_BRANCH,
-                                "snippets.toml",
-                                &local_text,
-                                Some(&commit),
-                                cancelled,
-                            )?;
-                        }
-                    } else if let Some(local_text) = local_snip {
-                        publish_extra_branch(
-                            repo_path,
-                            SNIPPETS_BRANCH,
-                            "snippets.toml",
-                            &local_text,
-                            None,
-                            cancelled,
-                        )?;
-                    }
+            };
+            let remote = fetch_extra_branch(repo_path, branch, reference, filename, cancelled)?;
+            let mut keys = Vec::new();
+            let incoming = match &remote {
+                Some((_, text)) if scope == "snippets" => {
+                    validate_git_snippets(text)?;
+                    Some(text.clone())
                 }
+                Some((_, json)) => {
+                    keys = serde_json::from_str(json)
+                        .map_err(|_| "Invalid favorites on Git branch")?;
+                    Some(git_favorites(&keys)?)
+                }
+                None => None,
+            };
+            if local == incoming || (scope == "favorites" && local.is_none() && keys.is_empty()) {
+                continue;
+            }
+            if action == "sync" && local.is_some() && incoming.is_some() {
+                return Err(format!(
+                    "Git conflict in {scope}; choose Import or Export to resolve"
+                ));
+            }
+            if action != "export"
+                && let Some(text) = incoming
+            {
+                if scope == "snippets" {
+                    plan.writes.push((paths.snippets_path.clone(), text));
+                } else {
+                    plan.favorites = Some(keys);
+                }
+            } else if action != "import"
+                && let Some(text) = local
+            {
+                plan.pushes.push(ExtraPush {
+                    branch,
+                    filename,
+                    text,
+                    parent: remote.map(|r| r.0),
+                });
             }
         }
-
         if self.includes("workspaces") {
-            let local_ws = bundle::collect_workspaces(&paths.workspaces_dir)?;
-            let local_json = if local_ws.is_empty() {
-                None
-            } else {
-                Some(validate_git_workspaces(&local_ws)?)
-            };
+            let local = bundle::collect_workspaces(&paths.workspaces_dir)?;
+            validate_git_workspaces(&local)?;
             let remote = fetch_extra_branch(
                 repo_path,
                 WORKSPACES_BRANCH,
@@ -935,83 +1008,41 @@ impl SettingsSync {
                 "workspaces.json",
                 cancelled,
             )?;
-            match action {
-                "export" => {
-                    if let Some(json) = local_json {
-                        let parent = remote.as_ref().map(|(c, _)| c.as_str());
-                        if remote.as_ref().map(|(_, s)| s.as_str()) != Some(json.as_str()) {
-                            publish_extra_branch(
-                                repo_path,
-                                WORKSPACES_BRANCH,
-                                "workspaces.json",
-                                &json,
-                                parent,
-                                cancelled,
-                            )?;
+            let incoming: BTreeMap<String, String> = match &remote {
+                Some((_, json)) => serde_json::from_str(json)
+                    .map_err(|_| "Invalid workspaces JSON on Git branch")?,
+                None => BTreeMap::new(),
+            };
+            validate_git_workspaces(&incoming)?;
+            let mut merged = local.clone();
+            if action != "export" {
+                for (name, content) in &incoming {
+                    match local.get(name) {
+                        Some(old) if old == content => continue,
+                        Some(_) if action == "sync" => {
+                            return Err(format!(
+                                "Git conflict in workspace '{name}'; choose Import or Export to resolve"
+                            ));
                         }
+                        _ => (),
                     }
-                }
-                "import" => {
-                    if let Some((_, json)) = remote {
-                        let parsed: BTreeMap<String, String> = serde_json::from_str(&json)
-                            .map_err(|_| "Invalid workspaces JSON on Git branch")?;
-                        validate_git_workspaces(&parsed)?;
-                        for (name, content) in parsed {
-                            if local_ws.get(&name).map(String::as_str) != Some(content.as_str()) {
-                                bundle::write_atomic_secure(
-                                    &paths.workspaces_dir.join(format!("{name}.json")),
-                                    content.as_bytes(),
-                                )?;
-                                reloaded = true;
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    if let Some((commit, remote_json)) = remote {
-                        let remote_map: BTreeMap<String, String> =
-                            serde_json::from_str(&remote_json)
-                                .map_err(|_| "Invalid workspaces JSON on Git branch")?;
-                        validate_git_workspaces(&remote_map)?;
-                        let mut merged = local_ws.clone();
-                        for (name, content) in remote_map {
-                            if !merged.contains_key(&name) {
-                                bundle::write_atomic_secure(
-                                    &paths.workspaces_dir.join(format!("{name}.json")),
-                                    content.as_bytes(),
-                                )?;
-                                merged.insert(name, content);
-                                reloaded = true;
-                            }
-                        }
-                        if !merged.is_empty() {
-                            let merged_json = validate_git_workspaces(&merged)?;
-                            if merged_json != remote_json {
-                                publish_extra_branch(
-                                    repo_path,
-                                    WORKSPACES_BRANCH,
-                                    "workspaces.json",
-                                    &merged_json,
-                                    Some(&commit),
-                                    cancelled,
-                                )?;
-                            }
-                        }
-                    } else if let Some(json) = local_json {
-                        publish_extra_branch(
-                            repo_path,
-                            WORKSPACES_BRANCH,
-                            "workspaces.json",
-                            &json,
-                            None,
-                            cancelled,
-                        )?;
-                    }
+                    plan.writes.push((
+                        paths.workspaces_dir.join(format!("{name}.json")),
+                        content.clone(),
+                    ));
+                    merged.insert(name.clone(), content.clone());
                 }
             }
+            if action != "import" && !merged.is_empty() && merged != incoming {
+                plan.pushes.push(ExtraPush {
+                    branch: WORKSPACES_BRANCH,
+                    filename: "workspaces.json",
+                    text: validate_git_workspaces(&merged)?,
+                    parent: remote.map(|r| r.0),
+                });
+            }
         }
-
-        Ok(reloaded)
+        Ok(plan)
     }
 
     fn run(
@@ -1030,14 +1061,20 @@ impl SettingsSync {
         let repo = git::Repo::open(repo_path, cancelled)?;
 
         let sync_config = self.includes("config");
-        let sync_extras = self.includes("snippets") || self.includes("workspaces");
+        let sync_extras =
+            self.includes("snippets") || self.includes("workspaces") || self.includes("favorites");
         if !sync_config && !sync_extras {
             return Err(
-                "Nothing configured in sync.include (expected config, snippets, or workspaces)"
+                "Nothing configured in sync.include (expected config, snippets, favorites, or workspaces)"
                     .into(),
             );
         }
 
+        let plan = if sync_extras {
+            self.plan_extra_scopes(repo_path, action, cancelled)?
+        } else {
+            ExtraPlan::default()
+        };
         let mut config_outcome: Option<PluginActionOutcome> = None;
         if sync_config {
             let local = self.local.clone()?;
@@ -1123,11 +1160,39 @@ impl SettingsSync {
             return Ok(PluginActionOutcome::Error(err));
         }
 
-        let extras_reloaded = if sync_extras {
-            self.sync_extra_scopes(repo_path, action, cancelled)?
-        } else {
-            false
-        };
+        let extras_reloaded = !plan.writes.is_empty() || plan.favorites.is_some();
+        if extras_reloaded {
+            let paths = self.resolved_bundle_paths()?;
+            // A fetch can outlive a local edit. Two-way writes are additions
+            // only, so a newly occupied target is a conflict too.
+            if action == "sync"
+                && (plan.writes.iter().any(|(path, _)| path.exists())
+                    || plan.favorites.is_some() && !bundle::load_favorites(&paths)?.is_empty())
+            {
+                return Err("Local data changed during Git sync; reload and retry".into());
+            }
+            let files = plan
+                .writes
+                .iter()
+                .map(|(path, text)| (path.clone(), text.as_bytes()))
+                .collect();
+            bundle::restore_files(files, cancelled, || {
+                if let Some(keys) = &plan.favorites {
+                    bundle::save_favorites(&paths, keys)?;
+                }
+                Ok(())
+            })?;
+        }
+        for push in plan.pushes {
+            publish_extra_branch(
+                repo_path,
+                push.branch,
+                push.filename,
+                &push.text,
+                push.parent.as_deref(),
+                cancelled,
+            )?;
+        }
 
         if extras_reloaded || matches!(config_outcome, Some(PluginActionOutcome::ReloadConfig)) {
             return Ok(PluginActionOutcome::ReloadConfig);

@@ -25,7 +25,7 @@ cast-plugin-api.workspace = true
 cast-plugins-builtin.workspace = true
 cast-protocol.workspace = true
 cast-script.workspace = true
-cast-storage.workspace = true
+cast-storage = { workspace = true, features = ["system-keychain"] }
 cast-ui = { workspace = true, default-features = false }
 dirs.workspace = true
 getrandom.workspace = true
@@ -38,12 +38,17 @@ tracing-subscriber.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "global_shortcuts"] }
+async-io = "2"
+futures-util = "0.3"
+x11rb = "0.13"
 cast-backend-linux.workspace = true
-keyring = { version = "3", features = ["async-secret-service", "async-io", "crypto-rust"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cast-backend-macos.workspace = true
-keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(windows)'.dependencies]
+cast-backend-windows.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

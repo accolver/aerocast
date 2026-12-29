@@ -314,7 +314,51 @@ fn read_relative_in_dir(root_dir: &File, rel: &str, max_bytes: usize) -> io::Res
     read_at(parent, file_name[0], max_bytes)
 }
 
-fn write_relative_in_dir(root_dir: &File, rel: &str, bytes: &[u8]) -> io::Result<()> {
+// Keep the selection order in sync with DiscoveredExtension::resolve_command_entrypoint.
+fn stdio_files(package: &Package, manifest: &PluginManifest) -> Result<BTreeSet<String>, String> {
+    let mut executable = BTreeSet::new();
+    if manifest.runtime != PluginRuntimeKind::Stdio {
+        return Ok(executable);
+    }
+    let toml: toml::Value =
+        toml::from_str(&package.files["plugin.toml"]).map_err(|e| e.to_string())?;
+    for command in &manifest.commands {
+        let id = &command.id;
+        let explicit = toml
+            .get("entrypoints")
+            .and_then(|entries| entries.get(id))
+            .and_then(toml::Value::as_str)
+            .or_else(|| toml.get("entrypoint").and_then(toml::Value::as_str));
+        let path = match explicit {
+            Some(path) => path.to_owned(),
+            None => [
+                format!("src/{id}.tsx"),
+                format!("src/{id}.ts"),
+                format!("src/{id}.jsx"),
+                format!("src/{id}.js"),
+                format!("dist/{id}.js"),
+                format!("dist/{id}.mjs"),
+                format!("bin/{id}"),
+                id.clone(),
+            ]
+            .into_iter()
+            .find(|p| package.files.contains_key(p))
+            .ok_or_else(|| format!("Missing stdio entrypoint for {id}"))?,
+        };
+        if !package.files.contains_key(&path) {
+            return Err(format!("Missing stdio entrypoint for {id}"));
+        }
+        executable.insert(path);
+    }
+    Ok(executable)
+}
+
+fn write_relative_in_dir(
+    root_dir: &File,
+    rel: &str,
+    bytes: &[u8],
+    executable: bool,
+) -> io::Result<()> {
     let parts: Vec<&str> = rel.split('/').collect();
     let (dirs, file_name) = parts.split_at(parts.len() - 1);
     let mut current: Option<File> = None;
@@ -332,12 +376,21 @@ fn write_relative_in_dir(root_dir: &File, rel: &str, bytes: &[u8]) -> io::Result
     .map_err(io::Error::from)?;
     let mut file = File::from(fd);
     file.write_all(bytes)?;
-    file.set_permissions(Permissions::from_mode(0o600))?;
+    file.set_permissions(Permissions::from_mode(if executable {
+        0o700
+    } else {
+        0o600
+    }))?;
     file.sync_all()?;
     Ok(())
 }
 
-fn remove_tree_at(parent_fd: &File, parent_path: &Path, name: &str, depth: usize) -> io::Result<()> {
+fn remove_tree_at(
+    parent_fd: &File,
+    parent_path: &Path,
+    name: &str,
+    depth: usize,
+) -> io::Result<()> {
     if depth > 16 {
         return Err(io::Error::other("Extension directory nested too deeply"));
     }
@@ -668,6 +721,19 @@ impl Store {
         result
     }
 
+    // A fresh installation must not inherit another installation's grant or secrets.
+    // Fail closed before changing the published tree, even if the database is busy.
+    fn forget_extension(&self, id: &str) -> Result<(), String> {
+        match self.database.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("Cannot inspect extension database: {e}")),
+            Ok(_) => {}
+        }
+        cast_storage::Store::open(&self.database)
+            .and_then(|db| db.forget_extension(&format!("ext.{id}")))
+            .map_err(|e| format!("Cannot clear extension permissions and data: {e}"))
+    }
+
     fn commit_extension(
         &self,
         id: &str,
@@ -697,11 +763,14 @@ impl Store {
 
         let Some(package) = new else {
             check()?;
+            self.forget_extension(id)?;
+            check()?;
             return remove_tree_at(&ext_root, ext_root_path, id, 0)
                 .map_err(|e| format!("Failed to remove extension: {e}"));
         };
 
-        package.validate_extension()?;
+        let manifest = package.validate_extension()?;
+        let executable = stdio_files(package, &manifest)?;
 
         let staging_root =
             private_subdir(&ext_root, ".aerocast-staging").map_err(|e| e.to_string())?;
@@ -714,8 +783,13 @@ impl Store {
                 if cancelled() {
                     return Err("Cancelled".into());
                 }
-                write_relative_in_dir(&stage_dir, rel, content.as_bytes())
-                    .map_err(|e| format!("Failed to stage {rel}: {e}"))?;
+                write_relative_in_dir(
+                    &stage_dir,
+                    rel,
+                    content.as_bytes(),
+                    executable.contains(rel),
+                )
+                .map_err(|e| format!("Failed to stage {rel}: {e}"))?;
             }
             let stamp = ExtensionStamp {
                 id: package.id.clone(),
@@ -725,7 +799,7 @@ impl Store {
             };
             let stamp_json = serde_json::to_vec_pretty(&stamp)
                 .map_err(|e| format!("Failed to encode stamp: {e}"))?;
-            write_relative_in_dir(&stage_dir, EXT_STAMP_FILE, &stamp_json)
+            write_relative_in_dir(&stage_dir, EXT_STAMP_FILE, &stamp_json, false)
                 .map_err(|e| format!("Failed to write store stamp: {e}"))?;
             drop(stage_dir);
 
@@ -746,6 +820,8 @@ impl Store {
                     Err(e) if e == rustix::io::Errno::NOENT => {}
                     _ => return Err("Extension destination already exists".into()),
                 }
+                self.forget_extension(id)?;
+                check()?;
                 rustix::fs::renameat(&staging_root, &stage_name, &ext_root, id)
                     .map_err(|e| io::Error::from(e).to_string())?;
             } else {

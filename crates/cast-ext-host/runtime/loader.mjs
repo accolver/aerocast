@@ -2,7 +2,7 @@
 // Runs under either Bun (native TS/JSX via Bun.plugin) or Node.js v20+ (via module.register).
 // Speaks `aerocast-plugin-v1` newline-delimited JSON-RPC over stdin/stdout.
 
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { resolve as resolvePath, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createInterface } from "node:readline";
@@ -91,6 +91,27 @@ function isInsideRoot(candidatePath) {
   }
 }
 
+// The wire protocol carries string overrides. Use the manifest to distinguish
+// checkboxes from literal text such as "false", including command-only defaults.
+const manifestPath = resolvePath(extRoot, "package.json");
+const manifest = isInsideRoot(manifestPath) && statSync(manifestPath).isFile()
+  ? JSON.parse(readFileSync(manifestPath, "utf8")) : {};
+
+function commandPreferences(commandId, overrides) {
+  const command = manifest.commands?.find?.(cmd => cmd.name === commandId);
+  const values = { ...overrides };
+  for (const specs of [manifest.preferences, command?.preferences]) {
+    if (!Array.isArray(specs)) continue;
+    for (const { name, type, default: fallback } of specs) {
+      const value = Object.hasOwn(overrides, name) ? overrides[name] : fallback;
+      if (value !== undefined) values[name] = type === "checkbox" ? String(value) === "true" : value;
+    }
+  }
+  return values;
+}
+
+let preferences = {};
+
 function resolveCommandEntry(commandId) {
   if (!commandId || commandId.includes("/") || commandId.includes("\\") || commandId.includes("..")) {
     throw new Error(`Invalid command id: ${commandId}`);
@@ -124,9 +145,10 @@ async function handleRpcMessage(msg) {
   try {
     switch (msg.method) {
       case "init": {
+        preferences = msg.preferences || {};
         runtime.init({
           pluginId: msg.plugin_id,
-          preferences: msg.preferences || {},
+          preferences,
           capabilities: msg.capabilities || [],
           supportPath: msg.support_path || process.env.AEROCAST_SUPPORT_PATH || "",
           assetsPath: msg.assets_path || process.env.AEROCAST_ASSETS_PATH || "",
@@ -139,6 +161,7 @@ async function handleRpcMessage(msg) {
         const entryPath = resolveCommandEntry(msg.command_id);
         const mode = commandModes[msg.command_id] || "view";
         runtime.configureCommand({
+          preferences: commandPreferences(msg.command_id, preferences),
           sessionId: msg.session_id,
           commandId: msg.command_id,
           commandMode: mode,
@@ -159,11 +182,7 @@ async function handleRpcMessage(msg) {
           launchContext: msg.launch_context ?? undefined,
         };
 
-        const isNoView =
-          mode === "no-view" ||
-          entryFn.constructor?.name === "AsyncFunction";
-
-        if (isNoView) {
+        if (mode === "no-view") {
           await entryFn(launchProps);
           emitRpc({ method: "command_complete" });
         } else {
@@ -244,6 +263,7 @@ const rl = createInterface({
   crlfDelay: Infinity,
 });
 
+let pending = Promise.resolve();
 rl.on("line", (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
@@ -257,7 +277,13 @@ rl.on("line", (line) => {
     });
     return;
   }
-  void handleRpcMessage(parsed);
+  // Commands and UI events share one runtime. Responses must bypass that
+  // queue because the currently executing command may be awaiting one.
+  if (parsed?.method === "host_response" || parsed?.method === "shutdown") {
+    void handleRpcMessage(parsed);
+  } else {
+    pending = pending.then(() => handleRpcMessage(parsed));
+  }
 });
 
 rl.on("close", () => {

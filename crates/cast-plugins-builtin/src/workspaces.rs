@@ -14,8 +14,7 @@ use std::{
 
 mod desktop;
 #[cfg(unix)]
-#[path = "../../system_runner.rs"]
-mod native;
+use super::system_runner as native;
 #[cfg(test)]
 mod tests;
 use desktop::{Desktop, Window};

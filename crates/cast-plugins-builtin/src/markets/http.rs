@@ -15,9 +15,8 @@ pub(super) fn get(
     if cancelled() {
         return Err("Cancelled".into());
     }
-    let mut curl = Command::new("curl");
+    let mut curl = curl_command();
     curl.args([
-        "-q",
         "--fail",
         "--silent",
         "--globoff",

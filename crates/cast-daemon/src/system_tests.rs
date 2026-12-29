@@ -65,6 +65,43 @@ fn staged_reload_loses_to_newer_commit_and_lock_unlock() {
         IpcResponse::Error { .. }
     ));
     assert_eq!(brain.state.config().search.max_results, 20);
+    // A pending local edit must not be replaced by an older staged database snapshot.
+    let db = brain.store.clone();
+    let blocked = db.lock().unwrap();
+    brain.apply_effects(vec![CoreEffect::SaveFavorites(vec![
+        "builtin.system:open-config".into(),
+    ])]);
+    let result = brain.commit_reload(sender.reload_ticket(), catalog(25));
+    drop(blocked);
+    assert!(matches!(result, IpcResponse::Error { .. }));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_launcher_hotkey_is_rebound_on_reload() {
+    use super::*;
+    let backend: Arc<dyn PlatformBackend> = Arc::new(cast_platform::MockPlatformBackend::default());
+    let catalog = |hotkey: &str| {
+        let mut cfg = AeroCastConfig::default_for_profile(OsProfile::LinuxX11);
+        cfg.general.hotkey = hotkey.into();
+        index_catalog(cfg, &backend, vec![], &HashMap::new(), CatalogLoad::Reload).unwrap()
+    };
+    let (state, plugins) = catalog("alt-space");
+    let (sender, _updates) = BrainSender::channel(0);
+    let store = Arc::new(Mutex::new(None));
+    let mut brain = BrainHost {
+        mailbox: UiMailbox::new(state.snapshot(), |_| {}),
+        backend: backend.clone(),
+        boot_instant: Instant::now(),
+        state,
+        plugins,
+        workers: Workers::new(&sender, store.clone()),
+        store,
+        sender: sender.clone(),
+    };
+    let response = brain.commit_reload(sender.reload_ticket(), catalog("mod-space"));
+    assert!(matches!(response, IpcResponse::Ok { .. }));
+    assert_eq!(brain.state.config().general.hotkey, "mod-space");
 }
 
 #[test]
@@ -102,7 +139,8 @@ fn root_activation_reaches_worker_picker_and_unsupported_backend_fails_closed() 
     let backend: Arc<dyn PlatformBackend> = Arc::new(cast_platform::MockPlatformBackend::default());
     let cfg =
         AeroCastConfig::parse_for_profile("[scripts]\ndirectories=[]", OsProfile::Macos).unwrap();
-    let (mut state, plugins) = index_catalog(cfg, &backend, vec![], &HashMap::new(), CatalogLoad::Startup).unwrap();
+    let (mut state, plugins) =
+        index_catalog(cfg, &backend, vec![], &HashMap::new(), CatalogLoad::Startup).unwrap();
     state.show(None, SimInstant(0), SimWallTime(0));
     let session_id = state.snapshot().session_id.unwrap();
     let Some(ViewNode::List { frame_id, .. }) = state.snapshot().active_view else {
@@ -140,7 +178,9 @@ fn root_activation_reaches_worker_picker_and_unsupported_backend_fails_closed() 
         action_id: ActionId("run".into()),
     };
     brain.handle_intent(activate.clone());
-    let late = updates.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    let late = updates
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
     brain.handle_intent(activate);
     late(&mut brain);
     assert!(brain.state.snapshot().action_panel.is_none());

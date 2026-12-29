@@ -124,6 +124,23 @@ impl LauncherState {
         self.session_locked
     }
 
+    /// Fail closed when a persisted revocation cannot be followed by a full reload.
+    pub fn retire_extension(&mut self, id: &PluginId, now: SimInstant, wall: SimWallTime) {
+        if id.is_builtin() {
+            return;
+        }
+        self.hide(false, now);
+        self.clear_stashed_form();
+        if self.plugins.is_active(id) {
+            self.set_plugin_entries(id, Vec::new(), wall)
+                .expect("empty replacement for an active extension");
+        }
+        if let Some(plugin) = self.plugins.plugins.get_mut(id) {
+            plugin.approved_cap_hash = None;
+            plugin.enabled = false;
+        }
+    }
+
     /// Resolve all grants and replacements before indexing any providers.
     pub fn configure_plugins(
         &mut self,

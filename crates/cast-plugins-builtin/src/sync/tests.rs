@@ -171,8 +171,10 @@ fn ls_remote_requires_exact_unique_branch_match() {
         None
     );
     assert_eq!(
-        git::parse_ls_remote(&format!("{oid_a}\trefs/tags/refs/heads/aerocast-settings\n"))
-            .unwrap(),
+        git::parse_ls_remote(&format!(
+            "{oid_a}\trefs/tags/refs/heads/aerocast-settings\n"
+        ))
+        .unwrap(),
         None
     );
     assert_eq!(
@@ -267,6 +269,14 @@ fn encrypted_bundle_export_import_round_trip_and_wrong_passphrase() {
     std::fs::write(src_dir.join("aerocast.toml"), src_cfg).unwrap();
     std::fs::write(src_dir.join("snippets.toml"), src_snip).unwrap();
     std::fs::write(src_dir.join("workspaces/coding.json"), src_ws).unwrap();
+    let favorites = vec![
+        "builtin.clipboard:history".to_string(),
+        "builtin.sync:export".into(),
+    ];
+    cast_storage::Store::open(&src_dir.join("store.db"))
+        .unwrap()
+        .save_favorites(&favorites)
+        .unwrap();
 
     let backup_file = dir.path().join("export.aerocast-backup");
     let backend = Arc::new(cast_platform::MockPlatformBackend::default());
@@ -281,6 +291,7 @@ fn encrypted_bundle_export_import_round_trip_and_wrong_passphrase() {
             config_path: src_dir.join("aerocast.toml"),
             snippets_path: src_dir.join("snippets.toml"),
             workspaces_dir: src_dir.join("workspaces"),
+            store_path: src_dir.join("store.db"),
         }),
     );
 
@@ -318,7 +329,11 @@ fn encrypted_bundle_export_import_round_trip_and_wrong_passphrase() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&backup_file).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&backup_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600);
     }
 
@@ -332,6 +347,7 @@ fn encrypted_bundle_export_import_round_trip_and_wrong_passphrase() {
             config_path: dst_dir.join("aerocast.toml"),
             snippets_path: dst_dir.join("snippets.toml"),
             workspaces_dir: dst_dir.join("workspaces"),
+            store_path: dst_dir.join("store.db"),
         }),
     );
 
@@ -360,6 +376,46 @@ fn encrypted_bundle_export_import_round_trip_and_wrong_passphrase() {
     assert_eq!(
         std::fs::read_to_string(dst_dir.join("workspaces/coding.json")).unwrap(),
         src_ws
+    );
+    assert_eq!(
+        cast_storage::Store::open(&dst_dir.join("store.db"))
+            .unwrap()
+            .load_favorites()
+            .unwrap(),
+        favorites
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_rejects_late_symlink_before_replacing_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = bundle::BundlePaths {
+        config_path: dir.path().join("config"),
+        snippets_path: dir.path().join("snippets"),
+        workspaces_dir: dir.path().join("workspaces"),
+        store_path: dir.path().join("store.db"),
+    };
+    std::fs::write(&paths.config_path, "[general]\ntheme='forest'\n").unwrap();
+    std::fs::write(&paths.snippets_path, "snippets=[]").unwrap();
+    let file = dir.path().join("backup");
+    bundle::export_bundle(file.to_str().unwrap(), "correct-horse", &paths, &|| false).unwrap();
+    std::fs::write(&paths.config_path, "# keep").unwrap();
+    std::fs::remove_file(&paths.snippets_path).unwrap();
+    std::os::unix::fs::symlink(&paths.config_path, &paths.snippets_path).unwrap();
+    assert!(
+        bundle::import_bundle(
+            file.to_str().unwrap(),
+            "correct-horse",
+            OsProfile::current_default(),
+            &paths,
+            &|| false
+        )
+        .is_err()
+    );
+    assert_eq!(
+        std::fs::read_to_string(paths.config_path).unwrap(),
+        "# keep"
     );
 }
 
@@ -402,6 +458,7 @@ fn import_bundle_rejects_invalid_config_before_overwriting_disk() {
             config_path: existing_cfg.clone(),
             snippets_path: existing_snip.clone(),
             workspaces_dir: dir.path().join("workspaces"),
+            store_path: dir.path().join("store.db"),
         }),
     );
 
@@ -409,7 +466,9 @@ fn import_bundle_rejects_invalid_config_before_overwriting_disk() {
         ("path".into(), bundle_path.display().to_string()),
         ("passphrase".into(), "strong-passphrase-99".into()),
     ]);
-    let outcome = sync.submit_form(&StableCommandKey::new(ID, "import-bundle"), &vals, &|| false);
+    let outcome = sync.submit_form(&StableCommandKey::new(ID, "import-bundle"), &vals, &|| {
+        false
+    });
     assert!(matches!(outcome, PluginActionOutcome::Error(_)));
 
     // Neither config nor snippets were overwritten.
@@ -440,6 +499,7 @@ fn sync_and_bundle_enforce_session_lock_and_forbid_secrets() {
             config_path: dir.path().join("aerocast.toml"),
             snippets_path: dir.path().join("snippets.toml"),
             workspaces_dir: dir.path().join("workspaces"),
+            store_path: dir.path().join("store.db"),
         }),
     );
 
@@ -452,7 +512,10 @@ fn sync_and_bundle_enforce_session_lock_and_forbid_secrets() {
     let vals = BTreeMap::from([
         (
             "path".into(),
-            dir.path().join("locked.aerocast-backup").display().to_string(),
+            dir.path()
+                .join("locked.aerocast-backup")
+                .display()
+                .to_string(),
         ),
         ("passphrase".into(), "correct-horse-battery".into()),
     ]);
@@ -521,18 +584,24 @@ fn git_sync_respects_sync_include_for_snippets_and_workspaces() {
     let ws_src = r#"{"apps":["org.example.Term"],"urls":["https://docs.rs"]}"#;
     std::fs::write(a_dir.join("snippets.toml"), snip_src).unwrap();
     std::fs::write(a_dir.join("workspaces/dev.json"), ws_src).unwrap();
+    let keys = vec!["builtin.apps:editor".to_owned(), "builtin.sync:sync".into()];
+    cast_storage::Store::open(&a_dir.join("store.db"))
+        .unwrap()
+        .save_favorites(&keys)
+        .unwrap();
 
     let backend = Arc::new(cast_platform::MockPlatformBackend::default());
     let sync_a = test_sync(
         Some(repo_a),
         backend.clone(),
-        vec!["snippets".into(), "workspaces".into()],
+        vec!["snippets".into(), "workspaces".into(), "favorites".into()],
         Ok(settings("")),
         None,
         Some(bundle::BundlePaths {
             config_path: a_dir.join("aerocast.toml"),
             snippets_path: a_dir.join("snippets.toml"),
             workspaces_dir: a_dir.join("workspaces"),
+            store_path: a_dir.join("store.db"),
         }),
     );
     assert!(matches!(
@@ -543,13 +612,14 @@ fn git_sync_respects_sync_include_for_snippets_and_workspaces() {
     let sync_b = test_sync(
         Some(repo_b),
         backend,
-        vec!["snippets".into(), "workspaces".into()],
+        vec!["snippets".into(), "workspaces".into(), "favorites".into()],
         Ok(settings("")),
         None,
         Some(bundle::BundlePaths {
             config_path: b_dir.join("aerocast.toml"),
             snippets_path: b_dir.join("snippets.toml"),
             workspaces_dir: b_dir.join("workspaces"),
+            store_path: b_dir.join("store.db"),
         }),
     );
     assert!(matches!(
@@ -564,8 +634,100 @@ fn git_sync_respects_sync_include_for_snippets_and_workspaces() {
         std::fs::read_to_string(b_dir.join("workspaces/dev.json")).unwrap(),
         ws_src
     );
+    assert_eq!(
+        cast_storage::Store::open(&b_dir.join("store.db"))
+            .unwrap()
+            .load_favorites()
+            .unwrap(),
+        keys
+    );
+    std::fs::write(
+        b_dir.join("snippets.toml"),
+        snip_src.replace("Hello!", "Different"),
+    )
+    .unwrap();
+    assert!(
+        sync_b
+            .run("sync", &|| false)
+            .unwrap_err()
+            .contains("conflict in snippets")
+    );
+    std::fs::write(b_dir.join("snippets.toml"), snip_src).unwrap();
+    std::fs::write(b_dir.join("workspaces/dev.json"), r#"{"apps":["other"]}"#).unwrap();
+    assert!(
+        sync_b
+            .run("sync", &|| false)
+            .unwrap_err()
+            .contains("conflict in workspace")
+    );
+    std::fs::write(b_dir.join("workspaces/dev.json"), ws_src).unwrap();
+    cast_storage::Store::open(&b_dir.join("store.db"))
+        .unwrap()
+        .save_favorites(&["builtin.apps:other".into()])
+        .unwrap();
+    assert!(
+        sync_b
+            .run("sync", &|| false)
+            .unwrap_err()
+            .contains("conflict in favorites")
+    );
+    assert!(matches!(
+        sync_a.run("sync", &|| false),
+        Ok(PluginActionOutcome::Done { .. })
+    ));
     // Config was excluded from sync.include, so aerocast.toml was not created.
     assert!(!b_dir.join("aerocast.toml").exists());
+}
+
+#[test]
+fn backup_keyword_validation_matches_snippets() {
+    let one = "[[snippets]]\nid='a'\nname='A'\ntext='Hi'\nkeyword=';hi'\n";
+    validate_git_snippets(one).unwrap();
+    assert!(
+        bundle::validate_snippets_toml(&format!(
+            "{one}{}",
+            one.replace("'a'", "'b'").replace(";hi", ";HI")
+        ))
+        .is_err()
+    );
+    assert!(bundle::validate_snippets_toml(&one.replace(";hi", ";")).is_err());
+}
+
+#[test]
+fn backup_rolls_back_new_and_existing_files_on_database_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let existing = dir.path().join("config");
+    let new = dir.path().join("snippets");
+    std::fs::write(&existing, "# keep").unwrap();
+    let result = bundle::restore_files(
+        vec![(existing.clone(), b"# new"), (new.clone(), b"snippets=[]")],
+        &|| false,
+        || {
+            assert!(new.exists());
+            assert_eq!(std::fs::read_to_string(&existing).unwrap(), "# new");
+            Err("database failure".into())
+        },
+    );
+    assert_eq!(result.unwrap_err(), "database failure");
+    assert!(!new.exists());
+    assert_eq!(std::fs::read_to_string(existing).unwrap(), "# keep");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn backup_validates_favorites_and_workspace_shapes() {
+    assert!(bundle::validate_favorites(&["missing-command".into()]).is_err());
+    assert!(bundle::validate_favorites(&["app:key".into(), "app:key".into()]).is_err());
+    assert!(git_favorites(&["app:/home/private".into()]).is_err());
+    for invalid in [
+        r#"{"apps":true}"#,
+        r#"{"urls":["file:///etc/hosts"]}"#,
+        r#"{"desktop":{"x11":1},"windows":[{}]}"#,
+        r#"{"unknown":[]}"#,
+    ] {
+        assert!(bundle::validate_workspace_json("work", invalid).is_err());
+    }
+    bundle::validate_workspace_json("work",r#"{"desktop":{"x11":1},"windows":[{"app":"Editor","id":2,"layout":{"rect":[0,0,800,600]}}]}"#).unwrap();
 }
 
 #[test]
@@ -582,6 +744,7 @@ fn bundle_form_returns_field_validation_errors_for_invalid_path_and_passphrase()
             config_path: dir.path().join("aerocast.toml"),
             snippets_path: dir.path().join("snippets.toml"),
             workspaces_dir: dir.path().join("workspaces"),
+            store_path: dir.path().join("store.db"),
         }),
     );
 
@@ -611,7 +774,10 @@ fn bundle_form_returns_field_validation_errors_for_invalid_path_and_passphrase()
     ));
 
     // Export: control characters or oversized path fail on "path".
-    for bad_path in ["/tmp/bad\nbackup".to_string(), format!("/{}", "a".repeat(4096))] {
+    for bad_path in [
+        "/tmp/bad\nbackup".to_string(),
+        format!("/{}", "a".repeat(4096)),
+    ] {
         let vals = BTreeMap::from([
             ("path".into(), bad_path),
             ("passphrase".into(), "valid-passphrase-123".into()),
@@ -649,7 +815,10 @@ fn bundle_form_returns_field_validation_errors_for_invalid_path_and_passphrase()
     let missing_import = BTreeMap::from([
         (
             "path".into(),
-            dir.path().join("does-not-exist.aerocast-backup").display().to_string(),
+            dir.path()
+                .join("does-not-exist.aerocast-backup")
+                .display()
+                .to_string(),
         ),
         ("passphrase".into(), "abc".into()),
     ]);

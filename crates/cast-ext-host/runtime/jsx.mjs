@@ -130,11 +130,13 @@ function isRegexAllowedAfter(prevToken) {
 }
 
 class JsxTransformer {
-  constructor(source) {
+  constructor(source, typescript = false, jsx = true) {
     this.src = source;
     this.len = source.length;
     this.pos = 0;
     this.usedJsx = false;
+    this.typescript = typescript;
+    this.jsx = jsx;
   }
 
   transform() {
@@ -181,7 +183,11 @@ class JsxTransformer {
     const after = this.src[k] || "";
     if (after === "," || after === "=") return false;
     if (after === "/" && this.src[k + 1] === ">") return true;
-    if (after === ">") return true;
+    if (after === ">") {
+      // `<T>(x: T) => x` has no comma or constraint to distinguish it
+      // from a tag. Require the arrow, since JSX text can start with `(`.
+      return !/^\s*\((?:[^()]|\([^()]*\))*\)\s*(?::[^;{}=]+)?=>/.test(this.src.slice(k + 1));
+    }
     if (this.src.startsWith("extends", k) && !isIdentPart(this.src[k + 7] || "")) {
       return false;
     }
@@ -192,7 +198,7 @@ class JsxTransformer {
     return false;
   }
 
-  parseCodeUntil(stopChar) {
+  parseCodeUntil(stopChar, omitComments = false) {
     let out = "";
     let braceDepth = 0;
     let prevToken = "";
@@ -201,7 +207,7 @@ class JsxTransformer {
     while (this.pos < this.len) {
       const ch = this.src[this.pos];
 
-      if (stopChar && ch === stopChar && braceDepth === 0) {
+      if (stopChar && stopChar.includes(ch) && braceDepth === 0) {
         break;
       }
 
@@ -210,7 +216,7 @@ class JsxTransformer {
         const start = this.pos;
         this.pos += 2;
         while (this.pos < this.len && this.src[this.pos] !== "\n") this.pos++;
-        out += this.src.slice(start, this.pos);
+        out += omitComments ? "\n" : this.src.slice(start, this.pos);
         continue;
       }
 
@@ -225,7 +231,7 @@ class JsxTransformer {
           this.pos++;
         }
         if (this.pos < this.len) this.pos += 2;
-        out += this.src.slice(start, this.pos);
+        out += omitComments ? " " : this.src.slice(start, this.pos);
         continue;
       }
 
@@ -254,7 +260,7 @@ class JsxTransformer {
       }
 
       // JSX element or fragment
-      if (ch === "<" && exprStart && this.looksLikeJsxStart()) {
+      if (this.jsx && ch === "<" && exprStart && this.looksLikeJsxStart()) {
         out += this.parseJsxElement();
         prevToken = "JSX";
         exprStart = false;
@@ -274,6 +280,16 @@ class JsxTransformer {
         this.pos++;
         while (this.pos < this.len && isIdentPart(this.src[this.pos])) this.pos++;
         const word = this.src.slice(start, this.pos);
+        if (this.typescript && (word === "enum" || word === "const")) {
+          const declaration = /^(?:const\s+)?enum\s+([A-Za-z_$][\w$]*)\s*\{/.exec(this.src.slice(start));
+          if (declaration) {
+            this.pos = start + declaration[0].length;
+            out += this.parseEnum(declaration[1]);
+            prevToken = ";";
+            exprStart = true;
+            continue;
+          }
+        }
         out += word;
         prevToken = word;
         exprStart = EXPR_START_KEYWORDS.has(word);
@@ -325,6 +341,11 @@ class JsxTransformer {
         continue;
       }
 
+      // Enum initializers can contain commas inside calls and arrays.
+      if (stopChar === ",}") {
+        if (ch === "(" || ch === "[") braceDepth++;
+        if (ch === ")" || ch === "]") braceDepth--;
+      }
       // Braces tracking for nested expression containers
       if (ch === "{") {
         braceDepth++;
@@ -378,6 +399,33 @@ class JsxTransformer {
     }
 
     return out;
+  }
+
+  // Parse only in code context so enum-like strings, comments, regexes and
+  // JSX text stay intact. Evaluate initializers once, in declaration order.
+  parseEnum(name) {
+    const members = [];
+    let previous;
+    while (this.pos < this.len) {
+      const item = this.parseCodeUntil(",}", true).trim();
+      const delimiter = this.src[this.pos++];
+      if (item) {
+        const match = /^([A-Za-z_$][\w$]*|"[^"]+"|'[^']+')\s*(?:=([\s\S]+))?$/.exec(item);
+        if (!match) throw new SyntaxError(`Unsupported enum member: ${item}`);
+        const [, key, initializer] = match;
+        const identifier = isIdentStart(key[0]);
+        const literal = identifier ? JSON.stringify(key) : key;
+        const value = initializer ?? (previous ? `${previous} + 1` : "0");
+        const ref = identifier ? key : `__enum[${literal}]`;
+        members.push(`${identifier ? `const ${key} = ` : ""}__enum[${literal}] = ${value};`);
+        members.push(`if (typeof ${ref} === "number") __enum[${ref}] = ${literal};`);
+        previous = ref;
+      }
+      if (delimiter === "}") {
+        return `const ${name} = (() => { const __enum = {}; ${members.join(" ")} return __enum; })();`;
+      }
+    }
+    throw new SyntaxError(`Unclosed enum ${name}`);
   }
 
   readString(quote) {
@@ -481,6 +529,7 @@ class JsxTransformer {
       this.pos++;
     }
     const tagName = this.src.slice(nameStart, this.pos);
+    if (!tagName) throw new SyntaxError("Expected JSX tag name");
     const tagExpr =
       /^[a-z]/.test(tagName) && !tagName.includes(".")
         ? JSON.stringify(tagName)
@@ -505,7 +554,7 @@ class JsxTransformer {
       // Spread attribute: {...expr}
       if (this.src[this.pos] === "{") {
         this.pos++; // consume '{'
-        const expr = this.parseCodeUntil("}").trim();
+        const expr = this.parseCodeUntil("}", true).trim();
         if (this.src[this.pos] === "}") this.pos++;
         if (expr.startsWith("...")) {
           propEntries.push(expr);
@@ -546,7 +595,7 @@ class JsxTransformer {
         propEntries.push(`${keyExpr}: ${JSON.stringify(decodeEntities(inner))}`);
       } else if (valCh === "{") {
         this.pos++; // consume '{'
-        const expr = this.parseCodeUntil("}").trim();
+        const expr = this.parseCodeUntil("}", true).trim();
         if (this.src[this.pos] === "}") this.pos++;
         propEntries.push(`${keyExpr}: (${expr || "undefined"})`);
       } else if (valCh === "<") {
@@ -577,11 +626,15 @@ class JsxTransformer {
       if (ch === "<" && this.src[this.pos + 1] === "/") {
         this.pos += 2;
         this.skipWs();
+        const start = this.pos;
         while (this.pos < this.len && this.src[this.pos] !== ">") {
           this.pos++;
         }
-        if (this.src[this.pos] === ">") this.pos++;
-        break;
+        if (this.pos === this.len || this.src.slice(start, this.pos).trim() !== expectedClosingTag) {
+          throw new SyntaxError(`Expected JSX closing tag </${expectedClosingTag}>`);
+        }
+        this.pos++;
+        return children;
       }
 
       // Nested JSX element/fragment
@@ -593,11 +646,10 @@ class JsxTransformer {
       // Expression container: {expr}
       if (ch === "{") {
         this.pos++; // consume '{'
-        const expr = this.parseCodeUntil("}");
+        const expr = this.parseCodeUntil("}", true).trim();
         if (this.src[this.pos] === "}") this.pos++;
-        const trimmed = stripOuterComments(expr).trim();
-        if (trimmed.length > 0) {
-          children.push(`(${trimmed})`);
+        if (expr.length > 0) {
+          children.push(`(${expr})`);
         }
         continue;
       }
@@ -613,54 +665,8 @@ class JsxTransformer {
       }
     }
 
-    void expectedClosingTag;
-    return children;
+    throw new SyntaxError(`Missing JSX closing tag </${expectedClosingTag}>`);
   }
-}
-
-function stripOuterComments(expr) {
-  let s = expr.trim();
-  while (s.startsWith("/*")) {
-    const end = s.indexOf("*/");
-    if (end === -1) break;
-    s = s.slice(end + 2).trim();
-  }
-  while (s.endsWith("*/")) {
-    const start = s.lastIndexOf("/*");
-    if (start === -1) break;
-    s = s.slice(0, start).trim();
-  }
-  return s;
-}
-
-/**
- * Lowers simple TypeScript `enum` declarations to plain frozen objects so
- * Node's `stripTypeScriptTypes({ mode: "strip" })` accepts them seamlessly.
- */
-function lowerSimpleEnums(source) {
-  return source.replace(
-    /\b(export\s+)?(const\s+)?enum\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\{([^}]*)\}/g,
-    (_full, exp, _isConst, name, body) => {
-      const entries = [];
-      let nextNum = 0;
-      for (const rawItem of body.split(",")) {
-        const item = rawItem.replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "").trim();
-        if (!item) continue;
-        const eq = item.indexOf("=");
-        if (eq === -1) {
-          entries.push(`${item}: ${nextNum}`);
-          nextNum++;
-        } else {
-          const key = item.slice(0, eq).trim();
-          const val = item.slice(eq + 1).trim();
-          const parsed = Number(val);
-          if (Number.isInteger(parsed)) nextNum = parsed + 1;
-          entries.push(`${key}: ${val}`);
-        }
-      }
-      return `${exp || ""}const ${name} = { ${entries.join(", ")} };`;
-    }
-  );
 }
 
 /**
@@ -669,6 +675,8 @@ function lowerSimpleEnums(source) {
  */
 function fallbackStripTs(source) {
   let out = source;
+  out = out.replace(/<[A-Za-z_$][\w$]*,?>\s*(?=\([^()]*\)\s*(?::\s*[\w$]+\s*)?=>)/g, "");
+  out = out.replace(/\)\s*:\s*[\w$]+\s*=>/g, ") =>");
   // Remove `import type ...;`
   out = out.replace(/^\s*import\s+type\s+[\s\S]*?;\s*$/gm, "");
   // Remove `export type ...;`
@@ -686,8 +694,8 @@ function fallbackStripTs(source) {
   return out;
 }
 
-export function transformJsx(source) {
-  const transformer = new JsxTransformer(source);
+export function transformJsx(source, typescript = false, jsx = true) {
+  const transformer = new JsxTransformer(source, typescript, jsx);
   const { code, usedJsx } = transformer.transform();
   if (!usedJsx) return code;
   return `import * as __aerocast_react from "react";\n${code}`;
@@ -698,17 +706,11 @@ export function transformJsxTs(source, filename = "file.tsx") {
   const isJsx = ext === ".tsx" || ext === ".jsx";
   const isTs = ext === ".ts" || ext === ".tsx";
 
-  let code = isJsx ? transformJsx(source) : source;
+  const code = isJsx || isTs ? transformJsx(source, isTs, isJsx) : source;
   if (!isTs) return code;
 
-  code = lowerSimpleEnums(code);
-
   if (typeof nodeModule.stripTypeScriptTypes === "function") {
-    try {
-      return nodeModule.stripTypeScriptTypes(code, { mode: "strip" });
-    } catch {
-      return fallbackStripTs(code);
-    }
+    return nodeModule.stripTypeScriptTypes(code, { mode: "strip" });
   }
   return fallbackStripTs(code);
 }

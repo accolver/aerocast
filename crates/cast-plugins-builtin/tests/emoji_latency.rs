@@ -7,6 +7,7 @@ use cast_protocol::{UiIntent, ViewNode};
 use std::{collections::HashMap, hint::black_box, sync::Arc, time::Instant};
 
 #[test]
+#[expect(clippy::disallowed_types, reason = "Measure real elapsed benchmark time")]
 #[ignore = "manual release benchmark"]
 fn default_catalog_latency() {
     let cfg =

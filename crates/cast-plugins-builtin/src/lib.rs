@@ -1,4 +1,8 @@
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::disallowed_types,
+    reason = "Native plugins measure real I/O deadlines, cache ages and filesystem timestamps; simulated clocks are for pure core crates"
+)]
 
 //! Tier-0 Built-In Plugins dogfooding `cast-plugin-api`:
 //! - `builtin.apps`: OS application launcher
@@ -8,6 +12,9 @@
 //! - `builtin.system`: Built-in AeroCast & system utility commands
 
 mod emoji;
+#[cfg(unix)]
+#[path = "../../system_runner.rs"]
+mod system_runner;
 pub use emoji::EmojiPlugin;
 
 use cast_config::AeroCastConfig;
@@ -26,6 +33,28 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
+
+fn curl_command() -> Command {
+    #[cfg(windows)]
+    let mut cmd = Command::new(r"C:\Windows\System32\curl.exe");
+    #[cfg(not(windows))]
+    let mut cmd = Command::new("/usr/bin/curl");
+    // -q must be first to ignore curlrc. Bypass inherited proxy settings too.
+    cmd.args(["-q", "--noproxy", "*"]);
+    cmd
+}
+
+#[test]
+fn audit_curl_ignores_proxy_and_path() {
+    let cmd = curl_command();
+    assert!(std::path::Path::new(cmd.get_program()).is_absolute());
+    assert!(
+        cmd.get_args()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|args| args == ["--noproxy", "*"])
+    );
+}
 pub mod clipboard;
 
 mod config_edit;
@@ -57,7 +86,7 @@ pub mod screenshots;
 mod settings;
 mod shortcuts;
 mod store;
-mod sync;
+pub mod sync;
 mod themes;
 mod translate;
 mod uninstaller;
@@ -101,6 +130,16 @@ pub fn builtins_with_snippets(
         Box::new(EmojiPlugin),
         Box::new(AeroGridPlugin {
             config: config.clone(),
+            client: [
+                "/usr/bin/aerospace",
+                "/opt/homebrew/bin/aerospace",
+                "/usr/local/bin/aerospace",
+                "/run/current-system/sw/bin/aerospace",
+                "/Applications/AeroGrid.app/Contents/MacOS/aerospace",
+            ]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file()),
         }),
         Box::new(SystemPlugin {
             backend: backend.clone(),
@@ -532,10 +571,10 @@ pub use scripts::ScriptsPlugin;
 use scripts::run_script;
 
 fn expand_tilde(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home).join(rest);
     }
     PathBuf::from(raw)
 }
@@ -543,11 +582,108 @@ fn expand_tilde(raw: &str) -> PathBuf {
 /// Tier-0 Plugin: `builtin.aerogrid`
 pub struct AeroGridPlugin {
     config: AeroCastConfig,
+    client: Option<PathBuf>,
+}
+
+impl AeroGridPlugin {
+    // As in workspaces, let the sibling client handle the IPC handshake and token.
+    fn request(&self, args: &[&str], cancelled: &dyn Fn() -> bool) -> Result<Vec<u8>, String> {
+        if self.config.aerogrid.enabled == "off" || cancelled() {
+            return Err("AeroGrid command unavailable".into());
+        }
+        let client = self
+            .client
+            .as_ref()
+            .ok_or("Install the AeroGrid aerospace client")?;
+        let socket = self
+            .config
+            .aerogrid
+            .socket_path
+            .as_deref()
+            .map(expand_tilde)
+            .or_else(discover_aerogrid_socket)
+            .filter(|p| p.is_absolute())
+            .ok_or("No AeroGrid socket found")?;
+        let mut cmd = Command::new(client);
+        cmd.env("AEROSPACE_SOCKET", socket).args(args);
+        dictionary::run_bounded_cmd(cmd, std::time::Duration::from_secs(3), cancelled)
+            .ok_or_else(|| "AeroGrid command failed or timed out".into())
+    }
+
+    fn chooser(
+        &self,
+        windows: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<PluginActionOutcome, String> {
+        let (label, list, format) = if windows {
+            (
+                "Window",
+                "list-windows",
+                "%{window-id} %{app-name} %{window-title}",
+            )
+        } else {
+            ("Workspace", "list-workspaces", "%{workspace}")
+        };
+        let data = self.request(&[list, "--all", "--format", format, "--json"], cancelled)?;
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&data).map_err(|_| "Invalid AeroGrid response")?;
+        let options: Vec<_> = rows
+            .iter()
+            .filter_map(|row| {
+                if windows {
+                    let id = row["window-id"].as_u64()?.to_string();
+                    let app = row["app-name"].as_str().unwrap_or("Window");
+                    let title = row["window-title"].as_str().unwrap_or("");
+                    let text = format!("{app} — {title}")
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(160)
+                        .collect::<String>();
+                    Some((id, text))
+                } else {
+                    let name = row["workspace"].as_str()?;
+                    (!name.trim().is_empty()
+                        && name.len() <= 256
+                        && !name.chars().any(char::is_control))
+                    .then(|| (name.to_owned(), name.to_owned()))
+                }
+            })
+            .take(256)
+            .collect();
+        let value = options
+            .first()
+            .ok_or("No AeroGrid targets available")?
+            .0
+            .clone();
+        Ok(PluginActionOutcome::PushForm {
+            title: format!("Switch {label}"),
+            submit_label: "Switch".into(),
+            fields: vec![cast_protocol::FormField {
+                id: "target".into(),
+                label: label.into(),
+                placeholder: String::new(),
+                kind: cast_protocol::FormFieldKind::Dropdown { options },
+                value,
+                required: true,
+            }],
+        })
+    }
+
+    fn dispatch(&self, args: &[&str], cancelled: &dyn Fn() -> bool) -> PluginActionOutcome {
+        match self.request(args, cancelled) {
+            Ok(_) => PluginActionOutcome::Done {
+                hide_overlay: true,
+                hud: None,
+                toast: None,
+            },
+            Err(e) => PluginActionOutcome::Error(e),
+        }
+    }
 }
 
 impl BuiltinPlugin for AeroGridPlugin {
     fn manifest(&self) -> PluginManifest {
-        builtin_manifest(
+        let mut manifest = builtin_manifest(
             "builtin.aerogrid",
             "AeroGrid Window Manager",
             "Switch AeroGrid workspaces and windows over local IPC",
@@ -562,7 +698,9 @@ impl BuiltinPlugin for AeroGridPlugin {
                 arguments: Vec::new(),
                 preferences: Vec::new(),
             }],
-        )
+        );
+        manifest.capabilities.exec_binaries.push("aerospace".into());
+        manifest
     }
 
     fn root_items(&self) -> Vec<CatalogEntry> {
@@ -576,7 +714,7 @@ impl BuiltinPlugin for AeroGridPlugin {
             .as_deref()
             .map(std::path::PathBuf::from)
             .or_else(discover_aerogrid_socket);
-        if sock.is_none() && self.config.aerogrid.enabled == "auto" {
+        if (sock.is_none() || self.client.is_none()) && self.config.aerogrid.enabled == "auto" {
             return Vec::new();
         }
 
@@ -584,7 +722,7 @@ impl BuiltinPlugin for AeroGridPlugin {
             (
                 "switch-window",
                 "AeroGrid: Switch Window",
-                "Fuzzy search managed windows",
+                "Choose a managed window",
             ),
             (
                 "switch-workspace",
@@ -631,14 +769,52 @@ impl BuiltinPlugin for AeroGridPlugin {
     fn execute(
         &self,
         stable_key: &StableCommandKey,
-        _action_id: &str,
+        action_id: &str,
+        payload: &BTreeMap<String, String>,
+        fallback_text: Option<&str>,
+    ) -> PluginActionOutcome {
+        self.execute_cancellable(stable_key, action_id, payload, fallback_text, &|| false)
+    }
+
+    fn execute_cancellable(
+        &self,
+        stable_key: &StableCommandKey,
+        action_id: &str,
         _payload: &BTreeMap<String, String>,
         _fallback_text: Option<&str>,
+        cancelled: &dyn Fn() -> bool,
     ) -> PluginActionOutcome {
-        PluginActionOutcome::Done {
-            hide_overlay: true,
-            hud: Some(format!("Dispatched {}", stable_key.as_str())),
-            toast: None,
+        if action_id != "run" || stable_key.plugin_id() != Some("builtin.aerogrid") {
+            return PluginActionOutcome::Error("Invalid AeroGrid action".into());
+        }
+        match stable_key.command_id() {
+            Some(id @ ("balance-sizes" | "reload-config")) => self.dispatch(&[id], cancelled),
+            Some(id @ ("switch-window" | "switch-workspace")) => self
+                .chooser(id == "switch-window", cancelled)
+                .unwrap_or_else(PluginActionOutcome::Error),
+            _ => PluginActionOutcome::Error("Unknown AeroGrid command".into()),
+        }
+    }
+
+    fn submit_form(
+        &self,
+        key: &StableCommandKey,
+        values: &BTreeMap<String, String>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> PluginActionOutcome {
+        let target = values.get("target").map(String::as_str).unwrap_or_default();
+        match key.as_str() {
+            "builtin.aerogrid:switch-window" if target.parse::<u64>().is_ok() => {
+                self.dispatch(&["focus", "--window-id", target], cancelled)
+            }
+            "builtin.aerogrid:switch-workspace"
+                if !target.trim().is_empty()
+                    && target.len() <= 256
+                    && !target.chars().any(char::is_control) =>
+            {
+                self.dispatch(&["workspace", "--", target], cancelled)
+            }
+            _ => PluginActionOutcome::Error("Invalid AeroGrid target".into()),
         }
     }
 }
@@ -977,7 +1153,11 @@ impl BuiltinPlugin for SystemPlugin {
         if stable_key.plugin_id() != Some("builtin.system") {
             return PluginActionOutcome::Error("unknown system command".into());
         }
-        if action_id == "eject-disk" {
+        if action_id == "eject-disk"
+            && stable_key
+                .command_id()
+                .is_some_and(|id| id.starts_with("eject-disk-"))
+        {
             let disk = payload.get("disk").map(String::as_str).unwrap_or("");
             return system::eject_disk_outcome(self.backend.as_ref(), disk, cancelled);
         }
@@ -1124,6 +1304,74 @@ mod tests {
                 hide_overlay: true,
             }
         );
+    }
+
+    #[test]
+    fn audit_grid_unavailable() {
+        let mut config = AeroCastConfig::default_for_profile(OsProfile::Macos);
+        config.aerogrid.enabled = "always".into();
+        config.aerogrid.socket_path = Some("/nonexistent/aerogrid.sock".into());
+        let grid = AeroGridPlugin {
+            config,
+            client: None,
+        };
+        for entry in grid.root_items() {
+            assert!(matches!(
+                grid.execute(&entry.stable_key, "run", &entry.payload, None),
+                PluginActionOutcome::Error(_)
+            ));
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn audit_grid_client_dispatch() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let client = dir.path().join("aerospace");
+        std::fs::write(
+            &client,
+            r#"#!/bin/sh
+[ "$AEROSPACE_SOCKET" = "/tmp/mock.socket" ] || exit 9
+case "$1" in
+  list-workspaces) echo '[{"workspace":"Space One"}]' ;;
+  list-windows) echo '[{"window-id":7,"app-name":"Editor","window-title":"File"}]' ;;
+  workspace) [ "$2" = "--" ] && [ "$3" = "Space One" ] ;;
+  focus) [ "$2" = "--window-id" ] && [ "$3" = "7" ] ;;
+  balance-sizes) exit 0 ;;
+  *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&client, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config = AeroCastConfig::default_for_profile(OsProfile::Macos);
+        config.aerogrid.socket_path = Some("/tmp/mock.socket".into());
+        let grid = AeroGridPlugin {
+            config,
+            client: Some(client),
+        };
+        let key = |id| StableCommandKey::new("builtin.aerogrid", id);
+        let run = |id| grid.execute(&key(id), "run", &BTreeMap::new(), None);
+        assert!(matches!(
+            run("balance-sizes"),
+            PluginActionOutcome::Done { .. }
+        ));
+        assert!(matches!(
+            run("reload-config"),
+            PluginActionOutcome::Error(_)
+        ));
+        for (id, target) in [("switch-workspace", "Space One"), ("switch-window", "7")] {
+            let PluginActionOutcome::PushForm { fields, .. } = run(id) else {
+                panic!("expected chooser")
+            };
+            assert_eq!(fields[0].value, target);
+            let values = BTreeMap::from([(fields[0].id.clone(), target.into())]);
+            assert!(matches!(
+                grid.submit_form(&key(id), &values, &|| false),
+                PluginActionOutcome::Done { .. }
+            ));
+        }
     }
 
     #[test]

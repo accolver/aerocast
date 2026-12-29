@@ -35,10 +35,10 @@ auto-expand = true                           # opt-in; default false
 expand-excluded-apps = ["com.example.vault"] # merged with built-in password managers
 ```
 
-- `auto-expand` defaults to `false`. When enabled, snippets defining a `keyword`
-  (2–32 trimmed characters, no control characters, case-insensitively unique) are
-  exposed for keyword expansion while automatically excluding built-in password
-  managers plus any apps listed in `expand-excluded-apps`.
+- `auto-expand` defaults to `false`. When enabled, type an exact keyword such as
+  `;mtg` into the launcher's empty search box and press **Space**. Expansion
+  requires a known origin app and skips password managers and apps listed in
+  `expand-excluded-apps`. AeroCast does not monitor typing in other applications.
 - For `{clipboard}` reads, explicitly enable `[clipboard] enabled = true` in
   `~/.aerocast.toml`. Templates without `{clipboard}` do not require it.
 - Disable indexing with `[plugins."builtin.snippets"] enabled = false`.
@@ -77,8 +77,7 @@ never recursively re-scanned:
 
 - When `{cursor}` requires no caret movement (`cursor_left == 0`) and a distinct
   origin application was captured, AeroCast attempts synthetic paste into the
-  origin app (`Cmd+V` via Accessibility on macOS; `xdotool` on Linux X11; `wtype`
-  on Linux Wayland).
+  origin app on macOS (`Cmd+V` via Accessibility). Linux uses copy-only mode.
 - When synthetic paste is unavailable, focus changed, or `{cursor}` requires left-arrow
   movement (`cursor_left > 0`), AeroCast copies the expanded text and shows a HUD:
   `Copied — Esc, then Cmd+V / Ctrl+V` (plus `, then ← × N` when `cursor_left > 0`).

@@ -4,6 +4,15 @@
 
 ### December 28, 2026
 
+- External extensions now require an explicit [trusted execution opt-in](docs/extensions.md). Removing a plugin clears its grants and saved data.
+- Fixed stale launcher views, ignored search exclusions, and missing confirmation details when opening links.
+- Fixed backup imports, favorites refresh, and sync conflicts. The CLI now checks plugin manifests and reports configuration errors.
+- Fixed clipboard fallbacks, search results, extension forms, and browser integration.
+- On Linux, you can enable start at login and use the tray icon on supported desktops. In launcher search, type a snippet keyword and press Space to expand it when enabled.
+- Added Windows Start Menu shortcut discovery and local CLI communication.
+- Linux shortcuts now use X11 or the desktop portal. Run `aerocast doctor` to check registration.
+- Use `aerocast plugin set-password <id> <name>` to configure an extension password without putting it in your config file.
+- Plugin installs now protect unrelated files. `plugin dev` installs a snapshot, so rerun it after editing the source.
 - Selecting an app in Uninstall Applications now opens a formatted review screen with direct **Move to Trash** and **Move App Only to Trash** actions, and detail screens now render formatted Markdown with clickable confirmation buttons.
 - Scroll through launcher result lists with your mouse wheel or trackpad.
 - Opening the launcher now shows a Suggestions section balancing your recently opened and frequently opened apps.

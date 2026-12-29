@@ -1,4 +1,18 @@
 use super::*;
+
+#[cfg(unix)]
+#[test]
+fn audit_find_keeps_complete_matches_after_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new("/usr/bin/find");
+    cmd.arg(dir.path())
+        .arg(dir.path().join("missing"))
+        .arg("-print0");
+    assert_eq!(
+        run(cmd, 10, &|| false).unwrap(),
+        [dir.path().to_str().unwrap()]
+    );
+}
 use std::time::{Duration, Instant};
 
 #[test]

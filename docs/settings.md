@@ -1,5 +1,10 @@
 # AeroCast Settings
 
+On Linux, set `[general] start-at-login = true` to create a managed XDG
+autostart entry for the hidden launcher. This is off by default. Set
+`show-tray-icon = false` to hide the tray icon. Run `aerocast doctor` to
+check whether the desktop provides a StatusNotifier host.
+
 Search for **AeroCast Settings** in the launcher and press **Enter**. The list
 shows current values. Type part of a name or a TOML key to filter it. Each
 setting shows what **Enter** will do. Use **Mod+K** to see the other actions.

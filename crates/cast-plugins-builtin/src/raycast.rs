@@ -165,11 +165,18 @@ fn import_package(
     // The common importer normalizes unknown modes and drops arguments. Check the
     // original declarations too, so those commands cannot silently become runnable.
     let raw: serde_json::Value = serde_json::from_str(&json).ok()?;
-    let commands = raw.get("commands")?.as_array()?;
+    // Mirror the common importer's exclusion before pairing by position.
+    let mut commands = raw
+        .get("commands")?
+        .as_array()?
+        .iter()
+        .filter(|decl| decl.get("mode").and_then(|v| v.as_str()) != Some("menu-bar"));
     let src = package.child("src");
     let mut items = BTreeMap::new();
-    for (cmd, declaration) in manifest.commands.into_iter().zip(commands) {
-        if !identifier(&cmd.id)
+    for cmd in manifest.commands {
+        let declaration = commands.next()?;
+        if declaration.get("name")?.as_str()? != cmd.id
+            || !identifier(&cmd.id)
             || cmd.title.trim().is_empty()
             || cmd.title.len() > 160
             || has_unsafe_inline_chars(&cmd.title)
@@ -492,6 +499,7 @@ mod tests {
             "name": "guide",
             "scripts": {"install":"unsupported"},
             "commands": [
+                {"name":"hidden","title":"Menu","mode":"menu-bar"},
                 {"name":"docs","title":"Documentation","mode":"no-view","keywords":["help"]},
                 {"name":"note","title":"Show Note","mode":"view"},
                 {"name":"copy","title":"Copy Greeting","mode":"no-view"},

@@ -132,9 +132,7 @@ pub fn browse_path(
             continue;
         }
         let name_lower = name.to_lowercase();
-        let match_rank = if prefix_lower.is_empty() {
-            0
-        } else if name_lower.starts_with(&prefix_lower) {
+        let match_rank = if name_lower.starts_with(&prefix_lower) {
             0
         } else if !show_hidden && name_lower.contains(&prefix_lower) {
             1
@@ -369,6 +367,7 @@ fn collect(
     filter: Option<&str>,
 ) -> Results {
     static CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    let is_find = cmd.as_std().get_program() == "/usr/bin/find";
     let rt = runtime()?;
     rt.block_on(async {
         // Allow a concurrent short-lived opener to finish, but never wait
@@ -390,7 +389,12 @@ fn collect(
                 bytes += n;
                 if bytes > 4 * 1024 * 1024 { return Err(failed()); }
                 if n == 0 {
-                    if !record.is_empty() || !child.wait().await.map_err(|_| failed())?.success() {
+                    if !record.is_empty() {
+                        return Err(failed());
+                    }
+                    let status = child.wait().await.map_err(|_| failed())?;
+                    // find reports inaccessible subtrees even after printing valid hits.
+                    if !status.success() && !(is_find && status.code() == Some(1) && !paths.is_empty()) {
                         return Err(failed());
                     }
                     return Ok(paths);

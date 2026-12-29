@@ -149,6 +149,10 @@ bitflags! {
         const DARK_MODE_TOGGLE      = 1 << 5;
         const AUDIO_SWITCH          = 1 << 6;
         const FILE_SEARCH           = 1 << 7;
+        /// Foreground text with source, format, size and deadline checks.
+        const FILTERED_CLIPBOARD_TEXT = 1 << 8;
+        const CONCEALED_CLIPBOARD_WRITE = 1 << 9;
+        const CLIPBOARD_ECHO_NONCE = 1 << 10;
     }
 }
 
@@ -166,6 +170,21 @@ pub struct InstalledApp {
     pub name: String,
     pub path: PathBuf,
     pub keywords: Vec<String>,
+}
+
+/// Final argument check for explicit desktop launchers. The extension host
+/// separately authorizes the domain or canonical filesystem root.
+pub fn validate_open_with_target(target: &str) -> Result<(), PlatformError> {
+    if !target.chars().any(char::is_control)
+        && (std::path::Path::new(target).is_absolute()
+            || (target.starts_with("https://") || target.starts_with("http://"))
+                && url::Url::parse(target).is_ok_and(|url| {
+                    url.has_host() && url.username().is_empty() && url.password().is_none()
+                }))
+    {
+        return Ok(());
+    }
+    Err(PlatformError::Failed("invalid application target".into()))
 }
 
 /// One menu item from the currently active application's menu bar hierarchy.
@@ -298,11 +317,22 @@ pub trait PlatformBackend: Send + Sync {
     fn discover_apps(&self) -> Result<Vec<InstalledApp>, PlatformError>;
     fn launch_app(&self, app: &InstalledApp) -> Result<(), PlatformError>;
     fn open_url_or_path(&self, target: &str) -> Result<(), PlatformError>;
+    /// Open an authorized target using an entry returned by `discover_apps`.
+    /// Never fall back to the default handler for an explicit app selection.
+    fn open_url_or_path_with(
+        &self,
+        _target: &str,
+        _app: &InstalledApp,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported("named application".into()))
+    }
     fn frontmost_app(&self) -> Option<FrontmostApp>;
     /// Return only verified, bounded plain text. No raw UI clipboard fallback.
     fn read_filtered_text(&self, _policy: &ClipboardTextPolicy) -> Option<ClipboardCapture> {
         None
     }
+    /// Concealed writes must fail closed. Ordinary writes carry the nonce only
+    /// when CLIPBOARD_ECHO_NONCE is advertised.
     fn write_clipboard(
         &self,
         text: &str,
@@ -382,6 +412,7 @@ pub struct MockPlatformBackend {
     pub frontmost: Mutex<Option<FrontmostApp>>,
     pub launched: Mutex<Vec<String>>,
     pub opened: Mutex<Vec<String>>,
+    pub opened_with: Mutex<Vec<(String, String)>>,
     pub clipboard: Mutex<Option<String>>,
     pub clipboard_capture: Mutex<Option<ClipboardCapture>>,
     pub clipboard_write_unavailable: bool,
@@ -447,6 +478,13 @@ impl PlatformBackend for MockPlatformBackend {
 
     fn open_url_or_path(&self, target: &str) -> Result<(), PlatformError> {
         self.opened.lock().expect("mock opened").push(target.to_string());
+        Ok(())
+    }
+
+    fn open_url_or_path_with(&self, target: &str, app: &InstalledApp) -> Result<(), PlatformError> {
+        validate_open_with_target(target)?;
+        self.opened_with.lock().expect("mock opened_with")
+            .push((target.to_string(), app.app_id.clone()));
         Ok(())
     }
 
