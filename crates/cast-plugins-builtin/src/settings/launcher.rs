@@ -74,7 +74,7 @@ impl Controls {
 
     pub(super) fn index(&mut self, targets: &mut dyn Iterator<Item = &CatalogEntry>) {
         self.commands = targets
-            .filter(|entry| entry.stable_key.as_str() != "builtin.settings:search")
+            .filter(|entry| entry.plugin_id.as_str() != "builtin.settings")
             .map(|entry| (entry.stable_key.0.clone(), entry.title.clone()))
             .collect();
     }

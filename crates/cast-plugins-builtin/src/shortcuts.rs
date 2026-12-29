@@ -85,7 +85,9 @@ impl BuiltinPlugin for Editor {
         self.targets.clear();
         // Match the resolver: exact commands first, then longest command
         // prefix. A shorter, shadowed action must never edit the winner.
-        let mut entries: Vec<_> = targets.collect();
+        let mut entries: Vec<_> = targets
+            .filter(|entry| !entry.stable_key.as_str().starts_with("builtin.settings:setting:"))
+            .collect();
         entries.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.stable_key.0.len()));
         for entry in entries {
             for (index, action) in entry.actions.iter().enumerate() {

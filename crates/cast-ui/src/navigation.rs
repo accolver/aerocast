@@ -35,16 +35,34 @@ pub(super) fn vim(mode: NavigationMode) -> bool {
 }
 
 pub(super) fn resolve(mode: NavigationMode, stroke: &Keystroke) -> &str {
+    resolve_for_platform(mode, stroke, cfg!(target_os = "macos"))
+}
+
+pub(super) fn resolve_for_platform(
+    mode: NavigationMode,
+    stroke: &Keystroke,
+    is_macos: bool,
+) -> &str {
     let key = stroke.key.as_str();
     let m = stroke.modifiers;
     if m.function || m.alt || m.control == m.platform {
         return key;
     }
-    // Cmd+K always opens Actions. With Vim, reserve Ctrl+K for up and
-    // advertise Ctrl+Shift+K on platforms without Command.
-    let action_shift = m.control && vim(mode);
-    if key == "k" && m.shift == action_shift {
-        return "actions";
+    if key == "k" {
+        if is_macos {
+            // On macOS, only Cmd+K opens Actions. Ctrl+K is reserved for Vim up
+            // (or ignored outside Vim) and must never open Actions.
+            if m.platform && !m.shift {
+                return "actions";
+            }
+        } else {
+            // On Windows/Linux, Ctrl+K opens Actions unless Vim claims Ctrl+K for up,
+            // in which case Ctrl+Shift+K opens Actions.
+            let action_shift = vim(mode);
+            if m.control && m.shift == action_shift {
+                return "actions";
+            }
+        }
     }
     if !m.control || m.shift {
         return key;
@@ -92,7 +110,7 @@ mod tests {
     }
 
     #[test]
-    fn navigation_modes_and_action_conflict() {
+    fn navigation_modes_and_action_conflict_linux_windows() {
         for (mode, expected) in [
             (Default, ["h", "j", "actions", "l", "b", "f", "up", "down"]),
             (Vim, ["left", "down", "up", "right", "b", "f", "p", "n"]),
@@ -111,30 +129,72 @@ mod tests {
             {
                 let mut stroke = Keystroke::parse(key).unwrap();
                 stroke.modifiers.control = true;
-                assert_eq!(resolve(mode, &stroke), direction);
+                assert_eq!(resolve_for_platform(mode, &stroke, false), direction);
             }
             let alternate = Keystroke::parse("ctrl-shift-k").unwrap();
-            assert_eq!(resolve(mode, &alternate) == "actions", vim(mode));
+            assert_eq!(
+                resolve_for_platform(mode, &alternate, false) == "actions",
+                vim(mode)
+            );
+        }
+    }
+
+    #[test]
+    fn macos_opens_actions_only_with_cmd_k_never_ctrl_k() {
+        for (mode, expected) in [
+            (Default, ["h", "j", "k", "l", "b", "f", "up", "down"]),
+            (Vim, ["left", "down", "up", "right", "b", "f", "p", "n"]),
+            (Emacs, ["h", "j", "k", "l", "left", "right", "up", "down"]),
+            (
+                Both,
+                ["left", "down", "up", "right", "left", "right", "up", "down"],
+            ),
+        ] {
+            for (key, direction) in ["h", "j", "k", "l", "b", "f", "p", "n"]
+                .into_iter()
+                .zip(expected)
+            {
+                let mut stroke = Keystroke::parse(key).unwrap();
+                stroke.modifiers.control = true;
+                assert_eq!(resolve_for_platform(mode, &stroke, true), direction);
+            }
+            let mut cmd_k = Keystroke::parse("k").unwrap();
+            cmd_k.modifiers.platform = true;
+            assert_eq!(resolve_for_platform(mode, &cmd_k, true), "actions");
+
+            let mut cmd_shift_k = Keystroke::parse("k").unwrap();
+            cmd_shift_k.modifiers.platform = true;
+            cmd_shift_k.modifiers.shift = true;
+            assert_eq!(resolve_for_platform(mode, &cmd_shift_k, true), "k");
+
+            let mut super_k = Keystroke::parse("k").unwrap();
+            super_k.modifiers.platform = true;
+            assert_eq!(resolve_for_platform(mode, &super_k, false), "k");
+
+            let ctrl_shift_k = Keystroke::parse("ctrl-shift-k").unwrap();
+            assert_eq!(resolve_for_platform(mode, &ctrl_shift_k, true), "k");
         }
     }
 
     #[test]
     fn letters_and_extra_modifiers_do_not_move_selection() {
-        for key in ["h", "j", "k", "l", "b", "f", "p", "n"] {
-            for prefix in ["", "shift-", "ctrl-alt-", "ctrl-shift-"] {
-                let mut stroke = Keystroke::parse(key).unwrap();
-                stroke.modifiers.control = prefix.contains("ctrl");
-                stroke.modifiers.shift = prefix.contains("shift");
-                stroke.modifiers.alt = prefix.contains("alt");
-                if prefix != "ctrl-shift-" || key != "k" {
-                    assert_eq!(resolve(Both, &stroke), key);
+        for is_macos in [false, true] {
+            for key in ["h", "j", "k", "l", "b", "f", "p", "n"] {
+                for prefix in ["", "shift-", "ctrl-alt-", "ctrl-shift-"] {
+                    let mut stroke = Keystroke::parse(key).unwrap();
+                    stroke.modifiers.control = prefix.contains("ctrl");
+                    stroke.modifiers.shift = prefix.contains("shift");
+                    stroke.modifiers.alt = prefix.contains("alt");
+                    if is_macos || prefix != "ctrl-shift-" || key != "k" {
+                        assert_eq!(resolve_for_platform(Both, &stroke, is_macos), key);
+                    }
+                    stroke.modifiers.control = true;
+                    stroke.modifiers.platform = true;
+                    assert_eq!(resolve_for_platform(Both, &stroke, is_macos), key);
+                    stroke.modifiers.platform = false;
+                    stroke.modifiers.function = true;
+                    assert_eq!(resolve_for_platform(Both, &stroke, is_macos), key);
                 }
-                stroke.modifiers.control = true;
-                stroke.modifiers.platform = true;
-                assert_eq!(resolve(Both, &stroke), key);
-                stroke.modifiers.platform = false;
-                stroke.modifiers.function = true;
-                assert_eq!(resolve(Both, &stroke), key);
             }
         }
     }

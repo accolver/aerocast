@@ -445,18 +445,33 @@ impl Setting {
             p if p.starts_with("snippets.") => "Snippets",
             _ => "Search & Calculator",
         };
-        let label = format!("{} {} {group}", self.title, self.path).to_lowercase();
-        let matches = |text: &str| text.split_whitespace().all(|word| label.contains(word));
-        let (filter, input) = if matches(query) {
+        let base_label = format!("{} {} {group}", self.title, self.path).to_lowercase();
+        let matches_base = |text: &str| text.split_whitespace().all(|word| base_label.contains(word));
+        let matches_choice_label = |text: &str| {
+            let Kind::Choice(_, choices) = &self.kind else {
+                return false;
+            };
+            !text.is_empty()
+                && text.split_whitespace().all(|word| {
+                    base_label.contains(word) || choices.iter().any(|c| c.contains(word))
+                })
+        };
+        let (filter, input) = if matches_base(query) {
             (query, "")
         } else if matches!(self.kind, Kind::Exclusions(..))
             && let Some((filter, _)) = query.split_once(" +")
         {
             (filter, &query[filter.len() + 1..])
+        } else if let Some((filter, input)) = query.rsplit_once(' ')
+            && matches_base(filter)
+        {
+            (filter, input)
+        } else if matches_choice_label(query) {
+            (query, "")
         } else {
             query.rsplit_once(' ').unwrap_or(("", query))
         };
-        if !matches(filter) {
+        if !matches_base(filter) && !matches_choice_label(filter) {
             return None;
         }
         let set = |v: &str| action(&format!("set:{v}"), &format!("Set to {v}"));
@@ -703,6 +718,42 @@ fn set_enabled(doc: &mut DocumentMut, family: &str, id: &str, enabled: bool) -> 
     Ok(())
 }
 
+impl Settings {
+    fn setting_path_for_key<'a>(&self, key: &'a StableCommandKey) -> Option<&'a str> {
+        if key.plugin_id() != Some(ID) {
+            return None;
+        }
+        let path = key.command_id()?.strip_prefix("setting:")?;
+        self.options
+            .iter()
+            .any(|option| option.path == path)
+            .then_some(path)
+    }
+
+    fn execute_setting_action(&self, setting: &Setting, action: &str) -> PluginActionOutcome {
+        if action == "reset-setting" {
+            let (section, key) = setting.path.split_once('.').expect("known setting");
+            return config_edit::edit_config_for(self.profile, |doc| {
+                shortcuts::reset(doc, self.family, section, key)
+            });
+        }
+        if let Kind::Exclusions(apps, blocked) = &setting.kind {
+            return config_edit::edit_config_for(self.profile, |doc| {
+                clipboard_snippets::edit_apps(doc, self.family, setting.path, apps, blocked, action)
+            });
+        }
+        let Some(raw) = action.strip_prefix("set:") else {
+            return PluginActionOutcome::Error("Unknown settings action".into());
+        };
+        match setting.value(raw) {
+            Ok(value) => config_edit::edit_config_for(self.profile, |doc| {
+                setting.write(doc, self.family, value)
+            }),
+            Err(e) => PluginActionOutcome::Error(e),
+        }
+    }
+}
+
 impl BuiltinPlugin for Settings {
     fn register_extension_setting(
         &mut self,
@@ -746,11 +797,63 @@ impl BuiltinPlugin for Settings {
     }
 
     fn root_items(&self) -> Vec<CatalogEntry> {
-        vec![command()]
+        let mut items = vec![command()];
+        for option in &self.options {
+            let Some(mut row) = option.row("") else {
+                continue;
+            };
+            let group = row
+                .payload
+                .get("group")
+                .cloned()
+                .unwrap_or_else(|| "Settings".into());
+            let current = row.payload.get("current").cloned().unwrap_or_default();
+            row.stable_key = StableCommandKey::new(ID, &format!("setting:{}", option.path));
+            row.subtitle = Some(if current.is_empty() {
+                format!("AeroCast Settings · {group}")
+            } else {
+                format!("AeroCast Settings · {group} · {current}")
+            });
+            row.category = "Settings".into();
+            row.priority = -5;
+            row.keywords.push(group.to_ascii_lowercase());
+            row.keywords.push(option.path.into());
+            if let Kind::Choice(_, choices) = &option.kind {
+                for &choice in *choices {
+                    row.keywords.push(choice.into());
+                }
+            }
+            match &option.kind {
+                Kind::Toggle(_) => {
+                    row.actions.retain(|a| a.id.0.starts_with("set:"));
+                    row.actions
+                        .push(action("search", "Open in AeroCast Settings"));
+                }
+                Kind::Choice(_, _) => {
+                    row.actions.retain(|a| a.id.0.starts_with("set:"));
+                    for act in &mut row.actions {
+                        act.shortcut = None;
+                    }
+                    let mut open = action("search", "Open in AeroCast Settings");
+                    open.shortcut = Some("Enter".into());
+                    row.actions.insert(0, open);
+                }
+                _ => {
+                    let mut open = action("search", "Open in AeroCast Settings");
+                    open.shortcut = Some("Enter".into());
+                    row.actions = vec![open];
+                }
+            }
+            items.push(row);
+        }
+        items
     }
 
     fn search_placeholder(&self, key: &StableCommandKey, action: &str) -> Option<&'static str> {
-        (key == &StableCommandKey::new(ID, "search") && action == "search").then_some(HINT)
+        (action == "search"
+            && (key == &StableCommandKey::new(ID, "search")
+                || self.setting_path_for_key(key).is_some()))
+        .then_some(HINT)
     }
 
     fn search_on_empty(&self) -> bool {
@@ -875,6 +978,20 @@ impl BuiltinPlugin for Settings {
         if action.starts_with("sync-") {
             return self.backups.execute(key, action, &|| false);
         }
+        if let Some(path) = self.setting_path_for_key(key) {
+            if action == "search" {
+                return PluginActionOutcome::PushSearch {
+                    placeholder: HINT.into(),
+                };
+            }
+            if payload.get("setting").map(String::as_str) != Some(path) {
+                return PluginActionOutcome::Error("Mismatched setting payload".into());
+            }
+            let Some(setting) = self.options.iter().find(|s| s.path == path) else {
+                return PluginActionOutcome::Error("Unknown setting".into());
+            };
+            return self.execute_setting_action(setting, action);
+        }
         if key != &StableCommandKey::new(ID, "search") {
             return PluginActionOutcome::Error("Unknown settings command".into());
         }
@@ -964,33 +1081,7 @@ impl BuiltinPlugin for Settings {
                 else {
                     return PluginActionOutcome::Error("Unknown setting".into());
                 };
-                if action == "reset-setting" {
-                    let (section, key) = setting.path.split_once('.').expect("known setting");
-                    return config_edit::edit_config_for(self.profile, |doc| {
-                        shortcuts::reset(doc, self.family, section, key)
-                    });
-                }
-                if let Kind::Exclusions(apps, blocked) = &setting.kind {
-                    return config_edit::edit_config_for(self.profile, |doc| {
-                        clipboard_snippets::edit_apps(
-                            doc,
-                            self.family,
-                            setting.path,
-                            apps,
-                            blocked,
-                            action,
-                        )
-                    });
-                }
-                let Some(raw) = action.strip_prefix("set:") else {
-                    return PluginActionOutcome::Error("Unknown settings action".into());
-                };
-                match setting.value(raw) {
-                    Ok(value) => config_edit::edit_config_for(self.profile, |doc| {
-                        setting.write(doc, self.family, value)
-                    }),
-                    Err(e) => PluginActionOutcome::Error(e),
-                }
+                self.execute_setting_action(setting, action)
             }
         }
     }
@@ -1052,6 +1143,89 @@ mod tests {
         assert!(
             AeroCastConfig::parse_for_profile("[general]\nnavigation-mode = 'unknown'", profile)
                 .is_err()
+        );
+
+        // Searching "vim" or "emacs" must always find Keyboard Navigation with all
+        // alternative choices (so it renders as a dropdown), regardless of current mode.
+        for current in cast_config::NavigationMode::CHOICES {
+            let cfg = AeroCastConfig::parse_for_profile(
+                &format!("[general]\nnavigation-mode = '{current}'"),
+                profile,
+            )
+            .unwrap();
+            let p = super::plugin(&cfg, Arc::new(MockPlatformBackend::default()), &[]);
+            for query in ["vim", "emacs", "both"] {
+                let hits = p.search(query, 100, &|| false).unwrap();
+                let nav = hits
+                    .iter()
+                    .find(|r| r.title == "Keyboard Navigation")
+                    .unwrap_or_else(|| {
+                        panic!("query `{query}` missed Keyboard Navigation when mode=`{current}`")
+                    });
+                assert_eq!(nav.payload["current"], current);
+                assert_eq!(
+                    nav.actions
+                        .iter()
+                        .filter(|a| a.id.0.starts_with("set:"))
+                        .count(),
+                    3,
+                    "query `{query}` when mode=`{current}` must expose all 3 alternatives for dropdown"
+                );
+            }
+        }
+
+        // Direct-typing "<setting> <choice>" still narrows to the typed choice.
+        let direct = plugin.search("sensitivity high", 100, &|| false).unwrap();
+        assert_eq!(direct[0].actions[0].id.0, "set:high");
+
+        // Individual settings are also searchable from global root_items().
+        let roots = plugin.root_items();
+        assert_eq!(roots[0].title, "AeroCast Settings");
+        let nav_root = roots
+            .iter()
+            .find(|r| r.title == "Keyboard Navigation")
+            .expect("Keyboard Navigation must be exposed in root_items");
+        assert!(nav_root.keywords.iter().any(|k| k == "vim"));
+        assert!(nav_root.keywords.iter().any(|k| k == "emacs"));
+        assert_eq!(nav_root.actions[0].id.0, "search");
+        assert_eq!(
+            plugin.search_placeholder(&nav_root.stable_key, "search"),
+            Some(HINT)
+        );
+        assert!(matches!(
+            plugin.execute(&nav_root.stable_key, "search", &nav_root.payload, None),
+            PluginActionOutcome::PushSearch { .. }
+        ));
+
+        // Forged cross-plugin keys, unknown settings, mismatched payloads, and
+        // non-setting actions on `setting:*` keys are rejected.
+        let forged = StableCommandKey::new("evil.plugin", "setting:general.navigation-mode");
+        assert!(matches!(
+            plugin.execute(&forged, "search", &nav_root.payload, None),
+            PluginActionOutcome::Error(_)
+        ));
+        let bogus = StableCommandKey::new(ID, "setting:general.nonexistent");
+        assert!(matches!(
+            plugin.execute(&bogus, "search", &nav_root.payload, None),
+            PluginActionOutcome::Error(_)
+        ));
+        let wrong_payload = BTreeMap::from([("setting".into(), "search.sensitivity".into())]);
+        assert!(matches!(
+            plugin.execute(&nav_root.stable_key, "set:high", &wrong_payload, None),
+            PluginActionOutcome::Error(_)
+        ));
+        assert!(matches!(
+            plugin.execute(&nav_root.stable_key, "open", &nav_root.payload, None),
+            PluginActionOutcome::Error(_)
+        ));
+
+        // launcher::Controls::index excludes builtin.settings:setting:* entries.
+        let mut controls = launcher::Controls::new(&AeroCastConfig::default_for_profile(profile));
+        controls.index(&mut roots.iter());
+        assert!(
+            controls
+                .rows("commands keyboard navigation", "linux", 50)
+                .is_empty()
         );
     }
 
