@@ -15,7 +15,7 @@ mod system_tests;
 
 #[path = "scripts.rs"]
 mod scripts;
-mod history;
+pub(crate) mod history;
 use zeroize::{Zeroize, Zeroizing};
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -27,6 +27,8 @@ pub(crate) struct BrainSender {
     pub(crate) tx: SyncSender<Update>,
     revision: Arc<AtomicU64>,
     observed_lock: Arc<AtomicU64>,
+    favorites_saved: Arc<AtomicU64>,
+    favorites_pending: Arc<AtomicU64>,
     // Odd epochs are locked. The watcher invalidates work immediately, even
     // when the state owner has a backlog.
     epoch: Arc<AtomicU64>,
@@ -43,6 +45,8 @@ impl BrainSender {
                 script_signal:Default::default(),
                 revision: Arc::default(),
                 observed_lock: Arc::default(),
+                favorites_saved: Arc::default(),
+                favorites_pending: Arc::default(),
                 epoch: Arc::new(AtomicU64::new(epoch)),
                 sensitive: history::Sensitive::default(),
                 monitored: Arc::default(),
@@ -193,7 +197,7 @@ impl BrainSender {
     }
 
     #[cfg(test)]
-    fn session_event(&self, locked: bool, mailbox: &UiMailbox) {
+    pub(super) fn session_event(&self, locked: bool, mailbox: &UiMailbox) {
         self.session_observation(Some(locked), mailbox);
     }
 
@@ -219,7 +223,11 @@ impl BrainSender {
 }
 
 fn lane() -> SyncSender<Job> {
-    let (tx, rx) = sync_channel::<Job>(32);
+    bounded_lane(32)
+}
+
+fn bounded_lane(capacity: usize) -> SyncSender<Job> {
+    let (tx, rx) = sync_channel::<Job>(capacity);
     std::thread::spawn(move || {
         for job in rx {
             job();
@@ -233,8 +241,10 @@ pub(super) struct Workers {
     scripts: scripts::Scripts,
     history: history::History,
     pub(crate) extensions: extensions::ExtensionManager,
+    pub(super) extension_watch: Option<Arc<()>>,
     pub(crate) expander: expander::AutoExpander,
     actions: SyncSender<Job>,
+    inline: SyncSender<Job>,
     clipboard: SyncSender<Job>,
     storage: SyncSender<Job>,
     revision: Arc<AtomicU64>,
@@ -266,8 +276,10 @@ impl Workers {
             scripts: Default::default(),
             history: history::History::new(sender.clone()),
             extensions: extensions::ExtensionManager::new(sender.clone(), ext_store),
+            extension_watch: None,
             expander: expander::AutoExpander::disabled(),
             actions: lane(),
+            inline: bounded_lane(1),
             clipboard: lane(),
             storage,
             revision: sender.revision.clone(),
@@ -293,6 +305,23 @@ impl Workers {
 }
 
 impl BrainHost {
+    pub(crate) fn inline_with_budget<T: Send + 'static>(
+        &self,
+        evaluate: impl FnOnce(Instant) -> T + Send + 'static,
+    ) -> Option<T> {
+        let budget = std::time::Duration::from_millis(self.state.config().plugins_runtime.inline_timeout_ms);
+        let deadline = Instant::now() + budget;
+        let (tx, rx) = sync_channel(1);
+        let cancelled = self.cancellation();
+        self.workers.inline.try_send(Box::new(move || {
+            if !cancelled() && Instant::now() < deadline {
+                let _ = tx.send(evaluate(deadline));
+            }
+        })).ok()?;
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()
+            .filter(|_| Instant::now() <= deadline)
+    }
+
     fn change_lock(&mut self, locked: bool) {
         if locked {
             self.workers.history.lock();
@@ -384,9 +413,14 @@ impl BrainHost {
                 CoreEffect::SaveFavorites(keys) => {
                     let store = self.store.clone();
                     let sender = self.sender.clone();
-                    Self::schedule(&mut self.state, &self.workers.storage, move || {
+                    sender.favorites_pending.fetch_add(1, Ordering::AcqRel);
+                    let save = move || {
                         let saved = store.lock().unwrap().as_mut()
                             .is_some_and(|db| db.save_favorites(&keys).is_ok());
+                        if saved {
+                            sender.favorites_saved.fetch_add(1, Ordering::Release);
+                        }
+                        sender.favorites_pending.fetch_sub(1, Ordering::Release);
                         if !saved {
                             let _ = sender.tx.send(Box::new(|brain| {
                                 if !brain.state.is_locked() {
@@ -399,7 +433,11 @@ impl BrainHost {
                                 }
                             }));
                         }
-                    });
+                    };
+                    if self.workers.storage.try_send(Box::new(save)).is_err() {
+                        self.sender.favorites_pending.fetch_sub(1, Ordering::Release);
+                        self.state.show_toast(ToastStyle::Failure, "Favorites could not be saved", None);
+                    }
                 }
                 CoreEffect::System(action) => {
                     self.system_command(cast_plugins_builtin::system::Command::Perform(action))
@@ -500,13 +538,23 @@ impl BrainHost {
                         }));
                     });
                 }
+                CoreEffect::ExtensionAlertConfirmed => {
+                    self.workers.extensions.finish_alert(true);
+                }
+                CoreEffect::ExtensionSelectionChanged { plugin_id, frame_id, view_gen, index } => {
+                    if let Some(session_id) = self.state.visible_session() {
+                        self.workers.extensions.select_index(
+                            &plugin_id, session_id, frame_id, view_gen, index,
+                        );
+                    }
+                }
                 CoreEffect::ExtensionQueryChanged {
                     plugin_id,
                     frame_id,
                     query_gen,
                     query,
                 } => {
-                    if let Some(session_id) = self.state.snapshot().session_id {
+                    if let Some(session_id) = self.state.visible_session() {
                         self.workers.extensions.query_changed(
                             &plugin_id,
                             session_id,
@@ -521,7 +569,7 @@ impl BrainHost {
                     frame_id,
                     filter_id,
                 } => {
-                    if let Some(session_id) = self.state.snapshot().session_id {
+                    if let Some(session_id) = self.state.visible_session() {
                         self.workers.extensions.filter_changed(
                             &plugin_id,
                             session_id,
@@ -536,7 +584,7 @@ impl BrainHost {
                     target_item_id,
                     action_id,
                 } => {
-                    if let Some(session_id) = self.state.snapshot().session_id {
+                    if let Some(session_id) = self.state.visible_session() {
                         self.workers.extensions.execute_action(
                             &plugin_id,
                             session_id,
@@ -551,7 +599,7 @@ impl BrainHost {
                     frame_id,
                     values,
                 } => {
-                    if let Some(session_id) = self.state.snapshot().session_id {
+                    if let Some(session_id) = self.state.visible_session() {
                         self.workers.extensions.submit_form(
                             &plugin_id,
                             session_id,
@@ -564,7 +612,7 @@ impl BrainHost {
                     plugin_id,
                     frame_id,
                 } => {
-                    if let Some(session_id) = self.state.snapshot().session_id {
+                    if let Some(session_id) = self.state.visible_session() {
                         self.workers.extensions.pop_view(
                             &plugin_id,
                             session_id,
@@ -596,33 +644,20 @@ impl BrainHost {
                         if !self.state.plugins().is_active(&plugin_id) {
                             continue;
                         }
-                        let Some(session_id) = self.state.snapshot().session_id else {
+                        let Some(session_id) = self.state.visible_session() else {
                             continue;
                         };
                         let command_id = stable_key.command_id().unwrap_or("default").to_string();
                         let launch_context = payload
                             .remove("__launch_context__")
                             .and_then(|raw| serde_json::from_str(&raw).ok());
-                        let mut preferences = std::collections::BTreeMap::new();
-                        let granted_capabilities = self
+                        let Some(granted_capabilities) = self
                             .state
                             .plugins()
                             .get(&plugin_id)
                             .filter(|p| p.is_authorized())
-                            .map(|p| {
-                                for pref in &p.manifest.preferences {
-                                    if let Some(default) = &pref.default_value {
-                                        preferences.insert(pref.name.clone(), default.clone());
-                                    }
-                                }
-                                p.manifest.capabilities.clone()
-                            })
-                            .unwrap_or_default();
-                        if let Some(ov) = self.state.config().plugin_overrides.get(plugin_id.as_str()) {
-                            for (k, v) in &ov.preferences {
-                                preferences.insert(k.clone(), v.clone());
-                            }
-                        }
+                            .map(|p| p.manifest.capabilities.clone())
+                        else { continue };
                         if let Err(msg) = self.workers.extensions.invoke_command(
                             &self.backend,
                             self.state.config(),
@@ -632,7 +667,7 @@ impl BrainHost {
                             payload,
                             fallback_text,
                             launch_context,
-                            preferences,
+                            &self.workers.actions,
                             granted_capabilities,
                         ) {
                             self.state.show_toast(ToastStyle::Failure, msg, None);

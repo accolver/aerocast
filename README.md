@@ -2,6 +2,12 @@
 
 **A fast, open-source, keyboard-driven command palette and launcher for macOS, Linux, and Windows.**
 
+Windows support is experimental: the backend discovers and opens Start Menu
+shortcuts, monitors session locks, and supports local CLI commands. Native
+clipboard history, synthetic paste, and system keychain integration are not
+available there. See [extension setup](docs/extensions.md#configuration) before
+running external commands on any platform.
+
 AeroCast is a native Rust + [GPUI](https://github.com/zed-industries/gpui) launcher built on a **pluggable microkernel architecture** inspired by Raycast and designed as the sibling project to [AeroGrid](https://github.com/accolver/aerogrid): AeroGrid tiles your windows; AeroCast launches your apps, commands, extensions, clipboard history, snippets, scripts, and desktop utilities using one declarative config across every machine.
 
 ---
@@ -10,7 +16,7 @@ AeroCast is a native Rust + [GPUI](https://github.com/zed-industries/gpui) launc
 
 - **Launcher, Fuzzy Search & Multi-Fallback Commands** — Launch apps and commands with persisted frecency, and run any ordered list of fallback commands (`search.fallback-commands`) on non-empty queries.
 - **[Extension Runtime (`@raycast/api` & `@aerocast/api`)](docs/extensions.md)** — Run out-of-process TypeScript/React extensions on Node.js (v20+) or Bun plus native `stdio` plugins via `cast-ext-host` with `List`, `Grid`, `Detail`, `Form`, `ActionPanel`, `Clipboard`, `LocalStorage`, `Cache`, `OAuth.PKCEClient`, `useNavigation`, `launchCommand`, `aerocast plugin` CLI, `aerocast://` & `raycast://` deeplinks, capability pinning in `ext_grants`, and instant process-group termination on session lock.
-- **[Encrypted Clipboard History](docs/CLIPBOARD.md)** — Opt in with `[clipboard] enabled = true`, type `cb`, cycle type filters (`Cmd+P` macOS / `Alt+P` Linux & Windows), inspect rich previews (images, colors, links, files, text), search macOS Vision OCR text inside copied screenshots, and paste via verified synthetic paste.
+- **[Encrypted Clipboard History](docs/CLIPBOARD.md)** — On macOS and Linux, opt in with `[clipboard] enabled = true`, type `cb`, and cycle type filters (`Cmd+P` on macOS, `Alt+P` on Linux). Inspect previews and search macOS Vision OCR text inside screenshots. If AeroCast cannot verify the paste target, it copies the item for manual paste.
 - **[Text Snippets](docs/snippets.md)** — File-backed templates with optional `keyword` triggers, opt-in `[snippets] auto-expand = true`, and dynamic placeholders (`{cursor}`, `{clipboard}`, `{selection}`, `{date ±N}`, `{date format="..."}`, `{time}`, `{uuid}`, `{argument}`).
 - **Inline Answers & [Dictionary](docs/dictionary.md)** — Type `20% off 150`, `days until Christmas`, `5pm NYC in London`, `6'2" in cm`, `1 TB at 100 Mbps`, `#ff5733 to rgb`, or `define ephemeral` / `synonyms concise` directly in search. See [math](docs/math.md), [dates and time zones](docs/datetime.md), [units](docs/units.md), [calculator history](docs/calc_history.md), [number formatting](docs/numbers.md), and [dictionary & thesaurus](docs/dictionary.md).
 - **Desktop & OS Utilities**:
@@ -24,7 +30,7 @@ AeroCast is a native Rust + [GPUI](https://github.com/zed-industries/gpui) launc
   - **[System Commands](docs/system-commands.md)** (`builtin.system`) — Lock Screen, Sleep, Sleep Display, Toggle Dark Mode, Toggle Hidden Files, Toggle Desktop Icons, Empty Trash, Eject Disks, Eject All Disks, Battery Status, Toggle Bluetooth, Toggle Wi-Fi, Switch Audio Input/Output, Volume Control, Process Killer, Confetti, and Diagnostics.
   - **[Screenshots & OCR](docs/screenshots.md)**, **[Focus Sessions](docs/focus.md)**, and **[Workspaces](docs/workspaces.md)**.
 - **Productivity** — **[Calendar](docs/calendar.md)** (macOS EventKit, local `.ics`, opt-in HTTPS `.ics` feeds, Create Calendar Event Form, and verified meeting links), **[Browser Search](docs/browser.md)**, **[Translate](docs/translate.md)**, **[Git Repositories](docs/repositories.md)**, and **[Pipelines](docs/pipelines.md)**.
-- **Hotkeys & Personalization** — Open [AeroCast Settings](docs/settings.md), [Manage Aliases & Hotkeys](docs/shortcuts.md) (supporting standard chords, **Hyperkey** `hyper-k`, **Meh** `meh-k`, and **double-tap** triggers `double-shift`, `double-mod`, `double-alt`, `double-ctrl`), [Theme Editor](docs/themes.md), or [Favorites](docs/favorites.md).
+- **Hotkeys & Personalization** — Open [AeroCast Settings](docs/settings.md), [Manage Aliases & Hotkeys](docs/shortcuts.md) (standard chords, **Hyperkey** `hyper-k`, or **Meh** `meh-k`), [Theme Editor](docs/themes.md), or [Favorites](docs/favorites.md).
 - **[Settings Sync & Encrypted Backups](docs/sync.md)** — Export/import passphrase-encrypted `.aerocast-backup` archives (`aerocast backup` CLI or launcher Form) and manually sync scoped config, snippets, and workspaces with Git (`[sync] include`).
 - **[Extension Store](docs/store.md) & [Script Commands](docs/SCRIPT_COMMANDS.md)** — Review and install Script Commands and full Extension Packages from local or BLAKE3-pinned HTTPS catalogs.
 - **One Config, Every Machine** — Maintain one `~/.aerocast.toml` with `[os.<family>]` overrides validated across macOS, Linux (Wayland layer-shell, GNOME Wayland, X11), and Windows.

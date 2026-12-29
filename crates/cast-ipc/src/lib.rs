@@ -1,11 +1,14 @@
-#![forbid(unsafe_code)]
+#![cfg_attr(not(windows), forbid(unsafe_code))]
+#![cfg_attr(windows, deny(unsafe_code))]
 
 //! Hardened local IPC (`v1` explicit handshake + length-prefixed framing) and
 //! blocking `std` client for `< 5 ms` `cast-cli`, plus optional Tokio server (`server` feature)
 //! and AeroGrid sibling IPC discovery.
 
 use cast_protocol::{IpcRequest, IpcResponse};
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(unix)]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error;
@@ -27,7 +30,7 @@ pub enum IpcError {
     UnsupportedPlatform,
 }
 
-/// Resolves the canonical owner-only local socket path (macOS & Linux).
+/// Resolves the local socket or per-user Windows pipe name.
 pub fn default_socket_path() -> PathBuf {
     if let Ok(override_path) = std::env::var("AEROCAST_SOCKET") {
         return PathBuf::from(override_path);
@@ -49,7 +52,14 @@ pub fn default_socket_path() -> PathBuf {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
         return home.join(".local/state/aerocast/s.sock");
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // An empty path fails validation; never fall back to a shared pipe.
+        windows::user_sid()
+            .map(|sid| PathBuf::from(format!(r"\\.\pipe\aerocast-{sid}")))
+            .unwrap_or_default()
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         PathBuf::from(r"\\.\pipe\aerocast-default")
     }
@@ -79,7 +89,10 @@ pub fn discover_aerogrid_socket() -> Option<PathBuf> {
     }
 }
 
-pub fn encode_json_frame<T: serde::Serialize>(msg: &T, max_frame: usize) -> Result<Vec<u8>, IpcError> {
+pub fn encode_json_frame<T: serde::Serialize>(
+    msg: &T,
+    max_frame: usize,
+) -> Result<Vec<u8>, IpcError> {
     let payload = serde_json::to_vec(msg)?;
     let frame_len = payload
         .len()
@@ -134,7 +147,9 @@ pub fn send_request_sync(socket_path: &Path, req: &IpcRequest) -> Result<IpcResp
     stream.read_exact(&mut status_buf)?;
     let status = u32::from_le_bytes(status_buf);
     if status != 0 {
-        return Err(IpcError::Protocol(format!("handshake rejected with status {status}")));
+        return Err(IpcError::Protocol(format!(
+            "handshake rejected with status {status}"
+        )));
     }
 
     let frame = encode_json_frame(req, MAX_CLI_FRAME_BYTES)?;
@@ -144,7 +159,18 @@ pub fn send_request_sync(socket_path: &Path, req: &IpcRequest) -> Result<IpcResp
     read_json_frame_sync(&mut stream, MAX_CLI_FRAME_BYTES)
 }
 
-#[cfg(not(unix))]
+#[cfg(any(windows, feature = "server", test))]
+mod pipe;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::send_request_sync;
+#[cfg(all(feature = "server", windows))]
+pub mod server {
+    pub use super::windows::serve_windows;
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn send_request_sync(_socket_path: &Path, _req: &IpcRequest) -> Result<IpcResponse, IpcError> {
     Err(IpcError::UnsupportedPlatform)
 }
@@ -153,9 +179,8 @@ pub fn send_request_sync(_socket_path: &Path, _req: &IpcRequest) -> Result<IpcRe
 #[cfg(all(feature = "server", unix))]
 pub mod server {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
     use std::sync::Arc;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixListener;
     use tokio::sync::Semaphore;
 
@@ -165,12 +190,30 @@ pub mod server {
     where
         F: Fn(IpcRequest) -> IpcResponse + Send + Sync + 'static,
     {
+        let uid = rustix::process::geteuid().as_raw();
         if let Some(parent) = socket_path.parent() {
-            std::fs::create_dir_all(parent)?;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+            let meta = std::fs::symlink_metadata(parent)?;
+            if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+                return Err(IpcError::Protocol("unsafe IPC directory".into()));
+            }
         }
-        if socket_path.exists() {
-            let _ = std::fs::remove_file(&socket_path);
+        if let Ok(meta) = std::fs::symlink_metadata(&socket_path) {
+            if !meta.file_type().is_socket() || meta.uid() != uid {
+                return Err(IpcError::Protocol(
+                    "refusing to replace non-owned socket or file".into(),
+                ));
+            }
+            match tokio::net::UnixStream::connect(&socket_path).await {
+                Ok(_) => return Err(IpcError::Protocol("daemon already running".into())),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    std::fs::remove_file(&socket_path)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
         let listener = UnixListener::bind(&socket_path)?;
         std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
@@ -182,69 +225,36 @@ pub mod server {
                 Ok(p) => p,
                 Err(_) => break,
             };
-            let (mut stream, _) = listener.accept().await?;
+            let (mut stream, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
             let h = Arc::clone(&handler);
             tokio::spawn(async move {
-                let _permit = permit;
-                // Enforce mutual peer UID check (same-UID only)
-                if let Ok(cred) = stream.peer_cred() {
-                    if let Ok(meta) = std::fs::metadata("/proc/self") {
-                        use std::os::unix::fs::MetadataExt;
-                        if cred.uid() != meta.uid() {
-                            return;
-                        }
-                    }
+                if !stream.peer_cred().is_ok_and(|cred| cred.uid() == uid) {
+                    return;
                 }
-                let _ = tokio::time::timeout(IO_TIMEOUT, async move {
-                    let mut ver_buf = [0u8; 4];
-                    if stream.read_exact(&mut ver_buf).await.is_err() {
-                        return;
-                    }
-                    let ver = u32::from_le_bytes(ver_buf);
-                    if ver != IPC_VERSION {
-                        let _ = stream.write_all(&1u32.to_le_bytes()).await;
-                        return;
-                    }
-                    if stream.write_all(&0u32.to_le_bytes()).await.is_err() {
-                        return;
-                    }
-
-                    let mut len_buf = [0u8; 4];
-                    if stream.read_exact(&mut len_buf).await.is_err() {
-                        return;
-                    }
-                    let len = u32::from_le_bytes(len_buf) as usize;
-                    if len < 1 || len > MAX_CLI_FRAME_BYTES {
-                        return;
-                    }
-                    let mut body = vec![0u8; len];
-                    if stream.read_exact(&mut body).await.is_err() {
-                        return;
-                    }
-                    if body[0] != FRAME_TAG_JSON {
-                        return;
-                    }
-                    let req: IpcRequest = match serde_json::from_slice(&body[1..]) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            let resp = IpcResponse::Error {
-                                code: "bad_request".into(),
-                                message: e.to_string(),
-                            };
-                            if let Ok(frame) = encode_json_frame(&resp, MAX_CLI_FRAME_BYTES) {
-                                let _ = stream.write_all(&frame).await;
-                            }
-                            return;
-                        }
-                    };
-                    let Ok(resp) = tokio::task::spawn_blocking(move || h(req)).await else {
-                        return;
-                    };
-                    if let Ok(frame) = encode_json_frame(&resp, MAX_CLI_FRAME_BYTES) {
-                        let _ = stream.write_all(&frame).await;
-                        let _ = stream.flush().await;
-                    }
-                })
+                // A timed-out connection can still have a running blocking handler.
+                let permit = Arc::new(permit);
+                let handler_permit = permit.clone();
+                let _ = pipe::respond(
+                    &mut stream,
+                    move |req| {
+                        let _permit = handler_permit;
+                        h(req)
+                    },
+                    IO_TIMEOUT,
+                )
                 .await;
             });
         }
@@ -255,6 +265,91 @@ pub mod server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_endpoint_is_local_and_owner_must_match() {
+        assert!(pipe::validate_path(Path::new(r"\\.\pipe\aerocast-test")).is_ok());
+        for path in [
+            r"\\host\pipe\aerocast",
+            r"\\.\pipe\",
+            r"\\.\pipe\a\b",
+            r"\\.\pipe\..\file",
+            r"\\.\pipe\a/b",
+            "\\\\.\\pipe\\a\0b",
+            "file",
+        ] {
+            assert!(pipe::validate_path(Path::new(path)).is_err(), "{path:?}");
+        }
+        assert!(pipe::verify_owner("S-1-5-21-1", "S-1-5-21-1").is_ok());
+        assert!(pipe::verify_owner("S-1-5-21-1", "S-1-5-21-2").is_err());
+        assert!(pipe::verify_owner("", "").is_err());
+        assert_eq!(
+            pipe::descriptor("S-1-5-21-1"),
+            "O:S-1-5-21-1D:P(A;;GA;;;S-1-5-21-1)"
+        );
+    }
+
+    #[tokio::test]
+    async fn windows_pipe_protocol_roundtrip_and_bounds() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tokio::io::duplex(32);
+        let (response, result) = tokio::join!(
+            pipe::request(&mut client, &IpcRequest::Status, IO_TIMEOUT),
+            pipe::respond(
+                &mut server,
+                |req| {
+                    assert!(matches!(req, IpcRequest::Status));
+                    IpcResponse::Ok {
+                        message: None,
+                        data: None,
+                    }
+                },
+                IO_TIMEOUT
+            )
+        );
+        result.unwrap();
+        assert!(matches!(response.unwrap(), IpcResponse::Ok { .. }));
+        for length in [0u32, MAX_CLI_FRAME_BYTES as u32 + 1] {
+            let (mut client, mut server) = tokio::io::duplex(32);
+            client.write_u32_le(IPC_VERSION).await.unwrap();
+            client.write_u32_le(length).await.unwrap();
+            assert!(matches!(
+                pipe::respond(&mut server, |_| unreachable!(), IO_TIMEOUT).await,
+                Err(IpcError::Protocol(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_pipe_stalled_peers_time_out() {
+        let (mut client, mut server) = tokio::io::duplex(32);
+        let limit = Duration::from_millis(10);
+        let err = pipe::respond(&mut server, |_| unreachable!(), limit)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IpcError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut));
+        let err = pipe::request(&mut client, &IpcRequest::Status, limit)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IpcError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut));
+    }
+
+    #[cfg(all(feature = "server", unix))]
+    #[tokio::test]
+    async fn never_remove_regular_files_at_socket_path() {
+        let dir = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("test.sock");
+        std::fs::write(&path, "user data").unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_millis(100),
+            server::serve_unix(path.clone(), |_| unreachable!()),
+        )
+        .await;
+        assert!(matches!(result, Ok(Err(_))));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "user data");
+    }
 
     #[test]
     fn rejects_zero_length_and_oversized_frames_before_alloc() {
@@ -273,6 +368,8 @@ mod tests {
     #[tokio::test]
     async fn uds_roundtrip_end_to_end() {
         let dir = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let sock = dir.path().join("test.sock");
         let sock_srv = sock.clone();
         let handle = tokio::spawn(async move {
@@ -297,10 +394,11 @@ mod tests {
         }
 
         let sock_cli = sock.clone();
-        let resp = tokio::task::spawn_blocking(move || send_request_sync(&sock_cli, &IpcRequest::Status))
-            .await
-            .unwrap()
-            .unwrap();
+        let resp =
+            tokio::task::spawn_blocking(move || send_request_sync(&sock_cli, &IpcRequest::Status))
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(
             resp,
             IpcResponse::Ok {

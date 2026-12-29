@@ -20,7 +20,7 @@ use cast_platform::{ClipboardTextPolicy, OsProfile, PlatformBackend};
 use cast_plugin_api::{CapabilitySet, CatalogEntry, PluginId, PluginManifest};
 use cast_protocol::{
     ActionId, ActionNode, FrameId, IconSpec, ItemId, QueryGen, SessionId, StableCommandKey,
-    ToastStyle,
+    ToastStyle, UiIntent, ViewGen,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -28,6 +28,8 @@ use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
+
+mod preferences;
 
 /// Builds the ordered, deduplicated list of directories scanned for external extensions,
 /// always combining `~/.config/aerocast/plugins` with `config.extensions.directories`.
@@ -107,11 +109,7 @@ fn badge_initials(name: &str) -> String {
             }
         }
     }
-    if out.is_empty() {
-        "EX".into()
-    } else {
-        out
-    }
+    if out.is_empty() { "EX".into() } else { out }
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {
@@ -200,6 +198,45 @@ impl DaemonHostBridge {
         Ok(epoch)
     }
 
+    fn with_storage<T>(
+        &self,
+        unlock: bool,
+        operation: impl Fn(&cast_storage::Store) -> Result<T, cast_storage::StorageError>,
+    ) -> Result<T, String> {
+        let epoch = self.check_unlocked()?;
+        let mut guard = self.store.lock().unwrap();
+        if self.sender.epoch() != epoch {
+            return Err("session changed".into());
+        }
+        let db = guard.as_mut().ok_or("storage unavailable")?;
+        if !unlock {
+            match operation(db) {
+                Err(cast_storage::StorageError::NotUnlocked(_)) => {}
+                result if self.sender.epoch() == epoch => return result.map_err(|e| e.to_string()),
+                _ => return Err("session changed".into()),
+            }
+        }
+        // Keychain interaction may prompt. Release the catalog mutex first and
+        // keep the derived keys local to this request on disk-backed stores.
+        let mut connection;
+        let db = if let Some(path) = db.path().map(Path::to_owned) {
+            drop(guard);
+            connection = cast_storage::Store::open(&path).map_err(|e| e.to_string())?;
+            &mut connection
+        } else {
+            db
+        };
+        crate::workers::history::unlock_secrets(db, epoch, &self.sender)?;
+        if self.check_unlocked()? != epoch {
+            return Err("session changed".into());
+        }
+        let value = operation(db).map_err(|e| e.to_string())?;
+        if self.check_unlocked()? != epoch {
+            return Err("session changed".into());
+        }
+        Ok(value)
+    }
+
     fn arm_paste_echo(&self, nonce: [u8; 16], text: String) {
         let _ = self.sender.tx.try_send(Box::new(move |brain| {
             if !brain.state.is_locked() {
@@ -266,12 +303,7 @@ impl HostBridge for DaemonHostBridge {
     }
 
     fn storage_get(&self, plugin_id: &PluginId, key: &str) -> Result<Option<String>, String> {
-        let guard = self.store.lock().unwrap();
-        let Some(db) = guard.as_ref() else {
-            return Err("storage unavailable".into());
-        };
-        db.ext_storage_get(plugin_id.as_str(), key)
-            .map_err(|e| e.to_string())
+        self.with_storage(false, |db| db.ext_storage_get(plugin_id.as_str(), key))
     }
 
     fn storage_set(
@@ -281,49 +313,28 @@ impl HostBridge for DaemonHostBridge {
         value: &str,
         is_secret: bool,
     ) -> Result<(), String> {
-        if is_secret {
-            let _ = self.check_unlocked()?;
-        }
-        let guard = self.store.lock().unwrap();
-        let Some(db) = guard.as_ref() else {
-            return Err("storage unavailable".into());
-        };
-        db.ext_storage_set(plugin_id.as_str(), key, value, is_secret, wall_epoch_secs())
-            .map_err(|e| e.to_string())
+        self.with_storage(is_secret, |db| {
+            db.ext_storage_set(plugin_id.as_str(), key, value, is_secret, wall_epoch_secs())
+        })
     }
 
     fn storage_remove(&self, plugin_id: &PluginId, key: &str) -> Result<(), String> {
-        let guard = self.store.lock().unwrap();
-        let Some(db) = guard.as_ref() else {
-            return Err("storage unavailable".into());
-        };
-        db.ext_storage_remove(plugin_id.as_str(), key)
-            .map_err(|e| e.to_string())
+        self.with_storage(false, |db| db.ext_storage_remove(plugin_id.as_str(), key))
     }
 
     fn storage_clear(&self, plugin_id: &PluginId) -> Result<(), String> {
-        let guard = self.store.lock().unwrap();
-        let Some(db) = guard.as_ref() else {
-            return Err("storage unavailable".into());
-        };
-        db.ext_storage_clear(plugin_id.as_str(), false)
-            .map_err(|e| e.to_string())
+        self.with_storage(false, |db| db.ext_storage_clear(plugin_id.as_str(), false))
     }
 
     fn storage_all(&self, plugin_id: &PluginId) -> Result<BTreeMap<String, String>, String> {
-        let guard = self.store.lock().unwrap();
-        let Some(db) = guard.as_ref() else {
-            return Err("storage unavailable".into());
-        };
-        let mut items = db
-            .ext_storage_all(plugin_id.as_str(), false)
-            .map_err(|e| e.to_string())?;
+        let mut items =
+            self.with_storage(false, |db| db.ext_storage_all(plugin_id.as_str(), false))?;
         items.retain(|k, _| !k.starts_with("__oauth__:"));
         Ok(items)
     }
 
     fn open_target(&self, target: &str, application: Option<&str>) -> Result<(), String> {
-        let _ = self.check_unlocked()?;
+        let epoch = self.check_unlocked()?;
         let effective = if application == Some("__reveal__") {
             let path = Path::new(target);
             if path.is_dir() {
@@ -333,6 +344,29 @@ impl HostBridge for DaemonHostBridge {
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|| target.to_string())
             }
+        } else if let Some(selector) = application {
+            if selector.is_empty()
+                || selector.starts_with('-')
+                || selector.contains(['/', '\\'])
+                || selector.chars().any(char::is_control)
+            {
+                return Err("invalid application name".into());
+            }
+            let apps = self.backend.discover_apps().map_err(|e| e.to_string())?;
+            let mut matches = apps.iter().filter(|app| {
+                app.app_id.eq_ignore_ascii_case(selector) || app.name.eq_ignore_ascii_case(selector)
+            });
+            let app = matches.next().ok_or("application not found")?;
+            if matches.next().is_some() {
+                return Err("ambiguous application name".into());
+            }
+            if self.check_unlocked()? != epoch {
+                return Err("session changed".into());
+            }
+            return self
+                .backend
+                .open_url_or_path_with(target, app)
+                .map_err(|e| e.to_string());
         } else {
             target.to_string()
         };
@@ -368,7 +402,11 @@ impl HostBridge for DaemonHostBridge {
     }
 
     fn applications(&self) -> Result<Vec<AppInfo>, String> {
+        let epoch = self.check_unlocked()?;
         let apps = self.backend.discover_apps().map_err(|e| e.to_string())?;
+        if self.check_unlocked()? != epoch {
+            return Err("session changed".into());
+        }
         Ok(apps
             .into_iter()
             .map(|app| AppInfo {
@@ -380,7 +418,7 @@ impl HostBridge for DaemonHostBridge {
     }
 
     fn launch_command(&self, req: LaunchCommandRequest) -> Result<(), String> {
-        let _ = self.check_unlocked()?;
+        let epoch = self.check_unlocked()?;
         let target_plugin = match req.target_extension {
             Some(ref ext) if ext.contains('.') => ext.clone(),
             Some(ref ext) => format!("ext.{ext}"),
@@ -388,27 +426,95 @@ impl HostBridge for DaemonHostBridge {
         };
         let stable_key = format!("{target_plugin}:{}", req.command_name);
         let origin = self.backend.frontmost_app();
-        self.sender
-            .tx
-            .try_send(Box::new(move |brain| {
-                let _ = brain.run_command(&stable_key, origin);
-            }))
-            .map_err(|_| "brain command queue full".to_string())
+        match self.sender.request(move |brain| {
+            if brain.sender.epoch() != epoch {
+                return crate::error("session_changed", "Session changed");
+            }
+            brain.launch_extension(
+                &stable_key,
+                req.arguments,
+                req.context,
+                req.fallback_text,
+                origin,
+            )
+        }) {
+            cast_protocol::IpcResponse::Ok { .. } => Ok(()),
+            cast_protocol::IpcResponse::Error { message, .. } => Err(message),
+        }
+    }
+
+    fn open_preferences(&self, plugin_id: &PluginId) -> Result<(), String> {
+        let epoch = self.check_unlocked()?;
+        let pid = plugin_id.clone();
+        match self.sender.request(move |brain| {
+            if brain.sender.epoch() != epoch || !brain.state.plugins().is_active(&pid) {
+                return crate::error("unavailable", "Extension no longer active");
+            }
+            brain.run_command("builtin.system:open-config", None)
+        }) {
+            cast_protocol::IpcResponse::Ok { .. } => Ok(()),
+            cast_protocol::IpcResponse::Error { message, .. } => Err(message),
+        }
     }
 
     fn confirm_alert(&self, req: ConfirmAlertRequest) -> Result<bool, String> {
-        // Fail-closed safe default: never auto-approve confirmation alerts without explicit UI consent.
-        tracing::info!(
-            title = %req.title,
-            destructive = req.destructive,
-            "extension confirm_alert defaulted fail-closed to false"
-        );
-        Ok(false)
+        let epoch = self.check_unlocked()?;
+        let (tx, rx) = sync_channel(1);
+        let tx = Arc::new(tx);
+        let pending = Arc::downgrade(&tx);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        self.sender
+            .tx
+            .try_send(Box::new(move |brain| {
+                if brain.sender.epoch() != epoch
+                    || brain.state.lock_epoch() != epoch
+                    || Instant::now() >= deadline
+                    || brain.script_modal()
+                    || !brain.state.is_visible()
+                    || brain.state.snapshot().confirmation.is_some()
+                {
+                    return;
+                }
+                brain.state.request_confirmation(
+                    req.title,
+                    req.message.unwrap_or_default(),
+                    req.primary_action.unwrap_or_else(|| "Confirm".into()),
+                    req.destructive,
+                    cast_core::CoreEffect::ExtensionAlertConfirmed,
+                    brain.now_monotonic(),
+                );
+                if let Some(id) = brain.state.pending_extension_alert() {
+                    brain.workers.extensions.alert = Some((id, tx));
+                    brain.publish_snapshot();
+                }
+            }))
+            .map_err(|_| "brain command queue full".to_owned())?;
+        // This bridge is synchronous, but the supervisor must keep servicing lock and exit.
+        let result = tokio::task::block_in_place(|| {
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        });
+        if matches!(result, Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+            let _ = self.sender.tx.try_send(Box::new(move |brain| {
+                if let Some((id, tx)) = &brain.workers.extensions.alert
+                    && pending.ptr_eq(&Arc::downgrade(tx))
+                    && let Some(session_id) = brain.state.snapshot().session_id
+                {
+                    brain.handle_intent(UiIntent::ConfirmationCancel {
+                        session_id,
+                        confirm_gen: *id,
+                    });
+                }
+            }));
+        }
+        Ok(result.unwrap_or(false) && self.check_unlocked()? == epoch)
     }
 }
 
 enum HostCmd {
+    Selection(PluginId, UiIntent),
     Invoke {
+        authorization: std::sync::Weak<()>,
+        epoch: u64,
         ext: DiscoveredExtension,
         session_id: SessionId,
         command_id: String,
@@ -465,6 +571,9 @@ pub(crate) struct ExtensionManager {
     policy: Arc<Mutex<BridgePolicy>>,
     discovered: HashMap<PluginId, DiscoveredExtension>,
     supervisor: Option<RunningSupervisor>,
+    authorization: Arc<()>,
+    awaiting_view: Option<(PluginId, SessionId)>,
+    alert: Option<(u64, Arc<std::sync::mpsc::SyncSender<bool>>)>,
     guest_to_core: HashMap<(PluginId, FrameId), FrameId>,
     core_to_guest: HashMap<(PluginId, FrameId), (SessionId, FrameId)>,
     pending_oauth: Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>,
@@ -480,6 +589,9 @@ impl ExtensionManager {
             policy: Arc::new(Mutex::new(BridgePolicy::default())),
             discovered: HashMap::new(),
             supervisor: None,
+            authorization: Arc::new(()),
+            awaiting_view: None,
+            alert: None,
             guest_to_core: HashMap::new(),
             core_to_guest: HashMap::new(),
             pending_oauth: Arc::new(Mutex::new(HashMap::new())),
@@ -552,26 +664,149 @@ impl ExtensionManager {
         arguments: BTreeMap<String, String>,
         fallback_text: Option<String>,
         launch_context: Option<serde_json::Value>,
-        preferences: BTreeMap<String, String>,
+        actions: &std::sync::mpsc::SyncSender<Box<dyn FnOnce() + Send>>,
         granted_capabilities: CapabilitySet,
     ) -> Result<(), String> {
         let Some(ext) = self.discovered.get(plugin_id).cloned() else {
-            return Err(format!("Extension '{}' is not discovered", plugin_id.as_str()));
+            return Err(format!(
+                "Extension '{}' is not discovered",
+                plugin_id.as_str()
+            ));
         };
         self.update_policy(config);
         let cmd_tx = self.ensure_supervisor(backend, config);
-        cmd_tx
-            .send(HostCmd::Invoke {
-                ext,
+        let authorization = Arc::downgrade(&self.authorization);
+        let epoch = self.sender.epoch();
+        if epoch % 2 != 0 || ext.manifest.capabilities != granted_capabilities {
+            return Err("Extension authorization changed".into());
+        }
+        if ext.manifest.preferences.is_empty()
+            && ext
+                .manifest
+                .commands
+                .iter()
+                .any(|cmd| cmd.id == command_id && cmd.preferences.is_empty())
+        {
+            cmd_tx
+                .send(HostCmd::Invoke {
+                    authorization,
+                    epoch,
+                    ext,
+                    session_id,
+                    command_id,
+                    arguments,
+                    fallback_text,
+                    launch_context,
+                    preferences: BTreeMap::new(),
+                    granted_capabilities,
+                })
+                .map_err(|_| "Extension host supervisor unavailable".to_string())?;
+            self.awaiting_view = Some((plugin_id.clone(), session_id));
+            return Ok(());
+        }
+        let bridge = DaemonHostBridge::new(
+            backend.clone(),
+            self.store.clone(),
+            self.sender.clone(),
+            self.policy.clone(),
+        );
+        let overrides = config
+            .plugin_overrides
+            .get(plugin_id.as_str())
+            .map(|p| p.preferences.clone())
+            .unwrap_or_default();
+        // Keychain prompts must not block Brain or the supervisor's termination queue.
+        actions
+            .try_send(Box::new(move || {
+                if authorization.upgrade().is_none() || bridge.check_unlocked() != Ok(epoch) {
+                    return;
+                }
+                let result = bridge.resolve_preferences(
+                    &ext.manifest,
+                    &command_id,
+                    overrides,
+                    &granted_capabilities,
+                );
+                if authorization.upgrade().is_none() || bridge.check_unlocked() != Ok(epoch) {
+                    return;
+                }
+                let preferences = match result {
+                    Ok(values) => values,
+                    Err(msg) => {
+                        let _ = bridge.sender.tx.try_send(Box::new(move |brain| {
+                            if authorization.upgrade().is_some()
+                                && brain.sender.epoch() == epoch
+                                && brain.state.visible_session() == Some(session_id)
+                            {
+                                brain.workers.extensions.awaiting_view = None;
+                                brain.state.show_toast(
+                                    ToastStyle::Failure,
+                                    "Extension preferences",
+                                    Some(msg),
+                                );
+                                brain.publish_snapshot();
+                            }
+                        }));
+                        return;
+                    }
+                };
+                let _ = cmd_tx.send(HostCmd::Invoke {
+                    authorization,
+                    epoch,
+                    ext,
+                    session_id,
+                    command_id,
+                    arguments,
+                    fallback_text,
+                    launch_context,
+                    preferences,
+                    granted_capabilities,
+                });
+            }))
+            .map_err(|_| "Extension action queue unavailable".to_string())?;
+        self.awaiting_view = Some((plugin_id.clone(), session_id));
+        Ok(())
+    }
+
+    pub(crate) fn finish_alert(&mut self, confirmed: bool) {
+        if let Some((_, tx)) = self.alert.take() {
+            let _ = tx.try_send(confirmed);
+        }
+    }
+
+    fn guest_frame(
+        &self,
+        plugin_id: &PluginId,
+        session_id: SessionId,
+        core_frame_id: FrameId,
+    ) -> Option<FrameId> {
+        let &(sid, frame_id) = self
+            .core_to_guest
+            .get(&(plugin_id.clone(), core_frame_id))?;
+        (sid == session_id).then_some(frame_id)
+    }
+
+    pub(crate) fn select_index(
+        &self,
+        plugin_id: &PluginId,
+        session_id: SessionId,
+        core_frame_id: FrameId,
+        view_gen: ViewGen,
+        index: usize,
+    ) {
+        let Some(sup) = &self.supervisor else { return };
+        let Some(frame_id) = self.guest_frame(plugin_id, session_id, core_frame_id) else {
+            return;
+        };
+        let _ = sup.cmd_tx.send(HostCmd::Selection(
+            plugin_id.clone(),
+            UiIntent::SelectIndex {
                 session_id,
-                command_id,
-                arguments,
-                fallback_text,
-                launch_context,
-                preferences,
-                granted_capabilities,
-            })
-            .map_err(|_| "Extension host supervisor unavailable".to_string())
+                frame_id,
+                view_gen,
+                index,
+            },
+        ));
     }
 
     pub(crate) fn query_changed(
@@ -583,14 +818,12 @@ impl ExtensionManager {
         query: String,
     ) {
         let Some(sup) = &self.supervisor else { return };
-        let (sid, guest_fid) = self
-            .core_to_guest
-            .get(&(plugin_id.clone(), core_frame_id))
-            .copied()
-            .unwrap_or((session_id, core_frame_id));
+        let Some(guest_fid) = self.guest_frame(plugin_id, session_id, core_frame_id) else {
+            return;
+        };
         let _ = sup.cmd_tx.send(HostCmd::QueryChanged {
             plugin_id: plugin_id.clone(),
-            session_id: sid,
+            session_id,
             frame_id: guest_fid,
             query_gen,
             query,
@@ -605,14 +838,12 @@ impl ExtensionManager {
         filter_id: String,
     ) {
         let Some(sup) = &self.supervisor else { return };
-        let (sid, guest_fid) = self
-            .core_to_guest
-            .get(&(plugin_id.clone(), core_frame_id))
-            .copied()
-            .unwrap_or((session_id, core_frame_id));
+        let Some(guest_fid) = self.guest_frame(plugin_id, session_id, core_frame_id) else {
+            return;
+        };
         let _ = sup.cmd_tx.send(HostCmd::FilterChanged {
             plugin_id: plugin_id.clone(),
-            session_id: sid,
+            session_id,
             frame_id: guest_fid,
             filter_id,
         });
@@ -627,14 +858,12 @@ impl ExtensionManager {
         action_id: ActionId,
     ) {
         let Some(sup) = &self.supervisor else { return };
-        let (sid, guest_fid) = self
-            .core_to_guest
-            .get(&(plugin_id.clone(), core_frame_id))
-            .copied()
-            .unwrap_or((session_id, core_frame_id));
+        let Some(guest_fid) = self.guest_frame(plugin_id, session_id, core_frame_id) else {
+            return;
+        };
         let _ = sup.cmd_tx.send(HostCmd::ExecuteAction {
             plugin_id: plugin_id.clone(),
-            session_id: sid,
+            session_id,
             frame_id: guest_fid,
             target_item_id,
             action_id,
@@ -649,14 +878,12 @@ impl ExtensionManager {
         values: BTreeMap<String, String>,
     ) {
         let Some(sup) = &self.supervisor else { return };
-        let (sid, guest_fid) = self
-            .core_to_guest
-            .get(&(plugin_id.clone(), core_frame_id))
-            .copied()
-            .unwrap_or((session_id, core_frame_id));
+        let Some(guest_fid) = self.guest_frame(plugin_id, session_id, core_frame_id) else {
+            return;
+        };
         let _ = sup.cmd_tx.send(HostCmd::SubmitForm {
             plugin_id: plugin_id.clone(),
-            session_id: sid,
+            session_id,
             frame_id: guest_fid,
             values,
         });
@@ -668,23 +895,22 @@ impl ExtensionManager {
         session_id: SessionId,
         core_frame_id: FrameId,
     ) {
-        let mapped = self
-            .core_to_guest
+        let Some(guest_fid) = self.guest_frame(plugin_id, session_id, core_frame_id) else {
+            return;
+        };
+        self.core_to_guest
             .remove(&(plugin_id.clone(), core_frame_id));
-        if let Some((_, guest_fid)) = mapped {
-            self.guest_to_core
-                .remove(&(plugin_id.clone(), guest_fid));
-        }
+        self.guest_to_core.remove(&(plugin_id.clone(), guest_fid));
         let Some(sup) = &self.supervisor else { return };
-        let (sid, guest_fid) = mapped.unwrap_or((session_id, core_frame_id));
         let _ = sup.cmd_tx.send(HostCmd::PopView {
             plugin_id: plugin_id.clone(),
-            session_id: sid,
+            session_id,
             frame_id: guest_fid,
         });
     }
 
     pub(crate) fn terminate(&mut self, plugin_id: &PluginId) {
+        self.authorization = Arc::new(());
         self.clear_frames_for(plugin_id);
         if let Some(sup) = &self.supervisor {
             let _ = sup.cmd_tx.send(HostCmd::Terminate(plugin_id.clone()));
@@ -692,14 +918,17 @@ impl ExtensionManager {
     }
 
     pub(crate) fn terminate_all(&mut self) {
+        self.authorization = Arc::new(());
+        self.finish_alert(false);
         #[cfg(test)]
         {
             self.terminate_all_count += 1;
         }
         self.guest_to_core.clear();
         self.core_to_guest.clear();
+        self.awaiting_view = None;
         self.pending_oauth.lock().unwrap().clear();
-        if let Some(sup) = &self.supervisor {
+        if let Some(sup) = self.supervisor.take() {
             let (ack_tx, ack_rx) = sync_channel(1);
             if sup.cmd_tx.send(HostCmd::TerminateAll(ack_tx)).is_ok() {
                 let _ = ack_rx.recv_timeout(Duration::from_millis(250));
@@ -708,8 +937,33 @@ impl ExtensionManager {
     }
 
     fn clear_frames_for(&mut self, plugin_id: &PluginId) {
+        if self
+            .awaiting_view
+            .as_ref()
+            .is_some_and(|(pid, _)| pid == plugin_id)
+        {
+            self.awaiting_view = None;
+        }
         self.guest_to_core.retain(|(pid, _), _| pid != plugin_id);
         self.core_to_guest.retain(|(pid, _), _| pid != plugin_id);
+    }
+
+    fn host_config(config: &AeroCastConfig) -> ExtensionHostConfig {
+        let mut host_cfg =
+            ExtensionHostConfig::new(runtime_cache_dir(), extension_support_base_dir());
+        host_cfg.node_path = config.extensions.node_path.as_deref().map(expand_tilde);
+        host_cfg.appearance = if config.general.theme.eq_ignore_ascii_case("light") {
+            "light".into()
+        } else {
+            "dark".into()
+        };
+        host_cfg.max_idle = Duration::from_secs(config.plugins_runtime.idle_reap_secs.max(10));
+        host_cfg.memory_limit_mb = config.extensions.memory_limit_mb;
+        host_cfg.command_timeout = Duration::from_secs(config.extensions.timeout_secs);
+        host_cfg.inline_timeout = Duration::from_millis(config.plugins_runtime.inline_timeout_ms);
+        host_cfg.allow_unsandboxed_local =
+            std::env::var("AEROCAST_ALLOW_UNSANDBOXED_EXTENSIONS").as_deref() == Ok("1");
+        host_cfg
     }
 
     fn ensure_supervisor(
@@ -723,15 +977,7 @@ impl ExtensionManager {
             return sup.cmd_tx.clone();
         }
 
-        let mut host_cfg =
-            ExtensionHostConfig::new(runtime_cache_dir(), extension_support_base_dir());
-        host_cfg.node_path = config.extensions.node_path.as_deref().map(expand_tilde);
-        host_cfg.appearance = if config.general.theme.eq_ignore_ascii_case("light") {
-            "light".into()
-        } else {
-            "dark".into()
-        };
-        host_cfg.max_idle = Duration::from_secs(config.plugins_runtime.idle_reap_secs.max(10));
+        let host_cfg = Self::host_config(config);
 
         let bridge = Arc::new(DaemonHostBridge::new(
             backend.clone(),
@@ -764,8 +1010,13 @@ impl ExtensionManager {
                                 host.terminate_all();
                                 break;
                             };
-                            match cmd {
+                                match cmd {
+                                    HostCmd::Selection(plugin_id, intent) => {
+                                        let _ = host.send_ui_intent(&plugin_id, intent).await;
+                                    }
                                 HostCmd::Invoke {
+                                    authorization,
+                                    epoch,
                                     ext,
                                     session_id,
                                     command_id,
@@ -775,6 +1026,9 @@ impl ExtensionManager {
                                     preferences,
                                     granted_capabilities,
                                 } => {
+                                    if authorization.upgrade().is_none() || sender.epoch() != epoch {
+                                        continue;
+                                    }
                                     let pid = ext.manifest.id.clone();
                                     if let Err(err) = host
                                         .invoke_command(
@@ -896,11 +1150,175 @@ impl ExtensionManager {
 }
 
 impl BrainHost {
+    pub(crate) fn reset_for_deeplink(&mut self) {
+        self.state.clear_stashed_form();
+        if self.state.is_visible() {
+            // Retire the session, too: queued guest renders must not cover the deeplink.
+            self.state.pop_to_root(true);
+            self.state.hide(false, self.now_monotonic());
+        }
+        self.sync_extension_frames();
+    }
+
+    pub(crate) fn sync_extension_frames(&mut self) {
+        let extensions = &mut self.workers.extensions;
+        if extensions.awaiting_view.as_ref().is_some_and(|(_, sid)| {
+            self.state.active_root_query().is_none() || self.state.visible_session() != Some(*sid)
+        }) {
+            extensions.awaiting_view = None;
+        }
+        extensions
+            .core_to_guest
+            .retain(|(pid, fid), _| self.state.has_extension_frame(pid, *fid));
+        extensions
+            .guest_to_core
+            .retain(|(pid, _), fid| self.state.has_extension_frame(pid, *fid));
+        if extensions
+            .alert
+            .as_ref()
+            .is_some_and(|(id, _)| self.state.pending_extension_alert() != Some(*id))
+        {
+            extensions.finish_alert(false);
+        }
+    }
+
+    pub(crate) fn run_extension_args(
+        &mut self,
+        stable_key: &str,
+        args: Vec<String>,
+        origin: Option<cast_platform::FrontmostApp>,
+    ) -> cast_protocol::IpcResponse {
+        let mut arguments = BTreeMap::new();
+        for arg in args {
+            let Some((name, value)) = arg.split_once('=') else {
+                return crate::error("invalid_args", "Expected key=value");
+            };
+            if name.trim().is_empty()
+                || name != name.trim()
+                || name.chars().any(char::is_control)
+                || arguments
+                    .insert(name.to_owned(), value.to_owned())
+                    .is_some()
+            {
+                return crate::error("invalid_args", "Expected a unique argument name");
+            }
+        }
+        self.launch_extension(stable_key, arguments, None, None, origin)
+    }
+
+    fn launch_extension(
+        &mut self,
+        stable_key: &str,
+        mut arguments: BTreeMap<String, String>,
+        context: Option<serde_json::Value>,
+        fallback: Option<String>,
+        origin: Option<cast_platform::FrontmostApp>,
+    ) -> cast_protocol::IpcResponse {
+        if self.script_modal() {
+            return crate::error("busy", "Finish the active script first");
+        }
+        let key = StableCommandKey(stable_key.into());
+        if !self
+            .state
+            .catalog_entries()
+            .any(|e| e.stable_key == key && !e.plugin_id.is_builtin())
+        {
+            return crate::error(
+                "unsupported_args",
+                "Expected an installed extension command",
+            );
+        }
+        if arguments.contains_key("__launch_context__") {
+            return crate::error("invalid_args", "Reserved argument name");
+        }
+        if let Some(value) = context {
+            arguments.insert("__launch_context__".into(), value.to_string());
+        }
+        let now = self.now_monotonic();
+        let wall = self.now_wall();
+        let intent = match self.state.focus_command(&key, origin, now, wall) {
+            Ok(intent) => intent,
+            Err(message) => return crate::error("unavailable", message),
+        };
+        self.workers.revoke_activation();
+        self.sync_search();
+        let mut effects = self.state.handle_intent(intent, now, wall);
+        let Some(cast_core::CoreEffect::ExecutePluginAction {
+            payload,
+            fallback_text,
+            ..
+        }) = effects.iter_mut().find(|effect| {
+            matches!(effect,
+                cast_core::CoreEffect::ExecutePluginAction { stable_key, .. } if stable_key == &key)
+        })
+        else {
+            return crate::error("unavailable", "Cannot activate extension");
+        };
+        payload.extend(arguments);
+        *fallback_text = fallback;
+        self.apply_effects(effects);
+        self.publish_snapshot();
+        cast_protocol::IpcResponse::Ok {
+            message: Some(format!("Activated {stable_key}")),
+            data: None,
+        }
+    }
+
     pub(crate) fn handle_extension_event(&mut self, event: ExtensionEvent) {
-        if self.state.is_locked() {
+        if self.state.is_locked() || self.sender.epoch() != self.state.lock_epoch() {
             return;
         }
-        let current_session = self.state.snapshot().session_id;
+        if let ExtensionEvent::RenderTree {
+            plugin_id,
+            session_id,
+            ..
+        }
+        | ExtensionEvent::PushView {
+            plugin_id,
+            session_id,
+            ..
+        }
+        | ExtensionEvent::PopView {
+            plugin_id,
+            session_id,
+        }
+        | ExtensionEvent::PopToRoot {
+            plugin_id,
+            session_id,
+            ..
+        }
+        | ExtensionEvent::CloseMainWindow {
+            plugin_id,
+            session_id,
+            ..
+        } = &event
+        {
+            let manager = &self.workers.extensions;
+            let owns_top = self
+                .state
+                .active_extension_frame()
+                .is_some_and(|(owner, frame)| {
+                    owner == plugin_id && manager.guest_frame(owner, *session_id, frame).is_some()
+                });
+            let launching = manager
+                .awaiting_view
+                .as_ref()
+                .is_some_and(|(pid, sid)| pid == plugin_id && sid == session_id)
+                && self.state.active_root_query().is_some();
+            if !self.state.plugins().is_active(plugin_id)
+                || self.script_modal()
+                || self.state.visible_session() != Some(*session_id)
+                || self.state.snapshot().confirmation.is_some()
+                || !(owns_top
+                    || launching
+                        && !matches!(
+                            event,
+                            ExtensionEvent::PushView { .. } | ExtensionEvent::PopView { .. }
+                        ))
+            {
+                return;
+            }
+        }
         match event {
             ExtensionEvent::RenderTree {
                 plugin_id,
@@ -908,21 +1326,22 @@ impl BrainHost {
                 frame_id: guest_fid,
                 view,
             } => {
-                if !self.state.plugins().is_active(&plugin_id) || current_session != Some(session_id)
-                {
-                    return;
-                }
                 let existing = self
                     .workers
                     .extensions
                     .guest_to_core
                     .get(&(plugin_id.clone(), guest_fid))
                     .copied();
-                let updated = existing
-                    .is_some_and(|core_fid| self.state.update_extension_view(&plugin_id, core_fid, view.clone()));
-                if !updated
+                if let Some(core_fid) = existing {
+                    if self.state.active_extension_frame() != Some((&plugin_id, core_fid)) {
+                        return;
+                    }
+                    self.state.update_extension_view(&plugin_id, core_fid, view);
+                } else if self.workers.extensions.awaiting_view.as_ref()
+                    == Some(&(plugin_id.clone(), session_id))
                     && let Some(core_fid) = self.state.push_extension_view(plugin_id.clone(), view)
                 {
+                    self.workers.extensions.awaiting_view = None;
                     self.workers
                         .extensions
                         .guest_to_core
@@ -940,7 +1359,11 @@ impl BrainHost {
                 frame_id: guest_fid,
                 view,
             } => {
-                if !self.state.plugins().is_active(&plugin_id) || current_session != Some(session_id)
+                if self
+                    .workers
+                    .extensions
+                    .guest_to_core
+                    .contains_key(&(plugin_id.clone(), guest_fid))
                 {
                     return;
                 }
@@ -956,40 +1379,25 @@ impl BrainHost {
                     self.publish_snapshot();
                 }
             }
-            ExtensionEvent::PopView {
-                plugin_id,
-                session_id,
-            } => {
-                if !self.state.plugins().is_active(&plugin_id) || current_session != Some(session_id)
-                {
-                    return;
-                }
+            ExtensionEvent::PopView { .. } => {
                 if self.state.pop_view() {
                     self.publish_snapshot();
                 }
             }
             ExtensionEvent::PopToRoot {
                 plugin_id,
-                session_id,
                 clear_search_bar,
+                ..
             } => {
-                if !self.state.plugins().is_active(&plugin_id) || current_session != Some(session_id)
-                {
-                    return;
-                }
                 self.workers.extensions.clear_frames_for(&plugin_id);
                 self.state.pop_to_root(clear_search_bar);
                 self.publish_snapshot();
             }
             ExtensionEvent::CloseMainWindow {
                 plugin_id,
-                session_id,
                 clear_root_search,
+                ..
             } => {
-                if !self.state.plugins().is_active(&plugin_id) || current_session != Some(session_id)
-                {
-                    return;
-                }
                 self.workers.extensions.clear_frames_for(&plugin_id);
                 if clear_root_search {
                     self.state.pop_to_root(true);
@@ -1013,6 +1421,15 @@ impl BrainHost {
                 self.publish_snapshot();
             }
             ExtensionEvent::CommandComplete { plugin_id } => {
+                if self
+                    .workers
+                    .extensions
+                    .awaiting_view
+                    .as_ref()
+                    .is_some_and(|(pid, _)| pid == &plugin_id)
+                {
+                    self.workers.extensions.awaiting_view = None;
+                }
                 tracing::debug!(plugin = %plugin_id.as_str(), "extension command completed");
             }
             ExtensionEvent::Error { plugin_id, message } => {
@@ -1029,6 +1446,18 @@ impl BrainHost {
             ExtensionEvent::Exited { plugin_id, code } => {
                 tracing::debug!(plugin = %plugin_id.as_str(), ?code, "extension worker exited");
                 self.workers.extensions.clear_frames_for(&plugin_id);
+                let mut changed = false;
+                while self
+                    .state
+                    .active_extension_frame()
+                    .is_some_and(|(owner, _)| owner == &plugin_id)
+                    && self.state.pop_view()
+                {
+                    changed = true;
+                }
+                if changed {
+                    self.publish_snapshot();
+                }
             }
         }
     }
@@ -1122,6 +1551,516 @@ mode = "view"
     }
 
     #[test]
+    fn locked_bridge_denies_storage_and_application_listing() {
+        let (sender, _) = BrainSender::channel(1);
+        let bridge = DaemonHostBridge::new(
+            Arc::new(MockPlatformBackend::default()),
+            Arc::new(Mutex::new(None)),
+            sender,
+            Default::default(),
+        );
+        let pid = PluginId::new("ext.demo");
+        for result in [
+            bridge.storage_get(&pid, "x").map(drop),
+            bridge.storage_set(&pid, "x", "y", false),
+            bridge.storage_remove(&pid, "x"),
+            bridge.storage_clear(&pid),
+            bridge.storage_all(&pid).map(drop),
+            bridge.applications().map(drop),
+        ] {
+            assert_eq!(result.unwrap_err(), "session is locked");
+        }
+    }
+
+    #[test]
+    fn cli_extension_args_reach_command_validation() {
+        let cfg = AeroCastConfig::default_for_profile(OsProfile::LinuxX11);
+        let (mut brain, _updates) = make_brain(cfg, Arc::new(Mutex::new(None)), Arc::default());
+        let response = brain.handle_ipc(
+            IpcRequest::RunCommand {
+                stable_key: "ext.gh:hello".into(),
+                args: vec!["bad-key".into()],
+            },
+            None,
+            OsProfile::LinuxX11,
+        );
+        assert!(matches!(response, IpcResponse::Error { code, .. } if code == "invalid_args"));
+    }
+
+    #[test]
+    fn disk_secret_unlock_does_not_leave_the_shared_catalog_store_unlocked() {
+        let dir = TempDir::new().unwrap();
+        let (sender, _updates) = BrainSender::channel(0);
+        let store = Arc::new(Mutex::new(Some(
+            Store::open(&dir.path().join("store.db")).unwrap(),
+        )));
+        let bridge = DaemonHostBridge::new(
+            Arc::new(MockPlatformBackend::default()),
+            store.clone(),
+            sender,
+            Default::default(),
+        );
+        let pid = PluginId::new("ext.demo");
+        bridge.storage_set(&pid, "secret", "value", true).unwrap();
+        let guard = store.lock().unwrap();
+        assert_eq!(
+            guard.as_ref().unwrap().key_state(),
+            cast_storage::KeyStateKind::Locked
+        );
+    }
+
+    #[test]
+    fn unlocked_bridge_can_persist_an_extension_secret_without_clipboard_history() {
+        let (sender, _updates) = BrainSender::channel(0);
+        let store = Arc::new(Mutex::new(Some(Store::memory().unwrap())));
+        let bridge = DaemonHostBridge::new(
+            Arc::new(MockPlatformBackend::default()),
+            store.clone(),
+            sender,
+            Default::default(),
+        );
+        let pid = PluginId::new("ext.demo");
+        bridge.storage_set(&pid, "secret", "value", true).unwrap();
+        assert_eq!(
+            bridge.storage_get(&pid, "secret").unwrap().as_deref(),
+            Some("value")
+        );
+    }
+
+    #[test]
+    fn named_application_resolves_only_discovered_apps_and_never_falls_back() {
+        let (sender, _) = BrainSender::channel(0);
+        let app = cast_platform::InstalledApp {
+            app_id: "org.example.viewer".into(),
+            name: "Document Viewer".into(),
+            path: "/applications/Document Viewer.desktop".into(),
+            keywords: vec![],
+        };
+        let backend = Arc::new(MockPlatformBackend::with_apps(vec![app.clone()]));
+        let bridge = DaemonHostBridge::new(
+            backend.clone(),
+            Arc::new(Mutex::new(None)),
+            sender,
+            Default::default(),
+        );
+        let url = "https://example.org/a?x=1&y=2";
+        for selector in ["Document Viewer", "org.example.viewer", "document viewer"] {
+            bridge.open_target(url, Some(selector)).unwrap();
+        }
+        bridge
+            .open_target("/tmp/a --flag", Some("Document Viewer"))
+            .unwrap();
+        for selector in [
+            "",
+            "--args",
+            "/bin/sh",
+            "/applications/Document Viewer.desktop",
+            "Document Viewer -e",
+            "Viewer",
+        ] {
+            assert!(bridge.open_target(url, Some(selector)).is_err());
+        }
+        for target in [
+            "--args",
+            "file:///etc/passwd",
+            "https://user@example.org/",
+            "relative",
+        ] {
+            assert!(bridge.open_target(target, Some("Document Viewer")).is_err());
+        }
+        backend
+            .apps
+            .lock()
+            .unwrap()
+            .push(cast_platform::InstalledApp {
+                app_id: "different".into(),
+                path: "/other/Viewer.desktop".into(),
+                ..app
+            });
+        assert!(bridge.open_target(url, Some("Document Viewer")).is_err());
+        *backend.locked.lock().unwrap() = true;
+        assert!(bridge.open_target(url, Some("org.example.viewer")).is_err());
+        assert!(backend.opened.lock().unwrap().is_empty());
+        assert_eq!(
+            *backend.opened_with.lock().unwrap(),
+            [url, url, url, "/tmp/a --flag"]
+                .map(|target| { (target.to_string(), "org.example.viewer".to_string()) })
+        );
+    }
+
+    #[test]
+    fn unsupported_application_does_not_open_default_handler() {
+        let (sender, _) = BrainSender::channel(0);
+        let bridge = DaemonHostBridge::new(
+            Arc::new(MockPlatformBackend::default()),
+            Arc::new(Mutex::new(None)),
+            sender,
+            Default::default(),
+        );
+        assert!(
+            bridge
+                .open_target("https://example.org", Some("missing"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn runtime_limits_reach_host() {
+        let mut cfg = AeroCastConfig::default_for_profile(OsProfile::LinuxX11);
+        cfg.extensions.memory_limit_mb = 192;
+        cfg.extensions.timeout_secs = 7;
+        cfg.plugins_runtime.inline_timeout_ms = 11;
+        let host = ExtensionManager::host_config(&cfg);
+        assert_eq!(host.memory_limit_mb, 192);
+        assert_eq!(host.command_timeout, Duration::from_secs(7));
+        assert_eq!(host.inline_timeout, Duration::from_millis(11));
+    }
+
+    #[test]
+    fn reload_picks_up_imported_favorites() {
+        let cfg = AeroCastConfig::default_for_profile(OsProfile::LinuxX11);
+        let db = Arc::new(Mutex::new(Some(Store::memory().unwrap())));
+        let (mut brain, _) = make_brain(cfg, db.clone(), Arc::default());
+        db.lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .save_favorites(&["builtin.system:open-config".into()])
+            .unwrap();
+        brain.reload_catalog_inline().unwrap();
+        let Some(ViewNode::List { sections, .. }) = brain.state.snapshot().active_view else {
+            panic!()
+        };
+        assert!(
+            sections
+                .iter()
+                .any(|s| s.title.as_deref() == Some("Favorites"))
+        );
+    }
+
+    #[test]
+    fn preferences_request_opens_config_for_active_extension() {
+        let tmp = TempDir::new().unwrap();
+        write_sample_extension(tmp.path(), "ext.demo", "Demo", false);
+        let mut cfg = AeroCastConfig::default_for_profile(OsProfile::LinuxX11);
+        cfg.extensions.directories = vec![tmp.path().display().to_string()];
+        let (mut brain, updates) = make_brain(cfg, Arc::new(Mutex::new(None)), Arc::default());
+        let bridge = DaemonHostBridge::new(
+            brain.backend.clone(),
+            brain.store.clone(),
+            brain.sender.clone(),
+            Default::default(),
+        );
+        let task = std::thread::spawn(move || bridge.open_preferences(&PluginId::new("ext.demo")));
+        updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut brain);
+        assert!(task.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn password_preference_activity_is_deferred_and_revocation_cancels_it() {
+        let tmp = TempDir::new().unwrap();
+        write_sample_extension(tmp.path(), "ext.demo", "Demo", false);
+        let path = tmp.path().join("demo/plugin.toml");
+        let mut text = fs::read_to_string(&path).unwrap();
+        text.push_str("\n[[commands.preferences]]\nname='color'\ntitle='Color'\nkind='password'\nrequired=true\n");
+        fs::write(path, text).unwrap();
+        let mut cfg = AeroCastConfig::default_for_profile(OsProfile::LinuxX11);
+        cfg.extensions.directories = vec![tmp.path().display().to_string()];
+        let store = Arc::new(Mutex::new(Some(Store::memory().unwrap())));
+        let (sender, _updates) = BrainSender::channel(0);
+        let backend: Arc<dyn PlatformBackend> = Arc::new(MockPlatformBackend::default());
+        let mut manager = ExtensionManager::new(sender.clone(), store.clone());
+        manager.set_discovered(discover_for_config(&cfg, OsProfile::LinuxX11));
+        let (cmd_tx, mut commands) = tokio_mpsc::unbounded_channel();
+        manager.supervisor = Some(RunningSupervisor { cmd_tx });
+        let (tx, rx) = sync_channel(1);
+        let id = PluginId::new("ext.demo");
+        let invoke = |manager: &mut ExtensionManager| {
+            manager
+                .invoke_command(
+                    &backend,
+                    &cfg,
+                    &id,
+                    SessionId(1),
+                    "hello".into(),
+                    BTreeMap::new(),
+                    None,
+                    None,
+                    &tx,
+                    CapabilitySet::default(),
+                )
+                .unwrap();
+        };
+        invoke(&mut manager);
+        assert!(commands.try_recv().is_err());
+        let bridge = DaemonHostBridge::new(backend.clone(), store, sender, Default::default());
+        bridge
+            .with_storage(true, |db| {
+                db.put_ext_secret(
+                    "ext.demo",
+                    &cast_storage::preference_key("color"),
+                    b"private",
+                    1,
+                )
+            })
+            .unwrap();
+        rx.try_recv().unwrap()();
+        let HostCmd::Invoke { preferences, .. } = commands.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(preferences["color"], "private");
+        invoke(&mut manager);
+        manager.terminate(&id);
+        rx.try_recv().unwrap()();
+        assert!(matches!(commands.try_recv(), Ok(HostCmd::Terminate(_))));
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn bridge_dispatches_launch_to_brain() {
+        let tmp = TempDir::new().unwrap();
+        write_sample_extension(tmp.path(), "ext.demo", "Demo", false);
+        let mut cfg = AeroCastConfig::default_for_profile(OsProfile::LinuxX11);
+        cfg.extensions.directories = vec![tmp.path().display().to_string()];
+        let store = Arc::new(Mutex::new(Some(Store::memory().unwrap())));
+        let mock = Arc::new(MockPlatformBackend::default());
+        let (mut brain, updates) = make_brain(cfg, store.clone(), mock.clone());
+        let bridge = DaemonHostBridge::new(mock, store, brain.sender.clone(), Default::default());
+        let (cmd_tx, mut commands) = tokio_mpsc::unbounded_channel();
+        brain.workers.extensions.supervisor = Some(RunningSupervisor { cmd_tx });
+        let launch = std::thread::spawn(move || {
+            bridge.launch_command(LaunchCommandRequest {
+                plugin_id: PluginId::new("ext.demo"),
+                target_extension: None,
+                command_name: "hello".into(),
+                arguments: BTreeMap::from([("name".into(), "Ada".into())]),
+                context: Some(serde_json::json!({"x":1})),
+                fallback_text: Some("fallback".into()),
+            })
+        });
+        updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut brain);
+        launch.join().unwrap().unwrap();
+        let HostCmd::Invoke {
+            arguments,
+            launch_context,
+            fallback_text,
+            ..
+        } = commands.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(arguments["name"], "Ada");
+        assert_eq!(launch_context, Some(serde_json::json!({"x":1})));
+        assert_eq!(fallback_text.as_deref(), Some("fallback"));
+        let response = brain.handle_ipc(
+            IpcRequest::RunCommand {
+                stable_key: "ext.demo:hello".into(),
+                args: vec!["url=a=b".into()],
+            },
+            None,
+            OsProfile::LinuxX11,
+        );
+        assert!(matches!(response, IpcResponse::Ok { .. }));
+        let HostCmd::Invoke { arguments, .. } = commands.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(arguments["url"], "a=b");
+        for args in [
+            vec!["bad".into()],
+            vec!["=x".into()],
+            vec!["__launch_context__={}".into()],
+            vec!["x=1".into(), "x=2".into()],
+        ] {
+            assert!(matches!(
+                brain.handle_ipc(
+                    IpcRequest::RunCommand {
+                        stable_key: "ext.demo:hello".into(),
+                        args
+                    },
+                    None,
+                    OsProfile::LinuxX11,
+                ),
+                IpcResponse::Error { .. }
+            ));
+        }
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn guest_pop_retires_mapping_and_late_render_cannot_revive_it() {
+        let tmp = TempDir::new().unwrap();
+        write_sample_extension(tmp.path(), "ext.demo", "Demo", false);
+        let mut cfg = AeroCastConfig::default_for_profile(OsProfile::LinuxX11);
+        cfg.extensions.directories = vec![tmp.path().display().to_string()];
+        let store = Arc::new(Mutex::new(Some(Store::memory().unwrap())));
+        let (mut brain, _) = make_brain(cfg, store, Arc::new(MockPlatformBackend::default()));
+        let (cmd_tx, mut commands) = tokio_mpsc::unbounded_channel();
+        brain.workers.extensions.supervisor = Some(RunningSupervisor { cmd_tx });
+        assert!(matches!(
+            brain.run_command("ext.demo:hello", None),
+            IpcResponse::Ok { .. }
+        ));
+        let snapshot = brain.state.snapshot();
+        let session_id = snapshot.session_id.unwrap();
+        let plugin_id = PluginId::new("ext.demo");
+        let render = ExtensionEvent::RenderTree {
+            plugin_id: plugin_id.clone(),
+            session_id,
+            frame_id: FrameId(81),
+            view: snapshot.active_view.unwrap(),
+        };
+        brain.handle_extension_event(render.clone());
+        assert_eq!(brain.workers.extensions.guest_to_core.len(), 1);
+        assert!(matches!(commands.try_recv(), Ok(HostCmd::Invoke { .. })));
+        let Some(ViewNode::List {
+            frame_id, view_gen, ..
+        }) = brain.state.snapshot().active_view
+        else {
+            panic!("expected guest list");
+        };
+        brain.handle_intent(UiIntent::SelectIndex {
+            session_id,
+            frame_id,
+            view_gen,
+            index: 1,
+        });
+        assert!(
+            matches!(commands.try_recv(), Ok(HostCmd::Selection(pid, UiIntent::SelectIndex {
+            session_id: sid, frame_id: FrameId(81), index: 1, ..
+        })) if pid == plugin_id && session_id == sid)
+        );
+        brain.handle_extension_event(ExtensionEvent::PopView {
+            plugin_id,
+            session_id,
+        });
+        assert!(brain.workers.extensions.guest_to_core.is_empty());
+        assert!(brain.workers.extensions.core_to_guest.is_empty());
+        brain.handle_extension_event(render);
+        assert!(brain.state.active_root_query().is_some());
+        assert!(matches!(
+            brain.run_command("ext.demo:hello", None),
+            IpcResponse::Ok { .. }
+        ));
+        let snapshot = brain.state.snapshot();
+        let session_id = snapshot.session_id.unwrap();
+        let plugin_id = PluginId::new("ext.demo");
+        let view = snapshot.active_view.unwrap();
+        brain.handle_extension_event(ExtensionEvent::RenderTree {
+            plugin_id: plugin_id.clone(),
+            session_id,
+            frame_id: FrameId(82),
+            view: view.clone(),
+        });
+        brain.handle_extension_event(ExtensionEvent::PushView {
+            plugin_id: plugin_id.clone(),
+            session_id,
+            frame_id: FrameId(83),
+            view,
+        });
+        assert_eq!(brain.workers.extensions.guest_to_core.len(), 2);
+        brain.handle_extension_event(ExtensionEvent::Exited {
+            plugin_id,
+            code: Some(0),
+        });
+        assert!(
+            brain.state.active_root_query().is_some(),
+            "dead worker left orphaned frames"
+        );
+    }
+
+    #[test]
+    fn bridge_requires_explicit_confirmation() {
+        let cfg = AeroCastConfig::default_for_profile(OsProfile::LinuxX11);
+        let store = Arc::new(Mutex::new(Some(Store::memory().unwrap())));
+        let mock = Arc::new(MockPlatformBackend::default());
+        let (mut brain, updates) = make_brain(cfg, store.clone(), mock.clone());
+        let bridge = DaemonHostBridge::new(mock, store, brain.sender.clone(), Default::default());
+        let task = std::thread::spawn(move || {
+            bridge.confirm_alert(ConfirmAlertRequest {
+                title: "Proceed?".into(),
+                message: None,
+                primary_action: None,
+                dismiss_action: None,
+                destructive: true,
+            })
+        });
+        updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut brain);
+        let snapshot = brain.state.snapshot();
+        let session_id = snapshot.session_id.unwrap();
+        let confirm_gen = snapshot.confirmation.unwrap().confirm_gen;
+        brain.handle_intent(UiIntent::ConfirmationToggleFocus {
+            session_id,
+            confirm_gen,
+        });
+        brain.boot_instant -= Duration::from_secs(1);
+        brain.handle_intent(UiIntent::ConfirmationConfirm {
+            session_id,
+            confirm_gen,
+        });
+        assert!(task.join().unwrap().unwrap());
+        let bridge = DaemonHostBridge::new(
+            brain.backend.clone(),
+            brain.store.clone(),
+            brain.sender.clone(),
+            Default::default(),
+        );
+        let task = std::thread::spawn(move || {
+            bridge.confirm_alert(ConfirmAlertRequest {
+                title: "Cancel me".into(),
+                message: None,
+                primary_action: None,
+                dismiss_action: None,
+                destructive: false,
+            })
+        });
+        updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut brain);
+        let confirm_gen = brain.state.snapshot().confirmation.unwrap().confirm_gen;
+        brain.handle_intent(UiIntent::ConfirmationCancel {
+            session_id,
+            confirm_gen,
+        });
+        assert!(!task.join().unwrap().unwrap());
+    }
+
+    #[test]
+    fn revoke_survives_invalid_unrelated_config() {
+        let root = TempDir::new().unwrap();
+        write_sample_extension(root.path(), "ext.demo", "Demo", true);
+        let snippets = root.path().join("snippets.toml");
+        let mut cfg = AeroCastConfig::default_for_profile(OsProfile::LinuxX11);
+        cfg.extensions.directories = vec![root.path().display().to_string()];
+        cfg.snippets.file = snippets.display().to_string();
+        let store = Arc::new(Mutex::new(Some(Store::memory().unwrap())));
+        let (mut brain, _) = make_brain(cfg, store, Arc::default());
+        let pid = PluginId::new("ext.demo");
+        let grant = IpcRequest::PluginGrant {
+            plugin_id: pid.0.clone(),
+        };
+        assert!(matches!(
+            brain.handle_ipc(grant, None, OsProfile::LinuxX11),
+            IpcResponse::Ok { .. }
+        ));
+        assert!(brain.state.plugins().is_active(&pid));
+        let old = brain.sender.reload_ticket();
+        fs::write(snippets, "[invalid").unwrap();
+        brain.handle_ipc(
+            IpcRequest::PluginRevoke {
+                plugin_id: pid.0.clone(),
+            },
+            None,
+            OsProfile::LinuxX11,
+        );
+        assert!(!brain.state.plugins().is_active(&pid));
+        assert!(
+            !brain
+                .state
+                .catalog_entries()
+                .any(|entry| entry.plugin_id == pid)
+        );
+        assert!(old != brain.sender.reload_ticket());
+    }
+
+    #[test]
     fn discovery_grant_revoke_and_lock_termination() {
         let tmp = TempDir::new().unwrap();
         write_sample_extension(tmp.path(), "ext.demo", "DemoExt", true);
@@ -1140,12 +2079,7 @@ mode = "view"
         // Discovered, registered, but unauthorized until explicitly granted (I11).
         assert!(brain.workers.extensions.get(&ext_id).is_some());
         assert!(!brain.state.plugins().is_active(&ext_id));
-        assert!(
-            !brain
-                .state
-                .catalog_entries()
-                .any(|e| e.plugin_id == ext_id)
-        );
+        assert!(!brain.state.catalog_entries().any(|e| e.plugin_id == ext_id));
 
         // Grant via IPC: persists cap hash and activates root catalog entry.
         let resp = brain.handle_ipc(
@@ -1174,12 +2108,7 @@ mode = "view"
         );
         assert!(matches!(resp, IpcResponse::Ok { .. }));
         assert!(!brain.state.plugins().is_active(&ext_id));
-        assert!(
-            !brain
-                .state
-                .catalog_entries()
-                .any(|e| e.plugin_id == ext_id)
-        );
+        assert!(!brain.state.catalog_entries().any(|e| e.plugin_id == ext_id));
 
         // Trigger TerminateAllExternalPlugins via lock and verify termination hook fires.
         let before = brain.workers.extensions.terminate_all_count();
@@ -1200,7 +2129,29 @@ mode = "view"
         let mock = Arc::new(MockPlatformBackend::default());
         let (mut brain, _updates) = make_brain(cfg, store, mock);
 
+        let unknown = brain.handle_ipc(
+            IpcRequest::OpenDeeplink {
+                url: "aerocast://extensions/ext.gh/undeclared".into(),
+            },
+            None,
+            OsProfile::LinuxX11,
+        );
+        assert!(matches!(unknown, IpcResponse::Error { .. }));
+        assert!(brain.state.snapshot().confirmation.is_none());
+
         // 1. OpenSearch deeplink opens launcher with query applied
+        let sid = brain.state.snapshot().session_id.unwrap();
+        let pid = PluginId::new("ext.gh");
+        let view = brain.state.snapshot().active_view.unwrap();
+        brain
+            .state
+            .push_extension_view(PluginId::new("ext.other"), view)
+            .unwrap();
+        brain.handle_extension_event(ExtensionEvent::PopView {
+            plugin_id: pid,
+            session_id: sid,
+        });
+        assert!(brain.state.active_root_query().is_none(), "foreign pop");
         let resp = brain.handle_ipc(
             IpcRequest::OpenDeeplink {
                 url: "aerocast://search?q=2%2B2".into(),
@@ -1244,7 +2195,10 @@ mode = "view"
         assert!(brain.state.snapshot().confirmation.is_some());
 
         // 4. OAuthCallback deeplink routes code + state to pending listener
-        let rx = brain.workers.extensions.register_oauth_state("state42".into());
+        let rx = brain
+            .workers
+            .extensions
+            .register_oauth_state("state42".into());
         let resp = brain.handle_ipc(
             IpcRequest::OpenDeeplink {
                 url: "aerocast://oauth/callback?state=state42&code=secret_code".into(),
@@ -1276,17 +2230,32 @@ mode = "view"
             cast_platform::system::SystemAction::Confetti,
         ));
         assert_eq!(
-            brain.state.snapshot().hud.as_ref().map(|h| h.message.as_str()),
+            brain
+                .state
+                .snapshot()
+                .hud
+                .as_ref()
+                .map(|h| h.message.as_str()),
             Some("Confetti!")
         );
 
         // 6. Extension RenderTree + PopView events update LauncherState cleanly
         let sid = brain.state.snapshot().session_id.unwrap();
         let confirm = brain.state.snapshot().confirmation.unwrap();
-        brain.handle_intent(UiIntent::ConfirmationCancel {
+        let (cmd_tx, mut commands) = tokio_mpsc::unbounded_channel();
+        brain.workers.extensions.supervisor = Some(RunningSupervisor { cmd_tx });
+        brain.handle_intent(UiIntent::ConfirmationToggleFocus {
             session_id: sid,
             confirm_gen: confirm.confirm_gen,
         });
+        brain.boot_instant -= Duration::from_secs(1);
+        brain.handle_intent(UiIntent::ConfirmationConfirm {
+            session_id: sid,
+            confirm_gen: confirm.confirm_gen,
+        });
+        assert!(matches!(commands.try_recv(), Ok(HostCmd::Invoke {
+            session_id, arguments, fallback_text: Some(text), ..
+        }) if session_id == sid && arguments["repo"] == "aerocast" && text == "hi"));
         brain.handle_extension_event(ExtensionEvent::RenderTree {
             plugin_id: PluginId::new("ext.gh"),
             session_id: sid,

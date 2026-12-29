@@ -72,8 +72,8 @@ const SHA256_K: [u32; 64] = [
 /// Computes the standard RFC 6234 SHA-256 digest of `data`.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
 
     let bit_len = (data.len() as u64).wrapping_mul(8);
@@ -203,6 +203,22 @@ pub fn parse_callback_url(
 ) -> Result<OAuthCallbackResult, OAuthError> {
     let parsed = Url::parse(raw_url)
         .map_err(|e| OAuthError::InvalidCallback(format!("invalid URL: {e}")))?;
+    if expected_state.trim().is_empty() {
+        return Err(OAuthError::StateMismatch);
+    }
+    if parsed.path() != "/callback"
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || !matches!(
+            (parsed.scheme(), parsed.host_str(), parsed.port()),
+            ("aerocast", Some("oauth"), None) | ("http", Some("127.0.0.1"), Some(_))
+        )
+    {
+        return Err(OAuthError::InvalidCallback(
+            "unexpected callback endpoint".into(),
+        ));
+    }
 
     let mut code: Option<String> = None;
     let mut state: Option<String> = None;
@@ -210,15 +226,29 @@ pub fn parse_callback_url(
     let mut error_desc: Option<String> = None;
 
     for (k, v) in parsed.query_pairs() {
-        match k.as_ref() {
-            "code" => code = Some(v.into_owned()),
-            "state" => state = Some(v.into_owned()),
-            "error" => error_code = Some(v.into_owned()),
-            "error_description" => error_desc = Some(v.into_owned()),
-            _ => {}
+        let field = match k.as_ref() {
+            "code" => &mut code,
+            "state" => &mut state,
+            "error" => &mut error_code,
+            "error_description" => &mut error_desc,
+            _ => continue,
+        };
+        if field.replace(v.into_owned()).is_some() {
+            return Err(OAuthError::InvalidCallback(
+                "duplicate callback parameter".into(),
+            ));
         }
     }
 
+    let returned_state = state.unwrap_or_default();
+    if !constant_time_eq(returned_state.as_bytes(), expected_state.as_bytes()) {
+        return Err(OAuthError::StateMismatch);
+    }
+    if code.is_some() && error_code.is_some() {
+        return Err(OAuthError::InvalidCallback(
+            "conflicting callback parameters".into(),
+        ));
+    }
     if let Some(err_code) = error_code {
         return Err(OAuthError::ProviderError {
             code: err_code,
@@ -226,14 +256,9 @@ pub fn parse_callback_url(
         });
     }
 
-    let returned_state = state.unwrap_or_default();
-    if !expected_state.is_empty()
-        && !constant_time_eq(returned_state.as_bytes(), expected_state.as_bytes())
-    {
-        return Err(OAuthError::StateMismatch);
-    }
-
-    let authorization_code = code.filter(|c| !c.is_empty()).ok_or(OAuthError::MissingCode)?;
+    let authorization_code = code
+        .filter(|c| !c.is_empty())
+        .ok_or(OAuthError::MissingCode)?;
     Ok(OAuthCallbackResult {
         authorization_code,
         state: returned_state,
@@ -278,90 +303,113 @@ impl LoopbackOAuthServer {
         timeout: Duration,
         deeplink_rx: Option<oneshot::Receiver<String>>,
     ) -> Result<OAuthCallbackResult, OAuthError> {
-        let expected = expected_state.to_string();
+        if expected_state.trim().is_empty() {
+            return Err(OAuthError::StateMismatch);
+        }
         let fut = async move {
-            let accept_fut = async {
-                let (mut stream, _) = self.listener.accept().await?;
-                let mut buf = Vec::with_capacity(2048);
-                let mut chunk = [0u8; 1024];
-                loop {
-                    let n = stream.read(&mut chunk).await?;
-                    if n == 0 {
-                        break;
+            // A browser may speculatively open an idle connection before sending
+            // the callback on another one. Bound both concurrency and read time.
+            let mut pending = tokio::task::JoinSet::new();
+            let mut deeplink = deeplink_rx;
+            loop {
+                let result = tokio::select! {
+                    conn = self.listener.accept(), if pending.len() < 8 => {
+                        let (stream, _) = conn?;
+                        let state = expected_state.to_owned();
+                        let port = self.port;
+                        pending.spawn(async move {
+                            tokio::time::timeout(Duration::from_secs(2), Self::receive(stream, port, &state)).await
+                        });
+                        continue;
                     }
-                    buf.extend_from_slice(&chunk[..n]);
-                    if buf.len() > MAX_CALLBACK_REQUEST_BYTES {
-                        let _ = write_http_response(
-                            &mut stream,
-                            "431 Request Header Fields Too Large",
-                            "Request too large.",
-                        )
-                        .await;
-                        return Err(OAuthError::InvalidCallback(
-                            "HTTP callback exceeded 16 KiB limit".into(),
-                        ));
+                    response = pending.join_next(), if !pending.is_empty() => {
+                        let Some(Ok(Ok(result))) = response else { continue };
+                        result
                     }
-                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
+                    url = async { deeplink.as_mut().expect("guarded receiver").await }, if deeplink.is_some() => {
+                        deeplink = None;
+                        let Ok(url) = url else { continue };
+                        if !url.starts_with("aerocast://oauth/callback?") { continue; }
+                        parse_callback_url(&url, expected_state)
                     }
+                };
+                if matches!(result, Ok(_) | Err(OAuthError::ProviderError { .. })) {
+                    return result;
                 }
-
-                let req_text = String::from_utf8_lossy(&buf);
-                let request_line = req_text.lines().next().unwrap_or_default();
-                let mut parts = request_line.split_whitespace();
-                let method = parts.next().unwrap_or_default();
-                let target = parts.next().unwrap_or_default();
-                if method != "GET" || !target.starts_with('/') {
-                    let _ = write_http_response(
-                        &mut stream,
-                        "400 Bad Request",
-                        "Invalid OAuth callback request.",
-                    )
-                    .await;
-                    return Err(OAuthError::InvalidCallback(format!(
-                        "unexpected request line: {request_line}"
-                    )));
-                }
-
-                let full_url = format!("http://127.0.0.1:{}{}", self.port, target);
-                match parse_callback_url(&full_url, &expected) {
-                    Ok(res) => {
-                        let _ = write_http_response(
-                            &mut stream,
-                            "200 OK",
-                            "Authorization complete. You may close this tab and return to AeroCast.",
-                        )
-                        .await;
-                        Ok(res)
-                    }
-                    Err(err) => {
-                        let _ = write_http_response(
-                            &mut stream,
-                            "400 Bad Request",
-                            "Authorization failed. Please return to AeroCast.",
-                        )
-                        .await;
-                        Err(err)
-                    }
-                }
-            };
-
-            if let Some(rx) = deeplink_rx {
-                tokio::select! {
-                    res = accept_fut => res,
-                    dl = rx => match dl {
-                        Ok(url) => parse_callback_url(&url, &expected),
-                        Err(_) => Err(OAuthError::InvalidCallback("deeplink channel closed".into())),
-                    }
-                }
-            } else {
-                accept_fut.await
             }
         };
-
         tokio::time::timeout(timeout, fut)
             .await
             .map_err(|_| OAuthError::Timeout)?
+    }
+
+    async fn receive(
+        mut stream: tokio::net::TcpStream,
+        port: u16,
+        expected: &str,
+    ) -> Result<OAuthCallbackResult, OAuthError> {
+        let mut buf = Vec::with_capacity(2048);
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                return Err(OAuthError::InvalidCallback("incomplete request".into()));
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.len() > MAX_CALLBACK_REQUEST_BYTES {
+                let _ = write_http_response(
+                    &mut stream,
+                    "431 Request Header Fields Too Large",
+                    "Request too large.",
+                )
+                .await;
+                return Err(OAuthError::InvalidCallback(
+                    "HTTP callback exceeded 16 KiB limit".into(),
+                ));
+            }
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+
+        let req_text = String::from_utf8_lossy(&buf);
+        let request_line = req_text.lines().next().unwrap_or_default();
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or_default();
+        let target = parts.next().unwrap_or_default();
+        if method != "GET" || !target.starts_with("/callback?") {
+            let _ = write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                "Invalid OAuth callback request.",
+            )
+            .await;
+            return Err(OAuthError::InvalidCallback(format!(
+                "unexpected request line: {request_line}"
+            )));
+        }
+
+        let full_url = format!("http://127.0.0.1:{port}{target}");
+        match parse_callback_url(&full_url, expected) {
+            Ok(res) => {
+                let _ = write_http_response(
+                    &mut stream,
+                    "200 OK",
+                    "Authorization complete. You may close this tab and return to AeroCast.",
+                )
+                .await;
+                Ok(res)
+            }
+            Err(err) => {
+                let _ = write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "Authorization failed. Please return to AeroCast.",
+                )
+                .await;
+                Err(err)
+            }
+        }
     }
 }
 
@@ -393,10 +441,15 @@ pub fn store_tokens(
     provider_id: &str,
     tokens: &serde_json::Value,
 ) -> Result<(), OAuthError> {
-    let serialized = serde_json::to_string(tokens)
-        .map_err(|e| OAuthError::Storage(e.to_string()))?;
+    let serialized =
+        serde_json::to_string(tokens).map_err(|e| OAuthError::Storage(e.to_string()))?;
     bridge
-        .storage_set(plugin_id, &oauth_token_storage_key(provider_id), &serialized, true)
+        .storage_set(
+            plugin_id,
+            &oauth_token_storage_key(provider_id),
+            &serialized,
+            true,
+        )
         .map_err(OAuthError::Storage)
 }
 
@@ -472,7 +525,10 @@ mod tests {
         );
 
         let ok = parse_callback_url(
-            &format!("aerocast://oauth/callback?code=auth123&state={}", pkce.state),
+            &format!(
+                "aerocast://oauth/callback?code=auth123&state={}",
+                pkce.state
+            ),
             &pkce.state,
         )
         .unwrap();
@@ -483,6 +539,25 @@ mod tests {
             &pkce.state,
         );
         assert!(matches!(mismatch, Err(OAuthError::StateMismatch)));
+    }
+
+    #[test]
+    fn callback_authenticates_errors_and_rejects_ambiguous_responses() {
+        let parse = |q: &str, state: &str| {
+            parse_callback_url(&format!("aerocast://oauth/callback?{q}"), state)
+        };
+        assert!(parse("code=x", "").is_err());
+        assert!(matches!(
+            parse("error=denied&state=no", "ok"),
+            Err(OAuthError::StateMismatch)
+        ));
+        assert!(matches!(
+            parse("error=denied&state=ok", "ok"),
+            Err(OAuthError::ProviderError { .. })
+        ));
+        assert!(parse("code=x&state=no&state=ok", "ok").is_err());
+        assert!(parse("code=x&code=y&state=ok", "ok").is_err());
+        assert!(parse_callback_url("https://example.org/callback?code=x&state=ok", "ok").is_err());
     }
 
     #[tokio::test]
@@ -497,6 +572,22 @@ mod tests {
                 .await
         });
 
+        let _idle = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        for target in [
+            "/other?state=nonce_xyz&code=no",
+            "/callback?error=denied&state=no",
+        ] {
+            let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            client
+                .write_all(
+                    format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 400"));
+        }
         let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let req = format!(
             "GET /callback?code=secret_code&state={state} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"

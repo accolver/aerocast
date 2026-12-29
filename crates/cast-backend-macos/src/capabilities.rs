@@ -6,7 +6,7 @@
 //! - Native color picker (`choose color` -> `#RRGGBB`)
 //! - Safe Finder Trash movement (strict path validation + argv-only, never `rm -rf`)
 //! - `diskutil list -plist external physical` & `pmset -g batt` parsers
-//! - Carbon hotkey parsing supporting Hyperkey (`mod-ctrl-alt-shift-<key>`) and graceful `double-*` skip
+//! - Carbon hotkey parsing supporting Hyperkey (`mod-ctrl-alt-shift-<key>`)
 
 use cast_platform::{AppMenuItem, PlatformError, valid_file_search_path};
 use std::collections::HashSet;
@@ -25,12 +25,13 @@ pub const CARBON_CONTROL_KEY: u32 = 1 << 12;
 ///
 /// - Supports all standard chords, Meh (`ctrl-alt-shift-<key>`), and Hyperkey
 ///   (`hyper-<key>` -> `mod-ctrl-alt-shift-<key>`).
-/// - Returns `Ok(None)` for `double-*` modifier triggers so Carbon registration
-///   gracefully skips them instead of failing `RegisterEventHotKey`.
+/// - Double taps require a separate event monitor and cannot be registered with Carbon.
 pub fn parse_carbon_hotkey_spec(spec: &str) -> Result<Option<(u32, u32)>, PlatformError> {
     let canonical = cast_platform::hotkey::canonical(spec).map_err(PlatformError::Failed)?;
     if cast_platform::hotkey::is_double_tap(&canonical) {
-        return Ok(None);
+        return Err(PlatformError::Unsupported(format!(
+            "{canonical} requires a modifier event monitor; choose a key chord"
+        )));
     }
 
     let mut mods = 0u32;
@@ -1065,9 +1066,12 @@ Now drawing from 'Battery Power'
     }
 
     #[test]
-    fn parses_hyperkey_and_skips_double_tap_for_carbon() {
+    fn parses_hyperkey_and_rejects_double_tap_for_carbon() {
         let all_four = CARBON_CMD_KEY | CARBON_CONTROL_KEY | CARBON_OPTION_KEY | CARBON_SHIFT_KEY;
-        assert_eq!(parse_carbon_hotkey_spec("hyper-k").unwrap(), Some((40, all_four)));
+        assert_eq!(
+            parse_carbon_hotkey_spec("hyper-k").unwrap(),
+            Some((40, all_four))
+        );
         assert_eq!(
             parse_carbon_hotkey_spec("Hyper+Space").unwrap(),
             Some((49, all_four))
@@ -1078,13 +1082,18 @@ Now drawing from 'Battery Power'
         );
         assert_eq!(
             parse_carbon_hotkey_spec("meh-t").unwrap(),
-            Some((17, CARBON_CONTROL_KEY | CARBON_OPTION_KEY | CARBON_SHIFT_KEY))
+            Some((
+                17,
+                CARBON_CONTROL_KEY | CARBON_OPTION_KEY | CARBON_SHIFT_KEY
+            ))
         );
         // Double-tap modifiers must gracefully return Ok(None) so Carbon skips them.
-        assert_eq!(parse_carbon_hotkey_spec("double-shift").unwrap(), None);
-        assert_eq!(parse_carbon_hotkey_spec("double-mod").unwrap(), None);
-        assert_eq!(parse_carbon_hotkey_spec("double-alt").unwrap(), None);
-        assert_eq!(parse_carbon_hotkey_spec("double-ctrl").unwrap(), None);
+        for spec in ["double-shift", "double-mod", "double-alt", "double-ctrl"] {
+            assert!(matches!(
+                parse_carbon_hotkey_spec(spec),
+                Err(PlatformError::Unsupported(_))
+            ));
+        }
         assert!(parse_carbon_hotkey_spec("not-a-valid-chord").is_err());
     }
 

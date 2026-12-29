@@ -144,7 +144,7 @@ impl Market {
 impl BuiltinPlugin for Market {
     fn manifest(&self) -> PluginManifest {
         let (id, title, hint, _) = self.details();
-        builtin_manifest(
+        let mut manifest = builtin_manifest(
             id,
             title,
             hint,
@@ -159,7 +159,20 @@ impl BuiltinPlugin for Market {
                 arguments: vec![],
                 preferences: vec![],
             }],
-        )
+        );
+        let caps = &mut manifest.capabilities;
+        caps.clipboard_write = true;
+        let (Self::Currencies(_, rates, _) | Self::Stocks(_, rates, _)) = self;
+        if rates.enabled() {
+            caps.network_domains.push("api.frankfurter.dev".into());
+        }
+        if matches!(self, Self::Stocks(..)) {
+            caps.network_domains.push("query1.finance.yahoo.com".into());
+        }
+        if !caps.network_domains.is_empty() {
+            caps.exec_binaries.push("curl".into());
+        }
+        manifest
     }
 
     fn root_items(&self) -> Vec<CatalogEntry> {
@@ -411,6 +424,20 @@ mod tests {
             .unwrap();
         assert_eq!(answer.item.title, "= 173.21 JPY");
         let currencies = get("builtin.currencies");
+        assert!(
+            currencies
+                .manifest()
+                .capabilities
+                .network_domains
+                .is_empty()
+        );
+        assert!(
+            get("builtin.stocks")
+                .manifest()
+                .capabilities
+                .network_domains
+                .contains(&"query1.finance.yahoo.com".into())
+        );
         let rows = currencies.search("Euro", 5, &|| false).unwrap();
         assert_eq!(rows[0].title, "1 EUR = 173.21 JPY");
         assert!(

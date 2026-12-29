@@ -1,0 +1,21 @@
+[package]
+name = "cast-backend-windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+cast-platform.workspace = true
+windows-sys = { version = "0.61", features = [
+    "Win32_System_Com",
+    "Win32_System_RemoteDesktop",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+cast-platform.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

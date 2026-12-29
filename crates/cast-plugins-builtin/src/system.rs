@@ -211,7 +211,7 @@ pub fn search_disks(
                 category: "Disks".into(),
                 priority: 8,
                 actions: vec![ActionNode {
-                    id: ActionId("eject".into()),
+                    id: ActionId("eject-disk".into()),
                     title: "Eject Disk".into(),
                     shortcut: Some("Enter".into()),
                     destructive: false,
@@ -437,6 +437,7 @@ mod tests {
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].title, "/Volumes/USBDrive");
         assert_eq!(filtered[0].payload["disk"], "/Volumes/USBDrive");
+        assert_eq!(filtered[0].actions[0].id.0, "eject-disk");
 
         let outcome = eject_disk_outcome(&backend, "/Volumes/USBDrive", &|| false);
         assert_eq!(

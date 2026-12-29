@@ -1,6 +1,5 @@
 //! Native Linux capability implementations and portable parsers/validators:
 //! - Fixed-directory tool lookup (`["/usr/bin", "/usr/local/bin", "/run/current-system/sw/bin"]`)
-//! - Synthetic paste (`xdotool` on X11, `wtype` on Wayland) with clean fallback
 //! - Primary selection text (`wl-paste --primary`, `xclip`, `xsel`), 256 KiB / 1.5s cap
 //! - File manager clipboard URI list (`text/uri-list`) decoding & validation
 //! - Screen color picking (`xdg-desktop-portal` `PickColor`, `hyprpicker`, `xcolor`, `grabc`)
@@ -434,10 +433,22 @@ pub fn move_to_xdg_trash_in_dir(paths: &[PathBuf], trash_root: &Path) -> Result<
 
 /// Parses `lsblk -rn -o NAME,RM,MOUNTPOINT` output, keeping mounted removable volumes (`RM == 1`).
 pub fn parse_lsblk_removable_disks(raw: &str) -> Vec<String> {
+    let mut mounts: Vec<_> = removable_volumes(raw)
+        .into_iter()
+        .map(|(mp, _)| mp)
+        .collect();
+    mounts.dedup();
+    mounts
+}
+
+pub(crate) fn removable_volumes(raw: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for line in raw.lines() {
         let mut parts = line.splitn(3, ' ');
-        let Some(_name) = parts.next().filter(|s| !s.is_empty()) else {
+        let Some(name) = parts
+            .next()
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        else {
             continue;
         };
         let Some(rm) = parts.next() else {
@@ -465,7 +476,7 @@ pub fn parse_lsblk_removable_disks(raw: &str) -> Vec<String> {
         {
             continue;
         }
-        out.push(mp);
+        out.push((mp, format!("/dev/{name}")));
     }
     out.sort();
     out.dedup();
@@ -561,7 +572,7 @@ pub fn read_battery_status_from_dir(dir: &Path) -> Result<String, String> {
 #[cfg(target_os = "linux")]
 pub(crate) mod native {
     use super::*;
-    use cast_platform::{AppMenuItem, FrontmostApp, PasteOutcome};
+    use cast_platform::AppMenuItem;
     use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
     use std::ffi::OsStr;
     use std::io::{ErrorKind, Read};
@@ -710,66 +721,6 @@ pub(crate) mod native {
                 });
             }
             std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    pub fn synthetic_paste(
-        profile: OsProfile,
-        current: Option<FrontmostApp>,
-        expected: &FrontmostApp,
-    ) -> PasteOutcome {
-        if let Some(front) = current {
-            let pid_matches = front.pid == expected.pid;
-            let start_matches = expected.process_start_time == 0
-                || front.process_start_time == 0
-                || front.process_start_time == expected.process_start_time;
-            if !pid_matches || !start_matches {
-                return PasteOutcome::FallbackCopiedOnly {
-                    reason: "Frontmost application changed — copied, press Ctrl+V".into(),
-                };
-            }
-        }
-
-        match profile {
-            OsProfile::LinuxX11 => {
-                let Some(xdotool) = find_fixed_tool("xdotool") else {
-                    return PasteOutcome::FallbackCopiedOnly {
-                        reason: "xdotool unavailable — copied, press Ctrl+V".into(),
-                    };
-                };
-                match run_bounded(
-                    &xdotool,
-                    ["key", "--clearmodifiers", "ctrl+v"],
-                    Duration::from_millis(1500),
-                    4096,
-                ) {
-                    Ok(out) if out.status.success() => PasteOutcome::Pasted,
-                    _ => PasteOutcome::FallbackCopiedOnly {
-                        reason: "xdotool paste failed — copied, press Ctrl+V".into(),
-                    },
-                }
-            }
-            OsProfile::LinuxWaylandLayerShell | OsProfile::LinuxWaylandGnome => {
-                let Some(wtype) = find_fixed_tool("wtype") else {
-                    return PasteOutcome::FallbackCopiedOnly {
-                        reason: "wtype unavailable — copied, press Ctrl+V".into(),
-                    };
-                };
-                match run_bounded(
-                    &wtype,
-                    ["-M", "ctrl", "-k", "v", "-m", "ctrl"],
-                    Duration::from_millis(1500),
-                    4096,
-                ) {
-                    Ok(out) if out.status.success() => PasteOutcome::Pasted,
-                    _ => PasteOutcome::FallbackCopiedOnly {
-                        reason: "wtype paste failed — copied, press Ctrl+V".into(),
-                    },
-                }
-            }
-            _ => PasteOutcome::FallbackCopiedOnly {
-                reason: "Copied — press Ctrl+V".into(),
-            },
         }
     }
 
@@ -1105,6 +1056,10 @@ sr0 1 /run/media/user/DVD
             ]
         );
         assert!(parse_lsblk_removable_disks("").is_empty());
+        assert!(
+            removable_volumes(raw).contains(&("/run/media/user/MY USB".into(), "/dev/sda1".into()))
+        );
+        assert!(removable_volumes("../bad 1 /media/usb\nsda 0 /media/fixed").is_empty());
     }
 
     #[test]

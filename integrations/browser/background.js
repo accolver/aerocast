@@ -4,7 +4,14 @@ const MAX_RESULTS = 200;
 const RESULT_TTL_MS = 60000;
 const MIN_RECONNECT_MS = 1000;
 const MAX_RECONNECT_MS = 30000;
+const RECONNECT_ALARM = "aerocast-reconnect";
 const results = new Map();
+let generation = 0;
+
+function invalidateResults() {
+  generation++;
+  results.clear();
+}
 let port;
 let reconnectDelay = MIN_RECONNECT_MS;
 let reconnectScheduled = false;
@@ -55,6 +62,7 @@ async function find(source, query) {
 }
 
 async function handle(request) {
+  const started = generation;
   if (request.op === "search") {
     const { query, limit } = request;
     if (typeof query !== "string" || query.length > 1024 ||
@@ -67,7 +75,7 @@ async function handle(request) {
       return items.slice(0, 100).map(item => page(item, source)).filter(Boolean);
     }));
     const groups = settled.filter(r => r.status === "fulfilled").map(r => r.value);
-    if (groups.length === 0) throw new Error();
+    if (groups.length === 0 || started !== generation) throw new Error();
     // Interleave sources so a large tab list cannot hide every bookmark.
     const now = Date.now();
     pruneResults(now);
@@ -92,17 +100,16 @@ async function handle(request) {
   const { source, id, op } = request;
   pruneResults();
   const entry = results.get(id);
-  if (!entry || entry.source !== source || entry.expires <= Date.now() ||
-      !await allowed(source)) throw new Error();
-  results.delete(id);
+  if (!entry || entry.source !== source || op !== (source === "tabs" ? "switch" : "open") ||
+      !await allowed(source) || entry.expires <= Date.now() || !results.delete(id)) throw new Error();
   if (source === "tabs" && op === "switch") {
     const tab = await api.tabs.get(entry.target);
-    if (tab.incognito !== false || tab.url !== entry.url) throw new Error();
+    if (started !== generation || tab.incognito !== false || tab.url !== entry.url) throw new Error();
     await api.tabs.update(tab.id, { active: true });
     await api.windows.update(tab.windowId, { focused: true });
   } else if (source !== "tabs" && op === "open") {
     const win = await api.windows.getLastFocused({ windowTypes: ["normal"] });
-    if (!win || win.incognito !== false) throw new Error();
+    if (started !== generation || !win || win.incognito !== false) throw new Error();
     await api.tabs.create({ windowId: win.id, url: entry.href, active: true });
     await api.windows.update(win.id, { focused: true });
   } else throw new Error();
@@ -114,6 +121,8 @@ function scheduleReconnect() {
   reconnectScheduled = true;
   const delay = reconnectDelay;
   reconnectDelay = Math.min(reconnectDelay * 2, MAX_RECONNECT_MS);
+  // A suspended MV3 worker loses short timers. Keep a named wake-up as backup.
+  api.alarms?.create(RECONNECT_ALARM, { delayInMinutes: 1 });
   setTimeout(() => {
     reconnectScheduled = false;
     connect();
@@ -136,11 +145,13 @@ function connect() {
   port = connection;
   connection.onDisconnect.addListener(() => {
     void api.runtime.lastError;
-    results.clear();
-    if (port === connection) port = undefined;
+    if (port !== connection) return;
+    invalidateResults();
+    port = undefined;
     scheduleReconnect();
   });
   connection.onMessage.addListener(async request => {
+    if (connection !== port) return;
     reconnectDelay = MIN_RECONNECT_MS;
     let response;
     try { response = await handle(request); } catch { response = { ok: false }; }
@@ -148,7 +159,12 @@ function connect() {
   });
 }
 
-api.permissions.onRemoved.addListener(() => results.clear());
+api.alarms?.onAlarm.addListener(({ name }) => {
+  if (name !== RECONNECT_ALARM || port) return;
+  reconnectScheduled = false;
+  connect();
+});
+api.permissions.onRemoved.addListener(invalidateResults);
 api.runtime.onMessage.addListener(message => {
   if (message === "connect") {
     reconnectDelay = MIN_RECONNECT_MS;

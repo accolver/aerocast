@@ -6,8 +6,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-#[path = "../../system_runner.rs"]
-mod native;
+use super::system_runner as native;
 #[cfg(not(unix))]
 mod native {
     pub struct Native<'a>(pub &'a dyn Fn() -> bool);

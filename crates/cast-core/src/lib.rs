@@ -95,6 +95,13 @@ pub enum CoreEffect {
         query_gen: QueryGen,
         query: String,
     },
+    ExtensionSelectionChanged {
+        plugin_id: PluginId,
+        frame_id: FrameId,
+        view_gen: ViewGen,
+        index: usize,
+    },
+    ExtensionAlertConfirmed,
     ExtensionFilterChanged {
         plugin_id: PluginId,
         frame_id: FrameId,
@@ -222,6 +229,7 @@ struct ConfirmationState {
 enum OverlayState {
     Hidden {
         last_blur_hide_at: Option<SimInstant>,
+        root_query: Option<(SimInstant, Zeroizing<String>)>,
     },
     Visible {
         session_id: SessionId,
@@ -361,6 +369,7 @@ impl LauncherState {
             echo_key: Zeroizing::default(),
             overlay: OverlayState::Hidden {
                 last_blur_hide_at: None,
+                root_query: None,
             },
             stashed_form: None,
             toast: None,
@@ -415,17 +424,25 @@ impl LauncherState {
         if self.session_locked {
             return false; // I4: never open while locked
         }
-        if let OverlayState::Hidden {
-            last_blur_hide_at: Some(t),
-        } = self.overlay
-        {
-            if now.saturating_duration_since(t) < BLUR_BOUNCE_GUARD_MS {
-                return false;
-            }
-        }
-        if self.is_visible() {
+        let OverlayState::Hidden {
+            last_blur_hide_at,
+            root_query,
+        } = &mut self.overlay
+        else {
             return true;
+        };
+        if last_blur_hide_at.is_some_and(|t| now.saturating_duration_since(t) < BLUR_BOUNCE_GUARD_MS) {
+            return false;
         }
+        // Only retain text, never the previous session's results or query ticket.
+        let query = root_query
+            .take()
+            .filter(|(hidden_at, _)| {
+                now.saturating_duration_since(*hidden_at) / 1000
+                    < self.config.general.clear_query_after_hide_secs
+            })
+            .map(|(_, mut text)| std::mem::take(&mut *text))
+            .unwrap_or_default();
 
         let session_id = SessionId(self.next_session_id);
         self.next_session_id += 1;
@@ -457,7 +474,7 @@ impl LauncherState {
             query_gen,
             owner_plugin: PluginId::new("core.root"),
             kind: FrameKind::RootSearch {
-                query: String::new(),
+                query,
                 rendered_items: Vec::new(),
             },
             selected_index: None,
@@ -628,10 +645,27 @@ impl LauncherState {
     pub fn hide(&mut self, blur_triggered: bool, now: SimInstant) {
         self.ranked.clear();
         self.root_suggestions.clear();
+        let root_query = match &mut self.overlay {
+            OverlayState::Hidden { root_query, .. } => root_query.take(),
+            OverlayState::Visible { stack, .. } => {
+                let at_root = stack.len() == 1;
+                stack.first_mut().and_then(|frame| {
+                    let FrameKind::RootSearch { query, .. } = &mut frame.kind else {
+                        return None;
+                    };
+                    let text = Zeroizing::new(std::mem::take(query));
+                    (at_root
+                        && !text.is_empty()
+                        && self.config.general.clear_query_after_hide_secs != 0)
+                        .then_some((now, text))
+                })
+            }
+        };
         let prev = std::mem::replace(
             &mut self.overlay,
             OverlayState::Hidden {
                 last_blur_hide_at: if blur_triggered { Some(now) } else { None },
+                root_query,
             },
         );
         if let OverlayState::Visible { mut stack, .. } = prev {
@@ -643,7 +677,11 @@ impl LauncherState {
             });
             if should_stash {
                 if let Some(mut form_frame) = stack.pop() {
-                    if let FrameKind::Form { fields, .. } = &mut form_frame.kind {
+                    if let FrameKind::Form { fields, validation_errors, .. } = &mut form_frame.kind {
+                        for error in validation_errors.values_mut() {
+                            error.zeroize();
+                        }
+                        validation_errors.clear();
                         for field in fields {
                             if matches!(field.kind, FormFieldKind::Password) {
                                 field.value.zeroize();
@@ -857,6 +895,7 @@ impl LauncherState {
         self.lock_epoch += 1;
         self.overlay = OverlayState::Hidden {
             last_blur_hide_at: None,
+            root_query: None,
         };
         self.inline_results.clear();
         self.clipboard_index.clear();
@@ -1244,6 +1283,33 @@ impl LauncherState {
         Some(frame_id)
     }
 
+    pub fn active_extension_frame(&self) -> Option<(&PluginId, FrameId)> {
+        let OverlayState::Visible { stack, .. } = &self.overlay else { return None };
+        let frame = stack.last()?;
+        frame.is_extension.then_some((&frame.owner_plugin, frame.frame_id))
+    }
+
+    pub fn visible_session(&self) -> Option<SessionId> {
+        match &self.overlay {
+            OverlayState::Visible { session_id, .. } => Some(*session_id),
+            OverlayState::Hidden { .. } => None,
+        }
+    }
+
+    pub fn has_extension_frame(&self, plugin: &PluginId, id: FrameId) -> bool {
+        matches!(&self.overlay, OverlayState::Visible { stack, .. }
+            if stack.iter().any(|f| f.is_extension && &f.owner_plugin == plugin && f.frame_id == id))
+    }
+
+    pub fn pending_extension_alert(&self) -> Option<u64> {
+        match &self.overlay {
+            OverlayState::Visible { confirmation: Some(ConfirmationState {
+                confirm_gen, pending_effect: CoreEffect::ExtensionAlertConfirmed, ..
+            }), .. } => Some(*confirm_gen),
+            _ => None,
+        }
+    }
+
     /// Push an external extension-owned view frame (`List`, `Grid`, `Detail`, or `Form`).
     pub fn push_extension_view(&mut self, plugin_id: PluginId, view: ViewNode) -> Option<FrameId> {
         if !self.can_push_for_plugin(&plugin_id) {
@@ -1304,10 +1370,6 @@ impl LauncherState {
             return false;
         };
 
-        let prev_query = match &frame.kind {
-            FrameKind::List { query, .. } | FrameKind::Grid { query, .. } => Some(query.clone()),
-            _ => None,
-        };
         let prev_selected_id = match &frame.kind {
             FrameKind::List { sections, .. } | FrameKind::Grid { sections, .. } => frame
                 .selected_index
@@ -1332,22 +1394,15 @@ impl LauncherState {
         let (mut next_kind, mut next_sel) = view_node_to_frame(view);
         match &mut next_kind {
             FrameKind::List {
-                query,
                 sections,
                 filter,
                 ..
             }
             | FrameKind::Grid {
-                query,
                 sections,
                 filter,
                 ..
             } => {
-                if query.is_empty() {
-                    if let Some(prev_q) = prev_query {
-                        *query = prev_q;
-                    }
-                }
                 if let Some(lf) = filter.as_mut() {
                     if lf.selected.is_empty() {
                         if let Some(prev_sel) = prev_filter_sel {
@@ -2343,6 +2398,7 @@ impl LauncherState {
                     if let Some(frame) = stack.last_mut() {
                         if frame.frame_id == frame_id && frame.view_gen == view_gen {
                             frame.completed_dir_path = None;
+                            let previous = frame.selected_index;
                             match &frame.kind {
                                 FrameKind::RootSearch { rendered_items, .. } => {
                                     frame.selected_index = move_bounded_index(
@@ -2362,6 +2418,13 @@ impl LauncherState {
                                         move_grid_index(frame.selected_index, len, delta);
                                 }
                                 _ => {}
+                            }
+                            if frame.is_extension && frame.selected_index != previous
+                                && let Some(index) = frame.selected_index
+                            {
+                                effects.push(CoreEffect::ExtensionSelectionChanged {
+                                    plugin_id: frame.owner_plugin.clone(), frame_id, view_gen, index,
+                                });
                             }
                         }
                     }
@@ -2395,8 +2458,13 @@ impl LauncherState {
                                 | FrameKind::Grid { sections, .. } => section_item_count(sections),
                                 _ => 0,
                             };
-                            if index < len {
+                            if index < len && frame.selected_index != Some(index) {
                                 frame.selected_index = Some(index);
+                                if frame.is_extension {
+                                    effects.push(CoreEffect::ExtensionSelectionChanged {
+                                        plugin_id: frame.owner_plugin.clone(), frame_id, view_gen, index,
+                                    });
+                                }
                             }
                         }
                     }
@@ -3256,14 +3324,7 @@ impl LauncherState {
                                                         .filter(|s| !s.is_empty())
                                                         .map(str::to_owned)
                                                         .collect();
-                                                    if let Some((next_val, _)) = options
-                                                        .iter()
-                                                        .find(|(v, _)| !selected.contains(v))
-                                                    {
-                                                        selected.push(next_val.clone());
-                                                    } else {
-                                                        selected.clear();
-                                                    }
+                                                    cycle_tags(&mut selected, options);
                                                     field.value.zeroize();
                                                     field.value = selected.join(",");
                                                     true
@@ -3810,6 +3871,23 @@ fn is_valid_iso_datetime_suffix(rest: &str) -> bool {
     false
 }
 
+// Reflected Gray code changes one tag per press and reaches every subset.
+// The last singleton wraps to the empty set without a separate cursor.
+fn cycle_tags(selected: &mut Vec<String>, options: &[(String, String)]) {
+    let next = if selected.len() % 2 == 0 {
+        0
+    } else {
+        options.iter().position(|(v, _)| selected.contains(v))
+            .map_or(0, |i| (i + 1).min(options.len() - 1))
+    };
+    let tag = &options[next].0;
+    if selected.contains(tag) {
+        selected.retain(|v| v != tag);
+    } else {
+        selected.push(tag.clone());
+    }
+}
+
 fn validate_form_field(field: &FormField) -> Option<String> {
     if field.required {
         let missing = match field.kind {
@@ -4263,9 +4341,7 @@ pub fn sanitize_quicklink_path(template: &str, arg_value: Option<&str>) -> Resul
     }
 
     // Stage 2: Validate substituted placeholder value strictly
-    let Some(val) = arg_value else {
-        return Ok(template.to_string());
-    };
+    let val = arg_value.unwrap_or_default();
     if val.bytes().any(|b| b < 0x20 || b == 0x7F) {
         return Err("placeholder contains control characters".into());
     }
@@ -4286,7 +4362,10 @@ pub fn sanitize_quicklink_path(template: &str, arg_value: Option<&str>) -> Resul
         }
     }
 
-    let expanded = template.replace("{argument name=\"query\"}", val);
+    let expanded = match arg_value {
+        Some(_) => template.replace("{argument name=\"query\"}", val),
+        None => template.to_owned(),
+    };
     // Stage 3: Re-validate final substituted path to block post-substitution `..`, `//`, leading `-`, or reserved names!
     if expanded.starts_with('-') {
         return Err("expanded path cannot start with '-'".into());
@@ -4300,11 +4379,11 @@ pub fn sanitize_quicklink_path(template: &str, arg_value: Option<&str>) -> Resul
         return Err("expanded UNC/NT device paths are forbidden".into());
     }
     for seg in expanded.split(['/', '\\']) {
-        if seg == ".." {
+        if seg.trim_end_matches(' ') == ".." {
             return Err("expanded path traversal '..' is forbidden".into());
         }
         let trimmed = seg.trim_end_matches([' ', '.']);
-        let stem = trimmed.split('.').next().unwrap_or(trimmed).to_ascii_uppercase();
+        let stem = trimmed.split('.').next().unwrap_or(trimmed).trim_end().to_ascii_uppercase();
         if RESERVED.contains(&stem.as_str()) {
             return Err(format!("Windows reserved device name '{seg}' is forbidden"));
         }
@@ -4335,6 +4414,13 @@ mod tests {
             tools: Vec::new(),
             preferences: Vec::new(),
             capabilities: Default::default(),
+        }
+    }
+
+    #[test]
+    fn static_paths_obey_expanded_quicklink_rules() {
+        for path in ["-flag", "/tmp/CON.txt", "/tmp/LPT1 ", "/tmp/.. /file"] {
+            assert!(sanitize_quicklink_path(path, None).is_err(), "{path}");
         }
     }
 
@@ -5848,6 +5934,21 @@ mod tests {
             SimWallTime(1000),
         );
 
+        for expected in ["ui", "", "rust", "rust,ui"] {
+            state.handle_intent(
+                UiIntent::FormToggleField {
+                    session_id: sid,
+                    frame_id: fid,
+                    field_id: "tags".into(),
+                },
+                SimInstant(9),
+                SimWallTime(1000),
+            );
+            let Some(ViewNode::Form { fields, .. }) = state.snapshot().active_view else {
+                panic!()
+            };
+            assert_eq!(fields.last().unwrap().value, expected);
+        }
         let fx = state.handle_intent(
             UiIntent::FormSubmit {
                 session_id: sid,
@@ -5899,7 +6000,7 @@ mod tests {
         let sid = state.snapshot().session_id.unwrap();
         let ext_pid = PluginId::new("ext.github");
 
-        let ext_grid = ViewNode::Grid {
+        let mut ext_grid = ViewNode::Grid {
             frame_id: FrameId(0),
             view_gen: ViewGen(0),
             search_placeholder: "Search repos…".into(),
@@ -5941,8 +6042,13 @@ mod tests {
             }),
         };
 
+        if let ViewNode::Grid { sections, .. } = &mut ext_grid {
+            let mut second = sections[0].items[0].clone();
+            second.id = ItemId("repo-2".into());
+            sections[0].items.push(second);
+        }
         let fid = state
-            .push_extension_view(ext_pid.clone(), ext_grid)
+            .push_extension_view(ext_pid.clone(), ext_grid.clone())
             .expect("extension grid pushed");
 
         // Query change emits ExtensionQueryChanged
@@ -5965,6 +6071,21 @@ mod tests {
             }] if plugin_id == &ext_pid && *frame_id == fid && query == "aero"
         ));
 
+        assert!(state.update_extension_view(&ext_pid, fid, ext_grid));
+        let Some(ViewNode::Grid { query, view_gen, .. }) = state.snapshot().active_view else {
+            panic!()
+        };
+        for (delta, expected) in [(1, 1), (-1, 0)] {
+            let effects = state.handle_intent(
+                UiIntent::MoveSelection { session_id: sid, frame_id: fid, view_gen, delta },
+                SimInstant(2), SimWallTime(1000),
+            );
+            assert!(matches!(effects.as_slice(),
+                [CoreEffect::ExtensionSelectionChanged { plugin_id, frame_id, index, .. }]
+                    if plugin_id == &ext_pid && *frame_id == fid && *index == expected
+            ));
+        }
+        assert_eq!(query, "");
         // Filter cycle emits ExtensionFilterChanged
         let f_fx = state.handle_intent(
             UiIntent::CycleListFilter {
@@ -6596,6 +6717,9 @@ mod tests {
             )
             .unwrap();
 
+        assert!(state.set_form_validation_errors(sid1, fid1, BTreeMap::from([
+            ("secret".into(), "stale".into())
+        ])));
         // Hide -> Show resumes built-in form with fresh frame_id, intact text, cleared password
         state.hide(false, SimInstant(2));
         assert!(state.show(None, SimInstant(3), SimWallTime(1000)));
@@ -6603,9 +6727,10 @@ mod tests {
         assert_ne!(sid1, sid2);
         match state.snapshot().active_view.unwrap() {
             ViewNode::Form {
-                frame_id, fields, ..
+                frame_id, fields, validation_errors, ..
             } => {
                 assert_ne!(frame_id, fid1);
+                assert!(validation_errors.is_empty());
                 assert_eq!(fields[0].value, "Buy milk");
                 assert_eq!(fields[1].value, "");
             }

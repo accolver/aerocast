@@ -24,14 +24,27 @@ pub(super) fn plugin(
     config: &AeroCastConfig,
     _backend: Arc<dyn PlatformBackend>,
 ) -> Box<dyn BuiltinPlugin> {
+    #[cfg(target_os = "macos")]
+    let database = dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Library/Application Support/io.aerocast/store.db");
+    #[cfg(not(target_os = "macos"))]
+    let database = dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("aerocast/store.db");
+    plugin_with_database(config, database)
+}
+
+fn plugin_with_database(config: &AeroCastConfig, database: PathBuf) -> Box<dyn BuiltinPlugin> {
     let prefs = config.plugin_overrides.get(ID).map(|p| &p.preferences);
     let extensions_root = config
         .extensions
         .directories
         .first()
         .map(|s| expand_tilde(s))
-        .or_else(|| dirs::home_dir().map(|h| h.join(".config/aerocast/plugins")));
+        .or_else(|| dirs::config_dir().map(|dir| dir.join("aerocast/plugins")));
     Box::new(Store {
+        database,
         root: config.scripts.directories.first().map(|s| expand_tilde(s)),
         extensions_root,
         enabled: config.is_plugin_enabled(scripts::ID),
@@ -44,6 +57,7 @@ pub(super) fn plugin(
 }
 
 struct Store {
+    database: PathBuf,
     root: Option<PathBuf>,
     extensions_root: Option<PathBuf>,
     enabled: bool,
@@ -185,13 +199,22 @@ fn format_capabilities(caps: &CapabilitySet) -> String {
     }
     let mut lines = Vec::new();
     if !caps.network_domains.is_empty() {
-        lines.push(format!("Network domains: {}", caps.network_domains.join(", ")));
+        lines.push(format!(
+            "Network domains: {}",
+            caps.network_domains.join(", ")
+        ));
     }
     if !caps.filesystem_read.is_empty() {
-        lines.push(format!("Filesystem read: {}", caps.filesystem_read.join(", ")));
+        lines.push(format!(
+            "Filesystem read: {}",
+            caps.filesystem_read.join(", ")
+        ));
     }
     if !caps.filesystem_write.is_empty() {
-        lines.push(format!("Filesystem write: {}", caps.filesystem_write.join(", ")));
+        lines.push(format!(
+            "Filesystem write: {}",
+            caps.filesystem_write.join(", ")
+        ));
     }
     if caps.clipboard_read {
         lines.push("Clipboard read: yes".into());
@@ -211,7 +234,38 @@ fn format_capabilities(caps: &CapabilitySet) -> String {
     if !caps.cross_plugin.is_empty() {
         lines.push(format!("Cross-plugin: {}", caps.cross_plugin.join(", ")));
     }
-    lines.join("\n")
+    lines
+        .iter()
+        .map(|line| format!("- {}", review_text(line)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn review_text(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if ch.is_control() {
+            out.extend(ch.escape_default());
+        } else {
+            if "\\`*_{}[]<>#!|~&".contains(ch) {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn review_code(source: &str) -> String {
+    // Use a longer fence than any run in the untrusted source.
+    let longest = source
+        .split(|ch| ch != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
+    let fence = "`".repeat((longest + 1).max(3));
+    format!("{fence}\n{source}\n{fence}")
 }
 
 impl Package {
@@ -231,6 +285,9 @@ impl Package {
         manifest
             .validate_external()
             .map_err(|e| format!("External manifest rejected for {}: {e}", self.id))?;
+        if manifest.id.as_str() != format!("ext.{}", self.id) {
+            return Err(format!("Expected manifest ID ext.{}", self.id));
+        }
         if manifest.name.trim().is_empty()
             || manifest.name.len() > 128
             || has_forbidden_bidi_or_control(&manifest.name, false)
@@ -425,9 +482,10 @@ impl Store {
         } else {
             "Installed script"
         };
+        let origin = review_text(origin);
         match selected.kind {
             PackageKind::Script => {
-                let source = selected.stamped();
+                let source = review_code(&selected.stamped());
                 let markdown = format!(
                     "Runs with your account privileges when launched. Review all code first.\n\
                      Esc, then replace the search with: {}\n\
@@ -445,7 +503,14 @@ impl Store {
                     manifest
                         .commands
                         .iter()
-                        .map(|c| format!("- `{}` — {} ({:?})", c.id, c.title, c.mode))
+                        .map(|c| {
+                            format!(
+                                "- {} — {} ({:?})",
+                                review_text(&c.id),
+                                review_text(&c.title),
+                                c.mode
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join("\n")
                 };
@@ -453,16 +518,21 @@ impl Store {
                 let file_list = selected
                     .files
                     .iter()
-                    .map(|(p, c)| format!("- `{p}` ({} bytes)", c.len()))
+                    .map(|(p, c)| format!("- {} ({} bytes)", review_text(p), c.len()))
                     .collect::<Vec<_>>()
                     .join("\n");
                 let mut sources = String::new();
                 for (path, content) in &selected.files {
-                    sources.push_str(&format!("\n### {path}\n```\n{content}\n```\n"));
+                    sources.push_str(&format!(
+                        "\n### {}\n{}\n",
+                        review_text(path),
+                        review_code(content)
+                    ));
                 }
                 let markdown = format!(
-                    "Installs an external extension into your plugins directory. Review the manifest, capabilities, and all files first.\n\
-                     Esc, then replace the search with: {}\n\
+                    "Review the manifest, capabilities, and all files first.\n\n\
+                     Removal and fresh installation clear stored permissions, local data, and OAuth tokens. Updates preserve them.\n\n\
+                     Esc, then replace the search with: {}\n\n\
                      Source: {origin}\nBLAKE3: {}\n\n\
                      ## Manifest\n\
                      - Plugin ID: `{}`\n\
@@ -476,21 +546,24 @@ impl Store {
                     instructions.join("  or  "),
                     selected.blake3,
                     manifest.id.as_str(),
-                    manifest.name,
-                    manifest.version,
+                    review_text(&manifest.name),
+                    review_text(&manifest.version),
                     selected.version,
                     manifest.runtime,
                     if manifest.description.is_empty() {
-                        "—"
+                        "—".to_string()
                     } else {
-                        manifest.description.as_str()
+                        review_text(&manifest.description)
                     },
                     selected.files.len()
                 );
                 let metadata = vec![
                     ("Kind".into(), "Extension".into()),
                     ("Plugin ID".into(), manifest.id.0),
-                    ("Version".into(), format!("{} (v{})", manifest.version, selected.version)),
+                    (
+                        "Version".into(),
+                        format!("{} (v{})", manifest.version, selected.version),
+                    ),
                     ("Files".into(), selected.files.len().to_string()),
                     ("BLAKE3".into(), selected.blake3.clone()),
                 ];

@@ -41,13 +41,18 @@ fn splice_value(value: &str) -> Option<String> {
         return None;
     }
     if Decimal::from_str_exact(value).is_ok() {
-        return Some(value.into());
+        // A signed answer is a single operand, even when followed by ^.
+        return Some(if value.starts_with('-') {
+            format!("({value})")
+        } else {
+            value.into()
+        });
     }
     if let Some(prefix) = value.strip_suffix('%') {
         let ratio = Decimal::from_str_exact(prefix)
             .ok()?
             .checked_div(Decimal::ONE_HUNDRED)?;
-        return Some(ratio.normalize().to_string());
+        return splice_value(&ratio.normalize().to_string());
     }
     if let Some((n, d)) = value.split_once('/') {
         let _ = Decimal::from_str_exact(n).ok()?;

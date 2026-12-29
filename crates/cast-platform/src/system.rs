@@ -209,15 +209,28 @@ pub fn apply(r: &impl Runner, os: Desktop, action: &SystemAction) -> Result<(), 
             r.run("blueutil", &["--power", next])
         }
         (Desktop::Mac, ToggleWifi) => {
-            let cur = r
-                .run("/usr/sbin/networksetup", &["-getairportpower", "en0"])
-                .unwrap_or_default();
-            let next = if cur.to_ascii_lowercase().contains("on") {
-                "off"
-            } else {
-                "on"
+            const TOOL: &str = "/usr/sbin/networksetup";
+            let ports = r.run(TOOL, &["-listallhardwareports"])?;
+            let mut wifi = ports.split("Hardware Port: ").skip(1).filter_map(|port| {
+                let mut lines = port.lines();
+                if !matches!(lines.next()?.trim(), "Wi-Fi" | "AirPort") {
+                    return None;
+                }
+                let device = lines.next()?.trim().strip_prefix("Device: ")?.trim();
+                let number = device.strip_prefix("en")?;
+                (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(device)
+            });
+            let device = wifi.next().ok_or("No Wi-Fi interface found")?;
+            if wifi.next().is_some() {
+                return Err("Ambiguous Wi-Fi interface".into());
+            }
+            let cur = r.run(TOOL, &["-getairportpower", device])?;
+            let next = match cur.trim().rsplit_once(": ") {
+                Some((_, "On")) => "off",
+                Some((_, "Off")) => "on",
+                _ => return Err("Unknown Wi-Fi power state".into()),
             };
-            r.run("/usr/sbin/networksetup", &["-setairportpower", "en0", next])
+            r.run(TOOL, &["-setairportpower", device, next])
         }
         (_, Confetti) => Ok(String::new()),
         (_, Lock) => return Err("Lock requires resolved login session".into()),
@@ -241,12 +254,13 @@ pub fn apply(r: &impl Runner, os: Desktop, action: &SystemAction) -> Result<(), 
         }
         (_, ToggleDesktopIcons) => Err("Toggle desktop icons unavailable on this desktop".into()),
         (_, EjectDisk(disk)) => {
-            if disk.trim().is_empty() || disk.starts_with('-') || disk.chars().any(char::is_control)
-            {
-                return Err("Invalid disk path".into());
+            let name = disk
+                .strip_prefix("/dev/")
+                .ok_or("Expected a block device")?;
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                return Err("Invalid device name".into());
             }
             r.run("udisksctl", &["unmount", "-b", disk])
-                .or_else(|_| r.run("gio", &["mount", "-e", disk]))
         }
         (_, EjectAllDisks) => Err("Specify a removable volume to eject on Linux".into()),
         (_, ToggleBluetooth) => {
@@ -372,4 +386,49 @@ pub fn verified_signal(
     }
     check_cancelled(cancelled)?;
     send(id.pid, signal)
+}
+
+#[cfg(test)]
+mod regression {
+    use super::*;
+    struct Fixture(&'static str);
+    impl Runner for Fixture {
+        fn run(&self, program: &str, args: &[&str]) -> Result<String, String> {
+            match (program, args) {
+                ("/usr/sbin/networksetup", ["-listallhardwareports"]) => Ok(self.0.into()),
+                ("/usr/sbin/networksetup", ["-getairportpower", "en7"]) => {
+                    Ok("Wi-Fi Power (en7): On".into())
+                }
+                ("/usr/sbin/networksetup", ["-setairportpower", "en7", "off"]) => Ok(String::new()),
+                ("udisksctl", ["unmount", "-b", "/dev/sdb1"]) => Ok(String::new()),
+                _ => panic!("unexpected {program} {args:?}"),
+            }
+        }
+    }
+    #[test]
+    fn wifi_uses_discovered_interface_only() {
+        let ports = "Hardware Port: Ethernet\nDevice: en0\n\nHardware Port: Wi-Fi\nDevice: en7\n";
+        apply(&Fixture(ports), Desktop::Mac, &SystemAction::ToggleWifi).unwrap();
+        assert!(
+            apply(
+                &Fixture("Hardware Port: Ethernet\nDevice: en0"),
+                Desktop::Mac,
+                &SystemAction::ToggleWifi
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn unmount_requires_device_not_mountpoint() {
+        let eject = |s: &str| {
+            apply(
+                &Fixture(""),
+                Desktop::Other,
+                &SystemAction::EjectDisk(s.into()),
+            )
+        };
+        eject("/dev/sdb1").unwrap();
+        assert!(eject("/media/USB").is_err());
+        assert!(eject("/dev/../etc/passwd").is_err());
+    }
 }

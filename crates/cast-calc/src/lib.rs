@@ -222,17 +222,17 @@ impl<'a> Parser<'a> {
 
     fn parse_term(&mut self, depth: usize) -> Option<Decimal> {
         self.bump_node(depth)?;
-        let mut lhs = self.parse_power(depth + 1)?;
+        let mut lhs = self.parse_unary(depth + 1)?;
         while let Some(tok) = self.peek() {
             match tok {
                 Token::Star => {
                     self.pos += 1;
-                    let rhs = self.parse_power(depth + 1)?;
+                    let rhs = self.parse_unary(depth + 1)?;
                     lhs = lhs.checked_mul(rhs)?;
                 }
                 Token::Slash => {
                     self.pos += 1;
-                    let rhs = self.parse_power(depth + 1)?;
+                    let rhs = self.parse_unary(depth + 1)?;
                     if rhs.is_zero() {
                         return None;
                     }
@@ -240,7 +240,7 @@ impl<'a> Parser<'a> {
                 }
                 Token::Percent => {
                     self.pos += 1;
-                    let rhs = self.parse_power(depth + 1)?;
+                    let rhs = self.parse_unary(depth + 1)?;
                     if rhs.is_zero() {
                         return None;
                     }
@@ -254,12 +254,13 @@ impl<'a> Parser<'a> {
 
     fn parse_power(&mut self, depth: usize) -> Option<Decimal> {
         self.bump_node(depth)?;
-        let base = self.parse_unary(depth + 1)?;
+        let base = self.parse_primary(depth + 1)?;
         if matches!(self.peek(), Some(Token::Caret)) {
             self.pos += 1;
-            let exp = self.parse_power(depth + 1)?;
+            // A sign binds less tightly than a power on either side of ^.
+            let exp = self.parse_unary(depth + 1)?;
             let exp_i64 = exp.to_i64()?;
-            if exp_i64.abs() > 10_000 {
+            if exp_i64.unsigned_abs() > 10_000 {
                 return None;
             }
             if exp.fract().is_zero() {
@@ -285,7 +286,7 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 self.parse_unary(depth + 1)
             }
-            _ => self.parse_primary(depth + 1),
+            _ => self.parse_power(depth + 1),
         }
     }
 
@@ -365,6 +366,18 @@ fn decimal_powi(base: Decimal, exp: i64) -> Option<Decimal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_power_precedence() {
+        for (input, expected) in [
+            ("-2^2", "-4"),
+            ("(-2)^2", "4"),
+            ("2^-2", "0.25"),
+            ("2^3^2", "512"),
+        ] {
+            assert_eq!(eval(input, SimWallTime(0)).unwrap().formatted, expected);
+        }
+    }
 
     #[test]
     fn exact_decimal_arithmetic() {

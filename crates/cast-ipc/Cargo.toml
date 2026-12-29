@@ -10,11 +10,23 @@ server = ["dep:tokio"]
 
 [dependencies]
 cast-protocol.workspace = true
-dirs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(not(windows))'.dependencies]
 tokio = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+tokio.workspace = true
+windows-sys = { version = "0.61", features = [
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(unix)'.dependencies]
+dirs.workspace = true
+rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
 tempfile.workspace = true

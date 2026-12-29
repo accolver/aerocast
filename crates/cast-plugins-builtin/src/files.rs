@@ -417,8 +417,10 @@ fn next_zip_destination(parent: &Path, name: &str) -> Result<(PathBuf, String), 
             format!("{name} {n}.zip")
         };
         let dst = parent.join(&zip_name);
-        if dst.symlink_metadata().is_err() {
-            return Ok((dst, zip_name));
+        match dst.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok((dst, zip_name)),
+            Err(e) => return Err(format!("Cannot inspect archive destination: {e}")),
+            Ok(_) => {}
         }
     }
     Err("Too many ZIP archives with this name already exist".into())
@@ -428,6 +430,30 @@ fn compress_to_zip(
     src: &Path,
     cancelled: &dyn Fn() -> bool,
     is_locked: &dyn Fn() -> bool,
+) -> PluginActionOutcome {
+    compress_with(src, cancelled, is_locked, Command::new::<&'static str>)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn audit_archive_destination_claimed_during_compression() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("report");
+    let dst = dir.path().join("report.zip");
+    std::fs::write(&src, "report").unwrap();
+    let result = compress_with(&src, &|| false, &|| false, |_| {
+        std::fs::write(&dst, "other").unwrap();
+        Command::new("/bin/false")
+    });
+    assert!(matches!(result, PluginActionOutcome::Error(_)));
+    assert_eq!(std::fs::read_to_string(dst).unwrap(), "other");
+}
+
+fn compress_with(
+    src: &Path,
+    cancelled: &dyn Fn() -> bool,
+    is_locked: &dyn Fn() -> bool,
+    archiver: impl FnOnce(&'static str) -> Command,
 ) -> PluginActionOutcome {
     let meta = match std::fs::symlink_metadata(src) {
         Ok(m) => m,
@@ -449,25 +475,38 @@ fn compress_to_zip(
 
     #[cfg(unix)]
     {
+        use std::os::unix::fs::PermissionsExt;
         use std::process::Stdio;
         use std::time::{Duration, Instant};
+
+        // Never give the archiver a path that another creator can claim.
+        let staging = match tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(parent)
+        {
+            Ok(dir) => dir,
+            Err(e) => return PluginActionOutcome::Error(format!("Cannot stage ZIP: {e}")),
+        };
+        let archive = staging.path().join("archive.zip");
 
         let mut cmd = {
             #[cfg(target_os = "macos")]
             {
-                let mut c = Command::new("/usr/bin/ditto");
+                let mut c = archiver("/usr/bin/ditto");
                 c.args(["-c", "-k", "--sequesterRsrc", "--keepParent", "--"])
                     .arg(src)
-                    .arg(&dst);
+                    .arg(&archive);
                 c
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let mut c = Command::new("/usr/bin/zip");
+                let mut c = archiver("/usr/bin/zip");
                 c.current_dir(parent)
-                    .args(["-r", "--"])
-                    .arg(&dst)
-                    .arg(name);
+                    .env_remove("ZIPOPT")
+                    .env_remove("ZIP")
+                    .arg("-r")
+                    .arg(&archive)
+                    .arg(format!("./{name}"));
                 c
             }
         };
@@ -486,32 +525,33 @@ fn compress_to_zip(
             if cancelled() || is_locked() {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = std::fs::remove_file(&dst);
                 return PluginActionOutcome::Error("Compression cancelled".into());
             }
             if start.elapsed() > COMPRESS_TIMEOUT {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = std::fs::remove_file(&dst);
                 return PluginActionOutcome::Error("Compression timed out".into());
             }
             match child.try_wait() {
                 Ok(Some(status)) => {
                     if status.success() {
+                        // A hard link publishes atomically without overwriting
+                        // a file or symlink created since the name was chosen.
+                        if let Err(e) = std::fs::hard_link(&archive, &dst) {
+                            return PluginActionOutcome::Error(format!("Cannot publish ZIP: {e}"));
+                        }
                         return PluginActionOutcome::Done {
                             hide_overlay: false,
                             hud: Some(format!("Compressed to {zip_name}")),
                             toast: None,
                         };
                     }
-                    let _ = std::fs::remove_file(&dst);
                     return PluginActionOutcome::Error("Failed to compress to ZIP".into());
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(25)),
                 Err(e) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = std::fs::remove_file(&dst);
                     return PluginActionOutcome::Error(format!("Archiver wait failed: {e}"));
                 }
             }
@@ -520,13 +560,38 @@ fn compress_to_zip(
 
     #[cfg(not(unix))]
     {
-        let _ = (cancelled, is_locked, dst, zip_name);
+        let _ = (cancelled, is_locked, dst, zip_name, archiver);
         PluginActionOutcome::Error("Compress to ZIP is unavailable on this platform".into())
     }
 }
 
+#[test]
+fn audit_file_manifest() {
+    let backend = cast_platform::MockPlatformBackend {
+        profile: Some(OsProfile::Macos),
+        ..Default::default()
+    };
+    let caps = FilesPlugin(Arc::new(backend)).manifest().capabilities;
+    assert!(caps.exec_binaries.contains(&"ditto".into()));
+    assert!(caps.exec_binaries.contains(&"qlmanage".into()));
+}
+
+#[test]
+fn audit_trash_dot_components() {
+    for path in ["/tmp/foo/..", "/tmp/./foo", "/tmp/foo/."] {
+        assert!(!is_safe_trash_target(Path::new(path)));
+    }
+}
+
 fn is_safe_trash_target(path: &Path) -> bool {
-    if path.parent().is_none() {
+    if !path.is_absolute()
+        || path.parent().is_none()
+        || path
+            .as_os_str()
+            .as_encoded_bytes()
+            .split(|b| std::path::is_separator(*b as char))
+            .any(|part| matches!(part, b"." | b".."))
+    {
         return false;
     }
     if let Some(home) = dirs::home_dir()
@@ -562,7 +627,7 @@ impl BuiltinPlugin for FilesPlugin {
     }
 
     fn manifest(&self) -> PluginManifest {
-        builtin_manifest(
+        let mut manifest = builtin_manifest(
             ID,
             TITLE,
             "Native file search",
@@ -577,7 +642,15 @@ impl BuiltinPlugin for FilesPlugin {
                 arguments: vec![],
                 preferences: vec![],
             }],
-        )
+        );
+        manifest.capabilities.clipboard_write = true;
+        let tools: &[&str] = match self.0.profile() {
+            OsProfile::Macos => &["mdfind", "qlmanage", "ditto"],
+            OsProfile::Windows => &[],
+            _ => &["fd", "fdfind", "find", "zip"],
+        };
+        manifest.capabilities.exec_binaries = tools.iter().map(|s| (*s).into()).collect();
+        manifest
     }
 
     fn root_items(&self) -> Vec<CatalogEntry> {

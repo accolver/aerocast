@@ -72,6 +72,18 @@ impl SystemActionsBackend for LinuxBackend {
         let runner = Guarded::new(&native, cancelled);
         match action {
             SystemAction::Signal(id, sig) => signal(id, *sig, cancelled),
+            SystemAction::EjectDisk(mount) => {
+                // Resolve again at execution: the displayed mount may have disappeared.
+                let raw = runner.run("lsblk", &["-rn", "-o", "NAME,RM,MOUNTPOINT"])?;
+                let mut matches = super::capabilities::removable_volumes(&raw)
+                    .into_iter()
+                    .filter(|(path, _)| path == mount);
+                let (_, device) = matches.next().ok_or("Removable volume no longer mounted")?;
+                if matches.next().is_some() {
+                    return Err("Ambiguous removable mount".into());
+                }
+                apply(&runner, desktop(), &SystemAction::EjectDisk(device))
+            }
             SystemAction::Lock => {
                 let id = self
                     .watched_session

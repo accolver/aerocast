@@ -98,6 +98,26 @@ fn settings_lists_current_values_before_typing_and_after_clearing() {
 }
 
 #[test]
+fn slow_inline_provider_cannot_stall_the_launcher() {
+    struct Slow(Arc<dyn BuiltinPlugin>);
+    impl BuiltinPlugin for Slow {
+        fn manifest(&self) -> PluginManifest { self.0.manifest() }
+        fn inline_query(&self, q: &str, wall: SimWallTime) -> Option<cast_plugin_api::InlineProviderResult> {
+            std::thread::sleep(Duration::from_millis(400));
+            self.0.inline_query(q, wall)
+        }
+    }
+    let (mut brain, _, _) = setup(false);
+    let id = PluginId::new("builtin.calc-history");
+    let slow = Slow(brain.plugins[&id].clone());
+    brain.plugins.insert(id, Arc::new(slow));
+    let start = Instant::now();
+    query(&mut brain, "6 * 7");
+    assert!(start.elapsed() < Duration::from_millis(250));
+    assert!(!list(&brain).1.iter().any(|r| r.title == "= 42"));
+}
+
+#[test]
 fn only_accepted_calculations_enter_history_and_lock_resets_ans() {
     let (mut brain, _updates, _) = setup(false);
     query(&mut brain, "6 * 7");

@@ -28,7 +28,7 @@ impl BrainHost {
         }
     }
 
-    pub(super) fn expand_template(&mut self, template: String) {
+    pub(crate) fn expand_template(&mut self, template: String) {
         let Some((ticket, _)) = self.state.active_root_query() else {
             return;
         };

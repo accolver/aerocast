@@ -65,7 +65,7 @@ impl SnippetsPlugin {
         Self::parse_toml(&src)
     }
 
-    fn parse_toml(src: &str) -> Option<Self> {
+    pub(crate) fn parse_toml(src: &str) -> Option<Self> {
         let plugin: Self = toml::from_str(src).ok()?;
         if plugin.snippets.len() > 1024 {
             return None;
@@ -308,10 +308,10 @@ fn split_placeholder_body(s: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn parse_date_placeholder<'a>(
-    after_prefix: &'a str,
+fn parse_date_placeholder(
+    after_prefix: &str,
     now: DateTime,
-) -> Option<Result<(String, &'a str), &'static str>> {
+) -> Option<Result<(String, &str), &'static str>> {
     let (body, rest) = split_placeholder_body(after_prefix)?;
     let mut remaining = body.trim();
     if remaining.is_empty() {
@@ -395,10 +395,10 @@ fn parse_date_placeholder<'a>(
     Some(Ok((rendered, rest)))
 }
 
-fn parse_time_placeholder<'a>(
-    after_prefix: &'a str,
+fn parse_time_placeholder(
+    after_prefix: &str,
     now: DateTime,
-) -> Option<Result<(String, &'a str), &'static str>> {
+) -> Option<Result<(String, &str), &'static str>> {
     let (body, rest) = split_placeholder_body(after_prefix)?;
     let trimmed = body.trim();
     let after_fmt = trimmed.strip_prefix("format=\"")?;

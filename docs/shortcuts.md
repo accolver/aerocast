@@ -29,14 +29,19 @@ Use one or more modifiers (`mod`/`cmd`/`super`, `ctrl`, `alt`/`option`, `shift`)
 and one letter A–Z, digit, Space, Return/Enter or Tab. Order, case and `+` vs
 `-` do not distinguish chords. Duplicate aliases (ASCII case-insensitive),
 duplicate hotkeys and conflicts with the launcher toggle are rejected. Changing
-`general.hotkey` itself requires a restart.
+Changing `general.hotkey` requires a restart on macOS. Linux requests the updated binding on reload.
+
+Modifier-only double taps cannot be registered by Carbon, the desktop portal,
+or the X11 chord handler. Use a chord with a non-modifier key instead.
 
 **macOS:** Carbon registers shortcuts for active catalog commands at startup and
 on reload. `mod` is Command; letter and digit positions use US physical key
 codes. If another app owns the combination, check daemon logs or the warning
 in the open launcher and choose another chord.
 
-**Linux:** In desktop keyboard settings, bind the desired combination to
+**Linux:** AeroCast requests shortcuts through the desktop portal on Wayland
+and registers passive key grabs on X11. Check `aerocast doctor` for registration
+status. If your desktop declines registration, bind the desired combination to
 `aerocast run hotkey:mod-shift-f` (use an absolute binary path if needed).
 The desktop owns the key grab. Reassigning the same chord in AeroCast updates
 the command immediately; changing the chord also requires changing the desktop

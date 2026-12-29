@@ -189,7 +189,7 @@ impl AeroCastConfig {
                 hotkey: "alt-space".into(),
                 theme: "dark".into(),
                 show_tray_icon: true,
-                start_at_login: true,
+                start_at_login: profile.family() != "linux",
                 dismiss_on_blur: true,
                 clear_query_after_hide_secs: 30,
             },
@@ -417,6 +417,17 @@ fn apply_layer(cfg: &mut AeroCastConfig, table: &toml::map::Map<String, toml::Va
         if let Some(s) = general_tbl.get("theme").and_then(|v| v.as_str()) {
             cfg.general.theme = s.to_string();
         }
+        for (key, field) in [
+            ("show-tray-icon", &mut cfg.general.show_tray_icon),
+            ("start-at-login", &mut cfg.general.start_at_login),
+        ] {
+            if let Some(value) = general_tbl.get(key) {
+                match value.as_bool() {
+                    Some(enabled) => *field = enabled,
+                    None => errors.push(format!("general.{key} must be a boolean")),
+                }
+            }
+        }
         if let Some(b) = general_tbl.get("dismiss-on-blur").and_then(|v| v.as_bool()) {
             cfg.general.dismiss_on_blur = b;
         }
@@ -429,6 +440,15 @@ fn apply_layer(cfg: &mut AeroCastConfig, table: &toml::map::Map<String, toml::Va
     }
 
     if let Some(search) = table.get("search").and_then(|v| v.as_table()) {
+        if let Some(value) = search.get("excluded-apps") {
+            match value.as_array().and_then(|items| {
+                items.iter().map(|v| v.as_str().map(str::trim)
+                    .filter(|s| !s.is_empty()).map(str::to_owned)).collect::<Option<Vec<_>>>()
+            }) {
+                Some(ids) => cfg.search.excluded_apps = ids,
+                None => errors.push("search.excluded-apps must be an array of application IDs".into()),
+            }
+        }
         if let Some(value) = search.get("currency-refresh") {
             match value.as_str() {
                 Some(mode @ ("off" | "manual" | "daily")) => cfg.search.currency_refresh = mode.into(),
@@ -545,6 +565,12 @@ fn apply_layer(cfg: &mut AeroCastConfig, table: &toml::map::Map<String, toml::Va
         for (plugin_id, val) in plugins {
             if plugin_id == "runtime" {
                 if let Some(rt) = val.as_table() {
+                    if let Some(value) = rt.get("inline-timeout-ms") {
+                        match value.as_integer() {
+                            Some(n @ 1..=1000) => cfg.plugins_runtime.inline_timeout_ms = n as u64,
+                            _ => errors.push("plugins.runtime.inline-timeout-ms must be within 1..=1000".into()),
+                        }
+                    }
                     if let Some(n) = rt.get("idle-reap-secs").and_then(|v| v.as_integer()) {
                         cfg.plugins_runtime.idle_reap_secs = n.max(0) as u64;
                     }
@@ -593,7 +619,7 @@ fn apply_layer(cfg: &mut AeroCastConfig, table: &toml::map::Map<String, toml::Va
                         .any(|needle| lower_k.contains(needle));
                         if looks_secret {
                             errors.push(format!(
-                                "plugins.\"{plugin_id}\".preferences.\"{pk}\": secret/password preferences are forbidden in plaintext ~/.aerocast.toml; configure via GPUI Settings (stored in encrypted store.db)"
+                                "plugins.\"{plugin_id}\".preferences.\"{pk}\": secret/password preferences are forbidden in plaintext ~/.aerocast.toml; use aerocast plugin set-password for extension passwords"
                             ));
                         } else if let Some(s) = pv.as_str() {
                             entry.preferences.insert(pk.clone(), s.to_string());
@@ -609,10 +635,11 @@ fn apply_layer(cfg: &mut AeroCastConfig, table: &toml::map::Map<String, toml::Va
     }
 
     if let Some(aerogrid) = table.get("aerogrid") {
-        let Some(ag) = aerogrid.as_table() else {
+        let empty = toml::Table::new();
+        let ag = aerogrid.as_table().unwrap_or_else(|| {
             errors.push("aerogrid must be a table".into());
-            return;
-        };
+            &empty
+        });
         if let Some(value) = ag.get("enabled") {
             match value.as_str() {
                 Some(mode @ ("auto" | "always" | "off")) => cfg.aerogrid.enabled = mode.into(),
@@ -830,9 +857,7 @@ fn apply_layer(cfg: &mut AeroCastConfig, table: &toml::map::Map<String, toml::Va
                 });
             }
         }
-        if !parsed.is_empty() {
-            cfg.quicklinks = parsed;
-        }
+        cfg.quicklinks = parsed;
     }
 }
 

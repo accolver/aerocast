@@ -18,7 +18,7 @@ pub enum ExitCode {
 #[derive(Debug, Parser)]
 #[command(name = "aerocast", version, about = "Fast, pluggable, native GPUI command palette & launcher")]
 pub struct Cli {
-    /// Override path to `~/.aerocast.toml`.
+    /// Override the config path for backup import/export. For the daemon use AEROCAST_CONFIG.
     #[arg(long, global = true)]
     pub config: Option<String>,
 
@@ -42,6 +42,7 @@ pub enum CliCommand {
     /// Activate `<plugin-id>:<command-id>` or a configured `hotkey:<chord>`.
     Run {
         stable_key: String,
+        /// Extension command argument (key=value). Repeat for multiple arguments.
         #[arg(long = "arg")]
         args: Vec<String>,
     },
@@ -66,16 +67,26 @@ pub enum CliCommand {
     Doctor,
 }
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum PluginTemplate {
+    /// Executable Python 3 JSON-RPC worker.
+    Stdio,
+    /// JavaScript command using node-compat (alias: ts).
+    #[value(alias = "ts")]
+    Js,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum PluginCliAction {
     List {
         #[arg(long)]
         json: bool,
     },
+    /// Create a runnable plugin in a new directory.
     Init {
         name: String,
-        #[arg(long, default_value = "stdio")]
-        template: String,
+        #[arg(long, value_enum, default_value_t = PluginTemplate::Stdio)]
+        template: PluginTemplate,
     },
     Inspect {
         id: String,
@@ -94,6 +105,11 @@ pub enum PluginCliAction {
     },
     Revoke {
         id: String,
+    },
+    /// Set a manifest password preference using a hidden terminal prompt.
+    SetPassword {
+        id: String,
+        name: String,
     },
     Dev {
         path: String,
@@ -185,6 +201,12 @@ fn parse_arguments_json(raw: Option<String>) -> Result<BTreeMap<String, String>,
     };
     let mut out = BTreeMap::new();
     for (k, v) in obj {
+        if k.starts_with("__") {
+            return Err(DeeplinkError::InvalidJson {
+                param: "arguments",
+                message: "reserved argument name".into(),
+            });
+        }
         let value = match v {
             serde_json::Value::String(s) => s.clone(),
             serde_json::Value::Number(n) => n.to_string(),
@@ -234,7 +256,8 @@ pub fn parse_deeplink(raw: &str) -> Result<ParsedDeeplink, DeeplinkError> {
                 .split('/')
                 .filter(|s| !s.is_empty())
                 .collect();
-            if segments.len() != 2 || !is_valid_segment(segments[0]) || !is_valid_segment(segments[1])
+            if segments.len() != 2 || segments[0].starts_with("builtin.")
+                || !is_valid_segment(segments[0]) || !is_valid_segment(segments[1])
             {
                 return Err(DeeplinkError::InvalidPath(url.path().to_string()));
             }
@@ -302,6 +325,16 @@ pub fn parse_deeplink(raw: &str) -> Result<ParsedDeeplink, DeeplinkError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_reserved_extension_targets_and_internal_arguments() {
+        for link in [
+            "aerocast://extensions/builtin.system/doctor",
+            "aerocast://extensions/ext.demo/run?arguments=%7B%22__launch_context__%22%3A1%7D",
+        ] {
+            assert!(parse_deeplink(link).is_err(), "{link}");
+        }
+    }
 
     #[test]
     fn parses_oauth_callback_and_rejects_bad_scheme() {
@@ -425,6 +458,13 @@ mod tests {
             parse_deeplink("raycast://search?q=hi"),
             Err(DeeplinkError::UnknownHost(_))
         ));
+    }
+
+    #[test]
+    fn password_preference_accepts_only_id_and_name() {
+        let args = ["aerocast", "plugin", "set-password", "ext.demo", "color"];
+        assert!(Cli::try_parse_from(args).is_ok());
+        assert!(Cli::try_parse_from(args.into_iter().chain(["secret"])).is_err());
     }
 
     #[test]

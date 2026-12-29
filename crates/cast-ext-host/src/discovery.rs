@@ -102,10 +102,7 @@ pub fn discover_extensions(dirs: &[PathBuf], profile: OsProfile) -> Vec<Discover
     discovered
 }
 
-fn read_bounded_manifest_file(
-    canon_root: &Path,
-    file_name: &str,
-) -> Option<String> {
+fn read_bounded_manifest_file(canon_root: &Path, file_name: &str) -> Option<String> {
     let candidate = canon_root.join(file_name);
     let meta = fs::symlink_metadata(&candidate).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -127,35 +124,34 @@ fn read_bounded_manifest_file(
 }
 
 fn try_load_extension(canon_root: &Path, profile: OsProfile) -> Option<DiscoveredExtension> {
-    let (manifest, entry_format) = if let Some(toml_src) =
-        read_bounded_manifest_file(canon_root, "plugin.toml")
-    {
-        match PluginManifest::from_toml_str(&toml_src) {
-            Ok(m) => (m, ExtensionFormat::AeroCastToml),
-            Err(err) => {
-                warn!(
-                    dir = %canon_root.display(),
-                    error = %err,
-                    "ignoring invalid plugin.toml"
-                );
-                return None;
+    let (manifest, entry_format) =
+        if let Some(toml_src) = read_bounded_manifest_file(canon_root, "plugin.toml") {
+            match PluginManifest::from_toml_str(&toml_src) {
+                Ok(m) => (m, ExtensionFormat::AeroCastToml),
+                Err(err) => {
+                    warn!(
+                        dir = %canon_root.display(),
+                        error = %err,
+                        "ignoring invalid plugin.toml"
+                    );
+                    return None;
+                }
             }
-        }
-    } else if let Some(pkg_src) = read_bounded_manifest_file(canon_root, "package.json") {
-        match PluginManifest::from_raycast_package_json(&pkg_src) {
-            Ok(m) => (m, ExtensionFormat::RaycastPackage),
-            Err(err) => {
-                warn!(
-                    dir = %canon_root.display(),
-                    error = %err,
-                    "ignoring invalid Raycast package.json"
-                );
-                return None;
+        } else if let Some(pkg_src) = read_bounded_manifest_file(canon_root, "package.json") {
+            match PluginManifest::from_raycast_package_json(&pkg_src) {
+                Ok(m) => (m, ExtensionFormat::RaycastPackage),
+                Err(err) => {
+                    warn!(
+                        dir = %canon_root.display(),
+                        error = %err,
+                        "ignoring invalid Raycast package.json"
+                    );
+                    return None;
+                }
             }
-        }
-    } else {
-        return None;
-    };
+        } else {
+            return None;
+        };
 
     if let Err(err) = manifest.validate_external() {
         warn!(
@@ -277,19 +273,18 @@ impl DiscoveredExtension {
         }
 
         // 2. Standard Raycast & AeroCast command file conventions
-        let mut candidates = vec![
-            format!("src/{command_id}.tsx"),
-            format!("src/{command_id}.ts"),
-            format!("src/{command_id}.jsx"),
-            format!("src/{command_id}.js"),
-            format!("dist/{command_id}.js"),
-            format!("dist/{command_id}.mjs"),
-        ];
-
-        if self.manifest.runtime == PluginRuntimeKind::Stdio {
-            candidates.push(format!("bin/{command_id}"));
-            candidates.push(command_id.to_string());
-        }
+        let candidates = if self.manifest.runtime == PluginRuntimeKind::Stdio {
+            vec![format!("bin/{command_id}"), command_id.to_string()]
+        } else {
+            vec![
+                format!("src/{command_id}.tsx"),
+                format!("src/{command_id}.ts"),
+                format!("src/{command_id}.jsx"),
+                format!("src/{command_id}.js"),
+                format!("dist/{command_id}.js"),
+                format!("dist/{command_id}.mjs"),
+            ]
+        };
 
         for rel in candidates {
             let candidate = canon_root.join(&rel);
@@ -373,7 +368,11 @@ mode = "no-view"
 "#,
         )
         .unwrap();
-        fs::write(toml_dir.join("dist/main.js"), "export default async () => {};").unwrap();
+        fs::write(
+            toml_dir.join("dist/main.js"),
+            "export default async () => {};",
+        )
+        .unwrap();
 
         // Spoofed builtin.* extension (MUST be rejected)
         let evil_dir = root.join("evil-builtin");
@@ -406,13 +405,19 @@ runtime = "stdio"
         let exts = discover_extensions(&[root.to_path_buf()], OsProfile::LinuxWaylandLayerShell);
         assert_eq!(exts.len(), 2);
 
-        let alpha = exts.iter().find(|e| e.manifest.id.as_str() == "ext.alpha").unwrap();
+        let alpha = exts
+            .iter()
+            .find(|e| e.manifest.id.as_str() == "ext.alpha")
+            .unwrap();
         assert_eq!(alpha.entry_format, ExtensionFormat::RaycastPackage);
         let alpha_entry = alpha.resolve_command_entrypoint("search").unwrap();
         assert!(alpha_entry.ends_with("src/search.tsx"));
         assert!(alpha.resolve_command_entrypoint("../escape").is_err());
 
-        let beta = exts.iter().find(|e| e.manifest.id.as_str() == "ext.beta").unwrap();
+        let beta = exts
+            .iter()
+            .find(|e| e.manifest.id.as_str() == "ext.beta")
+            .unwrap();
         assert_eq!(beta.entry_format, ExtensionFormat::AeroCastToml);
         let beta_entry = beta.resolve_command_entrypoint("run").unwrap();
         assert!(beta_entry.ends_with("dist/main.js"));

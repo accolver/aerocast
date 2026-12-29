@@ -1,5 +1,5 @@
 use super::*;
-use cast_platform::{MockPlatformBackend, OsProfile};
+use cast_platform::OsProfile;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 
@@ -11,7 +11,77 @@ fn config(dir: &tempfile::TempDir) -> AeroCastConfig {
 }
 
 fn provider(cfg: &AeroCastConfig) -> Box<dyn BuiltinPlugin> {
-    plugin(cfg, Arc::new(MockPlatformBackend::default()))
+    let root = Path::new(&cfg.extensions.directories[0]).parent().unwrap();
+    plugin_with_database(cfg, root.join("data/store.db"))
+}
+
+#[test]
+fn audit_catalog_id_must_match_manifest() {
+    let files = sample_extension_files("1.0.0", "Hi");
+    let package = Package {
+        id: "different".into(),
+        version: 1,
+        kind: PackageKind::Extension,
+        source: String::new(),
+        blake3: extension_digest(&files),
+        files,
+    };
+    assert!(package.validate_extension().is_err());
+}
+
+#[test]
+fn audit_stdio_and_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir);
+    let catalog = dir.path().join("catalog.json");
+    let files = BTreeMap::from([
+        (
+            "plugin.toml".into(),
+            r#"id = "ext.demo"
+name = "Demo"
+version = "1.0.0"
+runtime = "stdio"
+entrypoint = "bin/run"
+[[commands]]
+id = "hello"
+title = "Hello"
+mode = "view"
+"#
+            .to_owned(),
+        ),
+        ("bin/run".into(), "#!/bin/sh\necho hi\n".into()),
+        ("notes.txt".into(), "```\n## fake".into()),
+    ]);
+    fs::write(
+        &catalog,
+        serde_json::json!([{"id":"demo","version":1,"kind":"extension",
+        "blake3":extension_digest(&files),"files":files}])
+        .to_string(),
+    )
+    .unwrap();
+    cfg.plugin_overrides
+        .entry(ID.into())
+        .or_default()
+        .preferences
+        .insert("catalog".into(), catalog.display().to_string());
+    let store = provider(&cfg);
+    let PluginActionOutcome::PushDetail { markdown, .. } = activate(&*store, "demo") else {
+        panic!()
+    };
+    assert!(matches!(
+        activate(&*store, "install demo"),
+        PluginActionOutcome::ReloadConfig
+    ));
+    let mode = |p: &str| {
+        fs::metadata(dir.path().join("plugins/demo").join(p))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert!(markdown.contains("````\n```\n## fake\n````"));
+    assert_eq!(mode("bin/run"), 0o700);
+    assert_eq!(mode("notes.txt"), 0o600);
 }
 
 fn activate(store: &dyn BuiltinPlugin, query: &str) -> PluginActionOutcome {
@@ -112,6 +182,17 @@ fn lifecycle_requires_review_and_indexes_only_as_a_confirmed_script() {
 #[test]
 fn extension_package_review_install_update_and_remove_lifecycle() {
     let dir = tempfile::tempdir().unwrap();
+    let db = cast_storage::Store::open(&dir.path().join("data/store.db")).unwrap();
+    let id = "ext.hello-ext";
+    let grant = || {
+        db.upsert_ext_grant(id, &[1; 32], 1).unwrap();
+        db.ext_storage_set(id, "theme", "dark", false, 1).unwrap();
+    };
+    let assert_state = |exists: bool| {
+        assert_eq!(db.load_ext_grants().unwrap().contains_key(id), exists);
+        assert_eq!(db.ext_storage_get(id, "theme").unwrap().is_some(), exists);
+    };
+    grant();
     let mut cfg = config(&dir);
     let catalog_path = dir.path().join("ext-catalog.json");
 
@@ -159,14 +240,22 @@ fn extension_package_review_install_update_and_remove_lifecycle() {
     assert!(markdown.contains("package.json"));
     assert!(markdown.contains("src/greet.tsx"));
     assert!(markdown.contains("Hello v1"));
-    assert!(metadata.iter().any(|(k, v)| k == "Kind" && v == "Extension"));
+    assert!(markdown.contains("\n\n### package.json\n"));
+    assert!(
+        metadata
+            .iter()
+            .any(|(k, v)| k == "Kind" && v == "Extension")
+    );
 
     // Confirmed install writes atomically into plugins/<id> with 0o700 dir and 0o600 files.
+    assert_state(true);
     assert!(matches!(
         activate(&*store, "install hello-ext"),
         PluginActionOutcome::ReloadConfig
     ));
     let installed_dir = dir.path().join("plugins/hello-ext");
+    assert_state(false);
+    grant();
     assert!(installed_dir.is_dir());
     assert_eq!(
         fs::metadata(&installed_dir).unwrap().permissions().mode() & 0o777,
@@ -177,7 +266,11 @@ fn extension_package_review_install_update_and_remove_lifecycle() {
         fs::metadata(&installed_tsx).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    assert!(fs::read_to_string(&installed_tsx).unwrap().contains("Hello v1"));
+    assert!(
+        fs::read_to_string(&installed_tsx)
+            .unwrap()
+            .contains("Hello v1")
+    );
 
     // Update to v2 atomically replaces files.
     let files_v2 = sample_extension_files("2.0.0", "Hello v2");
@@ -201,9 +294,14 @@ fn extension_package_review_install_update_and_remove_lifecycle() {
         activate(&*store_v2, "update hello-ext"),
         PluginActionOutcome::ReloadConfig
     ));
-    assert!(fs::read_to_string(&installed_tsx).unwrap().contains("Hello v2"));
+    assert!(
+        fs::read_to_string(&installed_tsx)
+            .unwrap()
+            .contains("Hello v2")
+    );
 
     // Remove works offline via `installed` and returns ReloadConfig.
+    assert_state(true);
     fs::remove_file(&catalog_path).unwrap();
     assert!(matches!(
         activate(&*store_v2, "installed"),
@@ -214,6 +312,53 @@ fn extension_package_review_install_update_and_remove_lifecycle() {
         PluginActionOutcome::ReloadConfig
     ));
     assert!(!installed_dir.exists());
+    assert_state(false);
+}
+
+#[test]
+fn extension_database_error_blocks_install_and_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir);
+    let catalog = dir.path().join("catalog.json");
+    let files = sample_extension_files("1.0.0", "Hello");
+    fs::write(
+        &catalog,
+        serde_json::json!([{
+            "id":"hello-ext", "version":1, "kind":"extension",
+            "blake3":extension_digest(&files), "files":files
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    cfg.plugin_overrides
+        .entry(ID.into())
+        .or_default()
+        .preferences
+        .insert("catalog".into(), catalog.display().to_string());
+    let store = provider(&cfg);
+    let db = dir.path().join("data/store.db");
+    let installed = dir.path().join("plugins/hello-ext");
+    fs::create_dir_all(&db).unwrap();
+    activate(&*store, "hello");
+    assert!(matches!(
+        activate(&*store, "install hello-ext"),
+        PluginActionOutcome::Error(_)
+    ));
+    assert!(!installed.exists());
+    fs::remove_dir(&db).unwrap();
+    activate(&*store, "hello");
+    assert!(matches!(
+        activate(&*store, "install hello-ext"),
+        PluginActionOutcome::ReloadConfig
+    ));
+    assert!(!db.exists());
+    fs::create_dir(&db).unwrap();
+    activate(&*store, "installed");
+    assert!(matches!(
+        activate(&*store, "remove hello-ext"),
+        PluginActionOutcome::Error(_)
+    ));
+    assert!(installed.join("package.json").is_file());
 }
 
 #[test]
@@ -233,7 +378,7 @@ fn extension_rejects_bad_blake3_path_traversal_and_spoofed_manifests() {
         let mut files = sample_extension_files("1.0.0", "Hi");
         files.insert(bad_path.into(), "export {};\n".into());
         let p = Package {
-            id: "bad-ext".into(),
+            id: "hello-ext".into(),
             version: 1,
             blake3: extension_digest(&files),
             kind: PackageKind::Extension,
@@ -249,7 +394,7 @@ fn extension_rejects_bad_blake3_path_traversal_and_spoofed_manifests() {
     // Wrong BLAKE3 digest rejected.
     let files = sample_extension_files("1.0.0", "Hi");
     let bad_hash = Package {
-        id: "bad-hash".into(),
+        id: "hello-ext".into(),
         version: 1,
         blake3: "0".repeat(64),
         kind: PackageKind::Extension,
@@ -293,7 +438,7 @@ fn extension_rejects_bad_blake3_path_traversal_and_spoofed_manifests() {
     let files = sample_extension_files("1.0.0", "Hello");
     let catalog = serde_json::json!([
         {
-            "id": "tamper-ext",
+            "id": "hello-ext",
             "version": 1,
             "kind": "extension",
             "blake3": extension_digest(&files),
@@ -307,17 +452,17 @@ fn extension_rejects_bad_blake3_path_traversal_and_spoofed_manifests() {
         .preferences
         .insert("catalog".into(), catalog_path.display().to_string());
     let store = provider(&cfg);
-    activate(&*store, "tamper-ext");
+    activate(&*store, "hello-ext");
     assert!(matches!(
-        activate(&*store, "install tamper-ext"),
+        activate(&*store, "install hello-ext"),
         PluginActionOutcome::ReloadConfig
     ));
     activate(&*store, "installed");
     // Modify file after review; removal must fail closed.
-    let installed_tsx = dir.path().join("plugins/tamper-ext/src/greet.tsx");
+    let installed_tsx = dir.path().join("plugins/hello-ext/src/greet.tsx");
     fs::write(&installed_tsx, "tampered").unwrap();
     assert!(matches!(
-        activate(&*store, "remove tamper-ext"),
+        activate(&*store, "remove hello-ext"),
         PluginActionOutcome::Error(_)
     ));
     assert_eq!(fs::read_to_string(&installed_tsx).unwrap(), "tampered");

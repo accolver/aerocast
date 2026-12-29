@@ -1053,7 +1053,7 @@ pub(crate) fn parse_free_dictionary_json(bytes: &[u8]) -> Option<Entry> {
     })
 }
 
-fn run_bounded_cmd(
+pub(super) fn run_bounded_cmd(
     mut cmd: Command,
     timeout: Duration,
     cancelled: &dyn Fn() -> bool,
@@ -1162,13 +1162,19 @@ function run(argv) {
     })
 }
 
+fn dict_command(bin: &Path, word: &str) -> Command {
+    let mut cmd = Command::new(bin);
+    // Never fall back to a user-configured or public DICT server.
+    cmd.args(["-h", "127.0.0.1", "-p", "2628", "--", word]);
+    cmd
+}
+
 fn lookup_dict_cli(word: &str, cancelled: &dyn Fn() -> bool) -> Option<Entry> {
     if !is_valid_word(word) {
         return None;
     }
     let bin = find_system_bin("dict")?;
-    let mut cmd = Command::new(bin);
-    cmd.args(["--", word]);
+    let cmd = dict_command(&bin, word);
     let bytes = run_bounded_cmd(cmd, Duration::from_secs(3), cancelled)?;
     let text = String::from_utf8_lossy(&bytes);
     let definition: String = text
@@ -1210,9 +1216,8 @@ fn lookup_online_api(word: &str, cancelled: &dyn Fn() -> bool) -> Option<Entry> 
         "https://api.dictionaryapi.dev/api/v2/entries/en/{}",
         word.to_ascii_lowercase()
     );
-    let mut cmd = Command::new("curl");
+    let mut cmd = curl_command();
     cmd.args([
-        "-q",
         "--silent",
         "--fail",
         "--proto",
@@ -1855,6 +1860,17 @@ mod tests {
             p.execute(&row.stable_key, "copy-definition", &row.payload, None),
             PluginActionOutcome::Error(msg) if msg == "Session locked"
         ));
+    }
+
+    #[test]
+    fn audit_linux_dict_only_uses_loopback() {
+        let cmd = dict_command(Path::new("/usr/bin/dict"), "word");
+        assert!(
+            cmd.get_args()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|args| args == ["-h", "127.0.0.1"])
+        );
     }
 
     #[test]

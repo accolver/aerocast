@@ -46,6 +46,17 @@ impl cast_platform::FileSearchBackend for MacOsBackend {
     }
 }
 
+fn named_application_command(path: &Path, target: &str) -> Result<Command, PlatformError> {
+    cast_platform::validate_open_with_target(target)?;
+    if !path.is_absolute() || path.extension().and_then(|s| s.to_str()) != Some("app") {
+        return Err(PlatformError::Failed("expected an application bundle".into()));
+    }
+    let mut cmd = Command::new("/usr/bin/open");
+    cmd.arg("-a").arg(path).arg("--").arg(target)
+        .stderr(std::process::Stdio::null());
+    Ok(cmd)
+}
+
 impl PlatformBackend for MacOsBackend {
     fn file_search(&self) -> Option<&dyn cast_platform::FileSearchBackend> {
         Some(self)
@@ -69,8 +80,15 @@ impl PlatformBackend for MacOsBackend {
     }
 
     fn capabilities(&self) -> BackendCapabilities {
+        if !cfg!(target_os = "macos") {
+            return BackendCapabilities::empty();
+        }
+        // A foreground sample is not a pasteboard owner. Do not advertise
+        // strict source attribution or filtered text, even with history enabled.
         BackendCapabilities::GLOBAL_HOTKEYS
             | BackendCapabilities::CLIPBOARD_WATCH
+            | BackendCapabilities::CONCEALED_CLIPBOARD_WRITE
+            | BackendCapabilities::CLIPBOARD_ECHO_NONCE
             | BackendCapabilities::SYNTHETIC_PASTE
             | BackendCapabilities::DARK_MODE_TOGGLE
             | BackendCapabilities::FILE_SEARCH
@@ -113,6 +131,10 @@ impl PlatformBackend for MacOsBackend {
         })?)
     }
 
+    fn open_url_or_path_with(&self, target: &str, app: &InstalledApp) -> Result<(), PlatformError> {
+        cast_launch::launch(&mut named_application_command(&app.path, target)?)
+    }
+
     fn open_url_or_path(&self, target: &str) -> Result<(), PlatformError> {
         let expanded = if let Some(rest) = target.strip_prefix("~/") {
             dirs::home_dir()
@@ -135,7 +157,7 @@ impl PlatformBackend for MacOsBackend {
     fn frontmost_app(&self) -> Option<FrontmostApp> {
         #[cfg(target_os = "macos")]
         {
-            macos_native::frontmost_app()
+            macos_native::on_main(macos_native::frontmost_app).flatten()
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -151,7 +173,11 @@ impl PlatformBackend for MacOsBackend {
     ) -> Result<(), PlatformError> {
         #[cfg(target_os = "macos")]
         {
-            macos_native::write_clipboard(text, concealed, _echo_nonce)
+            let text = zeroize::Zeroizing::new(text.to_owned());
+            macos_native::on_main(move || {
+                macos_native::write_clipboard(&text, concealed, _echo_nonce)
+            })
+            .ok_or_else(|| PlatformError::Failed("AppKit main queue unavailable".into()))?
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -443,6 +469,32 @@ mod macos_native {
     use objc2_foundation::NSString;
     use std::ffi::c_void;
 
+    /// Only owned Rust data crosses the queue. A queued operation holds a weak
+    /// reference so a stalled UI cannot retain or later publish pending secrets.
+    pub(super) fn on_main<T: Send + 'static>(
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        use std::sync::{Arc, Mutex, mpsc};
+        if MainThreadMarker::new().is_some() {
+            return Some(job());
+        }
+        let pending = Arc::new(Mutex::new(Some(job)));
+        let weak = Arc::downgrade(&pending);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let block = block2::RcBlock::new(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(pending) = weak.upgrade()
+                    && let Some(job) = pending.lock().ok().and_then(|mut job| job.take())
+                {
+                    let _ = tx.try_send(job());
+                }
+            }));
+        });
+        // SAFETY: the main queue copies the heap block; all captures are Send.
+        unsafe { objc2_foundation::NSOperationQueue::mainQueue().addOperationWithBlock(&block) };
+        rx.recv_timeout(std::time::Duration::from_millis(1500)).ok()
+    }
+
     pub fn session_locked() -> Option<bool> {
         use core_foundation::{
             base::{CFType, TCFType},
@@ -534,6 +586,20 @@ mod macos_native {
 
     pub fn watch_sleep(notify: &mut dyn FnMut(cast_platform::SleepEvent)) {
         use cast_platform::SleepEvent::*;
+        let Some(rx) = on_main(register_sleep_observers) else {
+            notify(Unavailable);
+            return;
+        };
+        notify(Awake);
+        for (sleeping, done) in rx {
+            notify(if sleeping { Preparing } else { Awake });
+            let _ = done.try_send(());
+        }
+        notify(Unavailable);
+    }
+
+    fn register_sleep_observers()
+    -> std::sync::mpsc::Receiver<(bool, std::sync::mpsc::SyncSender<()>)> {
         use objc2_app_kit::{NSWorkspaceDidWakeNotification, NSWorkspaceWillSleepNotification};
         let center = NSWorkspace::sharedWorkspace().notificationCenter();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -558,12 +624,8 @@ mod macos_native {
         // SAFETY: AppKit provides both immutable notification constants.
         let _sleep = observe(unsafe { NSWorkspaceWillSleepNotification }, true);
         let _wake = observe(unsafe { NSWorkspaceDidWakeNotification }, false);
-        notify(Awake);
-        for (sleeping, done) in rx {
-            notify(if sleeping { Preparing } else { Awake });
-            let _ = done.try_send(());
-        }
-        notify(Unavailable);
+        // The notification center retains block observers for the daemon lifetime.
+        rx
     }
 
     /// Extracts searchable text from an already-validated PNG image using macOS Vision (`VNRecognizeTextRequest`).
@@ -689,67 +751,72 @@ mod macos_native {
             watch.status(
                 "NSPasteboard: best-effort frontmost app attribution; background writers cannot be verified",
             );
-            objc2::rc::autoreleasepool(|_| {
-                let pb = NSPasteboard::generalPasteboard();
-                let count = pb.changeCount();
-                let front = frontmost_app().map(|a| (a.pid, a.app_id, a.name));
-                let source_id = front
-                    .as_ref()
-                    .map(|(pid, app_id, _)| (*pid, app_id.clone()));
-                let Some((e, r, n, before)) =
-                    last.replace((policy.epoch, policy.revision, count, source_id.clone()))
-                else {
-                    return;
-                };
-                if e != policy.epoch
-                    || r != policy.revision
-                    || n == count
-                    || before != source_id
-                    || !policy.allows_foreground(
-                        before.as_ref().map(|a| a.1.as_str()),
-                        source_id.as_ref().map(|a| a.1.as_str()),
-                    )
-                {
-                    return;
-                }
-                let Some(types) = pb.types() else { return };
-                let types = types.iter().map(|t| t.to_string()).collect::<Vec<_>>();
-                let Some(mime) = choose(&types) else { return };
-                let Some(data) = pb.dataForType(&NSString::from_str(mime)) else {
-                    return;
-                };
-                if data.length() > policy.cap
-                    || pb.changeCount() != count
-                    || frontmost_app().map(|a| (a.pid, a.app_id)) != source_id
-                {
-                    return;
-                }
-                let source_label = front.as_ref().and_then(|(_, app_id, name)| {
-                    let raw = if !name.trim().is_empty() {
-                        name.trim()
-                    } else {
-                        app_id.trim()
-                    };
-                    if raw.is_empty() {
-                        None
-                    } else {
-                        // Bound source label length on a UTF-8 char boundary to prevent bloat from hostile names.
-                        Some(raw.chars().take(128).collect::<String>())
+            let sample = policy.clone();
+            let Some((next, payload)) = on_main(move || {
+                let policy = sample;
+                let payload = (|| {
+                    let pb = NSPasteboard::generalPasteboard();
+                    let count = pb.changeCount();
+                    let front = frontmost_app().map(|a| (a.pid, a.app_id, a.name));
+                    let source_id = front
+                        .as_ref()
+                        .map(|(pid, app_id, _)| (*pid, app_id.clone()));
+                    let (e, r, n, before) =
+                        last.replace((policy.epoch, policy.revision, count, source_id.clone()))?;
+                    if e != policy.epoch
+                        || r != policy.revision
+                        || n == count
+                        || before != source_id
+                        || !policy.allows_foreground(
+                            before.as_ref().map(|a| a.1.as_str()),
+                            source_id.as_ref().map(|a| a.1.as_str()),
+                        )
+                    {
+                        return None;
                     }
+                    let types = pb.types()?;
+                    let types = types.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+                    let mime = choose(&types)?;
+                    let data = pb.dataForType(&NSString::from_str(mime))?;
+                    if data.length() > policy.cap
+                        || pb.changeCount() != count
+                        || frontmost_app().map(|a| (a.pid, a.app_id)) != source_id
+                    {
+                        return None;
+                    }
+                    let source_label = front.as_ref().and_then(|(_, app_id, name)| {
+                        let raw = if !name.trim().is_empty() {
+                            name.trim()
+                        } else {
+                            app_id.trim()
+                        };
+                        if raw.is_empty() {
+                            None
+                        } else {
+                            // Bound source label length on a UTF-8 char boundary to prevent bloat from hostile names.
+                            Some(raw.chars().take(128).collect::<String>())
+                        }
+                    });
+                    Some((source_label, mime.to_owned(), Zeroizing::new(data.to_vec())))
+                })();
+                (last, payload)
+            }) else {
+                last = None;
+                watch.status("AppKit main queue unavailable");
+                continue;
+            };
+            last = next;
+            if let Some((source_label, mime, bytes)) = payload
+                && let Some(text) = decode_with_ocr(&mime, &bytes, policy.cap, recognize_text_from_png)
+            {
+                // Re-check policy after OCR so a lock or config change drops the capture.
+                let still_valid = watch.policy().is_some_and(|now| {
+                    now.epoch == policy.epoch && now.revision == policy.revision
                 });
-                let bytes = Zeroizing::new(data.to_vec());
-                if let Some(text) =
-                    decode_with_ocr(mime, &bytes, policy.cap, recognize_text_from_png)
-                {
-                    // Re-check policy after OCR to ensure lock/sleep/config changes drop the capture (I4).
-                    let still_valid = watch
-                        .policy()
-                        .is_some_and(|now| now.epoch == policy.epoch && now.revision == policy.revision);
-                    if still_valid {
-                        watch.submit(&policy, source_label, Zeroizing::new(text));
-                    }
+                if still_valid {
+                    watch.submit(&policy, source_label, Zeroizing::new(text));
                 }
-            });
+            }
         }
     }
 
@@ -859,9 +926,9 @@ mod macos_native {
 
     fn install(hotkey_spec: &str, command: bool, callback: Callback) -> Result<(), PlatformError> {
         let Some((keycode, mods)) = capabilities::parse_carbon_hotkey_spec(hotkey_spec)? else {
-            // Double-tap modifier triggers (e.g. `double-shift`) are not Carbon key chords;
-            // skip RegisterEventHotKey gracefully without failing registration.
-            return Ok(());
+            return Err(PlatformError::Unsupported(format!(
+                "Unsupported Carbon hotkey: {hotkey_spec}"
+            )));
         };
 
         let event_type = EventTypeSpec {
@@ -923,6 +990,19 @@ mod macos_native {
 #[cfg(test)]
 mod tests {
     use super::app_aliases;
+
+    #[test]
+    fn named_application_uses_bundle_path_and_terminates_options() {
+        use std::path::Path;
+        let path = Path::new("/Applications/Example Viewer.app");
+        let target = "/tmp/a --args -e";
+        let cmd = super::named_application_command(path, target).unwrap();
+        assert_eq!(cmd.get_program(), "/usr/bin/open");
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-a", path.to_str().unwrap(), "--", target]);
+        assert!(super::named_application_command(Path::new("/bin/sh"), target).is_err());
+        assert!(super::named_application_command(Path::new("-bad.app"), target).is_err());
+        assert!(super::named_application_command(path, "--args").is_err());
+    }
 
     #[test]
     fn app_aliases_matches_case_insensitively_and_returns_empty_for_unknown() {

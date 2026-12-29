@@ -58,6 +58,15 @@ test("only granted sources and normal web tabs; no URL in responses", async () =
   await assert.rejects(handle({ ...rows[0], op: "switch" }));
 });
 
+test("a handle can only be claimed once even by concurrent requests", async () => {
+  const { handle, search, calls } = companion("tabs");
+  const { rows } = await search("tabs");
+  const request = { ...rows[0], op: "switch" };
+  const attempts = await Promise.allSettled([handle(request), handle(request)]);
+  assert.equal(attempts.filter(r => r.status === "fulfilled").length, 1);
+  assert.equal(calls.length, 2);
+});
+
 test("reject stale tab after navigation", async () => {
   const { search, handle, tab, calls } = companion("tabs");
   const { rows } = await search("tabs");
@@ -117,7 +126,12 @@ test("connects on startup and reconnects with bounded exponential backoff", asyn
   const event = { addListener() {} };
   const ports = [];
   const timers = [];
+  let alarm, wake;
   const browser = {
+    alarms: {
+      create(name) { alarm = name; },
+      onAlarm: { addListener(fn) { wake = fn; } },
+    },
     runtime: {
       onMessage: event,
       onStartup: event,
@@ -164,4 +178,9 @@ test("connects on startup and reconnects with bounded exponential backoff", asyn
   ports.at(-1).triggerMessage({ op: "unknown" });
   ports.at(-1).triggerDisconnect();
   assert.equal(timers.pop().delay, 1000);
+  assert.ok(alarm);
+  wake({ name: alarm });
+  assert.equal(ports.length, 2 + expectedDelays.length);
+  wake({ name: alarm });
+  assert.equal(ports.length, 2 + expectedDelays.length);
 });

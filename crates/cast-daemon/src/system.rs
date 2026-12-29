@@ -8,6 +8,7 @@ use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ReloadTicket {
+    favorites_saved: u64,
     epoch: u64,
     revision: u64,
 }
@@ -15,6 +16,7 @@ pub(crate) struct ReloadTicket {
 impl BrainSender {
     pub(crate) fn reload_ticket(&self) -> ReloadTicket {
         ReloadTicket {
+            favorites_saved: self.favorites_saved.load(Ordering::Acquire),
             epoch: self.epoch(),
             revision: self.revision.load(Ordering::Acquire),
         }
@@ -62,6 +64,7 @@ impl BrainSender {
 }
 
 impl BrainHost {
+    #[cfg(test)]
     pub(super) fn commit_reload(
         &mut self,
         ticket: ReloadTicket,
@@ -73,6 +76,8 @@ impl BrainHost {
         self.commit_reload_staged(
             ticket,
             StagedCatalog {
+                extension_files: None,
+                favorites: None,
                 state: staged,
                 plugins,
                 discovered: Vec::new(),
@@ -88,10 +93,12 @@ impl BrainHost {
     ) -> IpcResponse {
         if self.state.is_locked()
             || self.state.lock_epoch() != ticket.epoch
+            || self.sender.favorites_pending.load(Ordering::Acquire) != 0
             || self.sender.reload_ticket() != ticket
         {
             return error("stale_reload", "Session or config changed");
         }
+        #[cfg(not(target_os = "linux"))]
         if cast_platform::hotkey::canonical(&staged.state.config().general.hotkey).ok()
             != cast_platform::hotkey::canonical(&self.state.config().general.hotkey).ok()
         {
@@ -101,10 +108,14 @@ impl BrainHost {
         self.workers.extensions.terminate_all();
         self.workers.expander.clear();
         self.reset_scripts();
+        if let Some(keys) = staged.favorites {
+            self.state.set_favorites(keys);
+        }
         self.state
             .install_catalog(staged.state, self.now_monotonic(), self.now_wall());
         self.plugins = staged.plugins;
         self.workers.extensions.set_discovered(staged.discovered);
+        self.watch_extensions(staged.extension_files);
         self.workers.extensions.update_policy(self.state.config());
         self.workers.expander.reload(
             self.state.config(),
@@ -114,6 +125,8 @@ impl BrainHost {
         self.apply_theme();
         #[cfg(target_os = "macos")]
         crate::hotkeys::mac::refresh(&self.state);
+        #[cfg(target_os = "linux")]
+        crate::hotkeys::linux::refresh(&self.state);
         self.init_history();
         self.state
             .show_toast(ToastStyle::Success, "Config reloaded", None);
@@ -125,13 +138,13 @@ impl BrainHost {
     }
 
     pub(crate) fn reload_catalog_inline(&mut self) -> Result<(), String> {
+        let ticket = self.sender.reload_ticket();
         let staged = stage(
             self.state.config().clone(),
             &self.backend,
             &self.store,
             CatalogLoad::Reload,
         )?;
-        let ticket = self.sender.reload_ticket();
         match self.commit_reload_staged(ticket, staged) {
             IpcResponse::Ok { .. } => Ok(()),
             IpcResponse::Error { message, .. } => Err(message),

@@ -424,9 +424,8 @@ fn fetch_feed_ics(raw_url: &str, cancelled: &dyn Fn() -> bool) -> Result<String,
         return Err("Cancelled".into());
     }
     let url = validate_feed_url(raw_url)?;
-    let mut cmd = Command::new("curl");
+    let mut cmd = curl_command();
     cmd.args([
-        "-q",
         "--silent",
         "--fail",
         "--proto",
@@ -588,11 +587,19 @@ fn fetch_eventkit_events(
     }
     let now_ms = now.as_millisecond().to_string();
     let until_ms = until.as_millisecond().to_string();
-    let mut cmd = Command::new("osascript");
-    cmd.args(["-l", "JavaScript", "-e", EVENTKIT_JXA, "--", &now_ms, &until_ms])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped());
+    let mut cmd = Command::new("/usr/bin/osascript");
+    cmd.args([
+        "-l",
+        "JavaScript",
+        "-e",
+        EVENTKIT_JXA,
+        "--",
+        &now_ms,
+        &until_ms,
+    ])
+    .stdin(Stdio::null())
+    .stderr(Stdio::null())
+    .stdout(Stdio::piped());
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
@@ -792,11 +799,24 @@ impl BuiltinPlugin for Calendar {
             ],
         );
         manifest.capabilities.clipboard_write = true;
+        if self.eventkit_active() {
+            manifest.capabilities.exec_binaries.push("osascript".into());
+        }
+        if !self.feeds.is_empty() {
+            manifest.capabilities.exec_binaries.push("curl".into());
+        }
         manifest.capabilities.filesystem_read = self
             .sources
             .iter()
             .map(|p| p.display().to_string())
             .collect();
+        if let Ok(target) = self.target_write_path() {
+            let path = target.display().to_string();
+            if self.sources.is_empty() {
+                manifest.capabilities.filesystem_read.push(path.clone());
+            }
+            manifest.capabilities.filesystem_write.push(path);
+        }
         manifest.capabilities.network_domains = self
             .feeds
             .iter()
@@ -938,19 +958,18 @@ struct ValidatedEventForm<'a> {
 
 fn parse_event_time_field(raw: &str) -> Result<Option<Time>, ()> {
     let s = raw.trim();
-    if s.eq_ignore_ascii_case("all-day") {
+    if s.eq_ignore_ascii_case("all-day") || s.eq_ignore_ascii_case("all day") {
         return Ok(None);
     }
     if !s.is_ascii() {
         return Err(());
     }
-    if s.len() == 5 {
-        if let Some(t) = Time::strptime("%H:%M", s)
+    if s.len() == 5
+        && let Some(t) = Time::strptime("%H:%M", s)
             .ok()
             .filter(|t| t.strftime("%H:%M").to_string() == s)
-        {
-            return Ok(Some(t));
-        }
+    {
+        return Ok(Some(t));
     }
     if (6..=8).contains(&s.len()) {
         let suffix = &s[s.len() - 2..];
@@ -1233,7 +1252,20 @@ impl Calendar {
             return Ok(vec![]);
         }
         let ek_active = self.eventkit_active();
-        if self.sources.is_empty() && self.feeds.is_empty() && !ek_active {
+        // The first creation may happen after startup. Don't require a local
+        // file to exist for feed-only or EventKit-only configurations.
+        let default_file = self
+            .sources
+            .is_empty()
+            .then(default_calendar_file)
+            .and_then(Result::ok)
+            .filter(|p| p.symlink_metadata().is_ok());
+        let sources = if self.sources.is_empty() {
+            default_file.as_slice()
+        } else {
+            self.sources.as_slice()
+        };
+        if sources.is_empty() && self.feeds.is_empty() && !ek_active {
             return Err("Configure calendar.sources, calendar.feeds, or plugins.\"builtin.calendar\".preferences.sources in ~/.aerocast.toml".into());
         }
         if self.sources.len() + self.feeds.len() > 16 {
@@ -1256,7 +1288,7 @@ impl Calendar {
         let mut budget = 1_000_000;
         let mut source_batches: Vec<Arc<Vec<ics::Event>>> = Vec::new();
 
-        for (index, path) in self.sources.iter().enumerate() {
+        for (index, path) in sources.iter().enumerate() {
             if self.backend.is_session_locked() {
                 self.clear_session();
                 return Ok(vec![]);
@@ -1355,7 +1387,7 @@ impl Calendar {
                 Ok(events) => source_batches.push(events),
                 Err(err) => {
                     if self.eventkit == EventKitMode::Always
-                        || (self.sources.is_empty() && self.feeds.is_empty())
+                        || (sources.is_empty() && self.feeds.is_empty())
                     {
                         return Err(err);
                     }

@@ -14,6 +14,7 @@ use cast_platform::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+#[cfg(target_os = "linux")]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -21,7 +22,12 @@ use std::process::{Command, Stdio};
 pub mod capabilities;
 
 #[cfg(target_os = "linux")]
+pub mod desktop;
+
+#[cfg(target_os = "linux")]
 mod clipboard;
+#[cfg(target_os = "linux")]
+mod frontmost;
 
 use cast_launch::launch;
 
@@ -145,7 +151,7 @@ impl LinuxBackend {
         let is_bazzite = os_pretty_name.to_ascii_lowercase().contains("bazzite")
             || os_release.to_ascii_lowercase().contains("bazzite");
 
-        let has_wl_copy = find_in_path("wl-copy").is_some();
+        let has_wl_copy = capabilities::find_fixed_tool("wl-copy").is_some();
         let has_xdg_open = find_in_path("xdg-open").is_some() || find_in_path("gio").is_some();
 
         let desktop_lower = desktop.to_ascii_lowercase();
@@ -192,6 +198,19 @@ impl cast_platform::FileSearchBackend for LinuxBackend {
     }
 }
 
+fn named_application_command(path: &Path, target: &str) -> Result<Command, PlatformError> {
+    cast_platform::validate_open_with_target(target)?;
+    if !path.is_absolute() || path.extension().and_then(|s| s.to_str()) != Some("desktop") {
+        return Err(PlatformError::Failed("expected a desktop entry".into()));
+    }
+    // GIO handles desktop field codes and Flatpak forwarding. Never interpolate
+    // the target into Exec= or use the supplied app name as a program.
+    let mut cmd = Command::new("/usr/bin/gio");
+    cmd.arg("launch").arg(path).arg(target)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    Ok(cmd)
+}
+
 impl PlatformBackend for LinuxBackend {
     fn file_search(&self) -> Option<&dyn cast_platform::FileSearchBackend> {
         Some(self)
@@ -211,17 +230,24 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn capabilities(&self) -> BackendCapabilities {
-        let mut caps = match self.profile {
-            OsProfile::LinuxWaylandLayerShell => {
-                BackendCapabilities::LAYER_SHELL | BackendCapabilities::FILE_SEARCH
-            }
-            OsProfile::LinuxWaylandGnome | OsProfile::LinuxX11 => BackendCapabilities::FILE_SEARCH,
-            _ => BackendCapabilities::empty(),
-        };
-        if capabilities::has_synthetic_paste_tool(self.profile) {
-            caps |= BackendCapabilities::SYNTHETIC_PASTE;
+        if !cfg!(target_os = "linux") {
+            return BackendCapabilities::empty();
         }
-        caps
+        match self.profile {
+            OsProfile::LinuxWaylandLayerShell => {
+                BackendCapabilities::LAYER_SHELL
+                    | BackendCapabilities::FILE_SEARCH
+                    | BackendCapabilities::CLIPBOARD_WATCH
+            }
+            OsProfile::LinuxWaylandGnome => BackendCapabilities::FILE_SEARCH,
+            OsProfile::LinuxX11 => {
+                BackendCapabilities::FILE_SEARCH
+                    | BackendCapabilities::CLIPBOARD_WATCH
+                    | BackendCapabilities::CLIPBOARD_SOURCE_APP
+                    | BackendCapabilities::FILTERED_CLIPBOARD_TEXT
+            }
+            _ => BackendCapabilities::empty(),
+        }
     }
 
     fn discover_apps(&self) -> Result<Vec<InstalledApp>, PlatformError> {
@@ -274,6 +300,10 @@ impl PlatformBackend for LinuxBackend {
         launch(&mut cmd)
     }
 
+    fn open_url_or_path_with(&self, target: &str, app: &InstalledApp) -> Result<(), PlatformError> {
+        launch(&mut named_application_command(&app.path, target)?)
+    }
+
     fn open_url_or_path(&self, target: &str) -> Result<(), PlatformError> {
         let trimmed = target.trim();
         if trimmed.is_empty() {
@@ -312,8 +342,10 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn frontmost_app(&self) -> Option<FrontmostApp> {
-        // Active-window attribution via KWin/wlr/GNOME-bridge lands in full v0.3.0;
-        // prototype returns None cleanly.
+        #[cfg(target_os = "linux")]
+        if self.profile == OsProfile::LinuxX11 {
+            return frontmost::query();
+        }
         None
     }
 
@@ -334,6 +366,7 @@ impl PlatformBackend for LinuxBackend {
         concealed: bool,
         _echo_nonce: [u8; 16],
     ) -> Result<(), PlatformError> {
+        // Single-target helpers cannot attach concealment or self-echo metadata.
         if concealed {
             return Err(PlatformError::Unsupported(
                 "concealed clipboard unavailable".into(),
@@ -352,7 +385,7 @@ impl PlatformBackend for LinuxBackend {
         );
 
         if is_wayland {
-            if let Some(wl_copy) = find_in_path("wl-copy") {
+            if let Some(wl_copy) = capabilities::find_fixed_tool("wl-copy") {
                 return pipe_to_clipboard_helper(&wl_copy, &["--type", mime], bytes);
             }
             return Err(PlatformError::Unsupported(
@@ -360,7 +393,7 @@ impl PlatformBackend for LinuxBackend {
             ));
         }
 
-        if let Some(xclip) = find_in_path("xclip") {
+        if let Some(xclip) = capabilities::find_fixed_tool("xclip") {
             let target = if png.is_some() {
                 "image/png"
             } else {
@@ -373,7 +406,7 @@ impl PlatformBackend for LinuxBackend {
             );
         }
         if png.is_none()
-            && let Some(xsel) = find_in_path("xsel")
+            && let Some(xsel) = capabilities::find_fixed_tool("xsel")
         {
             return pipe_to_clipboard_helper(&xsel, &["--clipboard", "--input"], bytes);
         }
@@ -385,26 +418,14 @@ impl PlatformBackend for LinuxBackend {
 
     fn paste_to_origin_app(
         &self,
-        expected: &FrontmostApp,
+        _expected: &FrontmostApp,
         text: &str,
         echo_nonce: [u8; 16],
     ) -> Result<PasteOutcome, PlatformError> {
         self.write_clipboard(text, false, echo_nonce)?;
-        #[cfg(target_os = "linux")]
-        {
-            Ok(capabilities::native::synthetic_paste(
-                self.profile,
-                self.frontmost_app(),
-                expected,
-            ))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = expected;
-            Ok(PasteOutcome::FallbackCopiedOnly {
-                reason: "Copied — press Ctrl+V".into(),
-            })
-        }
+        Ok(PasteOutcome::FallbackCopiedOnly {
+            reason: "Cannot verify the foreground app — copied, press Ctrl+V".into(),
+        })
     }
 
     fn selected_text(&self) -> Result<String, PlatformError> {
@@ -613,7 +634,19 @@ fn resume_cannot_rebind_to_another_desktop() {
     pin_session(&pin, "c1".into()).unwrap();
 }
 
+#[cfg(not(target_os = "linux"))]
+fn pipe_to_clipboard_helper(_: &Path, _: &[&str], _: &[u8]) -> Result<(), PlatformError> {
+    Err(PlatformError::Unsupported(
+        "Linux clipboard unavailable".into(),
+    ))
+}
+
+#[cfg(target_os = "linux")]
 fn pipe_to_clipboard_helper(bin: &Path, args: &[&str], text: &[u8]) -> Result<(), PlatformError> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    use std::io::{Error, ErrorKind};
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_millis(1500);
     let mut child = Command::new(bin)
         .args(args)
         .stdin(Stdio::piped())
@@ -622,14 +655,43 @@ fn pipe_to_clipboard_helper(bin: &Path, args: &[&str], text: &[u8]) -> Result<()
         .spawn()
         .map_err(|e| PlatformError::Failed(format!("failed to spawn {}: {e}", bin.display())))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(text)
-            .map_err(|e| PlatformError::Failed(format!("clipboard write failed: {e}")))?;
-    }
-    let status = child
-        .wait()
-        .map_err(|e| PlatformError::Failed(format!("clipboard helper wait failed: {e}")))?;
+    let result = (|| -> std::io::Result<_> {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::other("no clipboard pipe"))?;
+        fcntl_setfl(&stdin, fcntl_getfl(&stdin)? | OFlags::NONBLOCK)?;
+        let mut remaining = text;
+        while !remaining.is_empty() {
+            if Instant::now() >= deadline {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            match stdin.write(remaining) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(n) => remaining = &remaining[n..],
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2))
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        drop(stdin);
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    })();
+    let status = result.map_err(|e| {
+        let _ = child.kill();
+        let _ = child.wait();
+        PlatformError::Failed(format!("clipboard helper failed: {e}"))
+    })?;
     if !status.success() {
         return Err(PlatformError::Failed(format!(
             "{} exited with status {}",
@@ -1203,6 +1265,57 @@ fn parse_os_release_field(content: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_application_passes_desktop_and_target_as_separate_arguments() {
+        let path = Path::new("/usr/share/applications/Example Viewer.desktop");
+        let target = "https://example.org/?x=1&next=--help";
+        let cmd = named_application_command(path, target).unwrap();
+        assert_eq!(cmd.get_program(), "/usr/bin/gio");
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["launch", path.to_str().unwrap(), target]);
+        assert!(named_application_command(Path::new("/bin/sh"), target).is_err());
+        assert!(named_application_command(Path::new("-bad.desktop"), target).is_err());
+        assert!(named_application_command(path, "--help").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clipboard_helper_bounds_stalled_input_and_exit() {
+        for bytes in [vec![], vec![0; 1024 * 1024]] {
+            let start = std::time::Instant::now();
+            let result = pipe_to_clipboard_helper(Path::new("/bin/sleep"), &["3"], &bytes);
+            assert!(result.is_err());
+            assert!(start.elapsed().as_secs() < 3);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn x11_reports_watch_without_unverified_paste() {
+        let caps = LinuxBackend::with_profile(OsProfile::LinuxX11).capabilities();
+        assert!(caps.contains(BackendCapabilities::CLIPBOARD_WATCH));
+        for profile in [
+            OsProfile::LinuxX11,
+            OsProfile::LinuxWaylandGnome,
+            OsProfile::LinuxWaylandLayerShell,
+        ] {
+            let backend = LinuxBackend::with_profile(profile);
+            let caps = backend.capabilities();
+            assert!(!caps.intersects(
+                BackendCapabilities::SYNTHETIC_PASTE
+                    | BackendCapabilities::CONCEALED_CLIPBOARD_WRITE
+                    | BackendCapabilities::CLIPBOARD_ECHO_NONCE
+            ));
+            assert_eq!(
+                caps.contains(BackendCapabilities::FILTERED_CLIPBOARD_TEXT),
+                profile == OsProfile::LinuxX11
+            );
+            assert!(matches!(
+                backend.write_clipboard("private", true, [7; 16]),
+                Err(PlatformError::Unsupported(_))
+            ));
+        }
+    }
 
     #[test]
     fn detects_bazzite_kde_gnome_and_x11_profiles() {

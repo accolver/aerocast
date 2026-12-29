@@ -19,50 +19,39 @@ use pending::Queue;
 use pending::QUEUE_BYTES;
 
 struct Keychain(bool);
+// Both database connections can be the first to provision the same master key.
+static KEY_INIT: Mutex<()> = Mutex::new(());
+
+pub(crate) fn unlock_secrets(db: &mut Store, epoch: u64, sender: &BrainSender) -> Result<(), String> {
+    let _guard = KEY_INIT.lock().unwrap();
+    if epoch % 2 != 0 || sender.epoch() != epoch {
+        return Err("session changed".into());
+    }
+    if db.key_state() != KeyStateKind::Unlocked {
+        db.unlock_with_keychain(&Keychain(!cfg!(test)), wall());
+    }
+    if sender.epoch() != epoch {
+        db.lock_and_zeroize(KeyStateKind::Locked);
+        return Err("session changed".into());
+    }
+    if db.key_state() != KeyStateKind::Unlocked {
+        return Err("extension keychain unavailable".into());
+    }
+    Ok(())
+}
 impl KeychainBackend for Keychain {
     fn get_master_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, KeychainError> {
         if !self.0 {
             return Ok(None);
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            match entry()?.get_secret() {
-                Ok(key) => {
-                    let key = Zeroizing::new(key);
-                    let mut out = Zeroizing::new([0; 32]);
-                    if key.len() != 32 {
-                        return Err(KeychainError::AccessDenied);
-                    }
-                    out.copy_from_slice(&key);
-                    Ok(Some(out))
-                }
-                Err(keyring::Error::NoEntry) => Ok(None),
-                Err(keyring::Error::NoStorageAccess(_)) => Err(KeychainError::AccessDenied),
-                Err(_) => Err(KeychainError::Unavailable),
-            }
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        Err(KeychainError::Unavailable)
+        cast_storage::SystemKeychain.get_master_key()
     }
     fn store_master_key(&self, key: &Zeroizing<[u8; 32]>) -> Result<(), KeychainError> {
         if !self.0 {
             return Ok(());
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            entry()?
-                .set_secret(&key[..])
-                .map_err(|_| KeychainError::AccessDenied)?;
-            if self.get_master_key()?.as_ref() == Some(key) {
-                return Ok(());
-            }
-        }
-        Err(KeychainError::AccessDenied)
+        cast_storage::SystemKeychain.store_master_key(key)
     }
-}
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn entry() -> Result<keyring::Entry, KeychainError> {
-    keyring::Entry::new("io.aerocast.master.v1", "store").map_err(|_| KeychainError::Unavailable)
 }
 
 struct Session {
@@ -93,7 +82,10 @@ impl Session {
         let mut persistent = disk.then(|| Store::open(&store_path()).ok()).flatten();
         let state = persistent
             .as_mut()
-            .map(|db| db.unlock_with_keychain(&Keychain(true), now));
+            .map(|db| {
+                let _guard = KEY_INIT.lock().unwrap();
+                db.unlock_with_keychain(&Keychain(true), now)
+            });
         if cancelled() {
             return None;
         }

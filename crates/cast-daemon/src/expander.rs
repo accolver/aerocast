@@ -33,6 +33,14 @@ pub struct AutoExpander {
 }
 
 impl AutoExpander {
+    pub fn launcher_match(&self, query: &str, origin: Option<&FrontmostApp>) -> Option<String> {
+        if !self.enabled || self.is_app_excluded(origin?) {
+            return None;
+        }
+        let keyword = query.strip_suffix(' ')?;
+        self.entries.iter().find(|(key, _)| key == keyword).map(|(_, body)| body.clone())
+    }
+
     /// Creates a disabled expander with no entries.
     pub fn disabled() -> Self {
         Self {

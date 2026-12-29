@@ -47,6 +47,8 @@ pub enum StorageError {
     CheckpointBusy(i64),
     #[error("invalid padded payload")]
     InvalidPadding,
+    #[error("reserved extension preference key")]
+    ReservedPreference,
     #[error("invalid backup bundle: {0}")]
     InvalidBundle(String),
 }
@@ -96,7 +98,7 @@ impl Drop for DerivedKeys {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct ClipboardPayloadRecord {
     pub payload: String,
     pub preview_4kb: String,
@@ -104,7 +106,13 @@ pub struct ClipboardPayloadRecord {
     pub exact_byte_len: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, ZeroizeOnDrop)]
+impl std::fmt::Debug for ClipboardPayloadRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClipboardPayloadRecord").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, ZeroizeOnDrop)]
 pub struct StoredClipboardPreview {
     pub characters: usize,
     pub words: usize,
@@ -117,37 +125,96 @@ pub struct StoredClipboardPreview {
     pub pinned: bool,
 }
 
+impl std::fmt::Debug for StoredClipboardPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredClipboardPreview").finish_non_exhaustive()
+    }
+}
+
 pub mod bundle;
+#[cfg(feature = "system-keychain")]
+mod keychain;
+#[cfg(feature = "system-keychain")]
+pub use keychain::SystemKeychain;
+
+/// Host-only namespace. Never expose these entries through guest LocalStorage.
+pub fn preference_key(name: &str) -> String {
+    format!("__preference__:{name}")
+}
+
+fn check_guest_key(key: &str) -> Result<(), StorageError> {
+    if key.starts_with("__preference__:") {
+        return Err(StorageError::ReservedPreference);
+    }
+    Ok(())
+}
 mod clipboard;
 pub use clipboard::{classify_clipboard_text, ClipboardItemKind, ClipboardLimits};
 
 pub struct Store {
     conn: Connection,
+    path: Option<std::path::PathBuf>,
     key_state: KeyStateKind,
     keys: Option<DerivedKeys>,
 }
 
+#[cfg(unix)]
+fn secure_database_files(path: &Path) -> std::io::Result<()> {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        let metadata = match fs::symlink_metadata(&name) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        if !metadata.is_file()
+            || metadata.nlink() != 1
+            || metadata.uid() != rustix::process::getuid().as_raw()
+        {
+            return Err(std::io::Error::other("unsafe database or SQLite sidecar"));
+        }
+        fs::set_permissions(name, Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self, StorageError> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let meta = parent.symlink_metadata()?;
+                if !meta.is_dir() || meta.uid() != rustix::process::getuid().as_raw() {
+                    return Err(std::io::Error::other("unsafe database directory").into());
+                }
+                if parent != Path::new(".") {
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+                }
             }
         }
+        #[cfg(unix)]
+        secure_database_files(path)?;
         let conn = Connection::open(path)?;
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        }
-        Self::initialize(conn)
+        secure_database_files(path)?;
+        let mut db = Self::initialize(conn)?;
+        db.path = Some(path.to_owned());
+        #[cfg(unix)]
+        secure_database_files(path)?;
+        Ok(db)
     }
 
     pub fn memory() -> Result<Self, StorageError> {
         Self::initialize(Connection::open_in_memory()?)
+    }
+
+    /// Disk-backed stores can be reopened off-thread for interactive keychain work.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     fn initialize(conn: Connection) -> Result<Self, StorageError> {
@@ -207,6 +274,7 @@ impl Store {
         )?;
         Ok(Self {
             conn,
+            path: None,
             key_state: KeyStateKind::Locked,
             keys: None,
         })
@@ -265,6 +333,31 @@ impl Store {
         match (canary_row, keychain.get_master_key()) {
             // First-Time Init: no canary, no encrypted rows (clipboard OR ext secrets), no keychain key
             (None, Ok(None)) if total_encrypted_rows == 0 => {
+                // Serialize CLI/daemon provisioning without holding a SQLite
+                // writer lock across a potentially interactive keychain prompt.
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                let _provision_lock = if let Some(path) = self.path() {
+                    use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
+                    let lock = open(
+                        path.with_extension("key-init"),
+                        OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+                        Mode::RUSR | Mode::WUSR,
+                    ).and_then(|fd| {
+                        flock(&fd, FlockOperation::NonBlockingLockExclusive)?;
+                        Ok(fd)
+                    });
+                    let Ok(lock) = lock else {
+                        self.lock_and_zeroize(KeyStateKind::Locked);
+                        return self.key_state;
+                    };
+                    Some(lock)
+                } else {
+                    None
+                };
+                if !matches!(keychain.get_master_key(), Ok(None)) {
+                    self.lock_and_zeroize(KeyStateKind::Locked);
+                    return self.key_state;
+                }
                 let Ok(m) = random_bytes_32() else {
                     self.lock_and_zeroize(KeyStateKind::IoError);
                     return self.key_state;
@@ -389,15 +482,17 @@ impl Store {
     }
 
     fn verify_sample_encrypted_row(&self, keys: &DerivedKeys) -> bool {
-        let clip_sample: Option<(Vec<u8>, i32, Vec<u8>, Vec<u8>)> = self
+        let clip_sample: rusqlite::Result<Option<(Vec<u8>, i32, Vec<u8>, Vec<u8>)>> = self
             .conn
             .query_row(
                 "SELECT item_uid, kind, nonce, ciphertext FROM clipboard_items LIMIT 1",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
-            .optional()
-            .unwrap_or(None);
+            .optional();
+        let Ok(clip_sample) = clip_sample else {
+            return false;
+        };
         if let Some((uid, kind, nonce, ct)) = clip_sample {
             let aad = len_prefixed_aad(&[
                 b"clipboard",
@@ -425,7 +520,9 @@ impl Store {
             ]);
             return decrypt_padded(&keys.ext_secret_key, &nonce, &ct, &aad).is_ok();
         }
-        true
+        // Called only when encrypted rows exist. No readable sample means
+        // the key is unverified and a replacement canary must not be written.
+        false
     }
 
     fn require_keys(&self) -> Result<&DerivedKeys, StorageError> {
@@ -698,6 +795,11 @@ impl Store {
         Ok(())
     }
 
+    /// Check presence without prompting for the master key for unset preferences.
+    pub fn has_ext_secret(&self, ext_id: &str, key: &str) -> Result<bool, StorageError> {
+        Ok(self.ext_entry_secret(ext_id, key)? == Some(true))
+    }
+
     pub fn get_ext_secret(
         &self,
         ext_id: &str,
@@ -722,21 +824,36 @@ impl Store {
             storage_key.as_bytes(),
             &SCHEMA_VERSION.to_le_bytes(),
         ]);
-        Ok(Some(decrypt_padded(&keys.ext_secret_key, &nonce, &ct, &aad)?))
+        Ok(Some(decrypt_padded(
+            &keys.ext_secret_key,
+            &nonce,
+            &ct,
+            &aad,
+        )?))
     }
 
     pub fn load_favorites(&self) -> Result<Vec<String>, StorageError> {
-        let mut query = self.conn.prepare("SELECT stable_key FROM favorites ORDER BY position")?;
-        Ok(query.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?)
+        let mut query = self
+            .conn
+            .prepare("SELECT stable_key FROM favorites ORDER BY position")?;
+        Ok(query
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?)
     }
 
     pub fn save_favorites(&mut self, keys: &[String]) -> Result<(), StorageError> {
         let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM favorites", [])?;
+        let deleted = tx.execute("DELETE FROM favorites", [])?;
         for (position, key) in keys.iter().enumerate() {
-            tx.execute("INSERT INTO favorites (position, stable_key) VALUES (?1, ?2)", params![position, key])?;
+            tx.execute(
+                "INSERT INTO favorites (position, stable_key) VALUES (?1, ?2)",
+                params![position, key],
+            )?;
         }
         tx.commit()?;
+        if deleted > 0 {
+            self.checkpoint_truncate()?;
+        }
         Ok(())
     }
 
@@ -816,16 +933,23 @@ impl Store {
     pub fn revoke_ext_grant(&self, ext_id: &str) -> Result<(), StorageError> {
         self.conn
             .execute("DELETE FROM ext_grants WHERE ext_id = ?1", params![ext_id])?;
-        Ok(())
+        self.checkpoint_truncate()
+    }
+
+    /// Administrative uninstall/reinstall: atomically discard approval and all
+    /// data, including OAuth credentials. Never expose this as LocalStorage.clear.
+    pub fn forget_extension(&self, ext_id: &str) -> Result<(), StorageError> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM ext_grants WHERE ext_id = ?1", [ext_id])?;
+        tx.execute("DELETE FROM ext_local_storage WHERE ext_id = ?1", [ext_id])?;
+        tx.commit()?;
+        self.checkpoint_truncate()
     }
 
     /// Reads an extension local storage entry. Decrypts with `ext_secret_key` and
     /// length-prefixed AAD `(ext_id, key)` when `is_secret == 1` (requiring unlocked storage).
-    pub fn ext_storage_get(
-        &self,
-        ext_id: &str,
-        key: &str,
-    ) -> Result<Option<String>, StorageError> {
+    pub fn ext_storage_get(&self, ext_id: &str, key: &str) -> Result<Option<String>, StorageError> {
+        check_guest_key(key)?;
         let row: Option<(i32, Option<Vec<u8>>, Vec<u8>)> = self
             .conn
             .query_row(
@@ -848,7 +972,9 @@ impl Store {
                 &SCHEMA_VERSION.to_le_bytes(),
             ]);
             let pt = decrypt_padded(&keys.ext_secret_key, &nonce, &value, &aad)?;
-            let text = String::from_utf8(pt.to_vec()).map_err(|_| StorageError::InvalidPadding)?;
+            let text = std::str::from_utf8(&pt)
+                .map_err(|_| StorageError::InvalidPadding)?
+                .to_owned();
             Ok(Some(text))
         } else {
             let text = String::from_utf8(value).map_err(|_| StorageError::InvalidPadding)?;
@@ -866,22 +992,12 @@ impl Store {
         is_secret: bool,
         epoch_secs: i64,
     ) -> Result<(), StorageError> {
-        if is_secret {
-            let keys = self.require_keys()?;
-            let nonce = random_nonce()?;
-            let aad = len_prefixed_aad(&[
-                b"ext_secret",
-                ext_id.as_bytes(),
-                key.as_bytes(),
-                &SCHEMA_VERSION.to_le_bytes(),
-            ]);
-            let ct = encrypt_padded(&keys.ext_secret_key, &nonce, value.as_bytes(), &aad)?;
-            self.conn.execute(
-                "INSERT OR REPLACE INTO ext_local_storage
-                 (ext_id, storage_key, is_secret, nonce, value, updated_epoch_secs)
-                 VALUES (?1, ?2, 1, ?3, ?4, ?5)",
-                params![ext_id, key, &nonce[..], &ct[..], epoch_secs],
-            )?;
+        check_guest_key(key)?;
+        let tx = self.conn.unchecked_transaction()?;
+        // A caller omitting the secret flag must never downgrade an existing key.
+        let previous = self.ext_entry_secret(ext_id, key)?;
+        if is_secret || key.starts_with("__oauth__:") || previous == Some(true) {
+            self.put_ext_secret(ext_id, key, value.as_bytes(), epoch_secs)?;
         } else {
             self.conn.execute(
                 "INSERT OR REPLACE INTO ext_local_storage
@@ -890,48 +1006,58 @@ impl Store {
                 params![ext_id, key, value.as_bytes(), epoch_secs],
             )?;
         }
+        tx.commit()?;
+        if previous.is_some() {
+            self.checkpoint_truncate()?;
+        }
         Ok(())
     }
 
-    pub fn ext_storage_remove(&self, ext_id: &str, key: &str) -> Result<(), StorageError> {
-        let was_secret: Option<i32> = self
+    fn ext_entry_secret(&self, ext_id: &str, key: &str) -> Result<Option<bool>, StorageError> {
+        Ok(self
             .conn
             .query_row(
                 "SELECT is_secret FROM ext_local_storage WHERE ext_id = ?1 AND storage_key = ?2",
                 params![ext_id, key],
                 |r| r.get(0),
             )
-            .optional()?;
+            .optional()?)
+    }
+
+    pub fn ext_storage_remove(&self, ext_id: &str, key: &str) -> Result<(), StorageError> {
+        check_guest_key(key)?;
+        let tx = self.conn.unchecked_transaction()?;
+        if self.ext_entry_secret(ext_id, key)? == Some(true) {
+            self.require_keys()?;
+        }
         self.conn.execute(
             "DELETE FROM ext_local_storage WHERE ext_id = ?1 AND storage_key = ?2",
             params![ext_id, key],
         )?;
-        if was_secret == Some(1) {
-            self.checkpoint_truncate()?;
-        }
-        Ok(())
+        tx.commit()?;
+        self.checkpoint_truncate()
     }
 
-    pub fn ext_storage_clear(
-        &self,
-        ext_id: &str,
-        secrets_only: bool,
-    ) -> Result<(), StorageError> {
-        let deleted = if secrets_only {
-            self.conn.execute(
-                "DELETE FROM ext_local_storage WHERE ext_id = ?1 AND is_secret = 1",
-                params![ext_id],
-            )?
-        } else {
-            self.conn.execute(
-                "DELETE FROM ext_local_storage WHERE ext_id = ?1",
-                params![ext_id],
-            )?
-        };
-        if deleted > 0 {
-            self.checkpoint_truncate()?;
+    pub fn ext_storage_clear(&self, ext_id: &str, secrets_only: bool) -> Result<(), StorageError> {
+        let tx = self.conn.unchecked_transaction()?;
+        // OAuth has a separate removeTokens operation. GLOB treats '_' literally.
+        let secrets = tx.execute(
+            "DELETE FROM ext_local_storage WHERE ext_id = ?1 AND is_secret != 0
+             AND storage_key NOT GLOB '__oauth__:*' AND storage_key NOT GLOB '__preference__:*'",
+            [ext_id],
+        )?;
+        if secrets > 0 {
+            self.require_keys()?;
         }
-        Ok(())
+        if !secrets_only {
+            tx.execute(
+                "DELETE FROM ext_local_storage WHERE ext_id = ?1 AND is_secret = 0
+                 AND storage_key NOT GLOB '__oauth__:*' AND storage_key NOT GLOB '__preference__:*'",
+                [ext_id],
+            )?;
+        }
+        tx.commit()?;
+        self.checkpoint_truncate()
     }
 
     pub fn ext_storage_all(
@@ -946,10 +1072,10 @@ impl Store {
         };
         let sql = if include_secrets {
             "SELECT storage_key, is_secret, nonce, value FROM ext_local_storage
-             WHERE ext_id = ?1 ORDER BY storage_key"
+             WHERE ext_id = ?1 AND storage_key NOT GLOB '__preference__:*' ORDER BY storage_key"
         } else {
             "SELECT storage_key, is_secret, nonce, value FROM ext_local_storage
-             WHERE ext_id = ?1 AND is_secret = 0 ORDER BY storage_key"
+             WHERE ext_id = ?1 AND is_secret = 0 AND storage_key NOT GLOB '__preference__:*' ORDER BY storage_key"
         };
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map(params![ext_id], |r| {
@@ -973,7 +1099,9 @@ impl Store {
                     &SCHEMA_VERSION.to_le_bytes(),
                 ]);
                 let pt = decrypt_padded(&keys.ext_secret_key, &nonce, &value, &aad)?;
-                String::from_utf8(pt.to_vec()).map_err(|_| StorageError::InvalidPadding)?
+                std::str::from_utf8(&pt)
+                    .map_err(|_| StorageError::InvalidPadding)?
+                    .to_owned()
             } else {
                 String::from_utf8(value).map_err(|_| StorageError::InvalidPadding)?
             };
@@ -1257,6 +1385,142 @@ mod tests {
         assert!(store.reset_key(&failing_kc, 2000).is_err());
         // Original clipboard data MUST still be intact!
         assert_eq!(store.list_clipboard_previews(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn malformed_orphan_secret_does_not_authorize_new_canary() {
+        let mut db = Store::memory().unwrap();
+        let kc = MemKeychain::empty();
+        db.unlock_with_keychain(&kc, 1);
+        db.put_ext_secret("a", "k", b"secret", 2).unwrap();
+        db.lock_and_zeroize(KeyStateKind::Locked);
+        db.conn.execute_batch("DELETE FROM key_meta; UPDATE ext_local_storage SET nonce=NULL;").unwrap();
+        assert_eq!(db.unlock_with_keychain(&kc, 3), KeyStateKind::KeyMismatch);
+    }
+
+    #[test]
+    fn clipboard_debug_redacts_payload_and_preview() {
+        let mut db = Store::memory().unwrap();
+        db.unlock_with_keychain(&MemKeychain::empty(), 1);
+        db.upsert_clipboard_text("private sample", Some("private app"), 2, 5).unwrap();
+        let record = ClipboardPayloadRecord {
+            payload: "private sample".into(),
+            preview_4kb: "private sample".into(),
+            source_app_id: Some("private app".into()),
+            exact_byte_len: 14,
+        };
+        let previews = db.list_clipboard_previews(1).unwrap();
+        assert!(!format!("{record:?} {previews:?}").contains("private"));
+    }
+
+    #[test]
+    fn audit_secret_downgrade_and_oauth_clear() {
+        let mut db = Store::memory().unwrap();
+        db.unlock_with_keychain(&MemKeychain::empty(), 1);
+        db.ext_storage_set("a", "__oauth__:x", "token", true, 2)
+            .unwrap();
+        db.ext_storage_set("a", "k", "private", true, 2).unwrap();
+        db.lock_and_zeroize(KeyStateKind::Locked);
+        assert!(db.ext_storage_set("a", "k", "new", false, 3).is_err());
+        assert!(db.ext_storage_remove("a", "k").is_err());
+        assert!(db.ext_storage_clear("a", false).is_err());
+    }
+
+    #[test]
+    fn password_preferences_are_not_guest_local_storage() {
+        let mut db = Store::memory().unwrap();
+        db.unlock_with_keychain(&MemKeychain::empty(), 1);
+        let key = "__preference__:color";
+        db.put_ext_secret("ext.demo", key, b"private", 1).unwrap();
+        assert!(db.ext_storage_get("ext.demo", key).is_err());
+        assert!(db.ext_storage_set("ext.demo", key, "replace", true, 2).is_err());
+        assert!(db.ext_storage_remove("ext.demo", key).is_err());
+        assert!(db.ext_storage_all("ext.demo", true).unwrap().is_empty());
+        db.ext_storage_clear("ext.demo", false).unwrap();
+        assert_eq!(db.get_ext_secret("ext.demo", key).unwrap().unwrap().as_slice(), b"private");
+        db.forget_extension("ext.demo").unwrap();
+        assert!(db.get_ext_secret("ext.demo", key).unwrap().is_none());
+    }
+
+    #[test]
+    fn audit_oauth_survives_local_clear() {
+        let mut db = Store::memory().unwrap();
+        db.unlock_with_keychain(&MemKeychain::empty(), 1);
+        db.ext_storage_set("a", "__oauth__:x", "token", true, 2)
+            .unwrap();
+        db.ext_storage_set("a", "k", "private", true, 2).unwrap();
+        db.ext_storage_clear("a", false).unwrap();
+        assert_eq!(
+            db.ext_storage_get("a", "__oauth__:x").unwrap().as_deref(),
+            Some("token")
+        );
+        assert_eq!(db.ext_storage_get("a", "k").unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_sidecar_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let _db = Store::open(&path).unwrap();
+        for suffix in ["db-wal", "db-shm"] {
+            std::fs::set_permissions(
+                dir.path().join(suffix),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+        }
+        let _second = Store::open(&path).unwrap();
+        for suffix in ["db-wal", "db-shm"] {
+            assert_eq!(
+                dir.path()
+                    .join(suffix)
+                    .metadata()
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn audit_plain_wal_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Store::open(&dir.path().join("db")).unwrap();
+        db.ext_storage_set("a", "k", "plain", false, 1).unwrap();
+        db.ext_storage_remove("a", "k").unwrap();
+        assert_eq!(dir.path().join("db-wal").metadata().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn forget_extension_is_scoped_and_removes_credentials() {
+        let mut db = Store::memory().unwrap();
+        db.unlock_with_keychain(&MemKeychain::empty(), 1);
+        for id in ["ext.demo", "ext.other"] {
+            db.upsert_ext_grant(id, &[1; 32], 1).unwrap();
+            db.ext_storage_set(id, "__oauth__:x", "token", false, 2)
+                .unwrap();
+            db.ext_storage_set(id, "theme", "dark", false, 3).unwrap();
+            assert!(db.get_ext_secret(id, "__oauth__:x").unwrap().is_some());
+        }
+        db.forget_extension("ext.demo").unwrap();
+        let grants = db.load_ext_grants().unwrap();
+        assert!(!grants.contains_key("ext.demo"));
+        assert!(grants.contains_key("ext.other"));
+        assert!(db.ext_storage_all("ext.demo", true).unwrap().is_empty());
+        assert_eq!(db.ext_storage_all("ext.other", true).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn audit_grant_wal_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Store::open(&dir.path().join("db")).unwrap();
+        db.upsert_ext_grant("a", &[1; 32], 1).unwrap();
+        db.revoke_ext_grant("a").unwrap();
+        assert_eq!(dir.path().join("db-wal").metadata().unwrap().len(), 0);
     }
 
     #[test]

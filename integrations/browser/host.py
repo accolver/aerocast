@@ -15,6 +15,10 @@ MAX_FRAME_BYTES = 256 * 1024
 MAX_DRAIN_BYTES = 16 * 1024 * 1024
 
 
+class DrainedFrameError(ValueError):
+    """The rejected frame was completely consumed; the next header is aligned."""
+
+
 def read_frame():
     deadline = time.monotonic() + 3.0
 
@@ -42,6 +46,7 @@ def read_frame():
                 if not part:
                     raise EOFError
                 remaining -= len(part)
+            raise DrainedFrameError("native host frame too large")
         raise ValueError("native host frame too large")
     return read_exact(size)
 
@@ -95,10 +100,10 @@ def serve():
                     try:
                         # Drain any late/unsolicited frame; exit only on stdin EOF.
                         read_frame()
-                    except EOFError:
-                        break
-                    except (TimeoutError, ValueError):
+                    except DrainedFrameError:
                         pass
+                    except (EOFError, TimeoutError, ValueError):
+                        break
                     continue
                 if server not in readable:
                     continue
@@ -134,9 +139,14 @@ def serve():
                         reply = read_frame()
                     except EOFError:
                         break
-                    except (TimeoutError, ValueError):
+                    except DrainedFrameError:
                         send_error(client, "bridge_error")
                         continue
+                    except (TimeoutError, ValueError):
+                        # Without request IDs even a late, complete response
+                        # could otherwise reach the next socket client.
+                        send_error(client, "bridge_error")
+                        break
                     try:
                         client.sendall(reply)
                     except OSError:

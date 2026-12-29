@@ -12,20 +12,28 @@ pub(super) struct PreviewImageCache {
 
 impl PreviewImageCache {
     pub(super) fn purge(&mut self, window: &mut Window) {
+        self.clear(|render| {
+            let _ = window.drop_image(render);
+        });
+    }
+
+    fn clear(&mut self, release: impl FnOnce(Arc<RenderImage>)) {
         self.key.zeroize();
         self.key.clear();
         if let Some((_, _, render)) = self.image.take() {
-            let _ = window.drop_image(render);
+            release(render);
         }
     }
 
     fn get_or_decode_envelope(
         &mut self,
         value: &str,
-        window: &mut Window,
+        release: impl FnOnce(Arc<RenderImage>),
     ) -> Option<(u32, u32, Arc<RenderImage>)> {
         let thumb_line = value.split('\n').nth(1).unwrap_or("");
-        let cache_key = if !thumb_line.is_empty() && (thumb_line.starts_with("J:") || thumb_line.starts_with("P:")) {
+        let cache_key = if !thumb_line.is_empty()
+            && (thumb_line.starts_with("J:") || thumb_line.starts_with("P:"))
+        {
             thumb_line
         } else {
             value
@@ -33,11 +41,11 @@ impl PreviewImageCache {
         if self.key.as_str() == cache_key {
             return self.image.clone();
         }
-        self.purge(window);
+        self.clear(release);
+        self.key = Zeroizing::new(cache_key.to_owned());
         let decoded = decode_jpeg_thumb(thumb_line)
             .or_else(|| decode_prefixed_png_thumb(thumb_line))
             .or_else(|| decode_envelope_png(value))?;
-        self.key = Zeroizing::new(cache_key.to_owned());
         self.image = Some(decoded.clone());
         Some(decoded)
     }
@@ -45,13 +53,14 @@ impl PreviewImageCache {
     fn get_or_decode_file(
         &mut self,
         path: &Path,
-        window: &mut Window,
+        release: impl FnOnce(Arc<RenderImage>),
     ) -> Option<(u32, u32, Arc<RenderImage>)> {
         let cache_key = format!("file:{}", path.display());
         if self.key.as_str() == cache_key {
             return self.image.clone();
         }
-        self.purge(window);
+        self.clear(release);
+        self.key = Zeroizing::new(cache_key);
         let meta = std::fs::metadata(path).ok()?;
         if !meta.is_file() || meta.len() == 0 || meta.len() > 8 * 1024 * 1024 {
             return None;
@@ -68,10 +77,23 @@ impl PreviewImageCache {
             _ => return None,
         };
         let decoded = decode_image_bytes(&bytes, format, 4096, 16 * 1024 * 1024)?;
-        self.key = Zeroizing::new(cache_key);
         self.image = Some(decoded.clone());
         Some(decoded)
     }
+}
+
+#[test]
+fn invalid_previews_are_cached_until_selection_changes() {
+    let mut cache = PreviewImageCache::default();
+    let path = Path::new("/nonexistent/invalid.png");
+    assert!(cache.get_or_decode_file(path, |_| unreachable!()).is_none());
+    assert_eq!(cache.key.as_str(), "file:/nonexistent/invalid.png");
+    assert!(
+        cache
+            .get_or_decode_envelope("bad", |_| unreachable!())
+            .is_none()
+    );
+    assert_eq!(cache.key.as_str(), "bad");
 }
 
 fn decode_image_bytes(
@@ -620,7 +642,9 @@ pub(super) fn pane(
             }
             col = col.child(banner);
 
-            if let Some((w, h, render)) = cache.get_or_decode_envelope(value, window) {
+            if let Some((w, h, render)) = cache.get_or_decode_envelope(value, |image| {
+                let _ = window.drop_image(image);
+            }) {
                 let max_w = 254.0f32;
                 let max_h = 190.0f32;
                 let scale = (max_w / w as f32).min(max_h / h as f32).min(1.0);
@@ -829,7 +853,9 @@ pub(super) fn pane(
                     ),
             );
             if is_image_file {
-                if let Some((w, h, render)) = cache.get_or_decode_file(&path, window) {
+                if let Some((w, h, render)) = cache.get_or_decode_file(&path, |image| {
+                    let _ = window.drop_image(image);
+                }) {
                     let max_w = 254.0f32;
                     let max_h = 170.0f32;
                     let scale = (max_w / w as f32).min(max_h / h as f32).min(1.0);

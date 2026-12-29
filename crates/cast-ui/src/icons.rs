@@ -31,7 +31,6 @@ impl Drop for IconCache {
 }
 
 impl IconCache {
-    #[cfg(not(target_os = "linux"))]
     pub(crate) fn purge(&mut self, window: &mut Window) {
         for (mut key, img) in self.entries.drain() {
             key.zeroize();
@@ -143,7 +142,7 @@ fn load_native_icon(path: &str) -> Option<Arc<RenderImage>> {
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
     const SIZE: usize = 48;
-    autoreleasepool(|_| {
+    objc2::exception::catch(|| autoreleasepool(|_| {
         let ns_path = NSString::from_str(path);
         let ns_image = NSWorkspace::sharedWorkspace().iconForFile(&ns_path);
 
@@ -166,12 +165,15 @@ fn load_native_icon(path: &str) -> Option<Arc<RenderImage>> {
 
         let ctx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
         NSGraphicsContext::saveGraphicsState_class();
-        NSGraphicsContext::setCurrentContext(Some(&ctx));
-        ns_image.drawInRect(NSRect::new(
-            NSPoint::new(0.0, 0.0),
-            NSSize::new(SIZE as f64, SIZE as f64),
-        ));
+        let drawn = objc2::exception::catch(std::panic::AssertUnwindSafe(|| {
+            NSGraphicsContext::setCurrentContext(Some(&ctx));
+            ns_image.drawInRect(NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(SIZE as f64, SIZE as f64),
+            ));
+        }));
         NSGraphicsContext::restoreGraphicsState_class();
+        drawn.ok()?;
 
         let data_ptr = rep.bitmapData();
         if data_ptr.is_null()
@@ -200,7 +202,7 @@ fn load_native_icon(path: &str) -> Option<Arc<RenderImage>> {
         Some(Arc::new(RenderImage::new(smallvec::smallvec![
             image::Frame::new(img)
         ])))
-    })
+    })).ok().flatten()
 }
 
 #[cfg(not(target_os = "macos"))]

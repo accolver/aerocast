@@ -75,10 +75,7 @@ impl Desktop {
                         && (-65536..=65536).contains(x)
                         && (-65536..=65536).contains(y)
                         && (1..=65536).contains(width)
-                        && (1..=65536).contains(height) =>
-                {
-                    ()
-                }
+                        && (1..=65536).contains(height) => {}
                 _ => return Err(INVALID.into()),
             }
         }

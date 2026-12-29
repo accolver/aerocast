@@ -1,5 +1,45 @@
 use super::*;
 
+#[test]
+fn audit_all_day_label() {
+    assert_eq!(parse_event_time_field(" All Day "), Ok(None));
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_default_calendar() {
+    if std::env::var_os("CAST_TEST_CAL_HOME").is_none() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(
+            Command::new(std::env::current_exe().unwrap())
+                .env("HOME", home.path())
+                .env("CAST_TEST_CAL_HOME", home.path())
+                .args(["--exact", "calendar::tests::audit_default_calendar"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    let (_, mut calendar) = fixture("");
+    calendar.sources.clear();
+    let path = calendar.target_write_path().unwrap();
+    assert!(path.starts_with(std::env::var_os("CAST_TEST_CAL_HOME").unwrap()));
+    write_calendar_atomic(&path, "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Default\nDTSTART:20260302T120000Z\nEND:VEVENT\nEND:VCALENDAR\n").unwrap();
+    assert_eq!(rows(&calendar, "Default", 10).len(), 1);
+}
+
+#[test]
+fn audit_calendar_manifest() {
+    let (_dir, mut calendar) = fixture("");
+    calendar
+        .feeds
+        .push("https://calendar.example.com/a.ics".into());
+    let caps = calendar.manifest().capabilities;
+    assert!(caps.exec_binaries.contains(&"curl".into()));
+    assert_eq!(caps.filesystem_write, caps.filesystem_read);
+}
+
 fn fixture(events: &str) -> (tempfile::TempDir, Calendar) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("agenda.ics");

@@ -272,8 +272,16 @@ fn push_unique(list: &mut Vec<String>, value: String) {
     }
 }
 
+#[test]
+fn audit_unicode_uri_prefix() {
+    assert_eq!(strip_uri_prefix("abcé", "tel:"), "abcé");
+}
+
 fn strip_uri_prefix<'a>(raw: &'a str, prefix: &str) -> &'a str {
-    if raw.len() >= prefix.len() && raw[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    if raw
+        .get(..prefix.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+    {
         raw[prefix.len()..].trim()
     } else {
         raw.trim()

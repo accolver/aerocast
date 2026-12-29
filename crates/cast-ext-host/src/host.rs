@@ -99,6 +99,9 @@ pub trait HostBridge: Send + Sync {
     fn applications(&self) -> Result<Vec<AppInfo>, String>;
 
     fn launch_command(&self, req: LaunchCommandRequest) -> Result<(), String>;
+    fn open_preferences(&self, _plugin_id: &PluginId) -> Result<(), String> {
+        Err("extension preferences are unavailable".into())
+    }
     fn confirm_alert(&self, req: ConfirmAlertRequest) -> Result<bool, String>;
 }
 
@@ -121,6 +124,13 @@ pub struct ExtensionHostConfig {
     pub prefer_bun: bool,
     pub appearance: String,
     pub max_idle: Duration,
+    /// Only set for locally trusted code. These processes have the user's full OS privileges.
+    pub allow_unsandboxed_local: bool,
+    /// V8 old space on Node, sampled resident memory on Linux Bun/stdio.
+    /// Neither is a hard process-tree memory limit.
+    pub memory_limit_mb: usize,
+    pub inline_timeout: Duration,
+    pub command_timeout: Duration,
 }
 
 impl ExtensionHostConfig {
@@ -132,7 +142,11 @@ impl ExtensionHostConfig {
             bun_path: None,
             prefer_bun: false,
             appearance: "dark".to_string(),
-            max_idle: Duration::from_secs(300),
+            max_idle: Duration::from_secs(60),
+            allow_unsandboxed_local: false,
+            memory_limit_mb: 64,
+            inline_timeout: Duration::from_millis(25),
+            command_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -189,6 +203,12 @@ pub enum ExtensionEvent {
 
 #[derive(Debug, Error)]
 pub enum HostError {
+    #[error("no OS sandbox available; unsandboxed local extensions are disabled")]
+    SandboxUnavailable,
+    #[error("invalid extension worker resource policy")]
+    InvalidPolicy,
+    #[error("cannot monitor Bun/stdio worker memory on this system")]
+    MemoryPolicyUnavailable,
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("discovery error: {0}")]
@@ -206,15 +226,17 @@ pub enum HostError {
 }
 
 struct RunningExtension {
-    #[allow(dead_code)]
-    plugin_id: PluginId,
-    #[allow(dead_code)]
+    root: PathBuf,
+    stdio_entry: Option<(String, PathBuf)>,
+    grants: CapabilitySet,
+    preferences: BTreeMap<String, String>,
     manifest: PluginManifest,
     pid: Option<u32>,
     #[cfg(unix)]
     pgid: Option<rustix::process::Pid>,
     stdin_tx: mpsc::Sender<PluginRpcToGuest>,
     last_activity: Arc<Mutex<Instant>>,
+    invocation: tokio::sync::watch::Sender<Option<(SessionId, Instant, Duration)>>,
     reader_task: JoinHandle<()>,
     writer_task: JoinHandle<()>,
     waiter_task: JoinHandle<()>,
@@ -240,7 +262,9 @@ impl RunningExtension {
 
     fn kill_now(&mut self) {
         #[cfg(unix)]
-        if let Some(pgid) = self.pgid {
+        if !self.waiter_task.is_finished()
+            && let Some(pgid) = self.pgid
+        {
             let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
         }
         self.reader_task.abort();
@@ -330,16 +354,61 @@ impl ExtensionHost {
         }
     }
 
-    /// Spawns (or reuses) a sandboxed worker process for `ext` and sends `PluginRpcToGuest::Init`.
+    /// Prewarms a worker. Multi-command stdio plugins require an explicit invocation.
     pub async fn spawn_extension(
         &mut self,
         ext: &DiscoveredExtension,
         preferences: BTreeMap<String, String>,
         granted_capabilities: CapabilitySet,
     ) -> Result<(), HostError> {
+        let command = match ext.manifest.commands.as_slice() {
+            [only] => Some(only.id.as_str()),
+            _ => None,
+        };
+        self.spawn_for_command(ext, command, preferences, granted_capabilities)
+            .await
+    }
+
+    async fn spawn_for_command(
+        &mut self,
+        ext: &DiscoveredExtension,
+        command: Option<&str>,
+        preferences: BTreeMap<String, String>,
+        granted_capabilities: CapabilitySet,
+    ) -> Result<(), HostError> {
+        if !matches!(
+            ext.manifest.runtime,
+            PluginRuntimeKind::NodeCompat | PluginRuntimeKind::Stdio
+        ) {
+            return Err(HostError::UnsupportedRuntime(ext.manifest.runtime));
+        }
+        if !self.config.allow_unsandboxed_local {
+            return Err(HostError::SandboxUnavailable);
+        }
+        if !(16..=1024).contains(&self.config.memory_limit_mb)
+            || self.config.max_idle.is_zero()
+            || self.config.inline_timeout.is_zero()
+            || self.config.command_timeout.is_zero()
+        {
+            return Err(HostError::InvalidPolicy);
+        }
+        let stdio_entry = if ext.manifest.runtime == PluginRuntimeKind::Stdio {
+            let id = command.ok_or_else(|| {
+                DiscoveryError::InvalidCommandId("explicit stdio command required".into())
+            })?;
+            Some((id.to_owned(), ext.resolve_command_entrypoint(id)?))
+        } else {
+            None
+        };
         let plugin_id = ext.manifest.id.clone();
         if let Some(existing) = self.workers.get(&plugin_id)
             && existing.is_alive()
+            && existing.root == ext.root_dir
+            && existing.manifest == ext.manifest
+            && existing.stdio_entry == stdio_entry
+            && existing.grants == granted_capabilities
+            && existing.preferences == preferences
+            && existing.idle_duration() < self.config.max_idle
         {
             existing.touch();
             return Ok(());
@@ -360,10 +429,8 @@ impl ExtensionHost {
         let mut modes_map: BTreeMap<String, String> = BTreeMap::new();
         for cmd_spec in &ext.manifest.commands {
             if let Ok(resolved) = ext.resolve_command_entrypoint(&cmd_spec.id) {
-                entrypoints_map.insert(
-                    cmd_spec.id.clone(),
-                    resolved.to_string_lossy().into_owned(),
-                );
+                entrypoints_map
+                    .insert(cmd_spec.id.clone(), resolved.to_string_lossy().into_owned());
             }
             let mode_str = match cmd_spec.mode {
                 CommandMode::NoView => "no-view",
@@ -376,26 +443,23 @@ impl ExtensionHost {
             modes_map.insert(cmd_spec.id.clone(), mode_str.to_string());
         }
 
-        let (mut cmd, runtime_dir) = match ext.manifest.runtime {
-            PluginRuntimeKind::NodeCompat | PluginRuntimeKind::QuickJs => {
+        let (mut cmd, runtime_dir, monitor_rss) = match ext.manifest.runtime {
+            PluginRuntimeKind::NodeCompat => {
                 let runtime_paths = self.ensure_runtime_extracted()?;
-                let (bin, args) = self.select_js_runtime(&runtime_paths.loader)?;
-                let mut c = Command::new(bin);
+                let (bin, args, monitor_rss) = self.select_js_runtime(&runtime_paths.loader)?;
+                let mut c = Command::new(fs::canonicalize(bin)?);
                 c.args(args);
-                (c, Some(runtime_paths.dir))
+                (c, Some(runtime_paths.dir), monitor_rss)
             }
             PluginRuntimeKind::Stdio => {
-                let first_cmd = ext
-                    .manifest
-                    .commands
-                    .first()
-                    .map(|c| c.id.as_str())
-                    .unwrap_or("main");
-                let exec_path = ext.resolve_command_entrypoint(first_cmd)?;
-                (Command::new(exec_path), None)
+                let (_, exec_path) = stdio_entry.as_ref().ok_or(HostError::InvalidPolicy)?;
+                (Command::new(exec_path), None, true)
             }
             other => return Err(HostError::UnsupportedRuntime(other)),
         };
+        if monitor_rss && resident_kib(std::process::id()).is_none() {
+            return Err(HostError::MemoryPolicyUnavailable);
+        }
 
         // Strict environment filtering: clear ALL parent env vars so parent secrets
         // (e.g. AEROCAST_AI_KEY, cloud tokens, SSH agents) never leak into extensions.
@@ -437,6 +501,9 @@ impl ExtensionHost {
 
         let (stdin_tx, mut stdin_rx) = mpsc::channel::<PluginRpcToGuest>(STDIN_CHANNEL_CAP);
         let last_activity = Arc::new(Mutex::new(Instant::now()));
+        let (invocation, mut pending) =
+            tokio::sync::watch::channel::<Option<(SessionId, Instant, Duration)>>(None);
+        let reader_invocation = invocation.clone();
 
         // Writer task: serializes PluginRpcToGuest messages as newline-delimited JSON
         let writer_plugin = plugin_id.clone();
@@ -470,7 +537,6 @@ impl ExtensionHost {
         let reader_bridge = Arc::clone(&self.bridge);
         let reader_caps = granted_capabilities.clone();
         let reader_support = support_dir.clone();
-        let reader_activity = Arc::clone(&last_activity);
         #[cfg(unix)]
         let reader_pgid = pgid;
 
@@ -483,9 +549,6 @@ impl ExtensionHost {
                 match read_bounded_line(&mut reader, &mut line_buf, MAX_RPC_LINE).await {
                     Ok(0) => break, // EOF
                     Ok(_) => {
-                        if let Ok(mut guard) = reader_activity.lock() {
-                            *guard = Instant::now();
-                        }
                         let line_str = match std::str::from_utf8(&line_buf) {
                             Ok(s) => s.trim(),
                             Err(err) => {
@@ -508,25 +571,35 @@ impl ExtensionHost {
                                 params,
                             }) => {
                                 let bridge = Arc::clone(&reader_bridge);
-                                let caps = reader_caps.clone();
-                                let pid_clone = reader_plugin.clone();
-                                let support_clone = reader_support.clone();
-                                let reply_tx = reader_stdin_tx.clone();
-                                tokio::spawn(async move {
-                                    let response = dispatch_host_request(
-                                        bridge,
-                                        &pid_clone,
-                                        &caps,
-                                        &support_clone,
-                                        request_id,
-                                        &op,
-                                        params,
-                                    )
-                                    .await;
-                                    let _ = reply_tx.send(response).await;
-                                });
+                                let response = dispatch_host_request(
+                                    bridge,
+                                    &reader_plugin,
+                                    &reader_caps,
+                                    &reader_support,
+                                    request_id,
+                                    &op,
+                                    params,
+                                )
+                                .await;
+                                if reader_stdin_tx.send(response).await.is_err() {
+                                    break;
+                                }
                             }
                             Ok(msg) => {
+                                reader_invocation.send_if_modified(|current| {
+                                    let Some((session, _, _)) = current.as_ref() else {
+                                        return false;
+                                    };
+                                    match &msg {
+                                        PluginRpcToHost::RenderTree { session_id, .. }
+                                            if session_id == session => {}
+                                        PluginRpcToHost::CommandComplete
+                                        | PluginRpcToHost::Error { .. } => {}
+                                        _ => return false,
+                                    }
+                                    *current = None;
+                                    true
+                                });
                                 if let Some(evt) =
                                     rpc_to_extension_event(reader_plugin.clone(), msg)
                                     && reader_event_tx.send(evt).await.is_err()
@@ -589,10 +662,53 @@ impl ExtensionHost {
         let waiter_event_tx = self.event_tx.clone();
         #[cfg(unix)]
         let waiter_pgid = pgid;
+        let activity = Arc::clone(&last_activity);
+        let max_idle = self.config.max_idle;
+        let memory_kib = self.config.memory_limit_mb * 1024;
+        let stop_reader = reader_task.abort_handle();
+        let stop_writer = writer_task.abort_handle();
         let waiter_task = tokio::spawn(async move {
-            let code = match child.wait().await {
-                Ok(status) => status.code(),
-                Err(_) => None,
+            let deadline = async {
+                loop {
+                    if monitor_rss
+                        && pid
+                            .and_then(resident_kib)
+                            .is_none_or(|rss| rss > memory_kib)
+                    {
+                        break "worker memory budget exceeded or unavailable";
+                    }
+                    let idle = activity
+                        .lock()
+                        .map(|last| last.elapsed())
+                        .unwrap_or(max_idle);
+                    let mut remaining = max_idle.saturating_sub(idle);
+                    if let Some((_, since, timeout)) = *pending.borrow_and_update() {
+                        remaining = remaining.min(timeout.saturating_sub(since.elapsed()));
+                    }
+                    if remaining.is_zero() {
+                        break "extension idle or command timeout";
+                    }
+                    if monitor_rss {
+                        remaining = remaining.min(Duration::from_millis(100));
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(remaining) => {},
+                        result = pending.changed() => if result.is_err() { break "worker channel closed"; },
+                    }
+                }
+            };
+            let code = tokio::select! {
+                status = child.wait() => status.ok().and_then(|s| s.code()),
+                reason = deadline => {
+                    stop_reader.abort();
+                    stop_writer.abort();
+                    let _ = child.kill().await;
+                    let _ = waiter_event_tx.try_send(ExtensionEvent::Error {
+                        plugin_id: waiter_plugin.clone(),
+                        message: reason.into(),
+                    });
+                    None
+                }
             };
             #[cfg(unix)]
             if let Some(group) = waiter_pgid {
@@ -609,7 +725,7 @@ impl ExtensionHost {
         let cap_labels = capability_summary_labels(&granted_capabilities);
         let init_msg = PluginRpcToGuest::Init {
             plugin_id: plugin_id.as_str().to_string(),
-            preferences,
+            preferences: preferences.clone(),
             capabilities: cap_labels,
             support_path: support_dir.to_string_lossy().into_owned(),
             assets_path: assets_dir,
@@ -624,13 +740,17 @@ impl ExtensionHost {
         self.workers.insert(
             plugin_id.clone(),
             RunningExtension {
-                plugin_id,
+                root: ext.root_dir.clone(),
+                stdio_entry,
+                grants: granted_capabilities,
+                preferences,
                 manifest: ext.manifest.clone(),
                 pid,
                 #[cfg(unix)]
                 pgid,
                 stdin_tx,
                 last_activity,
+                invocation,
                 reader_task,
                 writer_task,
                 waiter_task,
@@ -654,9 +774,12 @@ impl ExtensionHost {
         granted_capabilities: CapabilitySet,
     ) -> Result<(), HostError> {
         // Validate entrypoint exists strictly inside `ext.root_dir` BEFORE spawning.
-        let _ = ext.resolve_command_entrypoint(command_id)?;
+        if !ext.manifest.commands.iter().any(|c| c.id == command_id) {
+            return Err(DiscoveryError::InvalidCommandId(command_id.into()).into());
+        }
+        ext.resolve_command_entrypoint(command_id)?;
 
-        self.spawn_extension(ext, preferences, granted_capabilities)
+        self.spawn_for_command(ext, Some(command_id), preferences, granted_capabilities)
             .await?;
 
         self.send_rpc(
@@ -682,12 +805,41 @@ impl ExtensionHost {
             .workers
             .get(plugin_id)
             .ok_or_else(|| HostError::NotRunning(plugin_id.as_str().to_string()))?;
-        worker.touch();
-        worker
-            .stdin_tx
-            .send(msg)
+        let permit = tokio::time::timeout(self.config.max_idle, worker.stdin_tx.reserve())
             .await
-            .map_err(|_| HostError::ChannelClosed(plugin_id.as_str().to_string()))
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| HostError::ChannelClosed(plugin_id.as_str().to_string()))?;
+        if let PluginRpcToGuest::InvokeCommand {
+            session_id,
+            command_id,
+            ..
+        } = &msg
+        {
+            let command = worker
+                .manifest
+                .commands
+                .iter()
+                .find(|cmd| cmd.id == *command_id)
+                .filter(|_| {
+                    worker
+                        .stdio_entry
+                        .as_ref()
+                        .is_none_or(|(id, _)| id == command_id)
+                })
+                .ok_or_else(|| DiscoveryError::InvalidCommandId(command_id.clone()))?;
+            let timeout = if command.mode == CommandMode::InlineProvider {
+                self.config.inline_timeout
+            } else {
+                self.config.command_timeout
+            };
+            worker
+                .invocation
+                .send_replace(Some((*session_id, Instant::now(), timeout)));
+        }
+        worker.touch();
+        permit.send(msg);
+        Ok(())
     }
 
     pub async fn query_changed(
@@ -828,12 +980,19 @@ impl ExtensionHost {
 
     /// Lists currently tracked plugin IDs.
     pub fn running_plugins(&self) -> Vec<PluginId> {
-        self.workers.keys().cloned().collect()
+        self.workers
+            .iter()
+            .filter(|(_, w)| w.is_alive())
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     /// Returns the OS process ID of a running extension worker, if alive.
     pub fn worker_pid(&self, plugin_id: &PluginId) -> Option<u32> {
-        self.workers.get(plugin_id).and_then(|w| w.pid)
+        self.workers
+            .get(plugin_id)
+            .filter(|w| w.is_alive())
+            .and_then(|w| w.pid)
     }
 
     fn ensure_support_dir(&self, plugin_id: &PluginId) -> Result<PathBuf, HostError> {
@@ -849,13 +1008,24 @@ impl ExtensionHost {
             })
             .collect();
         let dir = self.config.support_base_dir.join(safe_id);
+        if matches!(plugin_id.as_str(), "" | "." | "..") || dir.is_symlink() {
+            return Err(HostError::Io(std::io::Error::other(
+                "unsafe extension support directory",
+            )));
+        }
         fs::create_dir_all(&dir)?;
         set_private_dir_perms(&dir);
-        Ok(dir)
+        Ok(fs::canonicalize(dir)?)
     }
 
-    fn select_js_runtime(&self, loader_path: &Path) -> Result<(PathBuf, Vec<String>), HostError> {
-        let loader_str = loader_path.to_string_lossy().into_owned();
+    fn select_js_runtime(
+        &self,
+        loader_path: &Path,
+    ) -> Result<(PathBuf, Vec<String>, bool), HostError> {
+        let loader_str = fs::canonicalize(loader_path)?
+            .to_string_lossy()
+            .into_owned();
+        let heap = format!("--max-old-space-size={}", self.config.memory_limit_mb);
         let node_candidate = self
             .config
             .node_path
@@ -869,17 +1039,17 @@ impl ExtensionHost {
 
         if self.config.prefer_bun {
             if let Some(bun) = bun_candidate {
-                return Ok((bun, vec!["--no-install".into(), loader_str]));
+                return Ok((bun, vec!["--no-install".into(), loader_str], true));
             }
             if let Some(node) = node_candidate {
-                return Ok((node, vec!["--no-warnings".into(), loader_str]));
+                return Ok((node, vec![heap, "--no-warnings".into(), loader_str], false));
             }
         } else {
             if let Some(node) = node_candidate {
-                return Ok((node, vec!["--no-warnings".into(), loader_str]));
+                return Ok((node, vec![heap, "--no-warnings".into(), loader_str], false));
             }
             if let Some(bun) = bun_candidate {
-                return Ok((bun, vec!["--no-install".into(), loader_str]));
+                return Ok((bun, vec!["--no-install".into(), loader_str], true));
             }
         }
 
@@ -910,12 +1080,11 @@ impl PluginRuntimeHost for NodeCompatRuntimeHost {
     }
 
     fn is_available(&self) -> bool {
-        self.node_path
-            .as_ref()
-            .is_some_and(|p| p.is_file())
-            || self.bun_path.as_ref().is_some_and(|p| p.is_file())
+        self.node_path.as_ref().is_some_and(|p| p.is_file())
             || find_binary_on_path("node").is_some()
-            || find_binary_on_path("bun").is_some()
+            || (resident_kib(std::process::id()).is_some()
+                && (self.bun_path.as_ref().is_some_and(|p| p.is_file())
+                    || find_binary_on_path("bun").is_some()))
     }
 }
 
@@ -929,7 +1098,7 @@ impl PluginRuntimeHost for StdioRuntimeHost {
     }
 
     fn is_available(&self) -> bool {
-        true
+        resident_kib(std::process::id()).is_some()
     }
 }
 
@@ -1082,9 +1251,28 @@ async fn handle_host_request(
                 .get("target")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "missing open target".to_string())?;
-            let app = params.get("application").and_then(|v| v.as_str());
-            if target.starts_with("http://") || target.starts_with("https://") {
+            let application = match params.get("application") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(app))
+                    if app.len() <= 255
+                        && app.trim() == app
+                        && app.starts_with(char::is_alphanumeric)
+                        && app
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || " ._-".contains(c)) =>
+                {
+                    Some(app.as_str())
+                }
+                _ => return Err("capability denied: invalid application name".into()),
+            };
+            if !Path::new(target).is_absolute() {
                 let parsed = Url::parse(target).map_err(|e| format!("invalid URL: {e}"))?;
+                if !matches!(parsed.scheme(), "http" | "https")
+                    || !parsed.username().is_empty()
+                    || parsed.password().is_some()
+                {
+                    return Err("capability denied: unsupported URL".into());
+                }
                 let host = parsed
                     .host_str()
                     .ok_or_else(|| "URL missing host".to_string())?;
@@ -1094,16 +1282,12 @@ async fn handle_host_request(
                         plugin_id.as_str()
                     ));
                 }
+                bridge.open_target(parsed.as_str(), application)?;
             } else {
-                let target_path = Path::new(target);
-                if !path_matches_allowlist(&caps.filesystem_read, target_path, Some(support_dir)) {
-                    return Err(format!(
-                        "capability denied: '{}' lacks filesystem_read for '{target}'",
-                        plugin_id.as_str()
-                    ));
-                }
+                let path =
+                    checked_path(&caps.filesystem_read, Path::new(target), Some(support_dir))?;
+                bridge.open_target(path.to_str().ok_or("invalid path encoding")?, application)?;
             }
-            bridge.open_target(target, app)?;
             Ok(serde_json::json!({ "ok": true }))
         }
         "system.show_in_finder" => {
@@ -1111,36 +1295,29 @@ async fn handle_host_request(
                 .get("path")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "missing path".to_string())?;
-            if !path_matches_allowlist(&caps.filesystem_read, Path::new(path), Some(support_dir)) {
-                return Err(format!(
-                    "capability denied: '{}' lacks filesystem_read for '{path}'",
-                    plugin_id.as_str()
-                ));
-            }
-            bridge.open_target(path, Some("__reveal__"))?;
+            let path = checked_path(&caps.filesystem_read, Path::new(path), Some(support_dir))?;
+            bridge.open_target(
+                path.to_str().ok_or("invalid path encoding")?,
+                Some("__reveal__"),
+            )?;
             Ok(serde_json::json!({ "ok": true }))
         }
         "system.trash" => {
             let paths: Vec<PathBuf> = params
                 .get("paths")
                 .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(PathBuf::from))
-                        .collect()
+                .ok_or("missing paths")?
+                .iter()
+                .map(|v| {
+                    let p = Path::new(v.as_str().ok_or("invalid path")?);
+                    if p.is_symlink() {
+                        return Err("cannot trash a symbolic link".to_owned());
+                    }
+                    checked_path(&caps.filesystem_write, p, None)
                 })
-                .unwrap_or_default();
+                .collect::<Result<_, String>>()?;
             if paths.is_empty() {
                 return Err("missing paths to trash".to_string());
-            }
-            for p in &paths {
-                if !path_matches_allowlist(&caps.filesystem_write, p, None) {
-                    return Err(format!(
-                        "capability denied: '{}' lacks filesystem_write for '{}'",
-                        plugin_id.as_str(),
-                        p.display()
-                    ));
-                }
             }
             bridge.trash_paths(&paths)?;
             Ok(serde_json::json!({ "ok": true }))
@@ -1165,6 +1342,7 @@ async fn handle_host_request(
             let items = bridge.selected_finder_items()?;
             let serialized: Vec<serde_json::Value> = items
                 .into_iter()
+                .filter_map(|p| checked_path(&caps.filesystem_read, &p, None).ok())
                 .map(|p| serde_json::json!({ "path": p.to_string_lossy() }))
                 .collect();
             Ok(serde_json::json!({ "items": serialized }))
@@ -1199,11 +1377,10 @@ async fn handle_host_request(
                     .strip_prefix("ext.")
                     .unwrap_or(plugin_id.as_str());
                 if target_ext != own_short && target_ext != plugin_id.as_str() {
-                    let allowed = caps.cross_plugin.iter().any(|p| {
-                        p == "*"
-                            || p == target_ext
-                            || p == &format!("ext.{target_ext}")
-                    });
+                    let allowed = caps
+                        .cross_plugin
+                        .iter()
+                        .any(|p| p == "*" || p == target_ext || p == &format!("ext.{target_ext}"));
                     if !allowed {
                         return Err(format!(
                             "capability denied: '{}' lacks cross_plugin grant for '{target_ext}'",
@@ -1271,7 +1448,10 @@ async fn handle_host_request(
             let confirmed = bridge.confirm_alert(req)?;
             Ok(serde_json::json!({ "confirmed": confirmed }))
         }
-        "system.open_preferences" => Ok(serde_json::json!({ "ok": true })),
+        "system.open_preferences" => {
+            bridge.open_preferences(plugin_id)?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
 
         // ---- OAuth 2.0 PKCE ----
         "oauth.pkce_create" => {
@@ -1301,6 +1481,19 @@ async fn handle_host_request(
                 .unwrap_or(DEFAULT_OAUTH_TIMEOUT);
 
             let mut parsed = Url::parse(raw_url).map_err(|e| format!("invalid OAuth URL: {e}"))?;
+            if state.trim().is_empty()
+                || state.len() > 1024
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.fragment().is_some()
+                || !parsed
+                    .query_pairs()
+                    .filter(|(k, _)| k == "state")
+                    .map(|(_, v)| v)
+                    .eq([state.as_str()])
+            {
+                return Err("invalid OAuth authorization URL or state".into());
+            }
             let host = parsed
                 .host_str()
                 .ok_or_else(|| "OAuth URL missing host".to_string())?
@@ -1344,6 +1537,7 @@ async fn handle_host_request(
 
             Ok(serde_json::json!({
                 "authorizationCode": cb.authorization_code,
+                "redirectUri": redirect_uri,
                 "state": cb.state,
             }))
         }
@@ -1376,8 +1570,8 @@ async fn handle_host_request(
                 .get("providerId")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "missing providerId".to_string())?;
-            let tokens = load_tokens(bridge.as_ref(), plugin_id, provider_id)
-                .map_err(|e| e.to_string())?;
+            let tokens =
+                load_tokens(bridge.as_ref(), plugin_id, provider_id).map_err(|e| e.to_string())?;
             Ok(serde_json::json!({ "tokens": tokens }))
         }
         "oauth.remove_tokens" => {
@@ -1505,27 +1699,72 @@ fn host_matches_allowlist(allowlist: &[String], host: &str) -> bool {
     })
 }
 
-fn path_matches_allowlist(
+fn resident_kib(pid: u32) -> Option<usize> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn checked_path(
     allowlist: &[String],
     target: &Path,
     support_dir: Option<&Path>,
-) -> bool {
-    let resolved_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
-    if let Some(sup) = support_dir {
-        let resolved_sup = fs::canonicalize(sup).unwrap_or_else(|_| sup.to_path_buf());
-        if resolved_target.starts_with(&resolved_sup) {
-            return true;
-        }
+) -> Result<PathBuf, String> {
+    let denied = || "capability denied: path outside allowed roots".to_string();
+    if !target.is_absolute()
+        || target
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(denied());
     }
-    allowlist.iter().any(|entry| {
-        if entry == "*" {
-            return true;
-        }
-        let root = fs::canonicalize(entry).unwrap_or_else(|_| PathBuf::from(entry));
-        resolved_target.starts_with(&root)
-    })
+    let resolved = fs::canonicalize(target).map_err(|_| denied())?;
+    let inside = |root: &Path| {
+        root.is_absolute() && fs::canonicalize(root).is_ok_and(|r| resolved.starts_with(r))
+    };
+    if support_dir.is_some_and(|root| resolved.starts_with(root))
+        || allowlist
+            .iter()
+            .any(|entry| entry == "*" || inside(Path::new(entry)))
+    {
+        Ok(resolved)
+    } else {
+        Err(denied())
+    }
 }
 
+#[cfg(test)]
+#[test]
+fn file_grants_require_existing_absolute_paths_even_with_wildcard() {
+    let root = tempfile::tempdir().unwrap();
+    let all = vec!["*".to_owned()];
+    for p in [
+        "file:///etc",
+        "custom:thing",
+        "relative",
+        "https://example.org",
+    ] {
+        assert!(checked_path(&all, Path::new(p), None).is_err());
+    }
+    assert!(
+        checked_path(
+            &[],
+            &root.path().join("missing/../secret"),
+            Some(root.path())
+        )
+        .is_err()
+    );
+    let support = root.path().canonicalize().unwrap();
+    assert!(checked_path(&[], root.path(), Some(&support)).is_ok());
+}
 fn capability_summary_labels(caps: &CapabilitySet) -> Vec<String> {
     let mut out = Vec::new();
     if caps.clipboard_read {

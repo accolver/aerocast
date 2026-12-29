@@ -15,6 +15,16 @@ use std::time::Duration;
 mod tests;
 
 type Payload = BTreeMap<String, String>;
+#[test]
+fn script_dropdown_snapshot_uses_option_ids() {
+    let meta = cast_script::parse_script_header(r#"# @raycast.schemaVersion 1
+# @raycast.title Test
+# @raycast.mode silent
+# @raycast.argument1 {"type":"dropdown","data":[{"title":"East","value":"e"}]}"#).unwrap();
+    let ViewNode::Form { fields, .. } = Form::new(meta).view(1) else { panic!() };
+    assert_eq!(fields[0].value, "e");
+    assert_eq!(fields[0].kind, FormFieldKind::Dropdown { options: vec![("e".into(), "East".into())] });
+}
 struct Form {
     meta: ScriptMetadata,
     values: Vec<SecretString>,
@@ -102,14 +112,10 @@ impl Form {
                             options: arg
                                 .data
                                 .iter()
-                                .map(|c| (c.title.clone(), c.value.clone()))
+                                .map(|c| (c.value.clone(), c.title.clone()))
                                 .collect(),
                         },
-                        arg.data
-                            .iter()
-                            .find(|c| c.value == s)
-                            .map(|c| c.title.clone())
-                            .unwrap_or_default(),
+                        s.to_owned(),
                     ),
                     _ => (FormFieldKind::Text, s.into()),
                 };

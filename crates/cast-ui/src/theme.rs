@@ -106,13 +106,8 @@ impl Theme {
         }
     }
 
-    pub fn visible_rows(&self, titled: bool) -> usize {
-        // Reserve the search field, footer, list insets and one section title.
-        let available =
-            super::OVERLAY_HEIGHT - 65. - 2.5 * self.size - if titled { 26. } else { 0. };
-        (available / ((self.size * 1.5).max(22.) + 2. * self.padding + 2.))
-            .floor()
-            .max(1.) as usize
+    pub fn row_height(&self) -> f32 {
+        (self.size * 1.5).max(22.) + 2. * self.padding + 2.
     }
 }
 
@@ -124,6 +119,7 @@ impl UiMailbox {
         if state.theme != theme {
             state.theme = theme;
             state.revision = state.revision.wrapping_add(1);
+            state.wake();
         }
     }
 }
@@ -146,7 +142,7 @@ mod tests {
         assert_eq!(theme.bg, 0xf8f9fc);
         assert_eq!(theme.accent, 0xabcdef);
         assert_eq!(theme.family.as_deref(), Some("IBM Plex Sans"));
-        assert!(theme.visible_rows(false) > Theme::resolve("dark", None).visible_rows(false));
+        assert!(theme.row_height() < Theme::resolve("dark", None).row_height());
         mb.set_theme("forest", None);
         assert_eq!(mb.latest.lock().unwrap().theme.accent, 0x62ddb3);
     }

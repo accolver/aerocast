@@ -2,6 +2,9 @@ use super::*;
 use cast_platform::hotkey::canonical;
 use cast_protocol::StableCommandKey;
 
+#[cfg(target_os = "linux")]
+pub(super) mod linux;
+
 #[cfg(target_os = "macos")]
 pub(super) mod mac {
     use super::*;

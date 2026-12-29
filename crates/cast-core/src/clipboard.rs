@@ -2,6 +2,14 @@
 use super::*;
 
 impl LauncherState {
+    /// App captured before showing the launcher, for snippet exclusion checks.
+    pub fn snippet_origin(&self) -> Option<&FrontmostApp> {
+        match &self.overlay {
+            OverlayState::Visible { origin_app, .. } if !self.session_locked => origin_app.as_ref(),
+            _ => None,
+        }
+    }
+
     /// Only the pre-open target can receive an activated paste (I10).
     pub fn paste_origin(&self) -> Option<FrontmostApp> {
         let OverlayState::Visible { origin_app: Some(app), .. } = &self.overlay else {

@@ -21,7 +21,7 @@ aerocast backup export ~/aerocast-backup.aerocast-backup
 aerocast backup import ~/aerocast-backup.aerocast-backup
 ```
 
-- Passphrase is read from `AEROCAST_BACKUP_PASSPHRASE` if set, or prompted on stdin
+- Passphrase is read from `AEROCAST_BACKUP_PASSPHRASE`, a hidden terminal prompt, or piped stdin
   (minimum 8 characters required for export).
 - CLI `export` / `import` bundles `~/.aerocast.toml`, `~/.config/aerocast/snippets.toml`,
   workspace `*.json` files, and `favorites` from `store.db`, then triggers a live daemon
@@ -37,16 +37,14 @@ Search for either command in AeroCast:
   validates all configuration, snippet, and workspace payloads before touching disk,
   writes files atomically (`0600`), and reloads AeroCast.
 
-*(Note: Launcher bundle export/import covers `~/.aerocast.toml`, `snippets.toml`, and
-workspaces; use `aerocast backup` on the CLI to also include SQLite `favorites`.)*
+The launcher and CLI use the same bundle format and both include SQLite favorites.
 
-### Bundle Format & Security (`ACBK\x01`)
+### Bundle Format & Security (`ACBK\x02`)
 
-- **Authenticated Header (65 bytes, bound as AAD)**: 5-byte magic `ACBK\x01`, 32-byte
-  random salt, 4-byte little-endian KDF round count (default `200,000`; accepted range
-  `10,000..=5,000,000`), and 24-byte random XChaCha20 nonce.
-- **Key Derivation & Encryption**: iterated keyed BLAKE3 KDF (`aerocast/v1/settings-bundle-kdf`)
-  into XChaCha20-Poly1305 AEAD over UTF-8 JSON.
+- **Authenticated Header (65 bytes, bound as AAD)**: 5-byte magic `ACBK\x02`, 32-byte
+  random salt, 4-byte little-endian pass count, and 24-byte random XChaCha20 nonce.
+- **Key Derivation & Encryption**: Argon2id (64 MiB, 3 passes, 1 lane) and
+  XChaCha20-Poly1305 over UTF-8 JSON. Existing version 1 bundles can still be imported.
 - **Limits & Exclusions**: 8 MiB maximum bundle size, symlink refusal (`O_NOFOLLOW`),
   `0600` file permissions. Clipboard history, OS keychain keys, and extension secrets
   are **never** included.
