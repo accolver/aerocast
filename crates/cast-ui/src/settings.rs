@@ -1,0 +1,370 @@
+use super::*;
+use cast_protocol::ListSection;
+use gpui::Div;
+use theme::{Theme, readable};
+
+// Section offsets keep sidebar clicks and keyboard navigation in the same
+// absolute index space as the launcher's selection and action validation.
+fn groups(sections: &[ListSection]) -> impl Iterator<Item = (usize, &ListSection)> {
+    sections.iter().scan(0, |offset, section| {
+        let first = *offset;
+        *offset += section.items.len();
+        Some((first, section))
+    })
+}
+
+impl LauncherView {
+    pub(super) fn settings_key(&self, event: &KeyDownEvent) -> bool {
+        let (
+            Some(session_id),
+            Some(ViewNode::List {
+                settings: true,
+                sections,
+                selected_index: Some(i),
+                frame_id,
+                view_gen,
+                ..
+            }),
+        ) = (self.snapshot.session_id, &self.snapshot.active_view)
+        else {
+            return false;
+        };
+        let key = &event.keystroke;
+        match key.key.as_str() {
+            "tab" => {
+                let starts: Vec<_> = groups(sections).map(|(first, _)| first).collect();
+                let next = starts.partition_point(|first| first <= i);
+                let step = if key.modifiers.shift {
+                    starts.len() - 1
+                } else {
+                    1
+                };
+                self.mailbox.emit(UiIntent::SelectIndex {
+                    session_id,
+                    frame_id: *frame_id,
+                    view_gen: *view_gen,
+                    index: starts[(next - 1 + step) % starts.len()],
+                });
+            }
+            "enter"
+                if results::item_at(sections, *i).is_some_and(|item| item.actions.len() > 1) =>
+            {
+                self.mailbox.emit(UiIntent::ToggleActionPanel {
+                    session_id,
+                    frame_id: *frame_id,
+                });
+            }
+            _ if quick_select_index(
+                key.key.as_str(),
+                key.modifiers.platform,
+                key.modifiers.control,
+                key.modifiers.alt,
+                key.modifiers.shift,
+                cfg!(target_os = "macos"),
+            )
+            .is_some() => {} // Number shortcuts must not activate hidden settings.
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn settings_panel(&mut self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let (
+            Some(session_id),
+            Some(ViewNode::List {
+                frame_id,
+                view_gen,
+                sections,
+                selected_index,
+                query,
+                empty_state,
+                ..
+            }),
+        ) = (self.snapshot.session_id, &self.snapshot.active_view)
+        else {
+            return div();
+        };
+        let (frame_id, view_gen) = (*frame_id, *view_gen);
+        let focused = self.app_menu.is_none()
+            && self.snapshot.action_panel.is_none()
+            && self.snapshot.confirmation.is_none();
+        let mb = self.mailbox.clone();
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .px(px(16.))
+            .h(px(58.))
+            .border_b_1()
+            .border_color(rgb(t.border))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .id("settings-back")
+                    .cursor_pointer()
+                    .rounded(px(6.))
+                    .bg(rgb(t.panel))
+                    .px(px(10.))
+                    .py(px(4.))
+                    .text_color(rgb(readable(t.text, t.panel)))
+                    .on_click(move |_, _, _| mb.emit(UiIntent::Escape { session_id }))
+                    .child(if query.is_empty() {
+                        "‹  Settings"
+                    } else {
+                        "Clear"
+                    }),
+            )
+            .child(div().flex_1().overflow_hidden().whitespace_nowrap().child(
+                render_editable_text(
+                    query,
+                    "Search settings…",
+                    focused,
+                    self.cursor_visible,
+                    rgb(t.text),
+                    rgb(t.muted),
+                    readable(t.accent, t.bg),
+                    18.,
+                ),
+            ));
+        let mut sidebar = div()
+            .id("settings-nav")
+            .w(px(218.))
+            .flex_shrink_0()
+            .bg(rgb(t.panel))
+            .border_r_1()
+            .border_color(rgb(t.border))
+            .p(px(10.))
+            .overflow_y_scroll();
+        let mut pane = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .p(px(20.))
+            .gap(px(14.));
+        for (first, section) in groups(sections) {
+            let active =
+                selected_index.is_some_and(|i| (first..first + section.items.len()).contains(&i));
+            let title = section.title.as_deref().unwrap_or("Settings");
+            let icon = match title {
+                "General" => "⚙",
+                "Appearance" => "◐",
+                "Search & Calculator" => "±",
+                "Clipboard" => "▤",
+                "Plugins" => "⊞",
+                _ => "⋯",
+            };
+            let mb = self.mailbox.clone();
+            let bg = if active { t.selection } else { t.panel };
+            let hover = t.selection;
+            sidebar = sidebar.child(
+                div()
+                    .id(("settings-group", first))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(7.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .mb(px(3.))
+                    .bg(rgb(bg))
+                    .text_color(rgb(readable(t.text, bg)))
+                    .hover(move |d| d.bg(rgb(hover)))
+                    .on_click(move |_, _, _| {
+                        mb.emit(UiIntent::SelectIndex {
+                            session_id,
+                            frame_id,
+                            view_gen,
+                            index: first,
+                        })
+                    })
+                    .child(div().w(px(20.)).text_size(px(18.)).child(icon))
+                    .child(div().text_sm().child(title.to_owned())),
+            );
+            if !active {
+                continue;
+            }
+            self.scroll
+                .follow(*selected_index, selected_index.map(|i| i - first));
+            let theme = t.clone();
+            let rows = gpui::uniform_list(
+                "settings-rows",
+                section.items.len(),
+                cx.processor(move |view, range: std::ops::Range<usize>, _, _| {
+                    range
+                        .filter_map(|row| view.setting_row(first + row, &theme))
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&self.scroll.handle)
+            .flex_1();
+            pane = pane
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(title.to_owned()),
+                )
+                .child(rows);
+        }
+        if sections.is_empty()
+            && let Some(empty) = empty_state
+        {
+            pane = pane
+                .items_center()
+                .justify_center()
+                .child(empty.title.clone())
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(t.muted))
+                        .child(empty.description.clone()),
+                );
+        }
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .text_color(rgb(t.text))
+            .child(header)
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .overflow_hidden()
+                    .child(sidebar)
+                    .child(pane),
+            )
+    }
+
+    fn setting_row(&self, index: usize, t: &Theme) -> Option<impl IntoElement + use<>> {
+        let session_id = self.snapshot.session_id?;
+        let ViewNode::List {
+            frame_id,
+            view_gen,
+            sections,
+            selected_index,
+            ..
+        } = self.snapshot.active_view.as_ref()?
+        else {
+            return None;
+        };
+        let item = results::item_at(sections, index)?;
+        let (first, group) = groups(sections)
+            .find(|(first, group)| (*first..*first + group.items.len()).contains(&index))?;
+        let last = index + 1 == first + group.items.len();
+        let (frame_id, view_gen) = (*frame_id, *view_gen);
+        let mb = self.mailbox.clone();
+        let action = if item.actions.len() > 1 {
+            UiIntent::ToggleActionPanel {
+                session_id,
+                frame_id,
+            }
+        } else {
+            UiIntent::ActivateSelection {
+                session_id,
+                frame_id,
+                view_gen,
+                target_item_id: item.id.clone(),
+                action_id: item.actions.first()?.id.clone(),
+            }
+        };
+        let bg = if *selected_index == Some(index) {
+            t.selection
+        } else {
+            t.panel
+        };
+        let current = item.accessories.first().map(|a| a.text.as_str());
+        let control = match current {
+            Some(value @ ("On" | "Off")) => {
+                let on = value == "On";
+                let track = if on { t.accent } else { t.border };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .text_sm()
+                    .child(value.to_owned())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .w(px(36.))
+                            .h(px(20.))
+                            .rounded(px(10.))
+                            .p(px(3.))
+                            .bg(rgb(track))
+                            .when(on, |d| d.justify_end())
+                            .child(
+                                div()
+                                    .size(px(14.))
+                                    .rounded(px(7.))
+                                    .bg(rgb(readable(0xffffff, track))),
+                            ),
+                    )
+            }
+            Some(value) => div()
+                .rounded(px(6.))
+                .px(px(10.))
+                .py(px(4.))
+                .text_sm()
+                .bg(rgb(t.bg))
+                .text_color(rgb(t.text))
+                .child(if item.actions.len() > 1 {
+                    format!("{value}   ▾")
+                } else {
+                    format!(
+                        "{value}  →  {}",
+                        item.actions[0].id.0.trim_start_matches("set:")
+                    )
+                }),
+            None => div().child("↗"),
+        };
+        let hover = t.selection;
+        Some(
+            div()
+                .id(("setting", index))
+                .w_full()
+                .h(px((t.size * 3.8).max(58.)))
+                .flex()
+                .items_center()
+                .px(px(14.))
+                .gap(px(12.))
+                .cursor_pointer()
+                .bg(rgb(bg))
+                .when(index == first, |d| d.rounded_t(px(10.)))
+                .when(last, |d| d.rounded_b(px(10.)))
+                .when(!last, |d| d.border_b_1())
+                .border_color(rgb(t.border))
+                .text_color(rgb(readable(t.text, bg)))
+                .hover(move |d| d.bg(rgb(hover)))
+                .on_click(move |_, _, _| {
+                    mb.emit(UiIntent::SelectIndex {
+                        session_id,
+                        frame_id,
+                        view_gen,
+                        index,
+                    });
+                    mb.emit(action.clone());
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().truncate().child(item.title.clone()))
+                        .when_some(item.subtitle.clone(), |d, hint| {
+                            d.child(
+                                div()
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(rgb(readable(t.muted, bg)))
+                                    .child(hint),
+                            )
+                        }),
+                )
+                .child(control.flex_shrink_0()),
+        )
+    }
+}

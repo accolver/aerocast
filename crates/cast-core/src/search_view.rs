@@ -9,10 +9,36 @@ pub(super) struct Search {
     pub loading: bool,
     error: Option<String>,
     payloads: Vec<BTreeMap<String, String>>,
+    restore_setting: Option<String>,
 }
 
 impl Search {
+    // Keep the flattened order identical to the action payload indices.
+    pub(super) fn settings_sections(&self, items: &[ListItem]) -> Vec<ListSection> {
+        let mut sections: Vec<ListSection> = Vec::new();
+        for (item, payload) in items.iter().zip(&self.payloads) {
+            let title = payload.get("group").cloned();
+            let mut item = item.clone();
+            if let Some(value) = payload.get("current") {
+                item.accessories.push(cast_protocol::Accessory {
+                    text: value.clone(),
+                    tag: false,
+                });
+            }
+            if let Some(last) = sections.last_mut().filter(|s| s.title == title) {
+                last.items.push(item);
+            } else {
+                sections.push(ListSection {
+                    title,
+                    items: vec![item],
+                });
+            }
+        }
+        sections
+    }
+
     pub fn purge(&mut self) {
+        self.restore_setting = None;
         for value in self.payloads.iter_mut().flat_map(|p| p.values_mut()) {
             value.zeroize();
         }
@@ -37,11 +63,45 @@ impl Search {
 }
 
 impl LauncherState {
+    pub(super) fn settings_position(&self) -> Option<(String, Option<String>)> {
+        let OverlayState::Visible { stack, .. } = &self.overlay else {
+            return None;
+        };
+        let frame = stack.last()?;
+        if frame.owner_plugin.as_str() != "builtin.settings" {
+            return None;
+        }
+        let search = frame.search.as_ref()?;
+        let key = frame
+            .selected_index
+            .and_then(|i| search.payloads.get(i))
+            .and_then(|p| p.get("setting").or_else(|| p.get("provider")))
+            .cloned();
+        Some((
+            search.placeholder.clone(),
+            key.or_else(|| search.restore_setting.clone()),
+        ))
+    }
+
+    pub(super) fn restore_settings(&mut self, placeholder: String, key: Option<String>) {
+        self.push_search_view(PluginId::new("builtin.settings"), placeholder, true);
+        if let OverlayState::Visible { stack, .. } = &mut self.overlay
+            && let Some(search) = stack.last_mut().and_then(|f| f.search.as_mut())
+        {
+            search.restore_setting = key;
+        }
+    }
+
     pub fn push_search(&mut self, owner: PluginId, placeholder: String) {
         self.push_search_view(owner, placeholder, false);
     }
 
-    pub fn push_search_view(&mut self, owner: PluginId, placeholder: String, search_on_empty: bool) {
+    pub fn push_search_view(
+        &mut self,
+        owner: PluginId,
+        placeholder: String,
+        search_on_empty: bool,
+    ) {
         let OverlayState::Visible {
             stack,
             confirmation: None,
@@ -74,6 +134,7 @@ impl LauncherState {
                 loading: search_on_empty,
                 error: None,
                 payloads: vec![],
+                restore_setting: None,
             }),
         });
         self.next_view_gen += 1;
@@ -258,7 +319,16 @@ impl LauncherState {
                 }
             }
         }
-        f.selected_index = (!rendered_items.is_empty()).then_some(0);
+        f.selected_index = search
+            .restore_setting
+            .take()
+            .and_then(|key| {
+                search
+                    .payloads
+                    .iter()
+                    .position(|p| p.get("setting").or_else(|| p.get("provider")) == Some(&key))
+            })
+            .or_else(|| (!rendered_items.is_empty()).then_some(0));
         f.view_gen = ViewGen(self.next_view_gen);
         self.next_view_gen += 1;
         true

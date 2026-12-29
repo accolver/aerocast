@@ -78,6 +78,32 @@ fn enter(b: &mut BrainHost, _updates: &Updates) {
 }
 
 #[test]
+fn settings_shortcut_groups_rows_and_restores_the_selected_setting_after_reload() {
+    let (mut brain, updates, _) = setup(false);
+    let session_id = brain.state.snapshot().session_id.unwrap();
+    brain.handle_intent(UiIntent::OpenSettings { session_id });
+    updates.recv_timeout(Duration::from_secs(3)).unwrap()(&mut brain);
+    let Some(ViewNode::List { settings: true, sections, frame_id, view_gen, .. }) =
+        brain.state.snapshot().active_view else { panic!("expected settings panel") };
+    let titles: Vec<_> = sections.iter().map(|s| s.title.as_deref().unwrap()).collect();
+    assert_eq!(titles, ["General", "Appearance", "Search & Calculator", "Clipboard", "Plugins", "Advanced"]);
+    let index = sections[0].items.len();
+    let session_id = brain.state.snapshot().session_id.unwrap();
+    brain.handle_intent(UiIntent::SelectIndex { session_id, frame_id, view_gen, index });
+    let mut config = brain.state.config().clone();
+    config.general.theme = "forest".into();
+    let (staged, plugins) = index_catalog(config, &brain.backend, vec![], &HashMap::new(), CatalogLoad::Startup).unwrap();
+    brain.state.install_catalog(staged, brain.now_monotonic(), brain.now_wall());
+    brain.plugins = plugins;
+    brain.publish_snapshot();
+    updates.recv_timeout(Duration::from_secs(3)).unwrap()(&mut brain);
+    let Some(ViewNode::List { settings: true, sections, selected_index, .. }) =
+        brain.state.snapshot().active_view else { panic!("expected restored settings panel") };
+    assert_eq!(selected_index, Some(index));
+    assert_eq!(sections[1].items[0].accessories[0].text, "forest");
+}
+
+#[test]
 fn settings_lists_current_values_before_typing_and_after_clearing() {
     let (mut brain, updates, _) = setup(false);
     query(&mut brain, "AeroCast Settings");

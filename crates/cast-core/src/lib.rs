@@ -3452,13 +3452,16 @@ impl LauncherState {
                         query,
                         rendered_items,
                     } => ViewNode::List {
+                        settings: f.search.is_some() && f.owner_plugin.as_str() == "builtin.settings",
                         frame_id: f.frame_id,
                         view_gen: f.view_gen,
                         search_placeholder: f.search.as_ref().map(|s| s.placeholder.clone())
                             .unwrap_or_else(|| if f.private.is_some() { "Search clipboard history…".into() } else { "Search apps, commands, calculations...".into() }),
                         query: query.clone(),
                         is_loading: f.search.as_ref().is_some_and(|s| s.loading),
-                        sections: if rendered_items.is_empty() {
+                        sections: if let Some(search) = f.search.as_ref().filter(|_| f.owner_plugin.as_str() == "builtin.settings") {
+                            search.settings_sections(rendered_items)
+                        } else if rendered_items.is_empty() {
                             Vec::new()
                         } else if f.private.is_none() && f.search.is_none() {
                             let mut sections: Vec<ListSection> = Vec::new();
@@ -3534,6 +3537,7 @@ impl LauncherState {
                         empty_state,
                         filter,
                     } => ViewNode::List {
+                        settings: false,
                         frame_id: f.frame_id,
                         view_gen: f.view_gen,
                         search_placeholder: search_placeholder.clone(),

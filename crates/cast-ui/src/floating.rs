@@ -95,6 +95,13 @@ fn keycap(key: &'static str, t: &Theme) -> Div {
 
 fn primary(s: &UiSnapshot) -> Option<(String, bool, UiIntent)> {
     let session_id = s.session_id?;
+    if let Some(ViewNode::List { settings: true, sections, selected_index: Some(i), frame_id, .. }) = &s.active_view
+        && results::item_at(sections, *i)?.actions.len() > 1
+    {
+        return Some(("Choose Value".into(), false, UiIntent::ToggleActionPanel {
+            session_id, frame_id: *frame_id,
+        }));
+    }
     match s.active_view.as_ref()? {
         ViewNode::List {
             sections,
@@ -173,7 +180,7 @@ impl LauncherView {
     pub(super) fn menu_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         let k = &event.keystroke;
         let modified = k.modifiers.platform || k.modifiers.control;
-        if modified && k.key == "," {
+        if modified && !k.modifiers.shift && !k.modifiers.alt && matches!(k.key.as_str(), "," | "comma") {
             self.choose_entry(Entry::Settings, cx);
             return true;
         }
@@ -443,6 +450,7 @@ fn floating_primary_tracks_painted_selection() {
         }],
     };
     s.active_view = Some(ViewNode::List {
+        settings: false,
         frame_id: FrameId(4),
         view_gen: ViewGen(8),
         search_placeholder: String::new(),

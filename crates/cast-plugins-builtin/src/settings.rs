@@ -43,10 +43,30 @@ pub(super) fn plugin(
             })
             .collect(),
         options: vec![
+            #[cfg(target_os = "linux")]
+            Setting {
+                path: "general.start-at-login",
+                title: "Open at Login",
+                kind: Kind::Toggle(config.general.start_at_login),
+            },
+            #[cfg(target_os = "linux")]
+            Setting {
+                path: "general.show-tray-icon",
+                title: "Show Tray Icon",
+                kind: Kind::Toggle(config.general.show_tray_icon),
+            },
             Setting {
                 path: "general.dismiss-on-blur",
                 title: "Dismiss on Blur",
                 kind: Kind::Toggle(config.general.dismiss_on_blur),
+            },
+            Setting {
+                path: "general.theme",
+                title: "Theme",
+                kind: Kind::Choice(
+                    config.general.theme.clone(),
+                    &["dark", "light", "forest", "plum"],
+                ),
             },
             Setting {
                 path: "search.default-currency",
@@ -141,7 +161,13 @@ impl Setting {
     }
 
     fn row(&self, query: &str) -> Option<CatalogEntry> {
-        let label = format!("{} {}", self.title.to_lowercase(), self.path);
+        let group = match self.path {
+            "general.theme" => "Appearance",
+            p if p.starts_with("general.") => "General",
+            p if p.starts_with("clipboard.") => "Clipboard",
+            _ => "Search & Calculator",
+        };
+        let label = format!("{} {} {group}", self.title, self.path).to_lowercase();
         let matches = |text: &str| text.split_whitespace().all(|word| label.contains(word));
         let (filter, input) = if matches(query) {
             (query, "")
@@ -155,7 +181,16 @@ impl Setting {
         let (current, hint, actions) = match &self.kind {
             Kind::Toggle(on) if input.is_empty() => (
                 if *on { "On" } else { "Off" }.into(),
-                self.path,
+                match self.path {
+                    "general.start-at-login" => {
+                        "Start AeroCast in the background when you sign in."
+                    }
+                    "general.show-tray-icon" => "Keep AeroCast in the system tray.",
+                    "general.dismiss-on-blur" => "Hide the launcher when it loses focus.",
+                    "search.show-calculator" => "Show calculation results as you type.",
+                    "clipboard.enabled" => "Save copied items for later use.",
+                    _ => self.path,
+                },
                 vec![action(
                     &format!("set:{}", !on),
                     if *on { "Turn Off" } else { "Turn On" },
@@ -163,7 +198,7 @@ impl Setting {
             ),
             Kind::Currency(code) => (
                 code.clone(),
-                "Type a currency code",
+                "Choose a currency or type “currency EUR”.",
                 currency::ALL
                     .iter()
                     .filter(|c| {
@@ -183,11 +218,20 @@ impl Setting {
                     self.value(input).ok()?;
                     vec![set(input)]
                 };
-                (n.to_string(), "Type a number from 5 to 200", choices)
+                (
+                    n.to_string(),
+                    "Type “max results 37” for a limit of 5–200.",
+                    choices,
+                )
             }
             Kind::Choice(current, choices) => (
                 current.clone(),
-                self.path,
+                match self.path {
+                    "general.theme" => "Choose the colors of the launcher.",
+                    "search.currency-refresh" => "Choose when to update exchange rates.",
+                    "clipboard.default-action" => "Copy or paste when you select a history item.",
+                    _ => self.path,
+                },
                 choices
                     .iter()
                     .copied()
@@ -197,8 +241,10 @@ impl Setting {
             ),
             _ => return None,
         };
-        let subtitle = format!("Enter: {} · {hint}", actions.first()?.title);
-        let mut row = entry(&format!("{}: {current}", self.title), &subtitle, actions);
+        actions.first()?;
+        let mut row = entry(self.title, hint, actions);
+        row.payload.insert("group".into(), group.into());
+        row.payload.insert("current".into(), current);
         row.payload.insert("setting".into(), self.path.into());
         Some(row)
     }
@@ -324,28 +370,29 @@ impl BuiltinPlugin for Settings {
             .filter_map(|option| option.row(&query))
             .take(limit)
             .collect::<Vec<_>>();
-        if rows.len() < limit && !cancelled() && "open config file".contains(&query) {
-            rows.push(entry(
-                "Open Config File",
-                "Edit advanced settings",
-                vec![action("open", "Open Config File")],
-            ));
-        }
         for (id, (name, enabled)) in &self.providers {
             if rows.len() >= limit || cancelled() {
                 break;
             }
-            let label = format!("plugin {name} {id}").to_lowercase();
+            let label = format!("plugins {name} {id}").to_lowercase();
             if !query.split_whitespace().all(|q| label.contains(q)) {
                 continue;
             }
             let verb = if *enabled { "Disable" } else { "Enable" };
-            let mut row = entry(
-                &format!("Plugin: {name}"),
-                &format!("{id} · Enter: {verb}"),
-                vec![action("toggle-plugin", verb)],
-            );
+            let mut row = entry(name, id, vec![action("toggle-plugin", verb)]);
             row.payload.insert("provider".into(), id.clone());
+            row.payload.insert("group".into(), "Plugins".into());
+            row.payload
+                .insert("current".into(), if *enabled { "On" } else { "Off" }.into());
+            rows.push(row);
+        }
+        if rows.len() < limit && !cancelled() && "advanced open config file".contains(&query) {
+            let mut row = entry(
+                "Open Config File",
+                "Edit advanced settings",
+                vec![action("open", "Open Config File")],
+            );
+            row.payload.insert("group".into(), "Advanced".into());
             rows.push(row);
         }
         Ok(rows)
@@ -377,9 +424,9 @@ impl BuiltinPlugin for Settings {
                 placeholder: HINT.into(),
             },
             "open" => {
-                match config_edit::config_path().and_then(|path| {
-                    std::path::absolute(path).map_err(|e| e.to_string())
-                }) {
+                match config_edit::config_path()
+                    .and_then(|path| std::path::absolute(path).map_err(|e| e.to_string()))
+                {
                     Ok(path) => PluginActionOutcome::OpenTarget {
                         target: path.to_string_lossy().into_owned(),
                         hide_overlay: true,
@@ -448,8 +495,15 @@ mod tests {
         );
         let list = |query| plugin.search(query, 100, &|| false).unwrap();
         let rows = list("");
-        assert!(rows.iter().any(|r| r.title == "Default Currency: USD"));
-        assert!(rows.iter().any(|r| r.title == "Max Results: 50"));
+        assert!(
+            rows.iter()
+                .any(|r| r.title == "Default Currency" && r.payload["current"] == "USD")
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.title == "Max Results" && r.payload["current"] == "50")
+        );
+        assert_eq!(list("appearance")[0].payload["setting"], "general.theme");
         assert_eq!(list("currency eur")[0].actions[0].id.0, "set:EUR");
         assert_eq!(list("max results 37")[0].actions[0].id.0, "set:37");
         assert_eq!(list("config")[0].actions[0].id.0, "open");

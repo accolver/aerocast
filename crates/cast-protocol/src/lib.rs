@@ -88,6 +88,8 @@ impl UiSnapshot {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ViewNode {
     List {
+        #[serde(default)]
+        settings: bool,
         frame_id: FrameId,
         view_gen: ViewGen,
         search_placeholder: String,

@@ -27,6 +27,7 @@ use zeroize::Zeroize;
 mod clipboard_preview;
 mod form_pickers;
 mod results;
+mod settings;
 mod floating;
 mod icons;
 mod markdown;
@@ -1793,6 +1794,9 @@ impl LauncherView {
             return;
         }
 
+        if self.settings_key(event) {
+            return;
+        }
         if let Some(ViewNode::List {
             frame_id,
             view_gen,
@@ -2032,6 +2036,7 @@ impl Render for LauncherView {
 
         let session_id = self.snapshot.session_id;
         let content = match &self.snapshot.active_view {
+            Some(ViewNode::List { settings: true, .. }) => self.settings_panel(&theme, cx),
             Some(ViewNode::List {
                 search_placeholder,
                 query,
@@ -3836,7 +3841,8 @@ impl Render for LauncherView {
                     }
                 }),
             )
-            .when(loading || !self.snapshot.breadcrumbs.is_empty(), |d| {
+            .when(!matches!(self.snapshot.active_view, Some(ViewNode::List { settings: true, .. }))
+                && (loading || !self.snapshot.breadcrumbs.is_empty()), |d| {
                 d.child(
                     div()
                         .flex()

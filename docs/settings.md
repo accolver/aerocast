@@ -5,9 +5,14 @@ autostart entry for the hidden launcher. This is off by default. Set
 `show-tray-icon = false` to hide the tray icon. Run `aerocast doctor` to
 check whether the desktop provides a StatusNotifier host.
 
-Search for **AeroCast Settings** in the launcher and press **Enter**. The list
-shows current values. Type part of a name or a TOML key to filter it. Each
-setting shows what **Enter** will do. Use **Mod+K** to see the other actions.
+With the launcher open, press **⌘,** on macOS or **Ctrl+,** on Linux and
+Windows. You can also run **AeroCast Settings** from the launcher.
+Click a category or use **Tab** and **Shift+Tab** to switch groups. Use
+**↑/↓** to select a setting and **Enter** to toggle it or choose a value.
+Type a name or TOML key to search across groups. **Esc** clears the search,
+then returns to the launcher.
+
+- **Appearance**: choose the dark, light, forest, or plum theme.
 
 - **Dismiss on Blur**, **Show Calculator**, **Clipboard History**: press
   **Enter** to switch the selected preference on or off.
