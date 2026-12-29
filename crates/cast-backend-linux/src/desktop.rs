@@ -122,7 +122,15 @@ impl Item {
     }
     #[zbus(property)]
     fn icon_name(&self) -> &str {
-        "system-search"
+        if cast_platform::app_icon::linux_tray_pixmaps().is_empty() {
+            "io.aerocast.AeroCast"
+        } else {
+            ""
+        }
+    }
+    #[zbus(property)]
+    fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
+        cast_platform::app_icon::linux_tray_pixmaps().to_vec()
     }
     #[zbus(property)]
     fn item_is_menu(&self) -> bool {
@@ -265,6 +273,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(proxy.get_property::<String>("Title").unwrap(), "AeroCast");
+        assert_eq!(proxy.get_property::<String>("IconName").unwrap(), "");
+        let pixmaps = proxy
+            .get_property::<Vec<(i32, i32, Vec<u8>)>>("IconPixmap")
+            .unwrap();
+        assert_eq!(pixmaps.len(), 2);
         proxy.call::<_, _, ()>("Activate", &(0i32, 0i32)).unwrap();
         rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
     }

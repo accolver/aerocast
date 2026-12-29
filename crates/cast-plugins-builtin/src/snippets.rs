@@ -275,10 +275,7 @@ impl BuiltinPlugin for SnippetsPlugin {
                     title: s.name.clone(),
                     subtitle: Some(subtitle_parts.join(" · ")),
                     keywords,
-                    icon: IconSpec::Badge {
-                        text: "SN".into(),
-                        accent: "#8B5CF6".into(),
-                    },
+                    icon: IconSpec::Symbol("scissors".into()),
                     category: "Snippet".into(),
                     priority: 4,
                     actions,

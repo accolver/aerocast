@@ -240,10 +240,7 @@ fn root_entry(id: &str, title: &str, subtitle: &str, keywords: Vec<String>) -> C
         keywords,
         category: "Camera".into(),
         priority: 8,
-        icon: IconSpec::Badge {
-            text: "CAM".into(),
-            accent: "#EC4899".into(),
-        },
+        icon: IconSpec::Symbol("camera".into()),
         actions: vec![ActionNode {
             id: ActionId("run".into()),
             title: title.into(),

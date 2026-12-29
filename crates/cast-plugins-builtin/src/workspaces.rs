@@ -98,7 +98,7 @@ fn entry(title: &str, subtitle: &str, actions: &[(&str, &str)]) -> CatalogEntry 
         title: title.into(),
         subtitle: Some(subtitle.into()),
         keywords: vec!["desktop".into(), "capture layout".into(), "restore".into()],
-        icon: IconSpec::Symbol("window".into()),
+        icon: IconSpec::Symbol("layout-grid".into()),
         category: "Command".into(),
         priority: 10,
         actions: actions

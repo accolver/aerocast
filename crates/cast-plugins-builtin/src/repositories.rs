@@ -68,7 +68,7 @@ fn command() -> CatalogEntry {
         keywords: vec!["repo".into(), "project".into(), "git".into()],
         category: "Command".into(),
         priority: 10,
-        icon: IconSpec::Symbol("folder".into()),
+        icon: IconSpec::Symbol("git-branch".into()),
         actions: vec![action("search", TITLE, Some("Enter"))],
         payload: BTreeMap::new(),
     }

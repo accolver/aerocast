@@ -76,10 +76,7 @@ fn row(title: &str, subtitle: &str, actions: &[(&str, &str)]) -> CatalogEntry {
             "quick capture".into(),
             "create note".into(),
         ],
-        icon: IconSpec::Badge {
-            text: "MD".into(),
-            accent: "#D97706".into(),
-        },
+        icon: IconSpec::Symbol("file-text".into()),
         category: "Command".into(),
         priority: 10,
         actions: actions

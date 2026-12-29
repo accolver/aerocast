@@ -58,10 +58,7 @@ fn command() -> CatalogEntry {
         ],
         category: "Command".into(),
         priority: 10,
-        icon: IconSpec::Badge {
-            text: "MN".into(),
-            accent: "#6366F1".into(),
-        },
+        icon: IconSpec::Symbol("menu".into()),
         actions: vec![action("search", TITLE, Some("Enter"))],
         payload: BTreeMap::new(),
     }

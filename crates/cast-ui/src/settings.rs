@@ -156,24 +156,24 @@ impl LauncherView {
                 selected_index.is_some_and(|i| (first..first + section.items.len()).contains(&i));
             let title = section.title.as_deref().unwrap_or("Settings");
             let icon = match title {
-                "General" => "⚙",
-                "Appearance" => "◐",
-                "Launcher" => "⌕",
-                "Calculator" => "±",
-                "Shortcuts" => "⌘",
-                "Keyboard" => "⌨",
-                "Commands" => "›_",
-                "Calendar" => "▦",
-                "Widgets" => "◫",
-                "File Search" => "⌕",
-                "Emoji & Symbols" => "☺",
-                "Screenshots" => "▣",
-                "Snippets" => "{ }",
-                "Sync" | "Sync & Backup" => "↻",
-                "Advanced" => "☷",
-                "Clipboard" => "▤",
-                "Plugins" => "⊞",
-                _ => "⋯",
+                "General" => "settings",
+                "Appearance" => "palette",
+                "Launcher" => "search",
+                "Calculator" => "calculator",
+                "Shortcuts" => "command",
+                "Keyboard" => "keyboard",
+                "Commands" => "terminal",
+                "Calendar" => "calendar",
+                "Widgets" => "layout-grid",
+                "File Search" => "folder",
+                "Emoji & Symbols" => "smile",
+                "Screenshots" => "scan",
+                "Snippets" => "scissors",
+                "Sync" | "Sync & Backup" => "refresh-cw",
+                "Advanced" => "sliders",
+                "Clipboard" => "clipboard",
+                "Plugins" => "puzzle",
+                _ => "settings",
             };
             let mb = self.mailbox.clone();
             let bg = if active {
@@ -181,6 +181,7 @@ impl LauncherView {
             } else {
                 t.effective_panel()
             };
+            let fg = readable(t.text, bg);
             let hover = t.translucent_selection();
             sidebar = sidebar.child(motion::hover(
                 div()
@@ -193,7 +194,7 @@ impl LauncherView {
                     .px(px(10.))
                     .py(px(8.))
                     .mb(px(3.))
-                    .text_color(rgb(readable(t.text, bg)))
+                    .text_color(rgb(fg))
                     .on_click(move |_, _, _| {
                         mb.emit(UiIntent::SelectIndex {
                             session_id,
@@ -202,7 +203,7 @@ impl LauncherView {
                             index: first,
                         })
                     })
-                    .child(div().w(px(20.)).text_size(px(18.)).child(icon))
+                    .child(super::vector_icons::render_sidebar_icon(icon, 16., fg))
                     .child(div().flex_1().truncate().text_sm().child(title.to_owned()))
                     .when(!query.is_empty(), |d| {
                         d.child(

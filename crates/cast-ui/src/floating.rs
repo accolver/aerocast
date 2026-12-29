@@ -384,25 +384,26 @@ impl LauncherView {
                         .text_color(rgb(theme::readable(t.muted, t.panel)))
                         .child(concat!("AeroCast v", env!("CARGO_PKG_VERSION"))),
                 );
+            let menu_fg = theme::readable(t.text, t.panel);
             for (i, entry) in menu.entries().enumerate() {
                 let icon = match entry {
-                    Entry::Feedback => "◇",
-                    Entry::Manual => "?",
-                    Entry::Changelog => "≡",
-                    Entry::About => "ⓘ",
-                    Entry::Settings => "⚙",
+                    Entry::Feedback => "message-square",
+                    Entry::Manual => "help-circle",
+                    Entry::Changelog => "list",
+                    Entry::About => "info",
+                    Entry::Settings => "settings",
                 };
                 pop = pop.child(motion::hover(
                     div()
                         .id(entry.label())
                         .flex()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(px(8.))
                         .px(px(9.))
                         .h(px(35.))
                         .rounded(px(9.))
                         .cursor_pointer()
-                        .child(div().w(px(18.)).child(icon))
+                        .child(super::vector_icons::render_sidebar_icon(icon, 15., menu_fg))
                         .child(div().flex_1().child(entry.label()))
                         .when(entry == Entry::Settings, |d| {
                             d.child(keycap(modifier, t)).child(keycap(",", t))

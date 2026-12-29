@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use zeroize::Zeroizing;
+pub mod app_icon;
 pub mod clipboard;
 pub mod hotkey;
 

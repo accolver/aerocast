@@ -231,10 +231,7 @@ pub(super) fn entry(title: &str, subtitle: &str, mut actions: Vec<ActionNode>) -
         keywords: vec!["preferences".into(), "config".into(), "settings".into()],
         category: "Command".into(),
         priority: 10,
-        icon: IconSpec::Badge {
-            text: "⚙".into(),
-            accent: "#64748B".into(),
-        },
+        icon: IconSpec::Symbol("settings".into()),
         actions,
         payload: BTreeMap::new(),
     }

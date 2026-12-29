@@ -107,10 +107,7 @@ impl BuiltinPlugin for Todoist {
             category: "Todoist".into(),
             keywords: vec!["todoist".into(), "todo".into()],
             priority: 10,
-            icon: IconSpec::Badge {
-                text: "✓".into(),
-                accent: "#DC4C3E".into(),
-            },
+            icon: IconSpec::Symbol("check-square".into()),
             actions: if command == CONNECT {
                 connection::actions()
             } else {

@@ -227,10 +227,7 @@ fn import_package(
             title: cmd.title,
             subtitle: Some(format!("Raycast · {name} · {label}")),
             keywords,
-            icon: IconSpec::Badge {
-                text: "R".into(),
-                accent: "#E34C54".into(),
-            },
+            icon: IconSpec::Symbol("zap".into()),
             category: "Raycast".into(),
             priority: 0,
             actions: vec![ActionNode {

@@ -188,10 +188,7 @@ fn row(id: &str, title: &str, description: &str) -> CatalogEntry {
         category: "Pipeline".into(),
         keywords: vec!["pipeline".into(), "pipe".into()],
         priority: 10,
-        icon: IconSpec::Badge {
-            text: "|>".into(),
-            accent: "#6366F1".into(),
-        },
+        icon: IconSpec::Symbol("workflow".into()),
         actions: vec![ActionNode {
             id: ActionId(if search { "search" } else { "run" }.into()),
             title: if search {

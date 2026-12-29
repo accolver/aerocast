@@ -65,6 +65,18 @@ fn action(id: &str, title: &str, shortcut: &str) -> ActionNode {
     }
 }
 
+fn icon_for_dev_command(id: &str) -> &'static str {
+    match id {
+        "pick-color" => "pipette",
+        "color-picker" => "palette",
+        "uuid" => "hash",
+        id if id.contains("json") => "braces",
+        id if id.contains("url") => "link",
+        id if id.contains("cron") => "timer",
+        _ => "code",
+    }
+}
+
 fn entry(id: &str, title: &str, subtitle: &str, primary: ActionNode) -> CatalogEntry {
     CatalogEntry {
         stable_key: StableCommandKey::new(ID, id),
@@ -72,10 +84,7 @@ fn entry(id: &str, title: &str, subtitle: &str, primary: ActionNode) -> CatalogE
         title: title.into(),
         subtitle: Some(subtitle.into()),
         keywords: vec!["developer".into(), "dev".into()],
-        icon: IconSpec::Badge {
-            text: "{}".into(),
-            accent: "#2563EB".into(),
-        },
+        icon: IconSpec::Symbol(icon_for_dev_command(id).into()),
         category: "Developer".into(),
         priority: 0,
         actions: vec![primary],
@@ -185,7 +194,6 @@ impl BuiltinPlugin for Dev {
             "sample".into(),
             "hex".into(),
         ];
-        pick_color.icon = color::swatch("#EC4899".into());
 
         let mut color_picker = entry(
             "color-picker",
@@ -203,7 +211,6 @@ impl BuiltinPlugin for Dev {
             "rgb".into(),
             "hsl".into(),
         ];
-        color_picker.icon = color::swatch("#6366F1".into());
 
         let mut rows = vec![
             entry(

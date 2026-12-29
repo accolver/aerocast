@@ -435,10 +435,7 @@ fn row(
         keywords: vec!["plugins".into(), "scripts".into(), "install".into()],
         category: "Extensions".into(),
         priority: 10,
-        icon: IconSpec::Badge {
-            text: "EX".into(),
-            accent: "#0D9488".into(),
-        },
+        icon: IconSpec::Symbol("puzzle".into()),
         actions: vec![ActionNode {
             id: ActionId(action.into()),
             title: label.into(),

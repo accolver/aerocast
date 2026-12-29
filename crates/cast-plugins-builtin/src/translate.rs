@@ -77,10 +77,7 @@ fn entry(action: &str, title: String, subtitle: String) -> CatalogEntry {
         keywords: vec!["language".into(), "translation".into(), "selection".into()],
         category: "Command".into(),
         priority: 10,
-        icon: IconSpec::Badge {
-            text: "文".into(),
-            accent: "#6366F1".into(),
-        },
+        icon: IconSpec::Symbol("languages".into()),
         payload: BTreeMap::new(),
     }
 }

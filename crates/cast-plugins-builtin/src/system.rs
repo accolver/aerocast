@@ -327,6 +327,44 @@ pub fn battery_status_outcome(
     }
 }
 
+/// Returns the Lucide vector icon name for a built-in system command.
+pub(super) fn icon_name(id: &str) -> &'static str {
+    match id {
+        "doctor" => "wrench",
+        "plugins" => "puzzle",
+        "battery-status" => "battery",
+        "eject-disks" | "eject-all-disks" => "hard-drive",
+        "lock" => "lock",
+        "sleep" => "moon",
+        "sleep-display" | "show-desktop" | "restore-windows" | "toggle-desktop-icons" => "monitor",
+        "restart-computer" | "restart" | "reload-config" => "refresh-cw",
+        "shut-down" => "power",
+        "log-out" => "log-out",
+        "hide-all-apps" | "toggle-hidden-files" => "eye-off",
+        "unhide-all-apps" => "eye",
+        "quit-all-apps" => "x-circle",
+        "toggle-dock" => "panel-bottom",
+        "toggle-notifications" => "bell-off",
+        "empty-trash" => "trash-2",
+        "dark-mode" => "sun-moon",
+        "toggle-bluetooth" => "bluetooth",
+        "toggle-wifi" => "wifi",
+        "confetti" => "sparkles",
+        "audio-input" | "toggle-microphone" => "mic",
+        "audio-output" | "volume" => "volume-2",
+        "toggle-mute" => "volume-x",
+        "media-play" | "media-play-pause" => "play",
+        "media-pause" => "pause",
+        "media-next" => "skip-forward",
+        "media-previous" => "skip-back",
+        "processes" => "activity",
+        "open-config" => "settings",
+        "export-diagnostics" => "download",
+        id if id.starts_with("volume-") => "volume-2",
+        _ => "command",
+    }
+}
+
 /// Search ejectable disks exposed by the platform system backend.
 pub fn search_disks(
     backend: &dyn PlatformBackend,
@@ -360,10 +398,7 @@ pub fn search_disks(
                 title: disk.clone(),
                 subtitle: Some("Eject removable disk".into()),
                 keywords: vec!["eject".into(), "disk".into(), "volume".into(), disk],
-                icon: IconSpec::Badge {
-                    text: "DK".into(),
-                    accent: "#F59E0B".into(),
-                },
+                icon: IconSpec::Symbol("hard-drive".into()),
                 category: "Disks".into(),
                 priority: 8,
                 actions: vec![ActionNode {

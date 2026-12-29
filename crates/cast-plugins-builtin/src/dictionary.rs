@@ -1274,10 +1274,7 @@ fn root_command() -> CatalogEntry {
         ],
         category: "Command".into(),
         priority: 10,
-        icon: IconSpec::Badge {
-            text: "Aa".into(),
-            accent: "#8B5CF6".into(),
-        },
+        icon: IconSpec::Symbol("book-open".into()),
         actions: vec![ActionNode {
             id: ActionId("search".into()),
             title: TITLE.into(),
@@ -1346,10 +1343,7 @@ fn entry_to_catalog(entry: &Entry) -> CatalogEntry {
         keywords: Vec::new(),
         category: "Dictionary".into(),
         priority: 10,
-        icon: IconSpec::Badge {
-            text: "Aa".into(),
-            accent: "#8B5CF6".into(),
-        },
+        icon: IconSpec::Symbol("book-open".into()),
         actions,
         payload,
     }
@@ -1542,10 +1536,7 @@ impl BuiltinPlugin for Dictionary {
                 stable_key: StableCommandKey::new(ID, "inline"),
                 title,
                 subtitle: Some(subtitle),
-                icon: IconSpec::Badge {
-                    text: "Aa".into(),
-                    accent: "#8B5CF6".into(),
-                },
+                icon: IconSpec::Symbol("book-open".into()),
                 accessories: vec![Accessory {
                     text: tag.into(),
                     tag: true,

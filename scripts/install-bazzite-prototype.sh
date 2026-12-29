@@ -11,6 +11,8 @@ cd "$REPO_ROOT"
 
 BIN_DIR="${HOME}/.local/bin"
 APP_DIR="${HOME}/.local/share/applications"
+ICON_THEME_DIR="${HOME}/.local/share/icons/hicolor"
+ICON_DIR="${ICON_THEME_DIR}/scalable/apps"
 SYSTEMD_DIR="${HOME}/.config/systemd/user"
 
 if [[ ! -x "$REPO_ROOT/target/release/aerocast-daemon" || ! -x "$REPO_ROOT/target/release/aerocast" ]]; then
@@ -18,10 +20,11 @@ if [[ ! -x "$REPO_ROOT/target/release/aerocast-daemon" || ! -x "$REPO_ROOT/targe
   "$SCRIPT_DIR/run-linux-prototype.sh" --build-only
 fi
 
-mkdir -p "$BIN_DIR" "$APP_DIR" "$SYSTEMD_DIR"
+mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR" "$SYSTEMD_DIR"
 
 install -m 0755 "$REPO_ROOT/target/release/aerocast-daemon" "$BIN_DIR/aerocast-daemon"
 install -m 0755 "$REPO_ROOT/target/release/aerocast" "$BIN_DIR/aerocast"
+install -m 0644 "$REPO_ROOT/docs/assets/aerocast.svg" "$ICON_DIR/io.aerocast.AeroCast.svg"
 
 cat > "$APP_DIR/io.aerocast.AeroCast.desktop" <<EOF
 [Desktop Entry]
@@ -30,7 +33,7 @@ Name=AeroCast
 GenericName=Command Palette & Launcher
 Comment=Fast keyboard-driven command palette and launcher
 Exec=${BIN_DIR}/aerocast toggle
-Icon=system-search
+Icon=io.aerocast.AeroCast
 Terminal=false
 Categories=Utility;
 StartupNotify=false
@@ -54,6 +57,13 @@ Environment=RUST_LOG=info
 WantedBy=graphical-session.target
 EOF
 
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -f -t "$ICON_THEME_DIR" >/dev/null 2>&1 || true
+elif command -v gtk4-update-icon-cache >/dev/null 2>&1; then
+  gtk4-update-icon-cache -f -t "$ICON_THEME_DIR" >/dev/null 2>&1 || true
+fi
+touch "$ICON_THEME_DIR" 2>/dev/null || true
+
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
 fi
@@ -69,6 +79,7 @@ cat <<EOF
 AeroCast Linux/Bazzite prototype installed to user directories:
   - Binaries: ${BIN_DIR}/aerocast-daemon, ${BIN_DIR}/aerocast
   - Desktop:  ${APP_DIR}/io.aerocast.AeroCast.desktop
+  - Icon:     ${ICON_DIR}/io.aerocast.AeroCast.svg
   - Service:  ${SYSTEMD_DIR}/aerocast.service
 
 Next steps:

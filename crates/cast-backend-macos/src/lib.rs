@@ -552,6 +552,11 @@ mod macos_native {
         if let Some(mtm) = MainThreadMarker::new() {
             let app = NSApplication::sharedApplication(mtm);
             app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+            if let Some(icon) = crate::menu_bar::app_icon_image() {
+                // SAFETY: MainThreadMarker proves we are on the AppKit main thread and
+                // `icon` is a valid non-null NSImage.
+                unsafe { app.setApplicationIconImage(Some(&icon)) };
+            }
         }
     }
 

@@ -44,7 +44,7 @@ mod tests {
         assert_eq!(plugin.search_filter().unwrap().selected, "all");
         let all = plugin.search("", 10, &|| false).unwrap();
         assert_eq!(all.len(), 4);
-        assert!(all.iter().all(|r| matches!(r.icon, IconSpec::Badge { .. })));
+        assert!(all.iter().all(|r| matches!(r.icon, IconSpec::Symbol(_))));
         assert_eq!(
             plugin
                 .search_with_filter("", Some("screenshots"), 10, &|| false)
@@ -153,10 +153,7 @@ pub(super) fn root() -> CatalogEntry {
         title: cmd.title,
         subtitle: cmd.subtitle,
         keywords: cmd.keywords,
-        icon: IconSpec::Badge {
-            text: "SC".into(),
-            accent: "#0D9488".into(),
-        },
+        icon: IconSpec::Symbol("scan".into()),
         category: "Screenshots".into(),
         priority: 8,
         actions: vec![action("gallery", "Browse Screenshots", "Enter")],
@@ -329,10 +326,7 @@ impl Gallery {
                     title: p.file_name().unwrap().to_string_lossy().into_owned(),
                     subtitle: Some(path.clone()),
                     // Avoid file icons, previews and thumbnails that may hydrate cloud files.
-                    icon: IconSpec::Badge {
-                        text: kind,
-                        accent: "#0D9488".into(),
-                    },
+                    icon: IconSpec::Symbol(if kind == "VID" { "play" } else { "image" }.into()),
                     actions: vec![
                         action("open", "Open File", "Enter"),
                         action("copy-path", "Copy Path", "Mod+Enter"),

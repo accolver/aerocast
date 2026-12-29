@@ -117,10 +117,7 @@ impl BuiltinPlugin for Screenshots {
                 title: title.into(),
                 subtitle: Some(subtitle.into()),
                 keywords: vec!["screenshot".into(), "capture".into(), id.into()],
-                icon: IconSpec::Badge {
-                    text: "SC".into(),
-                    accent: "#0D9488".into(),
-                },
+                icon: IconSpec::Symbol("scan".into()),
                 category: "Screenshots".into(),
                 priority: 8,
                 actions: vec![ActionNode {

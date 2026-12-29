@@ -286,7 +286,7 @@ impl BuiltinPlugin for Clipboard {
                 } else {
                     vec!["sequential paste".into()]
                 },
-                icon: IconSpec::Emoji("📋".into()),
+                icon: IconSpec::Symbol("clipboard".into()),
                 category: "Utilities".into(),
                 priority: if id == "history" { 5 } else { 3 },
                 actions: vec![action(
@@ -406,20 +406,20 @@ pub fn history_row(
         .collect::<String>();
 
     let icon = if pinned {
-        IconSpec::Emoji("📌".into())
+        IconSpec::Symbol("pin".into())
     } else {
         match kind {
-            "image" => IconSpec::Emoji("🖼".into()),
+            "image" => IconSpec::Symbol("image".into()),
             "color" => match normalize_hex_color(preview) {
                 Some(accent) => IconSpec::Badge {
                     text: "■".into(),
                     accent,
                 },
-                None => IconSpec::Emoji("🎨".into()),
+                None => IconSpec::Symbol("palette".into()),
             },
-            "link" => IconSpec::Emoji("🔗".into()),
-            "file" => IconSpec::Emoji("📄".into()),
-            _ => IconSpec::Emoji("📋".into()),
+            "link" => IconSpec::Symbol("link".into()),
+            "file" => IconSpec::Symbol("file-text".into()),
+            _ => IconSpec::Symbol("clipboard".into()),
         }
     };
 
@@ -558,7 +558,7 @@ mod tests {
             epoch,
             false,
         );
-        assert_eq!(link.icon, IconSpec::Emoji("🔗".into()));
+        assert_eq!(link.icon, IconSpec::Symbol("link".into()));
         let plain = history_row(
             [0x03; 16],
             "https://docs.rs/gpui/latest/",
@@ -568,7 +568,7 @@ mod tests {
             false,
             false,
         );
-        assert_eq!(plain.icon, IconSpec::Emoji("📋".into()));
+        assert_eq!(plain.icon, IconSpec::Symbol("clipboard".into()));
         assert!(plain.accessories.is_empty());
         assert_eq!(
             link.accessories,
@@ -579,17 +579,17 @@ mod tests {
         );
 
         let file = row([0x04; 16], "/tmp/report.pdf", Some("Finder"), epoch, false);
-        assert_eq!(file.icon, IconSpec::Emoji("📄".into()));
+        assert_eq!(file.icon, IconSpec::Symbol("file-text".into()));
 
         let text = row([0x05; 16], "hello world", Some("Notes"), epoch, false);
-        assert_eq!(text.icon, IconSpec::Emoji("📋".into()));
+        assert_eq!(text.icon, IconSpec::Symbol("clipboard".into()));
         assert!(!text.actions.iter().any(|a| a.id.0 == "ocr"));
 
         let pinned_color = row([0x06; 16], "#112233", Some("Figma"), epoch, true);
-        assert_eq!(pinned_color.icon, IconSpec::Emoji("📌".into()));
+        assert_eq!(pinned_color.icon, IconSpec::Symbol("pin".into()));
 
         let image = row([0x07; 16], "\0PNG 640x480", Some("Preview"), epoch, false);
-        assert_eq!(image.icon, IconSpec::Emoji("🖼".into()));
+        assert_eq!(image.icon, IconSpec::Symbol("image".into()));
         let ocr = image
             .actions
             .iter()

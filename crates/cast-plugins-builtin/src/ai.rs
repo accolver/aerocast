@@ -104,10 +104,7 @@ fn row(title: &str, subtitle: String, action: &str) -> CatalogEntry {
         keywords: vec!["ask".into(), "chat".into(), "ollama".into()],
         category: "Command".into(),
         priority: 10,
-        icon: IconSpec::Badge {
-            text: "AI".into(),
-            accent: "#0D9488".into(),
-        },
+        icon: IconSpec::Symbol("sparkles".into()),
         actions: vec![ActionNode {
             id: ActionId(action.into()),
             title: title.into(),

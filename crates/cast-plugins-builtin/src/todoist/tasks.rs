@@ -332,10 +332,7 @@ impl Tasks {
                 category: "Todoist".into(),
                 keywords: vec![],
                 priority: 0,
-                icon: IconSpec::Badge {
-                    text: "✓".into(),
-                    accent: "#DC4C3E".into(),
-                },
+                icon: IconSpec::Symbol("check-square".into()),
                 actions: {
                     let mut actions = vec![
                         action_node("open", "Open in Todoist"),

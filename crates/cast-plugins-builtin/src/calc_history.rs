@@ -120,10 +120,7 @@ fn item(id: &str, title: &str, subtitle: &str) -> CatalogEntry {
         keywords: vec!["math".into(), "ans".into()],
         category: "Command".into(),
         priority: 10,
-        icon: IconSpec::Badge {
-            text: "=".into(),
-            accent: "#6366F1".into(),
-        },
+        icon: IconSpec::Symbol("calculator".into()),
         actions: vec![action(id, title, Some("Enter"))],
         payload: BTreeMap::new(),
     }
@@ -276,6 +273,10 @@ impl BuiltinPlugin for History {
             })
             .take(limit)
             .map(|e| CatalogEntry {
+                icon: IconSpec::Badge {
+                    text: "=".into(),
+                    accent: "#6366F1".into(),
+                },
                 actions: vec![
                     action("copy", "Copy Answer", Some("Enter")),
                     action("reuse", "Use as ans", Some("Mod+Enter")),

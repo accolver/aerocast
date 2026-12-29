@@ -240,7 +240,7 @@ fn create_command() -> CatalogEntry {
         ],
         category: "Command".into(),
         priority: 9,
-        icon: IconSpec::Symbol("calendar".into()),
+        icon: IconSpec::Symbol("calendar-plus".into()),
         actions: vec![action("create", CREATE_TITLE)],
         payload: BTreeMap::new(),
     }

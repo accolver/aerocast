@@ -499,10 +499,7 @@ impl BuiltinPlugin for QuicklinksPlugin {
                     title: ql.name.clone(),
                     subtitle: ql.url.clone().or_else(|| ql.path.clone()),
                     keywords,
-                    icon: IconSpec::Badge {
-                        text: "QL".into(),
-                        accent: "#0EA5E9".into(),
-                    },
+                    icon: IconSpec::Symbol("link".into()),
                     category: "Quicklink".into(),
                     priority: 5,
                     actions: vec![
@@ -767,10 +764,7 @@ impl BuiltinPlugin for AeroGridPlugin {
                 title: title.into(),
                 subtitle: Some(subtitle.into()),
                 keywords: vec!["aerogrid".into(), "wm".into(), "window".into()],
-                icon: IconSpec::Badge {
-                    text: "AG".into(),
-                    accent: "#10B981".into(),
-                },
+                icon: IconSpec::Symbol("layout-grid".into()),
                 category: "AeroGrid".into(),
                 priority: 12,
                 actions: vec![ActionNode {
@@ -1096,10 +1090,7 @@ impl BuiltinPlugin for SystemPlugin {
                     id.into(),
                     subtitle.into(),
                 ],
-                icon: IconSpec::Badge {
-                    text: "AC".into(),
-                    accent: "#F59E0B".into(),
-                },
+                icon: IconSpec::Symbol(system::icon_name(id).into()),
                 category: "AeroCast".into(),
                 priority: 8,
                 actions: vec![ActionNode {

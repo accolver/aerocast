@@ -459,7 +459,7 @@ impl BuiltinPlugin for EmojiPlugin {
             title: command.title,
             subtitle: command.subtitle,
             keywords: command.keywords,
-            icon: IconSpec::Emoji("😀".into()),
+            icon: IconSpec::Symbol("smile".into()),
             category: "Picker".into(),
             priority: 0,
             actions: vec![

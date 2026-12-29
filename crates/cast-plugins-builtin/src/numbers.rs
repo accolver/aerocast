@@ -154,10 +154,7 @@ impl Numbers {
             .into(),
             category: "Command".into(),
             priority: 10,
-            icon: IconSpec::Badge {
-                text: ".0".into(),
-                accent: "#6366F1".into(),
-            },
+            icon: IconSpec::Symbol("hash".into()),
             actions: vec![ActionNode {
                 id: ActionId("configure".into()),
                 title: "Choose Number Settings".into(),

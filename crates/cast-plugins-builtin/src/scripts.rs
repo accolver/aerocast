@@ -106,10 +106,7 @@ impl BuiltinPlugin for ScriptsPlugin {
                     .or(meta.icon)
                     .filter(|s| s.chars().count() <= 6)
                     .map(IconSpec::Emoji)
-                    .unwrap_or_else(|| IconSpec::Badge {
-                        text: "SH".into(),
-                        accent: "#EC4899".into(),
-                    });
+                    .unwrap_or_else(|| IconSpec::Symbol("terminal".into()));
                 items.insert(
                     key.clone(),
                     CatalogEntry {

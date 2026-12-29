@@ -34,6 +34,7 @@ mod desktop_widgets;
 pub use desktop_widgets::{DesktopAction, DesktopPanel};
 mod floating;
 mod icons;
+mod vector_icons;
 #[cfg(target_os = "macos")]
 mod macos_blur;
 mod markdown;
@@ -716,6 +717,7 @@ pub fn run_overlay_app(mailbox: UiMailbox) {
 /// Runs the GPUI main-thread application loop with explicit overlay options.
 pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOptions) {
     let app = Application::with_platform(gpui_platform::current_platform(false))
+        .with_assets(vector_icons::IconAssets)
         .with_quit_mode(QuitMode::Explicit);
 
     app.run(move |cx: &mut App| {
@@ -2362,30 +2364,14 @@ impl Render for LauncherView {
                                     let row_text = rgb(theme::readable(theme.text, row_bg));
                                     let row_muted = rgb(theme::readable(theme.muted, row_bg));
                                     let syntax = calculator::accent(item);
-                                    let badge = syntax.unwrap_or_else(|| match &item.icon {
-                                        IconSpec::Badge { accent, .. }
-                                            if item.stable_key.plugin_id().is_some_and(|id| {
-                                                matches!(
-                                                    id,
-                                                    "builtin.themes"
-                                                        | "builtin.dev"
-                                                        | "builtin.clipboard"
-                                                ) || !id.starts_with("builtin.")
-                                            }) =>
-                                        {
-                                            theme::color(accent).unwrap_or(theme.accent)
-                                        }
-                                        _ => theme.accent,
-                                    });
+                                    let badge = vector_icons::backdrop_color(item, &theme, syntax);
                                     let native_icon = view.icons.get_or_load(&item.icon, _window);
-                                    let badge_label = match &item.icon {
-                                        IconSpec::Emoji(e) => e.clone(),
-                                        IconSpec::Badge { text, .. } => text.clone(),
-                                        IconSpec::AppPath(_) => "APP".into(),
-                                        IconSpec::FilePath { is_dir: true, .. } => "DIR".into(),
-                                        IconSpec::FilePath { is_dir: false, .. } => "FILE".into(),
-                                        IconSpec::Symbol(s) => s.clone(),
-                                    };
+                                    let row_icon = vector_icons::render_list_icon(
+                                        item,
+                                        native_icon,
+                                        &theme,
+                                        badge,
+                                    );
                                     let mb_click = view.mailbox.clone();
                                     let click_item_id = item.id.clone();
                                     let click_action_id =
@@ -2430,23 +2416,7 @@ impl Render for LauncherView {
                                                     .min_w_0()
                                                     .items_center()
                                                     .gap(px(10.0))
-                                                    .child(if let Some(icon_img) = native_icon {
-                                                        img(icon_img)
-                                                            .w(px(22.0))
-                                                            .h(px(22.0))
-                                                            .flex_shrink_0()
-                                                            .into_any_element()
-                                                    } else {
-                                                        div()
-                                                            .px(px(6.0))
-                                                            .py(px(2.0))
-                                                            .rounded(px(5.0))
-                                                            .bg(rgb(badge))
-                                                            .text_color(rgb(theme::readable(0xffffff, badge)))
-                                                            .text_xs()
-                                                            .child(SharedString::from(badge_label))
-                                                            .into_any_element()
-                                                    })
+                                                    .child(row_icon)
                                                     .child(
                                                         div()
                                                             .when(detail_pane.is_some(), |d| {
@@ -2687,76 +2657,14 @@ impl Render for LauncherView {
                                     let tile_muted = rgb(theme::readable(theme.muted, tile_bg));
 
                                     let native_icon = view.icons.get_or_load(&item.icon, _window);
-                                    let visual = if let Some(icon_img) = native_icon {
-                                        img(icon_img)
-                                            .w(px(34.0))
-                                            .h(px(34.0))
-                                            .flex_shrink_0()
-                                            .into_any_element()
-                                    } else {
-                                        match &item.icon {
-                                            IconSpec::Emoji(e) => div()
-                                                .text_size(px(26.0))
-                                                .child(SharedString::from(e.clone()))
-                                                .into_any_element(),
-                                            IconSpec::Badge { text, accent } => {
-                                                let swatch =
-                                                    theme::color(accent).unwrap_or(theme.accent);
-                                                div()
-                                                    .w(px(36.0))
-                                                    .h(px(36.0))
-                                                    .rounded(px(8.0))
-                                                    .bg(rgb(swatch))
-                                                    .border_1()
-                                                    .border_color(border)
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .text_xs()
-                                                    .text_color(rgb(theme::readable(
-                                                        0xffffff, swatch,
-                                                    )))
-                                                    .child(SharedString::from(text.clone()))
-                                                    .into_any_element()
-                                            }
-                                            IconSpec::Symbol(s) => div()
-                                                .px(px(8.0))
-                                                .py(px(6.0))
-                                                .rounded(px(8.0))
-                                                .bg(rgb(theme.accent))
-                                                .text_color(rgb(theme::readable(
-                                                    0xffffff,
-                                                    theme.accent,
-                                                )))
-                                                .text_sm()
-                                                .child(SharedString::from(s.clone()))
-                                                .into_any_element(),
-                                            IconSpec::AppPath(_) => div()
-                                                .px(px(8.0))
-                                                .py(px(6.0))
-                                                .rounded(px(8.0))
-                                                .bg(rgb(theme.accent))
-                                                .text_color(rgb(theme::readable(
-                                                    0xffffff,
-                                                    theme.accent,
-                                                )))
-                                                .text_xs()
-                                                .child("APP")
-                                                .into_any_element(),
-                                            IconSpec::FilePath { is_dir, .. } => div()
-                                                .px(px(8.0))
-                                                .py(px(6.0))
-                                                .rounded(px(8.0))
-                                                .bg(rgb(theme.accent))
-                                                .text_color(rgb(theme::readable(
-                                                    0xffffff,
-                                                    theme.accent,
-                                                )))
-                                                .text_xs()
-                                                .child(if *is_dir { "DIR" } else { "FILE" })
-                                                .into_any_element(),
-                                        }
-                                    };
+                                    let grid_badge =
+                                        vector_icons::backdrop_color(item, &theme, None);
+                                    let visual = vector_icons::render_grid_icon(
+                                        item,
+                                        native_icon,
+                                        &theme,
+                                        grid_badge,
+                                    );
 
                                     let mb_click = view.mailbox.clone();
                                     let click_item_id = item.id.clone();

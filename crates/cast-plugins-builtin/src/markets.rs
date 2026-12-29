@@ -108,14 +108,13 @@ impl Market {
             },
             category: "Command".into(),
             priority: 10,
-            icon: IconSpec::Badge {
-                text: match self {
-                    Self::Currencies(..) => "FX",
-                    Self::Stocks(..) => "ST",
+            icon: IconSpec::Symbol(
+                match self {
+                    Self::Currencies(..) => "coins",
+                    Self::Stocks(..) => "trending-up",
                 }
                 .into(),
-                accent: "#6366F1".into(),
-            },
+            ),
             actions: vec![action("search", title)],
             payload: BTreeMap::new(),
         }

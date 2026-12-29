@@ -259,10 +259,7 @@ fn command() -> CatalogEntry {
         ],
         category: "Command".into(),
         priority: 8,
-        icon: IconSpec::Badge {
-            text: "UN".into(),
-            accent: "#EF4444".into(),
-        },
+        icon: IconSpec::Symbol("trash-2".into()),
         actions: vec![action("search", TITLE, Some("Enter"), false, None)],
         payload: BTreeMap::new(),
     }

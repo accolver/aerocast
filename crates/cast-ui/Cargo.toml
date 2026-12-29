@@ -30,5 +30,9 @@ objc2-app-kit.workspace = true
 objc2-foundation.workspace = true
 raw-window-handle = "0.6"
 
+[dev-dependencies]
+cast-platform.workspace = true
+cast-plugins-builtin.workspace = true
+
 [lints]
 workspace = true
