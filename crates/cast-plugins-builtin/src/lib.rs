@@ -56,6 +56,7 @@ fn audit_curl_ignores_proxy_and_path() {
     );
 }
 pub mod clipboard;
+pub mod connections;
 
 mod config_edit;
 #[cfg(test)]

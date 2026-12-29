@@ -218,6 +218,14 @@ impl ViewFrame {
             .as_ref()?
             .iter()
             .find(|r| r.item.id == item.id)?;
+        if self.owner_plugin.as_str() == "builtin.connections" {
+            return Some(DetailPane {
+                thumbnails: BTreeMap::new(),
+                plain_text: true,
+                markdown: sanitize_bidi_and_controls(&row.preview),
+                metadata: vec![MetadataEntry { label: "Visibility".into(), value: "Private view only".into() }],
+            });
+        }
         let markdown = if let Some((detail, _)) = &row.image_detail {
             detail.to_string()
         } else if row.preview.starts_with("\0PNG ") {
@@ -431,6 +439,13 @@ impl LauncherState {
             .last_mut()
             .filter(|f| f.private.is_some() && f.owner_plugin == owner)
         {
+            if owner.as_str() == "builtin.connections"
+                && let FrameKind::RootSearch { query, .. } = &mut frame.kind
+            {
+                query.zeroize();
+                frame.selected_index = None;
+                frame.query_gen = allocate_query(&mut self.next_query_gen);
+            }
             frame.private = Some(rows);
         } else {
             let filter = (owner.as_str() == "builtin.clipboard").then_some(ClipboardFilter::All);

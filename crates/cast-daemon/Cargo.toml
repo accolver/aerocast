@@ -14,6 +14,7 @@ linux-wayland = ["cast-ui/linux-wayland"]
 linux-x11 = ["cast-ui/linux-x11"]
 
 [dependencies]
+cast-connections.workspace = true
 base64 = "0.22"
 cast-cli-args.workspace = true
 cast-config.workspace = true

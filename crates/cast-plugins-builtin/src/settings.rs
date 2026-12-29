@@ -929,6 +929,11 @@ impl BuiltinPlugin for Settings {
                 .insert("current".into(), if *enabled { "On" } else { "Off" }.into());
             rows.push(row);
         }
+        if !cancelled() && "connections manage connections accounts permissions".contains(&query) {
+            let mut row = entry("Connections", "Manage accounts and permissions", vec![action("connections", "Manage Connections")]);
+            row.payload.insert("group".into(), "General".into());
+            rows.push(row);
+        }
         if !cancelled() && "advanced open config file".contains(&query) {
             let mut row = entry(
                 "Open Config File",

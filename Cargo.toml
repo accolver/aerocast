@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/cast-connections",
     "crates/cast-protocol",
     "crates/cast-plugin-api",
     "crates/cast-ext-host",
@@ -30,6 +31,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+cast-connections = { path = "crates/cast-connections" }
 # Internal crates
 cast-protocol = { path = "crates/cast-protocol" }
 cast-plugin-api = { path = "crates/cast-plugin-api" }

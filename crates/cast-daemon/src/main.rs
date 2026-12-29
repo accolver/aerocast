@@ -676,7 +676,10 @@ fn index_catalog_with_snippets(
     }
     let mut state = LauncherState::new(config.clone(), backend.capabilities());
     let mut plugins = Providers::new();
-    let builtins = builtins_with_snippets(backend.clone(), config, snippets);
+    let mut builtins = builtins_with_snippets(backend.clone(), config, snippets);
+    builtins.push(Box::new(cast_plugins_builtin::connections::Connections(
+        cast_connections::available().into_iter().map(|d| (d.id, d.title)).collect(),
+    )));
     for plugin in builtins {
         let manifest = plugin.manifest();
         plugins.insert(manifest.id.clone(), plugin.into());

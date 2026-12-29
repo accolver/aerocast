@@ -6,6 +6,7 @@ mod todoist_test;
 mod snippets;
 use super::*;
 mod search;
+mod connections;
 mod desktop_services;
 use cast_platform::FrontmostApp;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -245,6 +246,7 @@ fn bounded_lane(capacity: usize) -> SyncSender<Job> {
 }
 
 pub(super) struct Workers {
+    connections: connections::Lane,
     desktop: desktop_services::Services,
     search: search::Lane,
     scripts: scripts::Scripts,
@@ -282,6 +284,7 @@ impl Workers {
             }
         });
         Self {
+            connections: Default::default(),
             desktop: Default::default(),
             search: search::Lane::new(),
             scripts: Default::default(),
@@ -341,6 +344,7 @@ impl BrainHost {
 
     fn change_lock(&mut self, locked: bool) {
         if locked {
+            self.workers.connections.purge();
             self.workers.desktop.stop();
             self.workers.history.lock();
             self.workers.expander.clear();
@@ -711,6 +715,12 @@ impl BrainHost {
                         ) {
                             self.state.show_toast(ToastStyle::Failure, msg, None);
                         }
+                        continue;
+                    }
+                    if plugin_id.as_str() == cast_plugins_builtin::connections::ID
+                        || (plugin_id.as_str() == "builtin.settings" && action_id.0 == "connections")
+                    {
+                        self.connection_action(stable_key, &action_id.0);
                         continue;
                     }
                     if plugin_id.as_str() == cast_plugins_builtin::clipboard::ID {

@@ -105,6 +105,7 @@ impl BrainHost {
             return error("restart_required", "Hotkey changes require a restart");
         }
         self.workers.invalidate();
+        self.workers.connections.purge();
         self.workers.extensions.terminate_all();
         self.workers.expander.clear();
         self.reset_scripts();

@@ -3627,7 +3627,7 @@ impl LauncherState {
                         frame_id: f.frame_id,
                         view_gen: f.view_gen,
                         search_placeholder: f.search.as_ref().map(|s| s.placeholder.clone())
-                            .unwrap_or_else(|| if f.private.is_some() { "Search clipboard history…".into() } else { "Search apps, commands, calculations...".into() }),
+                            .unwrap_or_else(|| if f.owner_plugin.as_str() == "builtin.connections" { "Filter connections locally…".into() } else if f.private.is_some() { "Search clipboard history…".into() } else { "Search apps, commands, calculations...".into() }),
                         query: query.clone(),
                         is_loading: f.search.as_ref().is_some_and(|s| s.loading),
                         sections: if let Some(search) = f.search.as_ref().filter(|_| f.owner_plugin.as_str() == "builtin.settings") {
@@ -3700,7 +3700,7 @@ impl LauncherState {
                         } else {
                             EmptyState {
                                 title: "No Results".into(),
-                                description: if f.private.is_some() { "Copy an item or try another query.".into() } else { "Try a different query or add a Quicklink in ~/.aerocast.toml".into() },
+                                description: if f.owner_plugin.as_str() == "builtin.connections" { "Try another filter.".into() } else if f.private.is_some() { "Copy an item or try another query.".into() } else { "Try a different query or add a Quicklink in ~/.aerocast.toml".into() },
                             }
                         }),
                         filter: f.list_filter(),

@@ -70,6 +70,7 @@ struct DerivedKeys {
     clip_aead_key: Zeroizing<[u8; 32]>,
     clip_dedup_key: Zeroizing<[u8; 32]>,
     ext_secret_key: Zeroizing<[u8; 32]>,
+    connections_key: Zeroizing<[u8; 32]>,
 }
 
 impl DerivedKeys {
@@ -79,6 +80,7 @@ impl DerivedKeys {
         let clip_dedup_key = Zeroizing::new(blake3::derive_key("aerocast/v1/clipboard-dedup", &*master));
         let ext_secret_key = Zeroizing::new(blake3::derive_key("aerocast/v1/ext-secret-aead", &*master));
         Self {
+            connections_key: Zeroizing::new(blake3::derive_key("aerocast/v1/connections", &*master)),
             master,
             canary_key,
             clip_aead_key,
@@ -95,6 +97,7 @@ impl Drop for DerivedKeys {
         self.clip_aead_key.zeroize();
         self.clip_dedup_key.zeroize();
         self.ext_secret_key.zeroize();
+        self.connections_key.zeroize();
     }
 }
 
@@ -225,6 +228,9 @@ impl Store {
             PRAGMA foreign_keys = ON;
             PRAGMA secure_delete = ON;
 
+            CREATE TABLE IF NOT EXISTS connection_vault (
+                id INTEGER PRIMARY KEY CHECK(id=1), nonce BLOB NOT NULL, ciphertext BLOB NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS key_meta (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 nonce BLOB NOT NULL,
@@ -280,6 +286,40 @@ impl Store {
         })
     }
 
+    /// Daemon-only namespace. Deliberately absent from backup and plugin APIs.
+    pub fn connection_vault(&self) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
+        let keys = self.require_keys()?;
+        let row: Option<(Vec<u8>, Vec<u8>)> = self.conn.query_row(
+            "SELECT nonce, ciphertext FROM connection_vault WHERE id=1", [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        row.map(|(nonce, ct)| decrypt_padded(&keys.connections_key, &nonce, &ct, b"connections/v1")).transpose()
+    }
+
+    /// Compare and replace under the SQLite writer lock. A second daemon or
+    /// key reset must never be overwritten by a late network completion.
+    pub fn save_connection_vault(&mut self, expected: Option<&[u8]>, bytes: &[u8]) -> Result<(), StorageError> {
+        let keys = self.require_keys()?;
+        let nonce = random_nonce()?;
+        let ct = encrypt_padded(&keys.connections_key, &nonce, bytes, b"connections/v1")?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        let (iv, canary): (Vec<u8>, Vec<u8>) = tx.query_row(
+            "SELECT nonce, ciphertext FROM key_meta WHERE id=1", [], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let aad = len_prefixed_aad(&[b"key_meta", &SCHEMA_VERSION.to_le_bytes()]);
+        if decrypt_raw(&keys.canary_key, &iv, &canary, &aad)?.as_slice() != CANARY_PLAINTEXT
+            || self.connection_vault()?.as_ref().map(|v| v.as_slice()) != expected
+        {
+            return Err(StorageError::Crypto);
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO connection_vault(id,nonce,ciphertext) VALUES (1,?1,?2)",
+            params![nonce.as_slice(), ct],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn key_state(&self) -> KeyStateKind {
         self.key_state
     }
@@ -318,7 +358,7 @@ impl Store {
         };
 
         let secret_count: i64 = match self.conn.query_row(
-            "SELECT COUNT(*) FROM ext_local_storage WHERE is_secret = 1",
+            "SELECT COUNT(*) + (SELECT COUNT(*) FROM connection_vault) FROM ext_local_storage WHERE is_secret = 1",
             [],
             |r| r.get(0),
         ) {
@@ -449,6 +489,7 @@ impl Store {
             let tx = self.conn.transaction()?;
             tx.execute("DELETE FROM clipboard_items", [])?;
             tx.execute("DELETE FROM ext_local_storage WHERE is_secret = 1", [])?;
+            tx.execute("DELETE FROM connection_vault", [])?;
             tx.execute(
                 "INSERT OR REPLACE INTO key_meta (id, nonce, ciphertext, created_epoch_secs)
                  VALUES (1, ?1, ?2, ?3)",
@@ -519,6 +560,12 @@ impl Store {
                 &SCHEMA_VERSION.to_le_bytes(),
             ]);
             return decrypt_padded(&keys.ext_secret_key, &nonce, &ct, &aad).is_ok();
+        }
+        if let Ok((nonce, ct)) = self.conn.query_row(
+            "SELECT nonce, ciphertext FROM connection_vault WHERE id=1", [],
+            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+        ) {
+            return decrypt_padded(&keys.connections_key, &nonce, &ct, b"connections/v1").is_ok();
         }
         // Called only when encrypted rows exist. No readable sample means
         // the key is unverified and a replacement canary must not be written.
@@ -1241,6 +1288,23 @@ mod tests {
     struct MemKeychain {
         key: Mutex<Result<Option<Zeroizing<[u8; 32]>>, KeychainError>>,
         fail_store: bool,
+    }
+
+    #[test]
+    fn connection_vault_is_isolated_atomic_and_reset_with_key() {
+        let mut db = Store::memory().unwrap();
+        let key = MemKeychain::empty();
+        assert_eq!(db.unlock_with_keychain(&key, 1), KeyStateKind::Unlocked);
+        let value = b"synthetic-private-credential";
+        db.save_connection_vault(None, value).unwrap();
+        let ct: Vec<u8> = db.conn.query_row("SELECT ciphertext FROM connection_vault", [], |r| r.get(0)).unwrap();
+        assert!(!ct.windows(value.len()).any(|w| w == value));
+        assert_eq!(db.ext_storage_get("builtin.connections", "connection_vault").unwrap(), None);
+        assert!(db.save_connection_vault(None, b"stale").is_err());
+        assert_eq!(db.connection_vault().unwrap().unwrap().as_slice(), value);
+        db.reset_key(&key, 2).unwrap();
+        assert!(db.connection_vault().unwrap().is_none());
+        assert!(db.save_connection_vault(Some(value), b"late").is_err());
     }
 
     impl MemKeychain {

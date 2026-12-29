@@ -4,6 +4,7 @@
 
 ### December 29, 2026
 
+- Open Manage Connections from Settings or the launcher to review permissions and choose private resources in builds with registered tools.
 - Fixed macOS `Ctrl+K` opening Actions (now `Cmd+K` only on macOS, `Ctrl+K` on Windows/Linux), made `Keyboard Navigation` searchable by `vim`/`emacs` regardless of the current value with a dropdown selector, and exposed AeroCast settings in global home search.
 - The Rust theme now uses a lighter orange with black icons and toggle knobs.
 - Typing a new search selects the first result, even after scrolling down.
