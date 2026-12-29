@@ -32,6 +32,18 @@ pub(crate) fn provider(id: &str) -> Result<Provider> {
             baseline: &["openid", "email"],
             audience: "googleapis",
         }),
+        "spotify" => Ok(Provider {
+            id: "spotify",
+            client: option_env!("AEROCAST_SPOTIFY_DESKTOP_ID"),
+            issuer: "https://accounts.spotify.com".into(),
+            authorize: "https://accounts.spotify.com/authorize".into(),
+            token: "https://accounts.spotify.com/api/token".into(),
+            identity: "https://api.spotify.com/v1/me",
+            revoke: None,
+            manual: "https://www.spotify.com/account/apps/",
+            baseline: &[],
+            audience: "api.spotify.com",
+        }),
         "microsoft" => {
             // A tenant-specific authority avoids accepting an unverified tenant claim.
             let tenant = option_env!("AEROCAST_MICROSOFT_TENANT").unwrap_or("");
@@ -69,27 +81,96 @@ impl Provider {
     }
 }
 
+fn tenant_links(drive: bool) -> Result<&'static [&'static str]> {
+    const DRIVE: &[&str] = option_env!("AEROCAST_ONEDRIVE_ORIGIN").as_slice();
+    const SITES: &[&str] = option_env!("AEROCAST_SHAREPOINT_ORIGIN").as_slice();
+    let (links, suffix) = if drive {
+        (DRIVE, "-my.sharepoint.com")
+    } else {
+        (SITES, ".sharepoint.com")
+    };
+    if drive && links.is_empty() {
+        return Ok(links); // Folder reads do not need an open action.
+    }
+    let tenant = links
+        .first()
+        .and_then(|s| s.strip_prefix("https://"))
+        .and_then(|s| s.strip_suffix(suffix))
+        .ok_or(Error::Unsupported)?;
+    if !(1..=63).contains(&tenant.len())
+        || tenant.starts_with('-')
+        || tenant.ends_with('-')
+        || (!drive && tenant.ends_with("-my"))
+        || !tenant
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(Error::Unsupported);
+    }
+    Ok(links)
+}
+
 // This independent allowlist is the review boundary, not connector metadata.
 pub(crate) fn validate(d: Definition) -> Result<()> {
+    const GRAPH: &[&str] = &["https://graph.microsoft.com"];
     let (provider, scopes, origins, links): (&str, &[&str], &[&str], &[&str]) = match d.id {
-        "google.calendar" => (
+        "google.calendar" | "google.meet" => (
             "google",
             &[
                 "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
                 "https://www.googleapis.com/auth/calendar.events.readonly",
             ],
             &["https://www.googleapis.com"],
-            &[
-                "https://calendar.google.com",
-                "https://www.google.com",
-                "https://meet.google.com",
-            ],
+            if d.id == "google.meet" {
+                &["https://meet.google.com"]
+            } else {
+                &[]
+            },
         ),
         "google.gmail" => (
             "google",
             &["https://www.googleapis.com/auth/gmail.metadata"],
             &["https://gmail.googleapis.com"],
             &["https://mail.google.com"],
+        ),
+        "google.tasks" => (
+            "google",
+            &["https://www.googleapis.com/auth/tasks.readonly"],
+            &["https://tasks.googleapis.com"],
+            &[],
+        ),
+        "google.drive" => (
+            "google",
+            &["https://www.googleapis.com/auth/drive.metadata.readonly"],
+            &["https://www.googleapis.com"],
+            &["https://docs.google.com", "https://drive.google.com"],
+        ),
+        "google.youtube" => (
+            "google",
+            &["https://www.googleapis.com/auth/youtube.readonly"],
+            &["https://youtube.googleapis.com"],
+            &["https://www.youtube.com"],
+        ),
+        "microsoft.todo" => ("microsoft", &["Tasks.Read"], GRAPH, &[]),
+        "microsoft.onenote" => ("microsoft", &["Notes.Read"], GRAPH, &[]),
+        "microsoft.teams" => (
+            "microsoft",
+            &["Team.ReadBasic.All", "Channel.ReadBasic.All"],
+            GRAPH,
+            &["https://teams.microsoft.com"],
+        ),
+        "microsoft.onedrive" => ("microsoft", &["Files.Read"], GRAPH, tenant_links(true)?),
+        "microsoft.sharepoint" => (
+            "microsoft",
+            &["Sites.Read.All"],
+            GRAPH,
+            tenant_links(false)?,
+        ),
+        "spotify.playlists" => (
+            "spotify",
+            &["playlist-read-private"],
+            &["https://api.spotify.com"],
+            &["https://open.spotify.com"],
         ),
         "microsoft.calendar" => (
             "microsoft",

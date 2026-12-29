@@ -4,6 +4,7 @@
 
 ### December 29, 2026
 
+- Browse selected calendars, mail headers, tasks and files in builds configured for those tools, or open local bookmarks without connecting an account.
 - Open Manage Connections from Settings or the launcher to review permissions and choose private resources in builds with registered tools.
 - Fixed macOS `Ctrl+K` opening Actions (now `Cmd+K` only on macOS, `Ctrl+K` on Windows/Linux), made `Keyboard Navigation` searchable by `vim`/`emacs` regardless of the current value with a dropdown selector, and exposed AeroCast settings in global home search.
 - The Rust theme now uses a lighter orange with black icons and toggle knobs.

@@ -3,9 +3,9 @@
 Work only in `crates/cast-connections/src/connectors/<slug>/`. Use a unique
 snake_case directory, a `mod.rs` with `pub fn connector() -> impl Connector`,
 and colocated synthetic fixtures, tests and provider notes. Use `use crate::*;`
-inside the module. `build.rs` finds these files in sorted order and compiles
-them into the daemon. No central module list, feature flag, dependency change,
-catalog edit, credentials or account is needed to build a module. Do not edit
+inside the module. `build.rs` discovers candidates for offline unit tests.
+Only entries in `REVIEWED` enter the account registry; Meet is a separate
+Calendar view. No credentials or account are needed for fixtures. Do not edit
 shared files. A module is trusted native code, not a plugin or a sandbox.
 
 ## Example
@@ -121,6 +121,16 @@ modules together. Never relax minimum scopes to make an adapter work.
 | `gmail` | `google.gmail` | `google` | `https://www.googleapis.com/auth/gmail.metadata` |
 | `outlook_calendar` | `microsoft.calendar` | `microsoft` | `Calendars.ReadBasic` |
 | `outlook_mail` | `microsoft.mail` | `microsoft` | `Mail.ReadBasic` |
+| `google_tasks` | `google.tasks` | `google` | `https://www.googleapis.com/auth/tasks.readonly` |
+| `google_drive` | `google.drive` | `google` | `https://www.googleapis.com/auth/drive.metadata.readonly` |
+| `youtube` | `google.youtube` | `google` | `https://www.googleapis.com/auth/youtube.readonly` |
+| `google_meet` | `google.meet` | `google` | Requires enabled `google.calendar`, uses its grant and saved selections on explicit request |
+| `microsoft_to_do` | `microsoft.todo` | `microsoft` | `Tasks.Read` |
+| `microsoft_teams` | `microsoft.teams` | `microsoft` | `Team.ReadBasic.All`, `Channel.ReadBasic.All` |
+| `onenote` | `microsoft.onenote` | `microsoft` | `Notes.Read` |
+| `onedrive` | `microsoft.onedrive` | `microsoft` | `Files.Read` |
+| `sharepoint` | `microsoft.sharepoint` | `microsoft` | `Sites.Read.All` |
+| `spotify` | `spotify.playlists` | `spotify` | `playlist-read-private` |
 
 For Gmail use the exact operations and field masks in `providers.rs`. A
 `{message}` must come from the current selected label page. Never use `q`.
@@ -136,7 +146,49 @@ and `AEROCAST_MICROSOFT_TENANT` (one tenant UUID, Graph `User.Read` and
 platform. Redirect: `http://127.0.0.1:<ephemeral>/oauth/<provider>`. No client
 secret, password, token, configurable endpoint or relay. Leave identifiers
 unset until issuer rules, redirect, refresh, provider review and platform
-behavior are verified. Gmail needs independent restricted-scope approval.
+behavior are verified. Gmail and Drive need independent restricted-scope
+review. Pin `AEROCAST_SHAREPOINT_ORIGIN=https://TENANT.sharepoint.com`
+for SharePoint and optionally `AEROCAST_ONEDRIVE_ORIGIN=https://TENANT-my.sharepoint.com`
+to allow original OneDrive links (replace TENANT with the approved lowercase slug).
+Spotify requires `AEROCAST_SPOTIFY_DESKTOP_ID`, PKCE, immutable `account_id`
+and distribution approval. See each [catalog entry](integration-catalog.md)
+for provider-specific requirements. Browser handoffs use the current browser session.
+
+## Local inputs (optional, runtime)
+
+Set `AEROCAST_LOCAL_SHORTCUTS` to the absolute path of a trusted private JSON
+file (256 KiB, up to 100 entries). Open **Manage Connections → Local shortcuts**.
+An entry is an array of strings, e.g.
+`[["canva"], ["jira","example","ABC-42"], ["datadog","EU1","monitors"]]`.
+The daemon reads the file on demand and rechecks the target on activation.
+Use only your own approved sites and bookmarks, never credentials or share tokens.
+Malformed entries reject the file. Supported argument order:
+
+```text
+calendly / canva / strava / todoist (no arguments)
+jira site key                 clickup workspace space
+monday account viewURL        notion-page / notion-database title id
+confluence site space id title
+box-file / box-folder id label
+coda docID [pageSegment] title
+evernote notebook title noteURL
+nextcloud approvedHost        bitbucket workspace/repo
+netlify project               vercel project branchSlug scope previewURL
+datadog site dashboards|monitors
+grafana approvedOrigin orgID dashboardURL
+figma / figjam key label      miro title boardID
+zendesk site ticket           freshdesk site ticket
+intercom workspace conversation
+webex selectedAccount approvedHost eventAccount unixSeconds meetingURL [more triples...]
+```
+
+Webex uses supplied occurrences only. Todoist requires a registered desktop
+handler. For Asana, set `AEROCAST_ASANA_EXPORT` to an absolute My Tasks JSON
+path (8 MiB maximum). The first 50 tasks appear in the same private view.
+These files remain user-managed outside the vault. Unset the variables and
+restart the daemon to remove access.
+
+## Verification
 
 Run offline from the repository root. On OpenChamber reserve a heavy slot
 for **each** build/test and use its returned ticket:

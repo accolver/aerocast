@@ -8,6 +8,7 @@ use std::{
 };
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
+mod shortcuts;
 #[cfg(test)]
 mod tests;
 
@@ -67,7 +68,10 @@ enum Command {
     Cancel,
     Read(String),
     Refresh(String),
-    Open(String, u64, String),
+    Meet(String, u64),
+    Open(String, u64, &'static str, String),
+    Local,
+    Shortcut(String),
     Remove(String, bool),
     Confirm(String, bool),
     Manual(&'static str),
@@ -208,6 +212,30 @@ impl Work<'_> {
         Ok(())
     }
 }
+fn enabled(id: &str) -> bool {
+    option_env!("AEROCAST_CONNECTIONS")
+        .unwrap_or_default()
+        .split(',')
+        .any(|s| s.trim() == id)
+}
+
+// Meet is a one-shot projection of an existing calendar selection, never
+// a second OAuth registration or a grant inferred from matching scopes.
+fn meet_view(parent: Definition) -> Result<impl Connector> {
+    let view = connector_google_meet::connector();
+    let d = view.definition();
+    validate(d)?;
+    if !enabled(d.id)
+        || parent.id != "google.calendar"
+        || parent.scopes != d.scopes
+        || parent.provider != d.provider
+        || parent.version != d.version
+    {
+        return Err(Error::Denied);
+    }
+    Ok(view)
+}
+
 fn registry() -> Result<Vec<Box<dyn Adapter>>> {
     let mut all = modules();
     let mut ids = HashSet::new();
@@ -223,10 +251,9 @@ fn registry() -> Result<Vec<Box<dyn Adapter>>> {
     }
     // Discovery alone never opts a module into a release. In particular a
     // Calendar registration cannot make restricted Gmail access available.
-    let enabled = option_env!("AEROCAST_CONNECTIONS").unwrap_or_default();
     all.retain(|a| {
         let d = a.spec();
-        enabled.split(',').any(|s| s.trim() == d.id) && validate(d).is_ok()
+        enabled(d.id) && validate(d).is_ok()
     });
     Ok(all)
 }
@@ -299,7 +326,7 @@ impl Session {
                     for (display, action) in page.items.into_iter().take(remaining) {
                         let (title, cmd) = match action {
                             Action::Open(link) if destination(d, &link).is_ok() => {
-                                ("Open original", Open(id.clone(), revision, link))
+                                ("Open original", Open(id.clone(), revision, d.id, link))
                             }
                             _ => ("Back", Manage),
                         };
@@ -331,7 +358,16 @@ impl Session {
         run: impl FnOnce(&mut dyn Client) -> Result<T>,
     ) -> Result<T> {
         let p = provider(d.provider)?;
-        if !g.matches(&p, d) || resource.is_some_and(|r| !g.selected.iter().any(|s| s == r)) {
+        let grant_spec = if d.id == "google.meet" {
+            let parent = connector_google_calendar::connector().definition();
+            meet_view(parent)?;
+            parent
+        } else {
+            d
+        };
+        if !g.matches(&p, grant_spec)
+            || resource.is_some_and(|r| !g.selected.iter().any(|s| s == r))
+        {
             return Err(Error::Denied);
         }
         let cancelled = w.cancelled;
@@ -350,7 +386,7 @@ impl Session {
                         .get(&g.id)
                         .is_some_and(|t| t.expires > Instant::now())
                     {
-                        let token = renew(&p, d, w.http, &g.refresh, &g.scopes)?;
+                        let token = renew(&p, grant_spec, w.http, &g.refresh, &g.scopes)?;
                         w.check()?;
                         let identity = identify(&p, w.http, &token).map_err(|e| {
                             if token.refresh.is_some() {
@@ -636,7 +672,34 @@ impl Session {
                 }
                 return Ok(rows);
             }
-            Open(id, revision, link) => {
+            Local => return shortcuts::rows(),
+            Shortcut(link) => {
+                let rows = shortcuts::rows()?;
+                if !rows
+                    .iter()
+                    .any(|r| matches!(&r.intent.0, Shortcut(current) if current == &link))
+                {
+                    return Err(Error::Denied);
+                }
+                w.check()?;
+                open(&link)?;
+                return Ok(rows);
+            }
+            Meet(id, revision) => {
+                let mut g = w.grant(&id)?.clone();
+                let view = meet_view(adapter(&g.feature)?.spec())?;
+                if g.revision != revision || g.selected.is_empty() {
+                    return Err(Error::Denied);
+                }
+                let mut rows = vec![row("Manage Connections", &g.label, "Back", Manage)];
+                rows.extend(self.load(&mut w, &view, &mut g)?);
+                w.check()?;
+                if rows.len() == 1 {
+                    rows.push(row("No Meet links", "Next seven days", "Back", Manage));
+                }
+                return Ok(rows);
+            }
+            Open(id, revision, view, link) => {
                 let g = w.grant(&id)?;
                 let d = adapter(&g.feature)?.spec();
                 if !g.matches(&provider(d.provider)?, d)
@@ -645,7 +708,14 @@ impl Session {
                 {
                     return Err(Error::Denied);
                 }
-                let target = destination(d, &link)?;
+                let spec = if view == d.id {
+                    d
+                } else if view == "google.meet" {
+                    meet_view(d)?.definition()
+                } else {
+                    return Err(Error::Denied);
+                };
+                let target = destination(spec, &link)?;
                 w.check()?;
                 open(target.as_str())?;
             }
@@ -778,6 +848,14 @@ impl Session {
                         "Open private view",
                         Read(id.clone()),
                     ));
+                    if d.id == "google.calendar" && meet_view(d).is_ok() {
+                        rows.push(row(
+                            "Find Meet links in selected calendars",
+                            &format!("{} · Check your browser account before joining", g.label),
+                            "Load meetings",
+                            Meet(id.clone(), g.revision),
+                        ));
+                    }
                     rows.push(row(
                         "Choose resources",
                         &g.scopes.join(" "),
@@ -825,6 +903,14 @@ impl Session {
                     Consent(d.id, None),
                 ));
             }
+        }
+        if filter.is_none() && shortcuts::configured() {
+            rows.push(row(
+                "Local shortcuts",
+                "Uses your local file and current app or browser account",
+                "Browse",
+                Local,
+            ));
         }
         if rows.is_empty() {
             rows.push(row(

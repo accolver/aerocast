@@ -4,6 +4,138 @@ use cast_storage::KeyStateKind;
 use serde_json::{Value, json};
 use std::{cell::Cell, io::Write, net::TcpStream};
 
+#[test]
+fn reviewed_registry_only_and_separate_meet_view() {
+    let mut ids = HashSet::new();
+    for a in modules() {
+        let d = a.spec();
+        assert!(ids.insert(d.id));
+        if d.id == "microsoft.sharepoint" && option_env!("AEROCAST_SHAREPOINT_ORIGIN").is_none() {
+            assert_eq!(validate(d), Err(Error::Unsupported));
+        } else {
+            assert_eq!(validate(d), Ok(()), "{}", d.id);
+        }
+        let mut elevated = d;
+        elevated.scopes = &["write"];
+        assert!(validate(elevated).is_err());
+    }
+    assert_eq!(
+        ids,
+        HashSet::from([
+            "google.calendar",
+            "google.gmail",
+            "google.drive",
+            "google.tasks",
+            "google.youtube",
+            "microsoft.calendar",
+            "microsoft.mail",
+            "microsoft.teams",
+            "microsoft.todo",
+            "microsoft.onenote",
+            "microsoft.onedrive",
+            "microsoft.sharepoint",
+            "spotify.playlists",
+        ])
+    );
+    validate(connector_google_meet::connector().definition()).unwrap();
+    assert!(meet_view(connector_gmail::connector().definition()).is_err());
+    let expected = ids
+        .into_iter()
+        .filter(|id| enabled(id))
+        .filter(|id| {
+            *id != "microsoft.sharepoint" || option_env!("AEROCAST_SHAREPOINT_ORIGIN").is_some()
+        })
+        .collect::<HashSet<_>>();
+    assert_eq!(
+        registry()
+            .unwrap()
+            .iter()
+            .map(|a| a.spec().id)
+            .collect::<HashSet<_>>(),
+        expected
+    );
+    let active = available();
+    for id in expected {
+        let issuer = id.split_once('.').unwrap().0;
+        assert_eq!(
+            active.iter().any(|d| d.id == id),
+            provider(issuer).unwrap().registration().is_ok()
+        );
+    }
+    assert!(!active.iter().any(|d| d.id == "google.meet"));
+}
+
+#[test]
+fn meet_uses_selected_calendar_without_extra_consent_or_calendar_link_fields() {
+    let calendar = connector_google_calendar::connector();
+    let meet = connector_google_meet::connector();
+    assert_eq!(meet.definition().scopes, calendar.definition().scopes);
+    assert_eq!(
+        meet_view(calendar.definition()).is_ok(),
+        enabled("google.meet")
+    );
+    for adapter in [&calendar as &dyn Adapter, &meet] {
+        let d = adapter.spec();
+        let mut calls = 0;
+        let mut wire = Scoped {
+            spec: d,
+            resource: Some("selected"),
+            children: HashSet::new(),
+            cancelled: &|| false,
+            read: &mut |url| {
+                calls += 1;
+                assert_eq!(url.host_str(), Some("www.googleapis.com"));
+                assert_eq!(url.path(), "/calendar/v3/calendars/selected/events");
+                let fields = url.query_pairs().find(|(k, _)| k == "fields").unwrap().1;
+                assert_eq!(fields.contains("hangoutLink"), d.id == "google.meet");
+                assert_eq!(fields.contains("conferenceData"), d.id == "google.meet");
+                Ok(json!({"items":[]}))
+            },
+        };
+        adapter
+            .records(
+                &mut wire,
+                "selected",
+                Bounds {
+                    now: 0,
+                    remaining: 50,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(calls, 1);
+    }
+}
+
+#[test]
+fn spotify_requires_immutable_subject_even_when_a_display_name_exists() {
+    struct Profile(Value);
+    impl Transport for Profile {
+        fn send(&mut self, url: Url, request: Request<'_>) -> Result<Value> {
+            assert_eq!(url.as_str(), "https://api.spotify.com/v1/me");
+            assert!(matches!(request, Request::Get(_)));
+            Ok(self.0.clone())
+        }
+    }
+    let p = provider("spotify").unwrap();
+    let token = Token {
+        access: Zeroizing::new("synthetic".into()),
+        refresh: None,
+        expires: Instant::now() + Duration::from_secs(60),
+        scopes: vec!["playlist-read-private".into()],
+    };
+    let mut profile = Profile(json!({"id":"mutable","display_name":"same"}));
+    assert!(matches!(
+        identify(&p, &mut profile, &token),
+        Err(Error::Denied)
+    ));
+    profile.0["account_id"] = json!("stable");
+    assert_eq!(
+        identify(&p, &mut profile, &token).unwrap().subject,
+        "stable"
+    );
+}
+
 struct Key(bool);
 impl KeychainBackend for Key {
     fn get_master_key(&self) -> std::result::Result<Option<Zeroizing<[u8; 32]>>, KeychainError> {

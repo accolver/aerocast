@@ -177,8 +177,12 @@ pub(crate) fn authorize(
         ("state", &state),
         ("code_challenge", &pkce.code_challenge),
         ("code_challenge_method", "S256"),
-        ("prompt", "consent"),
     ]);
+    if p.id == "spotify" {
+        url.query_pairs_mut().append_pair("show_dialog", "true");
+    } else {
+        url.query_pairs_mut().append_pair("prompt", "consent");
+    }
     if p.id == "google" {
         url.query_pairs_mut().append_pair("access_type", "offline");
     }
@@ -212,6 +216,7 @@ pub(crate) fn identify(p: &Provider, http: &mut dyn Transport, t: &Token) -> Res
     let (subject, label) = match p.id {
         "google" if v["email_verified"] == true => ("sub", "email"),
         "microsoft" => ("id", "userPrincipalName"),
+        "spotify" => ("account_id", "display_name"),
         _ => return Err(Error::Denied),
     };
     let field = |key: &str| {
@@ -221,10 +226,13 @@ pub(crate) fn identify(p: &Provider, http: &mut dyn Transport, t: &Token) -> Res
             .map(str::to_owned)
             .ok_or(Error::Denied)
     };
-    Ok(Identity {
-        subject: field(subject)?,
-        label: field(label)?,
-    })
+    let subject = field(subject)?;
+    let label = if p.id == "spotify" {
+        field(label).unwrap_or_else(|_| subject.clone())
+    } else {
+        field(label)?
+    };
+    Ok(Identity { subject, label })
 }
 
 pub(crate) fn renew(
