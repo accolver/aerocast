@@ -263,10 +263,20 @@ struct Appearance {
 
 const OPACITY_TITLE: &str = "Background Opacity";
 
+fn exact_label(query: &str, title: &str) -> bool {
+    let mut words = query.split_whitespace();
+    title.split_whitespace().all(|word| {
+        words.next().is_some_and(|q| q.eq_ignore_ascii_case(word))
+    }) && words.next().is_none()
+}
+
 fn matches_appearance(query: &str, key: &str, title: &str, aliases: &str) -> bool {
     let index = format!("appearance {title} {key} {aliases}").to_ascii_lowercase();
     query.split_whitespace().all(|word| {
-        index.contains(word) || word.strip_prefix("theme.").is_some_and(|k| key.starts_with(k))
+        index.contains(word)
+            || word.strip_prefix("theme.").is_some_and(|k| key.starts_with(k))
+            || (key != "preset" && word.starts_with("plugins.")
+                && word == format!("plugins.\"{}\".preferences.{key}", themes::ID))
     })
 }
 
@@ -943,10 +953,7 @@ impl BuiltinPlugin for Settings {
         if cancelled() || limit == 0 {
             return Ok(Vec::new());
         }
-        if matches!(
-            query.split_whitespace().next(),
-            Some("commands" | "fallback")
-        ) {
+        if launcher::browse_mode(&query).is_some() {
             return Ok(self.launcher.rows(&query, self.family, limit));
         }
         let (general, other) = self.options.split_at(
@@ -1019,11 +1026,13 @@ impl BuiltinPlugin for Settings {
         // each section and group before core assigns positional payload IDs.
         launcher::group_rows(&mut rows);
         // Move the matching section first without splitting it into two sidebar entries.
-        if let Some(index) = rows.iter().position(|row| row.title.eq_ignore_ascii_case(&query)) {
+        if !query.is_empty()
+            && let Some(index) = rows.iter().position(|row| exact_label(&query, &row.title))
+        {
             let group = rows[index].payload.get("group").cloned();
             rows.sort_by_key(|row| {
                 let other = row.payload.get("group") != group.as_ref();
-                (other, other || !row.title.eq_ignore_ascii_case(&query))
+                (other, other || !exact_label(&query, &row.title))
             });
         }
         rows.truncate(limit);
@@ -1378,6 +1387,44 @@ mod tests {
         assert!(list("max results 201").is_empty());
         assert!(plugin.search("", 10, &|| true).unwrap().is_empty());
         assert_eq!(plugin.search("", 2, &|| false).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn setting_lookup_prefers_command_labels_over_browse_syntax() {
+        let mut plugin = settings();
+        let mut target = command();
+        target.plugin_id = PluginId::new("builtin.files");
+        target.stable_key = StableCommandKey::new("builtin.files", "catalog");
+        target.title = "Commands Catalog".into();
+        plugin.set_shortcut_targets(&mut std::iter::once(&target));
+        for (query, action) in [
+            ("Fallback Commands", "find-fallback"),
+            ("fallback   commands", "find-fallback"),
+            ("fallback catalog", "launcher:add"),
+        ] {
+            let rows = plugin.search(query, 1, &|| false).unwrap();
+            assert_eq!(rows.first().map(|r| r.actions[0].id.0.as_str()), Some(action), "{query}");
+        }
+    }
+
+    #[test]
+    fn setting_lookup_includes_conjunctions_in_displayed_names() {
+        let rows = settings().search("Enable or Disable Commands", 1, &|| false).unwrap();
+        assert_eq!(rows.first().map(|r| r.title.as_str()), Some("Enable or Disable Commands"));
+    }
+
+    #[test]
+    fn setting_lookup_accepts_persisted_theme_keys() {
+        let plugin = settings();
+        for row in plugin.search("appearance", 100, &|| false).unwrap() {
+            let key = &row.payload["setting"];
+            let query = match key.as_str() {
+                "theme.preset" => "general.theme".to_owned(),
+                _ => format!("plugins.\"builtin.themes\".preferences.{}", &key["theme.".len()..]),
+            };
+            let rows = plugin.search(&query, 1, &|| false).unwrap();
+            assert_eq!(rows.first().and_then(|r| r.payload.get("setting")), Some(key), "{query}");
+        }
     }
 
     #[test]

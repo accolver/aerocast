@@ -2,6 +2,18 @@ use super::*;
 use cast_platform::hotkey::canonical;
 use std::collections::BTreeSet;
 
+const FALLBACK_TITLE: &str = "Fallback Commands";
+const DISABLED_TITLE: &str = "Enable or Disable Commands";
+
+pub(super) fn browse_mode(query: &str) -> Option<&str> {
+    let mode = query.split_whitespace().next()?;
+    match mode {
+        "fallback" if exact_label(query, FALLBACK_TITLE) => None,
+        "commands" | "fallback" => Some(mode),
+        _ => None,
+    }
+}
+
 const SUGGESTIONS: [(&str, &str, &str); 3] = [
     (
         "builtin.clipboard:history",
@@ -154,13 +166,14 @@ impl Controls {
                 ));
             }
         }
-        let mut parts = query.split_whitespace();
-        let mode = parts.next();
-        let browsing = matches!(mode, Some("commands" | "fallback"));
-        if !browsing && matches("launcher fallback commands search.fallback-commands") {
+        let mode = browse_mode(query);
+        let command_matches = |group: &str, title: &str, key: &str| {
+            mode.is_none() && matches(&format!("{group} {title} {key}").to_ascii_lowercase())
+        };
+        if command_matches("Launcher", FALLBACK_TITLE, "search.fallback-commands") {
             let mut item = row(
                 "Launcher",
-                "Fallback Commands",
+                FALLBACK_TITLE,
                 "Type “fallback” and a command name to add it or change the order.",
                 "search.fallback-commands",
                 vec![action("find-fallback", "Browse Commands")],
@@ -169,21 +182,21 @@ impl Controls {
                 .insert("current".into(), self.fallbacks.len().to_string());
             rows.push(item);
         }
-        if !browsing && matches("commands enable disable search.disabled-commands") {
+        if command_matches("Commands", DISABLED_TITLE, "search.disabled-commands") {
             rows.push(row(
                 "Commands",
-                "Enable or Disable Commands",
+                DISABLED_TITLE,
                 "Hide individual commands and release their hotkeys without losing assignments.",
                 "search.disabled-commands",
                 vec![action("find-commands", "Browse Commands")],
             ));
         }
-        if !browsing {
+        let Some(mode) = mode else {
             return rows;
-        }
+        };
         rows.clear();
-        let fallback = mode == Some("fallback");
-        let terms: Vec<_> = parts.collect();
+        let fallback = mode == "fallback";
+        let terms: Vec<_> = query.split_whitespace().skip(1).collect();
         let extras: BTreeSet<_> = if fallback {
             self.fallbacks.iter().collect()
         } else {
@@ -234,7 +247,7 @@ impl Controls {
                 } else {
                     (title.clone(), vec![action("launcher:add", "Add Fallback")])
                 };
-                row("Fallback Commands", &name, key, key, actions)
+                row(FALLBACK_TITLE, &name, key, key, actions)
             } else {
                 let enabled = !self.disabled.contains(key);
                 let mut item = row(
