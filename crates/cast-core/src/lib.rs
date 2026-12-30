@@ -255,6 +255,8 @@ enum OverlayState {
         origin_app: Option<FrontmostApp>,
         // A pushed view belongs to this activation only if its frame ID matches.
         catalog_target: Option<(FrameId, EntryId, ActionId)>,
+        // An explicit shortcut can target a command omitted from compact home.
+        pending_command: Option<Box<(FrameId, ListItem, ActionId)>>,
         stack: Vec<ViewFrame>,
         action_panel: Option<ActionPanelState>,
         confirmation: Option<ConfirmationState>,
@@ -536,6 +538,7 @@ impl LauncherState {
             session_id,
             origin_app,
             catalog_target: None,
+            pending_command: None,
             stack,
             action_panel: None,
             confirmation: None,
@@ -3136,8 +3139,9 @@ impl LauncherState {
                     stack,
                     action_panel: None,
                     confirmation: None,
+                    pending_command,
                     ..
-                } = &self.overlay
+                } = &mut self.overlay
                 {
                     if *cur_sid != session_id {
                         None
@@ -3151,7 +3155,13 @@ impl LauncherState {
                                 rendered_items,
                             } = &frame.kind
                             {
-                                let item = rendered_items.iter().find(|it| it.id == target_item_id)?;
+                                let direct = pending_command.take();
+                                let item = rendered_items.iter().find(|it| it.id == target_item_id)
+                                    .or_else(|| {
+                                        let (frame, item, action) = direct.as_deref()?;
+                                        (*frame == frame_id && item.id == target_item_id
+                                            && *action == action_id && query.is_empty()).then_some(item)
+                                    })?;
                                 let action = item.actions.iter().find(|a| a.id == action_id)?;
                                 Some((item.stable_key.clone(), item.title.clone(), action.destructive, query.clone()))
                             } else {

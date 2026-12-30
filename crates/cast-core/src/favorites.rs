@@ -267,6 +267,28 @@ mod tests {
     }
 
     #[test]
+    fn compact_home_accepts_explicit_commands_outside_favorites() {
+        for favorites in [false, true] {
+            let mut state = launcher(true, &["builtin.apps:Beta"]);
+            let prefs = &mut state.config.plugin_overrides.entry("builtin.themes".into()).or_default().preferences;
+            prefs.insert("window-mode".into(), "compact".into());
+            if favorites {
+                prefs.insert("compact-favorites".into(), "on".into());
+            }
+            let key = StableCommandKey::new("builtin.apps", "Gamma");
+            let intent = state.focus_command(&key, None, SimInstant(10), SimWallTime(10))
+                .unwrap().unwrap();
+            let effects = state.handle_intent(intent.clone(), SimInstant(11), SimWallTime(11));
+            assert!(effects.iter().any(|effect| matches!(effect,
+                CoreEffect::ExecutePluginAction { stable_key, .. } if stable_key == &key
+            )));
+            let ViewNode::List { sections, .. } = state.snapshot().active_view.unwrap() else { panic!() };
+            assert!(!sections.iter().flat_map(|s| &s.items).any(|i| i.stable_key == key));
+            assert!(state.handle_intent(intent, SimInstant(12), SimWallTime(12)).is_empty());
+        }
+    }
+
+    #[test]
     fn compact_home_only_selects_visible_favorites_and_expands_on_search() {
         let mut state = launcher(true, &["builtin.apps:Beta"]);
         let (ticket, _) = state.active_root_query().unwrap();
