@@ -148,7 +148,7 @@ impl KeychainBackend for Key {
         Ok(())
     }
 }
-fn db() -> Store {
+pub(super) fn db() -> Store {
     let mut db = Store::memory().unwrap();
     assert_eq!(
         db.unlock_with_keychain(&Key(true), 1),

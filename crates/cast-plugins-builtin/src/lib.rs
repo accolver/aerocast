@@ -69,7 +69,7 @@ mod ai;
 mod browser;
 mod calc_history;
 mod calendar;
-pub use calendar::{ValidatedEventForm, validate_event_form};
+pub use calendar::{ConnectedEvents, LauncherCalendar, ValidatedEventForm, validate_event_form};
 pub use calendar::auto_join::{AutoJoin, JoinedMeetings};
 pub use calendar::widgets::DesktopWidgets;
 mod camera;

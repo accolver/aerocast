@@ -75,7 +75,10 @@ impl Connector for Issues {
 
 - One definition = one independently consented, read-only feature. Use an
   immutable ID and bump `version` for changes in what is requested or exposed.
-  No background reads, writes, global search, AI, widgets or notifications.
+  No background reads, writes, global search, AI, widgets or notifications
+  by default. Selected Google and Microsoft calendars also feed the visible
+  launcher and My Schedule via the daemon's calendar lane. Only verified
+  meeting URLs become join actions; queries never leave the launcher.
   `permission` must state the real scope, including access beyond local filters.
 - `discover` lists choices only. `fetch` runs separately for each saved ID.
   `Bounds.now` is Unix seconds; calendar windows are seven days, mail at most

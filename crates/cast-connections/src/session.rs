@@ -8,6 +8,7 @@ use std::{
 };
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
+mod agenda;
 mod calendar;
 mod shortcuts;
 pub use calendar::{CalendarEvent, calendar_destinations};

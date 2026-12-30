@@ -7,7 +7,7 @@ mod tests;
 
 struct GoogleCalendar;
 
-pub fn connector() -> impl Connector {
+pub fn connector() -> impl Connector<Record = Appointment> {
     GoogleCalendar
 }
 
@@ -35,11 +35,39 @@ struct Calendar {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Event {
+    location: Option<String>,
+    description: Option<String>,
+    hangout_link: Option<String>,
+    conference_data: Option<Conference>,
+    #[serde(default)]
+    attendees: Vec<Attendee>,
     status: String,
     summary: Option<String>,
     start: Option<EventTime>,
     end: Option<EventTime>,
+}
+
+#[derive(Deserialize)]
+struct Attendee {
+    #[serde(rename = "self")]
+    me: Option<bool>,
+    #[serde(rename = "responseStatus")]
+    response: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Conference {
+    #[serde(rename = "entryPoints", default)]
+    entries: Vec<Entry>,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    #[serde(rename = "entryPointType")]
+    kind: String,
+    uri: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -54,9 +82,69 @@ enum Schedule {
     Timed(Timestamp, Timestamp),
 }
 
-struct Appointment {
+pub(crate) struct Appointment {
+    location: String,
+    description: String,
+    video: Vec<String>,
     title: String,
     schedule: Schedule,
+}
+
+impl Appointment {
+    pub(crate) fn occurrence(self) -> Option<Occurrence> {
+        let zone = TimeZone::system();
+        let (start, end, all_day) = match self.schedule {
+            Schedule::Timed(a, b) => (a.to_zoned(zone.clone()), b.to_zoned(zone), false),
+            Schedule::AllDay(a, b) => (
+                a.at(0, 0, 0, 0).to_zoned(zone.clone()).ok()?,
+                b.tomorrow().ok()?.at(0, 0, 0, 0).to_zoned(zone).ok()?,
+                true,
+            ),
+        };
+        Some(Occurrence {
+            title: self.title,
+            start,
+            end,
+            all_day,
+            location: self.location,
+            description: self.description,
+            video: self.video,
+        })
+    }
+}
+
+pub(crate) fn agenda_spec() -> Definition {
+    let mut d = GoogleCalendar.definition();
+    d.operations = &[
+        Operation {
+            name: "list_calendars",
+            phase: Phase::Discover,
+            origin: API,
+            path: "/calendar/v3/users/me/calendarList",
+            query: &[
+                "minAccessRole=reader",
+                "fields=nextPageToken,items(id,summary,summaryOverride)",
+                "pageToken",
+            ],
+        },
+        Operation {
+            name: "list_events",
+            phase: Phase::Fetch,
+            origin: API,
+            path: "/calendar/v3/calendars/{resource}/events",
+            query: &[
+                "singleEvents=true",
+                "orderBy=startTime",
+                "timeZone=UTC",
+                "fields=nextPageToken,items(status,summary,start(date,dateTime),end(date,dateTime),attendees(self,responseStatus),location,description,hangoutLink,conferenceData(entryPoints(entryPointType,uri)))",
+                "timeMin",
+                "timeMax",
+                "maxResults",
+                "pageToken",
+            ],
+        },
+    ];
+    d
 }
 
 fn schedule(start: EventTime, end: EventTime) -> Result<Schedule> {
@@ -165,7 +253,7 @@ impl Connector for GoogleCalendar {
             version: 1,
             provider: "google",
             title: "Google Calendar",
-            permission: "Google grants read access to your calendar list and events on all calendars. AeroCast loads seven days of events from selected calendars only.",
+            permission: "Google grants read access to your calendar list and events on all calendars. The launcher searches seven days of events and shows meeting links from selected calendars only.",
             scopes: &[
                 "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
                 "https://www.googleapis.com/auth/calendar.events.readonly",
@@ -282,7 +370,32 @@ impl Connector for GoogleCalendar {
                 .summary
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "Untitled event".into());
-            items.push(Appointment { title, schedule });
+            if event
+                .attendees
+                .iter()
+                .any(|a| a.me == Some(true) && a.response.as_deref() == Some("declined"))
+            {
+                continue;
+            }
+            let video = event
+                .hangout_link
+                .into_iter()
+                .chain(
+                    event
+                        .conference_data
+                        .into_iter()
+                        .flat_map(|c| c.entries)
+                        .filter(|e| e.kind == "video")
+                        .filter_map(|e| e.uri),
+                )
+                .collect();
+            items.push(Appointment {
+                title,
+                schedule,
+                video,
+                location: event.location.unwrap_or_default(),
+                description: event.description.unwrap_or_default(),
+            });
             if items.len() == limit {
                 break;
             }

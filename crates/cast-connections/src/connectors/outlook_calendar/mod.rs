@@ -18,7 +18,7 @@ const EVENTS: Operation = Operation {
     origin: GRAPH,
     path: "/v1.0/me/calendars/{resource}/calendarView",
     query: &[
-        "$select=id,subject,start,end,isAllDay,isCancelled",
+        "$select=id,subject,start,end,isAllDay,isCancelled,onlineMeeting,location,responseStatus",
         "$orderby=start/dateTime",
         "$top=50",
         "startDateTime",
@@ -30,7 +30,7 @@ const EVENTS: Operation = Operation {
 
 struct Outlook;
 
-pub fn connector() -> impl Connector {
+pub fn connector() -> impl Connector<Record = Meeting> {
     Outlook
 }
 
@@ -50,12 +50,30 @@ struct Calendar {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Event {
+    online_meeting: Option<OnlineMeeting>,
+    location: Option<Location>,
+    response_status: Option<Response>,
     id: String,
     subject: Option<String>,
     start: GraphTime,
     end: GraphTime,
     is_all_day: bool,
     is_cancelled: bool,
+}
+
+#[derive(Deserialize)]
+struct OnlineMeeting {
+    #[serde(rename = "joinUrl")]
+    join_url: Option<String>,
+}
+#[derive(Deserialize)]
+struct Location {
+    #[serde(rename = "displayName")]
+    name: Option<String>,
+}
+#[derive(Deserialize)]
+struct Response {
+    response: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -76,11 +94,29 @@ impl GraphTime {
     }
 }
 
-struct Meeting {
+pub(crate) struct Meeting {
+    end: Timestamp,
+    video: Option<String>,
+    location: String,
     id: String,
     title: String,
     start: Timestamp,
     all_day: bool,
+}
+
+impl Meeting {
+    pub(crate) fn occurrence(self) -> Option<Occurrence> {
+        let zone = TimeZone::system();
+        Some(Occurrence {
+            title: self.title,
+            start: self.start.to_zoned(zone.clone()),
+            end: self.end.to_zoned(zone),
+            all_day: self.all_day,
+            video: self.video.into_iter().collect(),
+            location: self.location,
+            description: String::new(),
+        })
+    }
 }
 
 // Graph REST IDs are opaque. Accept only a single base64-like segment, never a URL.
@@ -175,7 +211,7 @@ impl Connector for Outlook {
             version: 1,
             provider: "microsoft",
             title: "Outlook Calendar",
-            permission: "Read basic event details across your calendars. Only selected calendars are shown. No mail, event bodies or attachments.",
+            permission: "Read basic event details across your calendars. The launcher searches selected calendars and shows meeting links. No mail, event bodies or attachments.",
             scopes: &["Calendars.ReadBasic"],
             links: &[OUTLOOK],
             operations: &[CALENDARS, EVENTS],
@@ -242,7 +278,9 @@ impl Connector for Outlook {
         )?;
         let mut items = Vec::new();
         for event in page.items {
-            if event.is_cancelled {
+            if event.is_cancelled
+                || event.response_status.and_then(|s| s.response).as_deref() == Some("declined")
+            {
                 continue;
             }
             let from = event.start.utc()?;
@@ -254,6 +292,9 @@ impl Connector for Outlook {
                 continue;
             }
             items.push(Meeting {
+                end: until,
+                video: event.online_meeting.and_then(|m| m.join_url),
+                location: event.location.and_then(|l| l.name).unwrap_or_default(),
                 id: event.id,
                 title: event
                     .subject

@@ -1353,6 +1353,73 @@ pub fn validate_event_form(
     })
 }
 
+#[derive(Default)]
+pub struct ConnectedEvents {
+    events: Vec<ics::Event>,
+    selected: bool,
+    error: Option<&'static str>,
+}
+
+impl ConnectedEvents {
+    pub fn selected(error: Option<&'static str>) -> Self {
+        Self {
+            selected: true,
+            error,
+            ..Self::default()
+        }
+    }
+
+    pub fn add(
+        &mut self,
+        title: String,
+        times: (Zoned, Zoned),
+        all_day: bool,
+        location: String,
+        description: String,
+        video: Vec<String>,
+    ) {
+        if let Some(mut event) =
+            ics::Event::from_external(title, location, description, all_day, times.0, times.1)
+        {
+            event.link = video.iter().find_map(|url| meeting(url)).or(event.link);
+            self.selected = true;
+            self.events.push(event);
+        }
+    }
+}
+
+pub struct LauncherCalendar(Calendar);
+
+impl LauncherCalendar {
+    pub fn new(config: &AeroCastConfig, backend: Arc<dyn PlatformBackend>) -> Self {
+        Self(configured(config, backend))
+    }
+
+    pub fn search(
+        &self,
+        query: &str,
+        root: bool,
+        connected: &ConnectedEvents,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<CatalogEntry>, String> {
+        let now = Timestamp::now();
+        let home = root && query.trim().is_empty();
+        let mut rows = self.0.agenda_with(
+            query,
+            if root { 8 } else { 100 },
+            cancelled,
+            now,
+            TimeZone::system(),
+            connected,
+            home,
+        )?;
+        if home {
+            rows.truncate(1);
+        }
+        Ok(rows)
+    }
+}
+
 impl Calendar {
     fn eventkit_active(&self) -> bool {
         cfg!(target_os = "macos")
@@ -1512,6 +1579,28 @@ impl Calendar {
         now: Timestamp,
         local: TimeZone,
     ) -> Result<Vec<CatalogEntry>, String> {
+        self.agenda_with(
+            query,
+            limit,
+            cancelled,
+            now,
+            local,
+            &ConnectedEvents::default(),
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn agenda_with(
+        &self,
+        query: &str,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+        now: Timestamp,
+        local: TimeZone,
+        connected: &ConnectedEvents,
+        home: bool,
+    ) -> Result<Vec<CatalogEntry>, String> {
         if self.backend.is_session_locked() {
             self.clear_session();
             return Ok(vec![]);
@@ -1531,14 +1620,14 @@ impl Calendar {
                 !self.display.local_disabled && !self.display.hidden_sources.contains(path)
             })
             .collect();
-        if sources.is_empty() && self.feeds.is_empty() && !ek_active {
+        if sources.is_empty() && self.feeds.is_empty() && !ek_active && !connected.selected {
             if self.display.local_disabled
                 || self.display.feeds_paused
                 || !self.display.hidden_sources.is_empty()
             {
                 return Ok(vec![]);
             }
-            return Err("Configure calendar.sources, calendar.feeds, or plugins.\"builtin.calendar\".preferences.sources in ~/.aerocast.toml".into());
+            return Err("Select calendars in Manage Connections or add calendar sources in ~/.aerocast.toml".into());
         }
         if sources.len() + self.feeds.len() > 16 {
             return Err("Configure at most 16 calendars".into());
@@ -1650,8 +1739,11 @@ impl Calendar {
             if cancelled() {
                 return Ok(vec![]);
             }
-            let events = self.load_feed(feed, &local, cancelled)?;
-            source_batches.push(events);
+            match self.load_feed(feed, &local, cancelled) {
+                Ok(events) => source_batches.push(events),
+                Err(_) if connected.selected => continue,
+                Err(e) => return Err(e),
+            }
         }
 
         if ek_active {
@@ -1665,9 +1757,10 @@ impl Calendar {
             match self.load_eventkit(since, until, &local, cancelled) {
                 Ok(events) => source_batches.push(events),
                 Err(err) => {
-                    if self.display.auto_lead.is_some()
-                        || self.eventkit == EventKitMode::Always
-                        || (sources.is_empty() && self.feeds.is_empty())
+                    if !connected.selected
+                        && (self.display.auto_lead.is_some()
+                            || self.eventkit == EventKitMode::Always
+                            || (sources.is_empty() && self.feeds.is_empty()))
                     {
                         return Err(err);
                     }
@@ -1675,13 +1768,18 @@ impl Calendar {
             }
         }
 
-        for (index, events) in source_batches.iter().enumerate() {
+        for (index, events) in source_batches
+            .iter()
+            .map(|v| v.as_slice())
+            .chain([connected.events.as_slice()])
+            .enumerate()
+        {
             for (number, event) in events.iter().enumerate() {
                 if cancelled() {
                     return Ok(vec![]);
                 }
-                if (self.display.hide_all_day && event.all_day)
-                    || (self.display.meetings_only && event.link.is_none())
+                if ((home || self.display.hide_all_day) && event.all_day)
+                    || ((home || self.display.meetings_only) && event.link.is_none())
                 {
                     continue;
                 }
@@ -1702,7 +1800,17 @@ impl Calendar {
                     {
                         return;
                     }
-                    let key = (start, index, number);
+                    // Prefer the next call over a meeting already in progress.
+                    let delta = start.as_second() - now.as_second();
+                    if home && (delta > 15 * 60 || end <= now) {
+                        return;
+                    }
+                    let order = if home && delta < 0 {
+                        -delta + 900
+                    } else {
+                        delta
+                    };
+                    let key = (order, index, number);
                     if rows.len() == limit
                         && rows.last_key_value().is_some_and(|(last, _)| key >= *last)
                     {
@@ -1766,6 +1874,11 @@ impl Calendar {
                     }
                 })?;
             }
+        }
+        if rows.is_empty()
+            && let Some(error) = connected.error
+        {
+            return Err(error.into());
         }
         Ok(rows.into_values().collect())
     }

@@ -26,6 +26,11 @@ pub(super) struct Lane {
 }
 
 impl Lane {
+    pub(super) fn replace(&self, job: Option<Job>) {
+        *self.pending.lock().unwrap() = job;
+        let _ = self.wake.try_send(());
+    }
+
     pub(super) fn new() -> Self {
         let (wake, rx) = sync_channel(1);
         let pending = Arc::new(Mutex::new(None::<Job>));
@@ -55,6 +60,7 @@ impl Lane {
 
 impl BrainHost {
     pub(crate) fn sync_search(&mut self) {
+        self.sync_calendar();
         enum Target {
             Pushed(QueryTicket, PluginId, String, Option<String>),
             Grid(QueryTicket, PluginId, String, Option<String>, FrameId),
@@ -117,6 +123,9 @@ impl BrainHost {
 
         match target {
             Target::Pushed(ticket, owner, query, filter) => {
+                if owner.as_str() == "builtin.calendar" {
+                    return;
+                }
                 let Some(plugin) = self.plugins.get(&owner).cloned() else {
                     self.state
                         .finish_search(ticket, Err("Provider unavailable".into()));
