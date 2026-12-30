@@ -1,8 +1,23 @@
 # Calendar
 
-`builtin.calendar` aggregates events from macOS **EventKit** (Calendar.app), local
+`builtin.calendar` aggregates events from selected Google and Outlook calendars,
+macOS **EventKit** (Calendar.app), local
 `.ics` files, and opt-in **HTTPS `.ics` feeds**, lets you create new local events
 via a native Form, and joins verified meeting links directly from the launcher.
+
+In a build with Google Calendar or Outlook Calendar enabled, open **Manage
+Connections**, sign in, select calendars and save. Existing selections work
+without signing in again. Search by event title or location directly in the
+launcher, or open **My Schedule** for the combined agenda. Connected calendars
+cover the next seven days, up to 50 events per selected calendar. Search runs
+locally; your query is never sent to the calendar provider.
+
+With the search box empty, **Up Next** highlights the next timed meeting within
+15 minutes, or the most recently started meeting still in progress. Press
+**Enter** to open its verified link. Browser and confirmation preferences apply.
+This does not enable unattended auto-join. Calendar reads run while using the
+launcher, with connected results cached in memory and cleared on session lock.
+Turn off **Calendar in Launcher** in Settings to keep events in My Schedule only.
 
 ## Configuration (`~/.aerocast.toml`)
 

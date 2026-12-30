@@ -25,6 +25,45 @@ pub(super) struct Lane {
 }
 
 impl Lane {
+    pub(super) fn load_agenda(&mut self, sender: BrainSender, epoch: u64,
+        invalid: impl Fn() -> bool + Send + 'static,
+        done: impl FnOnce(&mut BrainHost, cast_plugins_builtin::ConnectedEvents) + Send + 'static) -> bool {
+        let session = self.session.clone();
+        let generation = self.generation.clone();
+        let seq = generation.load(Ordering::Acquire);
+        let queue = self.queue.get_or_insert_with(|| bounded_lane(2));
+        queue.try_send(Box::new(move || {
+            let cancelled = || invalid() || generation.load(Ordering::Acquire) != seq
+                || !sender.monitored.load(Ordering::Acquire);
+            if cancelled() { return; }
+            let mut current = session.lock().unwrap().take().unwrap_or_default();
+            let result = (|| {
+                #[cfg(not(test))]
+                let mut store = Store::open(&store_path()).map_err(|_| Error::Locked)?;
+                #[cfg(test)]
+                let mut store = Store::memory().map_err(|_| Error::Locked)?;
+                history::unlock_secrets(&mut store, epoch, &sender).map_err(|_| Error::Locked)?;
+                current.agenda(&mut store, &cancelled)
+            })();
+            {
+                let mut slot = session.lock().unwrap();
+                if cancelled() { return; }
+                if !matches!(result, Err(Error::Locked)) { *slot = Some(current); }
+            }
+            let mut events = cast_plugins_builtin::ConnectedEvents::default();
+            for event in result.unwrap_or_default() {
+                events.add(event.title, (event.start, event.end), event.all_day,
+                    event.location, event.description, event.video);
+            }
+            let _ = sender.tx.send(Box::new(move |brain| {
+                if !invalid() && generation.load(Ordering::Acquire) == seq
+                    && brain.sender.monitored.load(Ordering::Acquire) {
+                    done(brain, events);
+                }
+            }));
+        })).is_ok()
+    }
+
     pub(super) fn purge(&mut self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.intents.clear();
@@ -559,6 +598,8 @@ impl BrainHost {
         }
         lane.reuse_keys = quick;
         lane.pending_error = None;
+        self.workers.agenda.clear();
+        self.state.clear_root_calendar();
         let generation = lane.generation.clone();
         let seq = generation.fetch_add(1, Ordering::AcqRel) + 1;
         let sender = self.sender.clone();

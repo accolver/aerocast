@@ -1012,7 +1012,8 @@ fn main() {
             let toast_wait = brain.state.toast_deadline().map(|deadline| {
                 std::time::Duration::from_millis(deadline.saturating_duration_since(now))
             });
-            if let Some(wait) = script_wait.into_iter().chain(toast_wait).min() {
+            let calendar_wait = brain.calendar_tick();
+            if let Some(wait) = script_wait.into_iter().chain(toast_wait).chain(calendar_wait).min() {
                 match updates.recv_timeout(wait) {
                     Ok(update) => update(&mut brain),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,

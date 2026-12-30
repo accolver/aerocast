@@ -1,6 +1,56 @@
 use super::*;
 
 #[test]
+fn calendar_home_limits_to_verified_calls_and_search_merges_sources() {
+    let (_dir, calendar) = fixture(
+        "BEGIN:VEVENT\nSUMMARY:Local review\nDTSTART:20260301T133300Z\nDTEND:20260301T140000Z\nEND:VEVENT",
+    );
+    let mut events = ConnectedEvents::default();
+    let now: Timestamp = "2026-03-01T13:30:00Z".parse().unwrap();
+    let at = |minutes: i64| {
+        now.checked_add(minutes.minutes())
+            .unwrap()
+            .to_zoned(TimeZone::UTC)
+    };
+    for (name, minutes, url) in [
+        ("Earlier", -5, "https://zoom.us/j/123"),
+        (
+            "Fake",
+            1,
+            "https://meet.google.com.evil.example/abc-defg-hij",
+        ),
+        ("Design review", 15, "https://meet.google.com/abc-defg-hij"),
+        ("Later", 16, "https://teams.microsoft.com/meet/123"),
+    ] {
+        events.add(
+            name.into(),
+            (at(minutes), at(40)),
+            false,
+            "Room 7".into(),
+            String::new(),
+            vec![url.into()],
+        );
+    }
+    let search = |query, home| {
+        calendar
+            .agenda_with(query, 10, &|| false, now, TimeZone::UTC, &events.0, home)
+            .unwrap()
+    };
+    let home = search("", true);
+    assert_eq!(
+        home.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
+        ["Design review", "Earlier"]
+    );
+    assert_eq!(home[0].actions[0].id.0, "join");
+    assert_eq!(search("review", false).len(), 2);
+    assert_eq!(
+        search("room design", false)[0].payload["meeting"],
+        "https://meet.google.com/abc-defg-hij"
+    );
+    assert_eq!(search("fake", false)[0].actions[0].id.0, "copy");
+}
+
+#[test]
 fn audit_all_day_label() {
     assert_eq!(parse_event_time_field(" All Day "), Ok(None));
 }
