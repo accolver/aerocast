@@ -32,10 +32,85 @@ impl RowImages {
     }
 }
 
+#[cfg(test)]
+mod loading_tests;
+
+const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+type Thumbnail = (u32, u32, Arc<RenderImage>);
+
+pub(super) fn same_selection(a: &UiSnapshot, b: &UiSnapshot) -> bool {
+    fn selection(snapshot: &UiSnapshot) -> Option<(FrameId, Option<usize>, Option<&str>, &str)> {
+        let ViewNode::List {
+            frame_id,
+            selected_index,
+            sections,
+            detail_pane: Some(pane),
+            ..
+        } = snapshot.active_view.as_ref()?
+        else {
+            return None;
+        };
+        if !snapshot.visible || pane.plain_text {
+            return None;
+        }
+        let id = selected_index
+            .and_then(|index| results::item_at(sections, index))
+            .map(|item| item.id.0.as_str());
+        Some((*frame_id, *selected_index, id, &pane.markdown))
+    }
+    a.session_id == b.session_id
+        && a.lock_epoch == b.lock_epoch
+        && selection(a).is_some_and(|key| Some(key) == selection(b))
+}
+
+struct PreviewJob {
+    generation: u64,
+    value: Zeroizing<String>,
+}
+
+struct PreviewResult {
+    generation: u64,
+    file: Option<ClipboardPreviewKind>,
+    image: Option<Thumbnail>,
+}
+
+impl PreviewJob {
+    fn load(self) -> PreviewResult {
+        let mut file = None;
+        let image = if self.value.starts_with("\0PNG ") {
+            let thumb = self.value.split('\n').nth(1).unwrap_or("");
+            decode_jpeg_thumb(thumb)
+                .or_else(|| decode_prefixed_png_thumb(thumb))
+                .or_else(|| decode_envelope_png(&self.value))
+        } else {
+            file = classify_local_file(&self.value);
+            match &file {
+                Some(ClipboardPreviewKind::File {
+                    path,
+                    is_image_file: true,
+                    ..
+                }) => decode_file(path),
+                _ => None,
+            }
+        };
+        PreviewResult {
+            generation: self.generation,
+            file,
+            image,
+        }
+    }
+}
+
+// One driver per view. Snapshot changes invalidate both positive and negative
+// results, replacing pending work without spawning more concurrent decoders.
 #[derive(Default)]
 pub(super) struct PreviewImageCache {
-    key: Zeroizing<String>,
-    image: Option<(u32, u32, Arc<RenderImage>)>,
+    generation: u64,
+    requested: bool,
+    running: bool,
+    pending: Option<PreviewJob>,
+    file: Option<ClipboardPreviewKind>,
+    image: Option<Thumbnail>,
 }
 
 impl PreviewImageCache {
@@ -46,82 +121,108 @@ impl PreviewImageCache {
     }
 
     fn clear(&mut self, release: impl FnOnce(Arc<RenderImage>)) {
-        self.key.zeroize();
-        self.key.clear();
+        self.generation = self.generation.wrapping_add(1);
+        self.requested = false;
+        self.pending = None;
+        self.file = None;
         if let Some((_, _, render)) = self.image.take() {
             release(render);
         }
     }
 
-    fn get_or_decode_envelope(
-        &mut self,
-        value: &str,
-        release: impl FnOnce(Arc<RenderImage>),
-    ) -> Option<(u32, u32, Arc<RenderImage>)> {
-        let thumb_line = value.split('\n').nth(1).unwrap_or("");
-        let cache_key = if !thumb_line.is_empty()
-            && (thumb_line.starts_with("J:") || thumb_line.starts_with("P:"))
-        {
-            thumb_line
-        } else {
-            value
-        };
-        if self.key.as_str() == cache_key {
-            return self.image.clone();
+    fn request(&mut self, value: &str) -> bool {
+        if self.requested {
+            return false;
         }
-        self.clear(release);
-        self.key = Zeroizing::new(cache_key.to_owned());
-        let decoded = decode_jpeg_thumb(thumb_line)
-            .or_else(|| decode_prefixed_png_thumb(thumb_line))
-            .or_else(|| decode_envelope_png(value))?;
-        self.image = Some(decoded.clone());
-        Some(decoded)
+        self.requested = true;
+        self.pending = Some(PreviewJob {
+            generation: self.generation,
+            value: Zeroizing::new(value.to_owned()),
+        });
+        !std::mem::replace(&mut self.running, true)
     }
 
-    fn get_or_decode_file(
-        &mut self,
-        path: &Path,
-        release: impl FnOnce(Arc<RenderImage>),
-    ) -> Option<(u32, u32, Arc<RenderImage>)> {
-        let cache_key = format!("file:{}", path.display());
-        if self.key.as_str() == cache_key {
-            return self.image.clone();
+    fn take_job(&mut self) -> Option<PreviewJob> {
+        self.pending.take()
+    }
+
+    fn finish(&mut self, result: PreviewResult) -> bool {
+        self.running = self.pending.is_some();
+        if result.generation != self.generation {
+            return false;
         }
-        self.clear(release);
-        self.key = Zeroizing::new(cache_key);
-        let meta = std::fs::metadata(path).ok()?;
-        if !meta.is_file() || meta.len() == 0 || meta.len() > 8 * 1024 * 1024 {
-            return None;
+        self.file = result.file;
+        self.image = result.image;
+        true
+    }
+
+    fn cancel_pending(&mut self) {
+        self.pending = None;
+        self.requested = false;
+        self.running = false;
+    }
+
+    fn schedule(&mut self, value: &str, cx: &mut Context<LauncherView>) {
+        if !self.request(value) {
+            return;
         }
-        let bytes = Zeroizing::new(std::fs::read(path).ok()?);
-        let format = match path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("png") => image::ImageFormat::Png,
-            Some("jpg" | "jpeg") => image::ImageFormat::Jpeg,
-            _ => return None,
-        };
-        let decoded = decode_image_bytes(&bytes, format, 4096, 16 * 1024 * 1024)?;
-        self.image = Some(decoded.clone());
-        Some(decoded)
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(45))
+                    .await;
+                let Ok(Some(job)) = this.update(cx, |view, _| {
+                    let cache = &mut view.preview_image;
+                    let latest = view.mailbox.latest.lock().expect("mailbox lock");
+                    if cache.pending.is_none() || !same_selection(&view.snapshot, &latest.snapshot) {
+                        cache.cancel_pending();
+                        return None;
+                    }
+                    cache.take_job()
+                }) else {
+                    break;
+                };
+                let result = cx.background_spawn(async move { job.load() }).await;
+                let more = this.update(cx, |view, cx| {
+                    let cache = &mut view.preview_image;
+                    // A lock or selection change can reach the mailbox before
+                    // the next snapshot has been applied on the foreground.
+                    let latest = view.mailbox.latest.lock().expect("mailbox lock");
+                    if !same_selection(&view.snapshot, &latest.snapshot) {
+                        cache.cancel_pending();
+                    } else if cache.finish(result) {
+                        cx.notify();
+                    }
+                    cache.running
+                });
+                if !matches!(more, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 }
 
-#[test]
-fn invalid_previews_are_cached_until_selection_changes() {
-    let mut cache = PreviewImageCache::default();
-    let path = Path::new("/nonexistent/invalid.png");
-    assert!(cache.get_or_decode_file(path, |_| unreachable!()).is_none());
-    assert_eq!(cache.key.as_str(), "file:/nonexistent/invalid.png");
-    assert!(
-        cache
-            .get_or_decode_envelope("bad", |_| unreachable!())
-            .is_none()
-    );
-    assert_eq!(cache.key.as_str(), "bad");
+fn decode_file(path: &Path) -> Option<Thumbnail> {
+    use std::io::Read;
+    let format = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => image::ImageFormat::Png,
+        "jpg" | "jpeg" => image::ImageFormat::Jpeg,
+        _ => return None,
+    };
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || !(1..=MAX_FILE_BYTES).contains(&meta.len()) {
+        return None;
+    }
+    // Also cap the read if the file grows after the metadata check.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return None;
+    }
+    decode_image_bytes(&bytes, format, 4096, 16 * 1024 * 1024)
 }
 
 fn decode_image_bytes(
@@ -219,7 +320,11 @@ fn legacy_thumbnail(data: &str) -> Option<impl IntoElement> {
     if !(1..=24).contains(&w) || !(1..=24).contains(&h) {
         return None;
     }
-    let rgb_data = Zeroizing::new(STANDARD.decode(parts.next()?).ok()?);
+    let encoded = parts.next()?;
+    if encoded.len() != 4 * w * h {
+        return None;
+    }
+    let rgb_data = Zeroizing::new(STANDARD.decode(encoded).ok()?);
     if rgb_data.len() != 3 * w * h {
         return None;
     }
@@ -336,15 +441,6 @@ pub(crate) fn classify_preview(value: &str) -> ClipboardPreviewKind {
     }
     if let Some((scheme, host)) = parse_http_url(value) {
         return ClipboardPreviewKind::Url { scheme, host };
-    }
-    if let Some((name, size_bytes, is_dir, is_image_file, path)) = classify_local_file(value) {
-        return ClipboardPreviewKind::File {
-            name,
-            size_bytes,
-            is_dir,
-            is_image_file,
-            path,
-        };
     }
     ClipboardPreviewKind::PlainText
 }
@@ -539,7 +635,7 @@ pub(crate) fn parse_http_url(input: &str) -> Option<(String, String)> {
     valid_host.then(|| (scheme.to_owned(), host.to_owned()))
 }
 
-fn classify_local_file(input: &str) -> Option<(String, u64, bool, bool, PathBuf)> {
+fn classify_local_file(input: &str) -> Option<ClipboardPreviewKind> {
     let trimmed = input.trim();
     if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\0') {
         return None;
@@ -560,14 +656,20 @@ fn classify_local_file(input: &str) -> Option<(String, u64, bool, bool, PathBuf)
         .and_then(|n| n.to_str())
         .map(str::to_owned)
         .unwrap_or_else(|| expanded.display().to_string());
-    let is_image_file = !is_dir
+    let is_image_file = meta.is_file()
         && size_bytes > 0
-        && size_bytes <= 8 * 1024 * 1024
+        && size_bytes <= MAX_FILE_BYTES
         && expanded
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"));
-    Some((name, size_bytes, is_dir, is_image_file, expanded))
+    Some(ClipboardPreviewKind::File {
+        name,
+        size_bytes,
+        is_dir,
+        is_image_file,
+        path: expanded,
+    })
 }
 
 pub(crate) fn format_file_size(bytes: u64) -> String {
@@ -590,6 +692,7 @@ pub(super) fn pane(
     pane: &cast_protocol::DetailPane,
     cache: &mut PreviewImageCache,
     window: &mut Window,
+    cx: &mut Context<LauncherView>,
     muted: gpui::Rgba,
     theme: &theme::Theme,
 ) -> gpui::Div {
@@ -613,7 +716,14 @@ pub(super) fn pane(
     let kind = if pane.plain_text {
         ClipboardPreviewKind::PlainText
     } else {
-        classify_preview(value)
+        let trimmed = value.trim_start();
+        if value.starts_with("\0PNG ") || trimmed.starts_with('/') || trimmed.starts_with("~/") {
+            cache.schedule(value, cx);
+        }
+        cache
+            .file
+            .clone()
+            .unwrap_or_else(|| classify_preview(value))
     };
     let mut info = pane.metadata.clone();
     let kind_name = match &kind {
@@ -644,9 +754,7 @@ pub(super) fn pane(
     );
     match kind {
         ClipboardPreviewKind::Image { .. } => {
-            if let Some((w, h, render)) = cache.get_or_decode_envelope(value, |image| {
-                let _ = window.drop_image(image);
-            }) {
+            if let Some((w, h, render)) = cache.image.clone() {
                 let max_w = (f32::from(window.viewport_size().width) * 0.58 - 34.).max(1.);
                 let max_h = (f32::from(window.viewport_size().height) - 300.).max(72.);
                 let scale = (max_w / w as f32).min(max_h / h as f32).min(1.0);
@@ -805,7 +913,7 @@ pub(super) fn pane(
             size_bytes,
             is_dir,
             is_image_file,
-            path,
+            ..
         } => {
             let badge = if is_dir { "FOLDER" } else { "FILE" };
             let detail_text = if is_dir {
@@ -855,9 +963,7 @@ pub(super) fn pane(
                     ),
             );
             if is_image_file {
-                if let Some((w, h, render)) = cache.get_or_decode_file(&path, |image| {
-                    let _ = window.drop_image(image);
-                }) {
+                if let Some((w, h, render)) = cache.image.clone() {
                     let max_w = (f32::from(window.viewport_size().width) * 0.58 - 34.).max(1.);
                     let max_h = 170.0f32;
                     let scale = (max_w / w as f32).min(max_h / h as f32).min(1.0);
@@ -871,8 +977,6 @@ pub(super) fn pane(
                             .flex_shrink_0(),
                     );
                 }
-            } else {
-                cache.purge(window);
             }
             col = col.child(
                 div()
@@ -883,7 +987,6 @@ pub(super) fn pane(
             );
         }
         ClipboardPreviewKind::PlainText => {
-            cache.purge(window);
             col = col.child(
                 div()
                     .id("clipboard-text")
@@ -987,16 +1090,15 @@ mod tests {
         let tmp = std::env::temp_dir().join("aerocast_preview_test_file.txt");
         std::fs::write(&tmp, b"hello aerocast").unwrap();
         let kind = classify_preview(&tmp.to_string_lossy());
+        let loaded = classify_local_file(&tmp.to_string_lossy());
         let _ = std::fs::remove_file(&tmp);
+        // The first frame must not depend on filesystem metadata.
+        assert_eq!(kind, ClipboardPreviewKind::PlainText);
         assert!(matches!(
-            kind,
-            ClipboardPreviewKind::File {
-                ref name,
-                size_bytes: 14,
-                is_dir: false,
-                is_image_file: false,
-                ..
-            } if name == "aerocast_preview_test_file.txt"
+            loaded,
+            Some(ClipboardPreviewKind::File {
+                ref name, size_bytes: 14, is_dir: false, is_image_file: false, ..
+            }) if name == "aerocast_preview_test_file.txt"
         ));
 
         let img_kind = classify_preview("\0PNG 842×420\nJ:24:12:AAAA\nOCR:Hello World");

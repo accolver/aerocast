@@ -1217,15 +1217,7 @@ impl LauncherView {
             self.form_focus = None;
         }
         self.clipboard_icons.retain(&next_snap, window);
-        if reset_frame
-            || !matches!(
-                &next_snap.active_view,
-                Some(ViewNode::List {
-                    detail_pane: Some(_),
-                    ..
-                })
-            )
-        {
+        if !clipboard_preview::same_selection(&self.snapshot, &next_snap) {
             self.preview_image.purge(window);
         }
         let dismiss_menus =
@@ -2693,6 +2685,7 @@ impl Render for LauncherView {
                                         pane,
                                         &mut self.preview_image,
                                         _window,
+                                        cx,
                                         text_muted,
                                         &theme,
                                     )
