@@ -570,5 +570,139 @@ fn manage_lists_clean_connector_titles_without_add_account_prefix() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].title, "Mail");
     assert!(!rows[0].title.starts_with("Add account"));
-    assert_eq!(rows[0].action, "Review permissions");
+    assert_eq!(rows[0].action, "Set up");
+    assert_eq!(rows[0].group.as_deref(), Some("Available"));
+    assert_eq!(rows[0].icon, "message-square");
+}
+
+#[test]
+fn setup_and_manage_views_use_plain_language_sections_and_status() {
+    let no_raw = |rows: &[Row]| {
+        for r in rows {
+            for text in [&r.title, &r.detail] {
+                assert!(!text.contains("://"), "{text}");
+                for id in ["google.", "microsoft.", "spotify."] {
+                    assert!(!text.contains(id), "{text}");
+                }
+            }
+        }
+    };
+    let (mut s, mut db, mut f) = (Session::default(), db(), Fake::default());
+    let consent = run(&mut s, &mut db, &mut f, Consent("google.gmail", None)).unwrap();
+    no_raw(&consent);
+    assert_eq!(consent[0].title, "Continue with Google");
+    assert_eq!(
+        consent[1].detail,
+        "Your account email, Email senders, subjects and labels (no message bodies)"
+    );
+
+    let picker = run(&mut s, &mut db, &mut f, Connect("google.gmail", None)).unwrap();
+    no_raw(&picker);
+    let section = Some("Choose what Mail shows · same@example.invalid");
+    let inbox = picker.iter().find(|r| r.title == "Inbox").unwrap();
+    assert_eq!(inbox.group.as_deref(), section);
+    assert_eq!(inbox.checked, Some(false));
+    // Nothing selected yet: no Save anywhere, and Save re-renders the picker.
+    assert!(picker.iter().all(|r| r.secondary.is_none()));
+    assert_eq!(picker.last().unwrap().title, "Cancel setup");
+    let again = run(&mut s, &mut db, &mut f, Save).unwrap();
+    assert!(again.iter().any(|r| r.title == "Inbox" && r.checked == Some(false)));
+
+    let picked = run(&mut s, &mut db, &mut f, Toggle(0)).unwrap();
+    let inbox = picked.iter().find(|r| r.title == "Inbox").unwrap();
+    assert_eq!(inbox.checked, Some(true));
+    assert_eq!(inbox.action, "Deselect");
+    // Every picker row, including Setup rows, can save with ⌘↵.
+    assert!(picked
+        .iter()
+        .all(|r| r.secondary.as_ref().is_some_and(|(label, _)| *label == "Save")));
+    assert_eq!(picked.len(), picker.len(), "row positions stay stable");
+
+    let manage = run(&mut s, &mut db, &mut f, Save).unwrap();
+    no_raw(&manage);
+    let mail = manage
+        .iter()
+        .find(|r| r.title == "Mail" && r.badge.is_some())
+        .unwrap();
+    assert_eq!(mail.badge.as_deref(), Some("Connected"));
+    assert_eq!(mail.group.as_deref(), Some("same@example.invalid · Google"));
+    assert_eq!(mail.action, "Open");
+    assert_eq!(
+        manage.iter().filter(|r| r.title == "Disconnect account").count(),
+        1
+    );
+    // A connected tool is offered only as "another account", not as fresh setup.
+    assert!(!manage.iter().any(|r| r.group.as_deref() == Some("Available")));
+    let another = manage
+        .iter()
+        .find(|r| r.group.as_deref() == Some("Add another account"))
+        .unwrap();
+    assert_eq!(another.title, "Mail");
+}
+
+#[test]
+fn manage_groups_by_account_and_disambiguates_same_email() {
+    let (mut s, mut db, mut f) = (Session::default(), db(), Fake::default());
+    setup(&mut s, &mut db, &mut f);
+    // Second Google account (different subject) that reports the same email.
+    f.subject = "two";
+    setup(&mut s, &mut db, &mut f);
+    // A second, renamed grant on the first account for a tool missing from
+    // this build must stay under the first account's heading.
+    let mut grants = saved(&db);
+    let mut orphan = grants[0].clone();
+    orphan.id = "orphan".into();
+    orphan.feature = "google.legacy".into();
+    orphan.label = "renamed@example.invalid".into();
+    grants.push(orphan);
+    let previous = db.connection_vault().unwrap().unwrap();
+    db.save_connection_vault(Some(&previous), &serde_json::to_vec(&grants).unwrap())
+        .unwrap();
+
+    let rows = run(&mut s, &mut db, &mut f, Manage).unwrap();
+    let first = "same@example.invalid · Google";
+    let second = "same@example.invalid · Google · account 2";
+    let groups: Vec<_> = rows.iter().filter_map(|r| r.group.as_deref()).collect();
+    // Each heading is contiguous so cast-core renders it once.
+    let mut order: Vec<&str> = vec![];
+    for g in &groups {
+        if order.last() != Some(g) {
+            assert!(!order.contains(g), "split section {g}");
+            order.push(g);
+        }
+    }
+    assert_eq!(order, vec![first, second, "Add another account"]);
+    let disconnects: Vec<_> = rows
+        .iter()
+        .filter(|r| r.title == "Disconnect account")
+        .map(|r| r.group.as_deref().unwrap())
+        .collect();
+    assert_eq!(disconnects, vec![first, second]);
+    // The renamed orphan grant stays under an existing account heading.
+    assert!(rows.iter().any(|r| r.title == "Turn off this tool"
+        && matches!(r.group.as_deref(), Some(g) if g == first || g == second)));
+    assert!(!rows.iter().any(|r| r.title.contains("google.legacy")));
+
+    // Filtering to one tool keeps the account heading and account actions.
+    let filtered = run(&mut s, &mut db, &mut f, Feature("google.gmail".into())).unwrap();
+    assert_eq!(
+        filtered.iter().filter(|r| r.title == "Disconnect account").count(),
+        2
+    );
+    assert!(!filtered.iter().any(|r| r.title == "Turn off this tool"));
+}
+
+#[test]
+fn unknown_scopes_never_render_raw() {
+    assert_eq!(scope_label("https://example.invalid/auth/secret.write"), "Other read-only access");
+    assert_eq!(
+        permission_summary(&["openid", "email", "https://www.googleapis.com/auth/userinfo.email"]),
+        "Your account email"
+    );
+}
+
+#[test]
+fn stay_without_active_picker_fails_closed() {
+    let (mut s, mut db, mut f) = (Session::default(), db(), Fake::default());
+    assert!(matches!(run(&mut s, &mut db, &mut f, Stay), Err(Error::Cancelled)));
 }

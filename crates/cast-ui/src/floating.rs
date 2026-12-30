@@ -86,6 +86,39 @@ fn keycap(key: &'static str, t: &Theme) -> Div {
         .child(key)
 }
 
+/// Save control for checklist lists: `Some(None)` renders a disabled hint,
+/// `Some(Some(intent))` an enabled Save button bound to the selected row's ⌘↵ action.
+fn checklist_save(s: &UiSnapshot) -> Option<Option<UiIntent>> {
+    let session_id = s.session_id?;
+    let Some(ViewNode::List {
+        checklist: Some(c),
+        sections,
+        selected_index,
+        frame_id,
+        view_gen,
+        ..
+    }) = &s.active_view
+    else {
+        return None;
+    };
+    if c.selected == 0 {
+        return Some(None);
+    }
+    let item = selected_index.and_then(|i| results::item_at(sections, i))?;
+    item.actions
+        .iter()
+        .find(|a| a.id.0 == "secondary")
+        .map(|a| {
+            Some(UiIntent::ActivateSelection {
+                session_id,
+                frame_id: *frame_id,
+                view_gen: *view_gen,
+                target_item_id: item.id.clone(),
+                action_id: a.id.clone(),
+            })
+        })
+}
+
 fn primary(s: &UiSnapshot) -> Option<(String, bool, UiIntent)> {
     let session_id = s.session_id?;
     if let Some(ViewNode::List { settings: true, sections, selected_index: Some(i), frame_id, view_gen, .. }) = &s.active_view
@@ -332,6 +365,33 @@ impl LauncherView {
                 "form-submit",
             ));
         } else {
+            if !panel_open && let Some(save) = checklist_save(&self.snapshot) {
+                match save {
+                    Some(intent) => {
+                        let mb = self.mailbox.clone();
+                        let on_accent = rgb(theme::readable(0xffffff, t.accent));
+                        pill = pill.child(
+                            button("checklist-save")
+                                .bg(rgb(t.accent))
+                                .text_color(on_accent)
+                                .child("Save")
+                                .child(keycap(modifier, t))
+                                .child(keycap("↵", t))
+                                .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                                    mb.emit(intent.clone())
+                                }),
+                        );
+                    }
+                    None => {
+                        pill = pill.child(
+                            div()
+                                .px(px(9.))
+                                .text_color(rgb(theme::readable(t.muted, t.panel)))
+                                .child("Select at least one to save"),
+                        );
+                    }
+                }
+            }
             if !panel_open && let Some((title, destructive, intent)) = primary(&self.snapshot) {
                 let mb = self.mailbox.clone();
                 let btn = button("primary-action")
@@ -467,6 +527,7 @@ fn floating_primary_tracks_painted_selection() {
         detail_pane: None,
         empty_state: None,
         filter: None,
+        checklist: None,
     });
     assert_eq!(
         primary(&s),

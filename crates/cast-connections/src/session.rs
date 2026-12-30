@@ -66,6 +66,7 @@ enum Command {
     Connect(&'static str, Option<String>),
     Configure(String),
     Toggle(usize),
+    Stay,
     Save,
     Cancel,
     Read(String),
@@ -89,20 +90,124 @@ impl Intent {
     pub fn cancel() -> Self {
         Self(Cancel)
     }
+    /// Local, network-free picker edits. The daemon reconciles these in place
+    /// instead of showing a "Working…" placeholder.
+    pub fn is_quick(&self) -> bool {
+        matches!(self.0, Toggle(_) | Stay)
+    }
+    pub fn is_cancel(&self) -> bool {
+        matches!(self.0, Cancel)
+    }
 }
 pub struct Row {
     pub title: String,
     pub detail: String,
     pub action: &'static str,
     pub intent: Intent,
+    /// Section heading. Consecutive rows with the same group share a heading.
+    pub group: Option<String>,
+    /// Symbolic Lucide icon name resolved by the UI.
+    pub icon: &'static str,
+    /// Short status tag shown at the end of the row.
+    pub badge: Option<String>,
+    /// Checkbox state; `Some` renders the view as a multi-select checklist.
+    pub checked: Option<bool>,
+    /// Second action (⌘↵), e.g. saving a checklist from any row.
+    pub secondary: Option<(&'static str, Intent)>,
+}
+impl Row {
+    pub fn new(title: &str, detail: &str, action: &'static str, intent: Intent) -> Self {
+        Row {
+            title: clean(title),
+            detail: clean(detail),
+            action,
+            intent,
+            group: None,
+            icon: "settings",
+            badge: None,
+            checked: None,
+            secondary: None,
+        }
+    }
+    fn in_group(mut self, group: &str) -> Self {
+        self.group = Some(clean(group));
+        self
+    }
+    fn with_icon(mut self, icon: &'static str) -> Self {
+        self.icon = icon;
+        self
+    }
+    fn with_badge(mut self, badge: &str) -> Self {
+        self.badge = Some(clean(badge));
+        self
+    }
 }
 fn row(title: &str, detail: &str, action: &'static str, cmd: Command) -> Row {
-    Row {
-        title: clean(title),
-        detail: clean(detail),
-        action,
-        intent: Intent(cmd),
+    Row::new(title, detail, action, Intent(cmd))
+}
+fn feature_icon(id: &str) -> &'static str {
+    match id.split_once('.').map_or(id, |(_, f)| f) {
+        "calendar" | "meet" => "calendar",
+        "gmail" | "mail" | "teams" => "message-square",
+        "tasks" | "todo" => "check-square",
+        "drive" | "onedrive" | "sharepoint" => "folder",
+        "onenote" => "file-text",
+        "youtube" => "play",
+        "playlists" => "music",
+        _ => "link",
     }
+}
+fn provider_name(id: &str) -> &'static str {
+    match id {
+        "google" => "Google",
+        "microsoft" => "Microsoft",
+        "spotify" => "Spotify",
+        _ => "the provider",
+    }
+}
+/// Provider ID for a stored grant's verified issuer.
+fn issuer_provider(issuer: &str) -> &'static str {
+    if issuer == "https://accounts.google.com" {
+        "google"
+    } else if issuer == "https://accounts.spotify.com" {
+        "spotify"
+    } else if issuer.starts_with("https://login.microsoftonline.com/") {
+        "microsoft"
+    } else {
+        ""
+    }
+}
+/// Plain-language description of an OAuth scope. Never show raw scope URLs.
+fn scope_label(scope: &str) -> &'static str {
+    match scope.rsplit('/').next().unwrap_or(scope) {
+        "openid" | "email" | "userinfo.email" | "User.Read" => "Your account email",
+        "offline_access" => "Stay signed in",
+        "calendar.calendarlist.readonly" => "List of your calendars",
+        "calendar.events.readonly" => "Events on your calendars",
+        "gmail.metadata" => "Email senders, subjects and labels (no message bodies)",
+        "tasks.readonly" => "Your task lists and tasks",
+        "drive.metadata.readonly" => "File names and details in Drive (no file contents)",
+        "youtube.readonly" => "Your YouTube channels, playlists and subscriptions",
+        "Calendars.ReadBasic" => "Your calendars and event times",
+        "Mail.ReadBasic" => "Email senders and subjects (no message bodies)",
+        "Tasks.Read" => "Your To Do lists and tasks",
+        "Team.ReadBasic.All" | "Channel.ReadBasic.All" => "Names of your teams and channels",
+        "Notes.Read" => "Your OneNote notebooks",
+        "Files.Read" => "Your OneDrive files",
+        "Sites.Read.All" => "SharePoint sites you can access",
+        "playlist-read-private" => "Your playlists",
+        _ => "Other read-only access",
+    }
+}
+fn permission_summary(scopes: &[&str]) -> String {
+    let mut seen = vec![];
+    for s in scopes {
+        let label = scope_label(s);
+        if !seen.contains(&label) {
+            seen.push(label);
+        }
+    }
+    seen.join(", ")
 }
 struct Picker {
     grant: Grant,
@@ -496,33 +601,46 @@ impl Session {
                 filter = Some(id);
             }
             Manage => {}
+            Stay => {
+                if self.picker.is_none() {
+                    return Err(Error::Cancelled);
+                }
+            }
             Cancel => self.picker = None,
             Consent(id, expected) => {
                 let d = adapter(id)?.spec();
                 let p = provider(d.provider)?;
                 p.registration()?;
+                let section = format!("Connect {}", d.title);
+                let who = provider_name(p.id);
                 return Ok(vec![
                     row(
-                        &format!("Connect {} · {}", d.title, p.id),
+                        &format!("Continue with {who}"),
                         &format!(
-                            "{} Read only in this private view. Your provider also shares your account identity.",
+                            "Opens your browser to sign in. Read-only. {} After you approve, come back here to choose what to show.",
                             d.permission
                         ),
                         "Continue in browser",
                         Connect(id, expected),
-                    ),
+                    )
+                    .in_group(&section)
+                    .with_icon("globe"),
                     row(
-                        "Requested permissions",
-                        &[p.baseline, d.scopes].concat().join(" "),
+                        "What AeroCast can see",
+                        &permission_summary(&[p.baseline, d.scopes].concat()),
                         "Back",
                         Cancel,
-                    ),
+                    )
+                    .in_group(&section)
+                    .with_icon("info"),
                     row(
                         "Cancel",
-                        "No global search, widgets or notifications",
+                        "Nothing is connected until you finish sign-in.",
                         "Cancel",
                         Cancel,
-                    ),
+                    )
+                    .in_group(&section)
+                    .with_icon("log-out"),
                 ]);
             }
             Connect(id, expected) => {
@@ -586,32 +704,37 @@ impl Session {
             }
             Toggle(i) => {
                 let picker = self.picker.as_mut().ok_or(Error::Cancelled)?;
+                // Active editing keeps setup alive.
+                picker.created = Instant::now();
                 let id = &picker.choices.get(i).ok_or(Error::Invalid)?.id;
                 let selected = &mut picker.grant.selected;
                 if selected.contains(id) {
                     selected.retain(|s| s != id);
                 } else if selected.len() < 32 {
                     selected.push(id.clone());
-                } else {
-                    return Err(Error::Limited);
                 }
+                // At the local 32-item cap, further selections are ignored and
+                // the checklist re-renders unchanged.
             }
             Save => {
-                let mut g = self.picker.take().ok_or(Error::Cancelled)?.grant;
-                if g.selected.is_empty() {
-                    return Err(Error::Denied);
+                let picker = self.picker.take().ok_or(Error::Cancelled)?;
+                if picker.grant.selected.is_empty() {
+                    self.picker = Some(picker);
+                } else {
+                    let mut g = picker.grant.clone();
+                    drop(picker);
+                    g.revision += 1;
+                    w.grants.retain(|old| {
+                        if old.account == g.account && old.feature == g.feature {
+                            self.cache.remove(&old.id);
+                            self.access.remove(&old.id);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    w.replace(&g)?;
                 }
-                g.revision += 1;
-                w.grants.retain(|old| {
-                    if old.account == g.account && old.feature == g.feature {
-                        self.cache.remove(&old.id);
-                        self.access.remove(&old.id);
-                        false
-                    } else {
-                        true
-                    }
-                });
-                w.replace(&g)?;
             }
             Read(id) | Refresh(id) => {
                 let mut g = w.grant(&id)?.clone();
@@ -728,7 +851,7 @@ impl Session {
                         if account {
                             "Disconnect all tools for this account?"
                         } else {
-                            "Disable this tool?"
+                            "Turn off this tool?"
                         },
                         &g.label,
                         "Cancel",
@@ -738,7 +861,7 @@ impl Session {
                         if account {
                             "Disconnect account"
                         } else {
-                            "Disable locally"
+                            "Turn off"
                         },
                         if account {
                             "Provider revocation may also affect other devices and shared grants."
@@ -768,10 +891,8 @@ impl Session {
                 if account {
                     let mut rows = vec![row("Disconnected locally", &g.label, "Done", Manage)];
                     for old in removed {
-                        let p = if old.issuer == "https://accounts.google.com" {
-                            provider("google")?
-                        } else {
-                            provider("microsoft")?
+                        let Ok(p) = provider(issuer_provider(&old.issuer)) else {
+                            continue;
                         };
                         w.check()?;
                         if !p.revoke.is_some_and(|s| {
@@ -782,12 +903,18 @@ impl Session {
                                 )
                                 .is_ok()
                         }) {
-                            rows.push(row(
-                                "Remove access at provider",
-                                p.manual,
-                                "Open provider",
-                                Manual(p.manual),
-                            ));
+                            let who = provider_name(p.id);
+                            rows.push(
+                                row(
+                                    &format!("Remove access at {who}"),
+                                    &format!(
+                                        "AeroCast couldn't revoke access automatically. Opens your {who} account settings."
+                                    ),
+                                    "Open",
+                                    Manual(p.manual),
+                                )
+                                .with_icon("globe"),
+                            );
                             break;
                         }
                     }
@@ -798,125 +925,231 @@ impl Session {
         }
         w.check()?;
         if let Some(p) = &self.picker {
-            let mut rows = vec![
-                row("Cancel setup", &p.grant.label, "Cancel", Cancel),
-                row(
-                    "Provider grant · Local selection only filters this view",
-                    &p.grant.scopes.join(" "),
-                    "Cancel",
-                    Cancel,
-                ),
-            ];
+            let title = adapter(&p.grant.feature).map_or("this tool", |a| a.spec().title);
+            let section = format!("Choose what {title} shows · {}", p.grant.label);
+            let save = (!p.grant.selected.is_empty()).then_some(("Save", Intent(Save)));
+            let with_save = |mut r: Row| {
+                r.secondary = save.clone();
+                r
+            };
+            let mut rows = vec![];
             for (i, r) in p.choices.iter().enumerate() {
                 let on = p.grant.selected.contains(&r.id);
-                rows.push(row(
-                    &r.label,
-                    if on { "Selected" } else { "Off" },
-                    if on { "Deselect" } else { "Select" },
-                    Toggle(i),
-                ));
+                let mut item = row(&r.label, "", if on { "Deselect" } else { "Select" }, Toggle(i))
+                    .in_group(&section);
+                item.checked = Some(on);
+                rows.push(with_save(item));
             }
-            if !p.grant.selected.is_empty() {
-                rows.push(row("Save selection", "Enable private view", "Save", Save));
-            } else if p.choices.is_empty() {
-                rows.push(row(
-                    "No resources available",
-                    "Check access at your provider",
-                    "Back",
+            if p.choices.is_empty() {
+                rows.push(
+                    row(
+                        "Nothing to choose",
+                        "This account has nothing AeroCast can show. Check access in your provider account.",
+                        "Back",
+                        Cancel,
+                    )
+                    .in_group(&section)
+                    .with_icon("info"),
+                );
+            }
+            let permission = adapter(&p.grant.feature).map_or("", |a| a.spec().permission);
+            rows.push(with_save(
+                row("About this access", permission, "OK", Stay)
+                    .in_group("Setup")
+                    .with_icon("info"),
+            ));
+            rows.push(with_save(
+                row(
+                    "Cancel setup",
+                    &format!("Discard this sign-in for {}. Nothing is saved.", p.grant.label),
+                    "Cancel",
                     Cancel,
-                ));
-            }
+                )
+                .in_group("Setup")
+                .with_icon("log-out"),
+            ));
             return Ok(rows);
         }
         let mut rows = vec![];
-        for g in &w.grants {
-            if filter.as_ref().is_some_and(|id| id != &g.feature) {
-                continue;
+        let mut connected = HashSet::new();
+        let mut grants: Vec<&Grant> = w
+            .grants
+            .iter()
+            .filter(|g| filter.as_ref().is_none_or(|id| id == &g.feature))
+            .collect();
+        // Group by account, not label: one account keeps one heading and one
+        // set of account-wide actions even if its grants carry different labels.
+        let mut heading: HashMap<&str, String> = HashMap::new();
+        for g in &grants {
+            heading.entry(g.account.as_str()).or_insert_with(|| {
+                format!("{} · {}", g.label, provider_name(issuer_provider(&g.issuer)))
+            });
+        }
+        // Two accounts with the same email and provider get a distinguishing suffix.
+        let mut accounts: Vec<&str> = heading.keys().copied().collect();
+        accounts.sort_by(|a, b| heading[a].cmp(&heading[b]).then(a.cmp(b)));
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for account in &accounts {
+            let base = heading[account].clone();
+            let count = seen.entry(base.clone()).or_insert(0);
+            *count += 1;
+            if *count > 1 {
+                heading.insert(account, format!("{base} · account {count}"));
             }
+        }
+        let rank: HashMap<&str, usize> = accounts.iter().enumerate().map(|(i, a)| (*a, i)).collect();
+        grants.sort_by(|a, b| {
+            rank[a.account.as_str()]
+                .cmp(&rank[b.account.as_str()])
+                .then(a.feature.cmp(&b.feature))
+        });
+        for (n, g) in grants.iter().enumerate() {
             let id = &g.id;
+            let section = heading[g.account.as_str()].as_str();
             if let Ok(a) = adapter(&g.feature) {
                 let d = a.spec();
                 let p = provider(d.provider)?;
-                let label = format!("{} · {}", g.label, d.title);
+                let icon = feature_icon(d.id);
+                connected.insert(d.id);
                 if g.matches(&p, d) {
                     let status = self
                         .cache
                         .get(id)
                         .map(|c| format!("Updated {}s ago", c.when.elapsed().as_secs()))
-                        .unwrap_or("Connected".into());
-                    rows.push(row(
-                        &label,
-                        &format!("{status} · {} selected", g.selected.len()),
-                        "Open private view",
-                        Read(id.clone()),
-                    ));
+                        .unwrap_or("Ready".into());
+                    rows.push(
+                        row(
+                            d.title,
+                            &format!(
+                                "Connected · {} selected · {status}. Press Enter to open.",
+                                g.selected.len()
+                            ),
+                            "Open",
+                            Read(id.clone()),
+                        )
+                        .in_group(section)
+                        .with_icon(icon)
+                        .with_badge("Connected"),
+                    );
                     if d.id == "google.calendar" && meet_view(d).is_ok() {
-                        rows.push(row(
-                            "Find Meet links in selected calendars",
-                            &format!("{} · Check your browser account before joining", g.label),
-                            "Load meetings",
-                            Meet(id.clone(), g.revision),
-                        ));
+                        rows.push(
+                            row(
+                                "Meet links",
+                                "Find Google Meet links in your selected calendars. Check which browser account is signed in before joining.",
+                                "Open",
+                                Meet(id.clone(), g.revision),
+                            )
+                            .in_group(section)
+                            .with_icon("calendar"),
+                        );
                     }
-                    rows.push(row(
-                        "Choose resources",
-                        &g.scopes.join(" "),
-                        "Edit selection",
-                        Configure(id.clone()),
-                    ));
+                    rows.push(
+                        row(
+                            "Change selection",
+                            &format!("Choose what {} shows", d.title),
+                            "Edit",
+                            Configure(id.clone()),
+                        )
+                        .in_group(section)
+                        .with_icon("sliders"),
+                    );
                 } else if p
                     .registration()
                     .ok()
                     .is_some_and(|r| r.client_id == g.client)
                 {
-                    rows.push(row(
-                        &label,
-                        "Permission or registration changed",
-                        "Reconnect",
-                        Consent(d.id, Some(id.clone())),
-                    ));
+                    rows.push(
+                        row(
+                            d.title,
+                            "Needs reconnecting. Permissions or app registration changed.",
+                            "Reconnect",
+                            Consent(d.id, Some(id.clone())),
+                        )
+                        .in_group(section)
+                        .with_icon(icon)
+                        .with_badge("Reconnect"),
+                    );
                 }
-                rows.push(row(
-                    "Remove access at provider",
-                    "May affect other tools and devices",
-                    "Open provider",
-                    Manual(p.manual),
-                ));
             }
-            rows.push(row(
-                &format!("Disable {}", g.feature),
-                &g.label,
-                "Review",
-                Remove(id.clone(), false),
-            ));
-            rows.push(row(
-                "Disconnect account",
-                &g.label,
-                "Review",
-                Remove(id.clone(), true),
-            ));
+            let name = adapter(&g.feature).map_or("this tool", |a| a.spec().title);
+            rows.push(
+                row(
+                    &format!("Turn off {name}"),
+                    "Stops loading and clears its local data. Other tools on this account stay connected.",
+                    "Review",
+                    Remove(id.clone(), false),
+                )
+                .in_group(section)
+                .with_icon("power"),
+            );
+            // Account-wide actions appear once, after the account's last tool.
+            if grants.get(n + 1).is_none_or(|next| next.account != g.account) {
+                if let Ok(p) = provider(issuer_provider(&g.issuer)) {
+                    let who = provider_name(p.id);
+                    rows.push(
+                        row(
+                            &format!("Manage at {who}"),
+                            &format!(
+                                "Opens your {who} account settings to remove AeroCast's access. This may affect other devices."
+                            ),
+                            "Open",
+                            Manual(p.manual),
+                        )
+                        .in_group(section)
+                        .with_icon("globe"),
+                    );
+                }
+                rows.push(
+                    row(
+                        "Disconnect account",
+                        &format!("Remove {} and all its tools from AeroCast", g.label),
+                        "Review",
+                        Remove(id.clone(), true),
+                    )
+                    .in_group(section)
+                    .with_icon("log-out"),
+                );
+            }
         }
+        let mut another = vec![];
         for a in all {
             let d = a.spec();
             if filter.as_ref().is_some_and(|id| id != d.id) {
                 continue;
             }
             if provider(d.provider)?.registration().is_ok() {
-                rows.push(row(
-                    d.title,
-                    d.permission,
-                    "Review permissions",
-                    Consent(d.id, None),
-                ));
+                if connected.contains(d.id) {
+                    another.push(
+                        row(
+                            d.title,
+                            &format!("Connect a different account to {}", d.title),
+                            "Connect",
+                            Consent(d.id, None),
+                        )
+                        .in_group("Add another account")
+                        .with_icon("user"),
+                    );
+                } else {
+                    rows.push(
+                        row(d.title, d.permission, "Set up", Consent(d.id, None))
+                            .in_group("Available")
+                            .with_icon(feature_icon(d.id)),
+                    );
+                }
             }
         }
+        rows.extend(another);
         if filter.is_none() && shortcuts::configured() {
-            rows.push(row(
-                "Local shortcuts",
-                "Uses your local file and current app or browser account",
-                "Browse",
-                Local,
-            ));
+            rows.push(
+                row(
+                    "Local shortcuts",
+                    "Uses your local file and current app or browser account",
+                    "Browse",
+                    Local,
+                )
+                .in_group("Other")
+                .with_icon("link"),
+            );
         }
         if rows.is_empty() {
             rows.push(row(

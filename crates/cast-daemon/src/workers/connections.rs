@@ -14,14 +14,23 @@ pub(super) struct Lane {
     queue: Option<SyncSender<Job>>,
     generation: Arc<AtomicU64>,
     intents: HashMap<String, Intent>,
+    /// ⌘↵ intents keyed like `intents`; consumed together with them.
+    secondary: HashMap<String, Intent>,
     active: Option<QueryTicket>,
     pending_error: Option<(u64, Instant, Error)>,
+    /// Opaque row keys from the last display, reused only when a quick
+    /// (in-place) edit re-renders the same picker so the cursor stays put.
+    prev_keys: Vec<String>,
+    reuse_keys: bool,
 }
 
 impl Lane {
     pub(super) fn purge(&mut self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.intents.clear();
+        self.secondary.clear();
+        self.prev_keys.clear();
+        self.reuse_keys = false;
         self.active = None;
         self.pending_error = None;
         // A busy worker drops its local session when it observes cancellation.
@@ -29,38 +38,69 @@ impl Lane {
     }
     fn display(&mut self, rows: Vec<Row>) -> Vec<PrivateRow> {
         self.intents.clear();
-        rows.into_iter()
-            .filter_map(|r| {
+        self.secondary.clear();
+        let prev = std::mem::take(&mut self.prev_keys);
+        let reuse = std::mem::take(&mut self.reuse_keys) && prev.len() == rows.len();
+        let mut out = Vec::with_capacity(rows.len());
+        for (i, r) in rows.into_iter().enumerate() {
+            let key = if reuse {
+                prev[i].clone()
+            } else {
                 let mut bytes = [0; 16];
-                getrandom::fill(&mut bytes).ok()?;
-                let key = format!("row-{:032x}", u128::from_le_bytes(bytes));
-                self.intents.insert(key.clone(), r.intent);
-                Some(PrivateRow {
-                    group: None,
-                    image_request: None,
-                    image_detail: None,
-                    characters: 0,
-                    words: 0,
-                    pinned: false,
-                    preview: Zeroizing::new(format!("{}\n\n{}", r.title, r.detail)),
-                    item: ListItem {
-                        stable_key: StableCommandKey::new(ID, &key),
-                        id: ItemId(key),
-                        title: r.title,
-                        subtitle: Some(r.detail),
-                        icon: IconSpec::Symbol("settings".into()),
-                        accessories: vec![],
-                        actions: vec![ActionNode {
-                            id: ActionId("choose".into()),
-                            title: r.action.into(),
-                            shortcut: Some("Enter".into()),
-                            destructive: false,
-                            section: None,
-                        }],
-                    },
-                })
-            })
-            .collect()
+                if getrandom::fill(&mut bytes).is_err() {
+                    continue;
+                }
+                format!("row-{:032x}", u128::from_le_bytes(bytes))
+            };
+            self.prev_keys.push(key.clone());
+            self.intents.insert(key.clone(), r.intent);
+            let mut actions = vec![ActionNode {
+                id: ActionId("choose".into()),
+                title: r.action.into(),
+                shortcut: Some("Enter".into()),
+                destructive: false,
+                section: None,
+            }];
+            if let Some((title, intent)) = r.secondary {
+                self.secondary.insert(key.clone(), intent);
+                actions.push(ActionNode {
+                    id: ActionId("secondary".into()),
+                    title: title.into(),
+                    shortcut: Some("Cmd+Enter".into()),
+                    destructive: false,
+                    section: None,
+                });
+            }
+            // Include the section (account) so local filtering can match it.
+            let preview = match &r.group {
+                Some(g) => format!("{}\n\n{}\n\n{g}", r.title, r.detail),
+                None => format!("{}\n\n{}", r.title, r.detail),
+            };
+            out.push(PrivateRow {
+                group: r.group,
+                image_request: None,
+                image_detail: None,
+                characters: 0,
+                words: 0,
+                pinned: false,
+                checked: r.checked,
+                preview: Zeroizing::new(preview),
+                item: ListItem {
+                    stable_key: StableCommandKey::new(ID, &key),
+                    id: ItemId(key),
+                    title: r.title,
+                    subtitle: Some(r.detail),
+                    icon: IconSpec::Symbol(r.icon.into()),
+                    accessories: r
+                        .badge
+                        .map(|text| cast_protocol::Accessory { text, tag: true })
+                        .into_iter()
+                        .collect(),
+                    actions,
+                },
+            });
+        }
+        out
     }
 }
 fn message(e: Error) -> &'static str {
@@ -73,6 +113,17 @@ fn message(e: Error) -> &'static str {
         Error::Reconnect => "Authorization expired · Reconnect this account",
         Error::Invalid => "Could not verify the provider response",
         Error::Unsupported => "Unavailable in this build",
+    }
+}
+fn error_row(e: Error) -> Row {
+    Row {
+        icon: "info",
+        ..Row::new(
+            message(e),
+            "Press Enter to go back to Manage Connections.",
+            "Back",
+            Intent::manage(),
+        )
     }
 }
 
@@ -155,6 +206,94 @@ fn private_launcher_activation_filters_locally_and_rejects_late_completion() {
 }
 
 #[test]
+fn checklist_rows_map_secondary_save_and_reuse_keys_only_for_quick_edits() {
+    let rows = || {
+        vec![
+            Row {
+                checked: Some(false),
+                secondary: Some(("Save", Intent::manage())),
+                ..Row::new("Family", "", "Select", Intent::manage())
+            },
+            Row::new("Cancel setup", "", "Cancel", Intent::cancel()),
+        ]
+    };
+    let mut lane = Lane::default();
+    let first = lane.display(rows());
+    assert_eq!(first[0].checked, Some(false));
+    let actions: Vec<_> = first[0].item.actions.iter().map(|a| a.id.0.as_str()).collect();
+    assert_eq!(actions, ["choose", "secondary"]);
+    assert_eq!(first[0].item.actions[1].shortcut.as_deref(), Some("Cmd+Enter"));
+    assert_eq!(first[1].item.actions.len(), 1);
+    assert_eq!(lane.secondary.len(), 1);
+    let ids = |rows: &[PrivateRow]| rows.iter().map(|r| r.item.id.0.clone()).collect::<Vec<_>>();
+    // A quick edit re-renders the same picker with the same opaque keys.
+    lane.reuse_keys = true;
+    let second = lane.display(rows());
+    assert_eq!(ids(&first), ids(&second));
+    // Any other display mints fresh keys.
+    let third = lane.display(rows());
+    assert_ne!(ids(&second), ids(&third));
+    // A count mismatch never reuses keys, even for a quick edit.
+    lane.reuse_keys = true;
+    let fourth = lane.display(vec![Row::new("Working…", "", "Cancel", Intent::cancel())]);
+    assert!(!ids(&third).contains(&fourth[0].item.id.0));
+    lane.purge();
+    assert!(lane.secondary.is_empty() && lane.prev_keys.is_empty());
+}
+
+#[test]
+fn in_flight_job_ignores_edits_but_allows_cancel() {
+    use cast_platform::MockPlatformBackend;
+    let (sender, _updates) = BrainSender::channel(0);
+    sender.simulate_awake();
+    let backend: Arc<dyn PlatformBackend> = Arc::new(MockPlatformBackend::default());
+    let (mut state, plugins) = index_catalog(
+        AeroCastConfig::default_for_profile(OsProfile::LinuxX11),
+        &backend,
+        vec![],
+        &HashMap::new(),
+        CatalogLoad::Startup,
+    )
+    .unwrap();
+    state.show(None, SimInstant(0), SimWallTime(0));
+    let mailbox = UiMailbox::new(state.snapshot(), |_| {});
+    let store = Arc::new(Mutex::new(None));
+    let mut brain = BrainHost {
+        state,
+        plugins,
+        mailbox,
+        backend,
+        boot_instant: Instant::now(),
+        workers: Workers::new(&sender, store.clone()),
+        store,
+        sender,
+    };
+    // Starts a job; the lane is now busy.
+    brain.connection_action(StableCommandKey::new(ID, "manage"), "connections");
+    assert!(brain.workers.connections.active.is_some());
+    let before = brain.workers.connections.generation.load(Ordering::Acquire);
+    // Pretend an edit row and its ⌘↵ Save are on screen.
+    let lane = &mut brain.workers.connections;
+    lane.intents.insert("row-edit".into(), Intent::manage());
+    lane.secondary.insert("row-edit".into(), Intent::manage());
+    brain.connection_action(StableCommandKey::new(ID, "row-edit"), "secondary");
+    let lane = &brain.workers.connections;
+    assert_eq!(lane.generation.load(Ordering::Acquire), before, "edit must not supersede");
+    assert!(lane.intents.contains_key("row-edit"), "ignored edit keeps row intents intact");
+    // Cancel is the one intent allowed to supersede the in-flight job.
+    let cancel = brain
+        .workers
+        .connections
+        .intents
+        .iter()
+        .find(|(_, i)| i.is_cancel())
+        .map(|(k, _)| k.clone())
+        .expect("working row offers cancel");
+    brain.connection_action(StableCommandKey::new(ID, &cancel), "choose");
+    assert!(brain.workers.connections.generation.load(Ordering::Acquire) > before);
+}
+
+#[test]
 fn hidden_connection_error_surfaces_once_on_reopen_and_clears_on_lock() {
     use cast_platform::MockPlatformBackend;
     use cast_protocol::ViewNode;
@@ -229,7 +368,7 @@ fn hidden_connection_error_surfaces_once_on_reopen_and_clears_on_lock() {
         .flat_map(|s| &s.items)
         .map(|i| i.title.as_str())
         .collect();
-    assert_eq!(titles, vec!["Cancel"]);
+    assert_eq!(titles, vec!["Working…"]);
 
     // Hidden Ok completion clears any stale pending error.
     let seq = brain.workers.connections.generation.load(Ordering::Acquire);
@@ -255,7 +394,7 @@ fn hidden_connection_error_surfaces_once_on_reopen_and_clears_on_lock() {
         .flat_map(|s| &s.items)
         .map(|i| i.title.as_str())
         .collect();
-    assert_eq!(titles, vec!["Cancel"]);
+    assert_eq!(titles, vec!["Working…"]);
 
     // Lock clears any pending error.
     brain.workers.connections.pending_error = Some((epoch, Instant::now(), Error::Offline));
@@ -280,6 +419,7 @@ impl BrainHost {
         }
         let lane = &mut self.workers.connections;
         let command = key.command_id().unwrap_or_default();
+        let mut removed_pair: Option<(String, Intent, Option<Intent>)> = None;
         let intent = match action {
             "connections" if key.plugin_id() == Some("builtin.settings") || command == "manage" => {
                 Intent::manage()
@@ -291,23 +431,42 @@ impl BrainHost {
             {
                 Intent::feature(command.into())
             }
-            "choose" if self.state.private_owner() == Some(owner.clone()) => {
-                let Some(intent) = lane.intents.remove(command) else {
+            "choose" | "secondary" if self.state.private_owner() == Some(owner.clone()) => {
+                // Only Cancel may supersede an in-flight job; otherwise a second edit
+                // would cancel the first and drop the setup session it holds.
+                let peek = if action == "choose" {
+                    lane.intents.get(command)
+                } else {
+                    lane.secondary.get(command)
+                };
+                let Some(peek) = peek else {
                     return;
                 };
+                if lane.active.is_some() && !peek.is_cancel() {
+                    return;
+                }
+                // Consuming either action retires both for this row.
+                let (taken, other) = if action == "choose" {
+                    (&mut lane.intents, &mut lane.secondary)
+                } else {
+                    (&mut lane.secondary, &mut lane.intents)
+                };
+                let Some(intent) = taken.remove(command) else {
+                    return;
+                };
+                let other_intent = other.remove(command);
+                removed_pair = Some((command.to_owned(), intent.clone(), other_intent));
                 intent
             }
             _ => return,
         };
+        if action != "connections" && lane.active.is_some() && !intent.is_cancel() {
+            return;
+        }
         if action == "connections" && lane.active.is_none() {
             if let Some((err_epoch, when, err)) = lane.pending_error {
                 if err_epoch == epoch && when.elapsed() <= PENDING_ERROR_TTL {
-                    let rows = lane.display(vec![Row {
-                        title: message(err).into(),
-                        detail: "Manage Connections".into(),
-                        action: "Back",
-                        intent: Intent::manage(),
-                    }]);
+                    let rows = lane.display(vec![error_row(err)]);
                     self.state.show_private_list(owner.clone(), rows);
                     if self.state.private_owner() == Some(owner.clone()) {
                         self.workers.connections.pending_error = None;
@@ -317,13 +476,21 @@ impl BrainHost {
                 lane.pending_error = None;
             }
         }
-        let waiting = lane.display(vec![Row {
-            title: "Cancel".into(),
-            detail: "Working… If sign-in opens, return here to finish setup.".into(),
-            action: "Cancel",
-            intent: Intent::cancel(),
-        }]);
-        self.state.show_private_list(owner.clone(), waiting);
+        // Quick picker edits re-render in place: no placeholder, so the
+        // filter text and cursor survive.
+        let quick = intent.is_quick();
+        if !quick {
+            let waiting = lane.display(vec![Row {
+                icon: "refresh-cw",
+                ..Row::new(
+                    "Working…",
+                    "If your browser opens, finish signing in there, then come back here. Press Enter to cancel.",
+                    "Cancel",
+                    Intent::cancel(),
+                )
+            }]);
+            self.state.show_private_list(owner.clone(), waiting);
+        }
         let Some(ticket) = self
             .state
             .current_ticket()
@@ -335,6 +502,7 @@ impl BrainHost {
         if lane.active.replace(ticket).is_some() && action == "connections" {
             return;
         }
+        lane.reuse_keys = quick;
         lane.pending_error = None;
         let generation = lane.generation.clone();
         let seq = generation.fetch_add(1, Ordering::AcqRel) + 1;
@@ -380,6 +548,20 @@ impl BrainHost {
         };
         if queue.try_send(Box::new(job)).is_err() {
             lane.active = None;
+            lane.reuse_keys = false;
+            if let Some((k, primary_i, secondary_i)) = removed_pair {
+                if action == "choose" {
+                    lane.intents.insert(k.clone(), primary_i);
+                    if let Some(s) = secondary_i {
+                        lane.secondary.insert(k, s);
+                    }
+                } else {
+                    lane.secondary.insert(k.clone(), primary_i);
+                    if let Some(s) = secondary_i {
+                        lane.intents.insert(k, s);
+                    }
+                }
+            }
             self.state
                 .show_toast(ToastStyle::Warning, "Connections busy · Try again", None);
         }
@@ -416,14 +598,7 @@ impl BrainHost {
         } else {
             lane.pending_error = None;
         }
-        let rows = lane.display(result.unwrap_or_else(|e| {
-            vec![Row {
-                title: message(e).into(),
-                detail: "Manage Connections".into(),
-                action: "Back",
-                intent: Intent::manage(),
-            }]
-        }));
+        let rows = lane.display(result.unwrap_or_else(|e| vec![error_row(e)]));
         if self.state.reconcile_private_list(ticket, &owner, rows) {
             self.publish_snapshot();
         }

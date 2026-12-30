@@ -4,6 +4,7 @@
 
 ### December 29, 2026
 
+- Manage Connections is easier to read: tools are grouped by account, connected tools show a "Connected" tag, permissions are described in plain words, and choosing calendars (or labels and lists) after sign-in is a checklist with a selected count and a Save button (⌘↵).
 - Fixed Google Desktop OAuth token exchange by supporting Google's required desktop client secret (`AEROCAST_GOOGLE_DESKTOP_SECRET`), removed the truncated "Add account ·" prefix in Manage Connections, and surfaced failed browser sign-in errors when returning to Manage Connections.
 - Browse selected calendars, mail headers, tasks and files in builds configured for those tools, or open local bookmarks without connecting an account.
 - Open Manage Connections from Settings or the launcher to review permissions and choose private resources in builds with registered tools.

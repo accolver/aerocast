@@ -3694,7 +3694,11 @@ impl LauncherState {
                             }]
                         },
                         selected_index: f.selected_index,
-                        detail_pane: f.detail_pane(self.config.clipboard.recognize_types),
+                        detail_pane: if f.checklist().is_some() {
+                            None
+                        } else {
+                            f.detail_pane(self.config.clipboard.recognize_types)
+                        },
                         empty_state: Some(if let Some(search) = &f.search {
                             search.empty(query)
                         } else {
@@ -3704,6 +3708,7 @@ impl LauncherState {
                             }
                         }),
                         filter: f.list_filter(),
+                        checklist: f.checklist(),
                     },
                     FrameKind::List {
                         search_placeholder,
@@ -3725,6 +3730,7 @@ impl LauncherState {
                         detail_pane: detail_pane.clone(),
                         empty_state: empty_state.clone(),
                         filter: filter.clone(),
+                        checklist: None,
                     },
                     FrameKind::Grid {
                         search_placeholder,
@@ -5042,6 +5048,96 @@ mod tests {
     }
 
     #[test]
+    fn checklist_rows_render_full_width_with_counts_over_all_rows() {
+        let mut state = LauncherState::new(
+            AeroCastConfig::default_for_profile(OsProfile::Macos),
+            BackendCapabilities::GLOBAL_HOTKEYS,
+        );
+        let pid = PluginId::new("builtin.connections");
+        state
+            .plugins
+            .register(test_manifest("builtin.connections"), true, 5)
+            .unwrap();
+        assert!(state.show(None, SimInstant(1), SimWallTime(1000)));
+        let mk = |id: &str, title: &str, checked: Option<bool>| PrivateRow {
+            group: None,
+            checked,
+            image_request: None,
+            image_detail: None,
+            characters: 0,
+            words: 0,
+            pinned: false,
+            item: ListItem {
+                id: ItemId(id.into()),
+                stable_key: StableCommandKey::new("builtin.connections", id),
+                title: title.into(),
+                subtitle: Some(String::new()),
+                icon: IconSpec::Symbol("calendar".into()),
+                accessories: vec![],
+                actions: vec![],
+            },
+            preview: Zeroizing::new(title.into()),
+        };
+        state.show_private_list(
+            pid.clone(),
+            vec![
+                mk("a", "Family", Some(true)),
+                mk("b", "Work", Some(false)),
+                mk("c", "Cancel setup", None),
+            ],
+        );
+        let snap = state.snapshot();
+        let (sid, fid) = match snap.active_view.unwrap() {
+            ViewNode::List {
+                checklist,
+                detail_pane,
+                frame_id,
+                ..
+            } => {
+                let c = checklist.expect("checklist");
+                assert_eq!((c.selected, c.total), (1, 2));
+                assert_eq!(c.checked, vec![ItemId("a".into())]);
+                assert_eq!(c.unchecked, vec![ItemId("b".into())]);
+                assert!(detail_pane.is_none(), "checklists are full width");
+                (snap.session_id.unwrap(), frame_id)
+            }
+            _ => panic!("expected list"),
+        };
+        // Filtering narrows the rendered sets but not the counts.
+        state.handle_intent(
+            UiIntent::QueryChanged {
+                session_id: sid,
+                frame_id: fid,
+                query: "work".into(),
+            },
+            SimInstant(2),
+            SimWallTime(1000),
+        );
+        match state.snapshot().active_view.unwrap() {
+            ViewNode::List { checklist, .. } => {
+                let c = checklist.unwrap();
+                assert_eq!((c.selected, c.total), (1, 2));
+                assert!(c.checked.is_empty());
+                assert_eq!(c.unchecked, vec![ItemId("b".into())]);
+            }
+            _ => panic!("expected list"),
+        }
+        // Rows without checkbox state keep the normal detail layout.
+        state.show_private_list(pid, vec![mk("d", "Google Calendar", None)]);
+        match state.snapshot().active_view.unwrap() {
+            ViewNode::List {
+                checklist,
+                detail_pane,
+                ..
+            } => {
+                assert!(checklist.is_none());
+                assert!(detail_pane.is_some());
+            }
+            _ => panic!("expected list"),
+        }
+    }
+
+    #[test]
     fn clipboard_filter_and_ocr_search_exclude_base64_false_positives() {
         let mut state = LauncherState::new(
             AeroCastConfig::default_for_profile(OsProfile::Macos),
@@ -5056,6 +5152,7 @@ mod tests {
 
         let mk = |id: &str, title: &str, preview: &str, pinned: bool| PrivateRow {
             group: None,
+            checked: None,
             image_request: None,
             image_detail: None,
             characters: preview.len(),

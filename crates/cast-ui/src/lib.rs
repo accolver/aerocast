@@ -1993,6 +1993,7 @@ impl LauncherView {
             view_gen,
             sections,
             selected_index,
+            checklist,
             ..
         }) = &self.snapshot.active_view
         {
@@ -2031,7 +2032,12 @@ impl LauncherView {
                             .actions
                             .get(action_idx)
                             .or_else(|| mod_pressed.then(|| item.actions.get(1)).flatten())
-                            .or_else(|| item.actions.first());
+                            // In a checklist, ⌘↵ means Save; never fall back to toggling.
+                            .or_else(|| {
+                                (!mod_pressed || checklist.is_none())
+                                    .then(|| item.actions.first())
+                                    .flatten()
+                            });
                         if let Some(action) = action {
                             self.mailbox.emit(UiIntent::ActivateSelection {
                                 session_id,
@@ -2289,6 +2295,7 @@ impl Render for LauncherView {
                 is_loading,
                 detail_pane,
                 filter,
+                checklist,
                 ..
             }) => {
                 let layout = results::Layout::new(sections, 1, *selected_index);
@@ -2347,6 +2354,7 @@ impl Render for LauncherView {
                                     view_gen,
                                     selected_index,
                                     detail_pane,
+                                    checklist,
                                     ..
                                 }) = &view.snapshot.active_view
                                 else {
@@ -2392,12 +2400,24 @@ impl Render for LauncherView {
                                     let native_icon = detail_pane.as_ref()
                                         .and_then(|pane| view.clipboard_icons.get(pane, &item.id.0))
                                         .or_else(|| view.icons.get_or_load(&item.icon, _window));
-                                    let row_icon = vector_icons::render_list_icon(
-                                        item,
-                                        native_icon,
-                                        &theme,
-                                        badge,
-                                    );
+                                    let check_state = checklist.as_ref().and_then(|c| {
+                                        if c.checked.contains(&item.id) {
+                                            Some(true)
+                                        } else if c.unchecked.contains(&item.id) {
+                                            Some(false)
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                    let row_icon = match check_state {
+                                        Some(on) => render_checkbox(on, &theme, row_bg),
+                                        None => vector_icons::render_list_icon(
+                                            item,
+                                            native_icon,
+                                            &theme,
+                                            badge,
+                                        ),
+                                    };
                                     let mb_click = view.mailbox.clone();
                                     let click_item_id = item.id.clone();
                                     let click_action_id =
@@ -2446,7 +2466,14 @@ impl Render for LauncherView {
                                                     .child(
                                                         div()
                                                             .when(detail_pane.is_some(), |d| {
-                                                                d.max_w(px(175.)).truncate()
+                                                                // Rows without status tags can use the
+                                                                // full list column before truncating.
+                                                                d.max_w(px(if item.accessories.is_empty() {
+                                                                    220.
+                                                                } else {
+                                                                    175.
+                                                                }))
+                                                                .truncate()
                                                             })
                                                             .truncate()
                                                             .text_color(row_text)
@@ -2520,6 +2547,35 @@ impl Render for LauncherView {
                             .child(div().flex_1().min_w_0().text_lg().child(search_display))
                             .when_some(filter_pill, |d, pill| d.child(pill)),
                     )
+                    .when_some(checklist.as_ref(), |d, c| {
+                        let save_key = if cfg!(target_os = "macos") { "⌘↵" } else { "Ctrl+↵" };
+                        d.child(
+                            div()
+                                .px(px(20.0))
+                                .py(px(8.0))
+                                .border_b_1()
+                                .border_color(border)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_sm()
+                                .child(
+                                    div()
+                                        .text_color(text_primary)
+                                        .child(SharedString::from(format!(
+                                            "{} of {} selected",
+                                            c.selected, c.total
+                                        ))),
+                                )
+                                .child(div().text_color(text_muted).child(SharedString::from(
+                                    if c.selected == 0 {
+                                        "↵ Select · choose at least one".to_string()
+                                    } else {
+                                        format!("↵ Select or unselect · {save_key} Save")
+                                    },
+                                ))),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -3931,6 +3987,10 @@ impl Render for LauncherView {
             .filter(|b| {
                 *b != "core.root" && !matches!(*b, "builtin.calendar" | "builtin.clipboard")
             })
+            .map(|b| match b {
+                "builtin.connections" => "Connections",
+                other => other,
+            })
             .collect();
         let mut root = div()
             .when_some(theme.family.clone(), |d, family| d.font_family(family))
@@ -4173,6 +4233,32 @@ impl Render for LauncherView {
         }
 
         root
+    }
+}
+
+/// Checkbox for multi-select lists: filled accent box with a check when on,
+/// an empty outlined box when off.
+fn render_checkbox(on: bool, theme: &theme::Theme, row_bg: u32) -> gpui::AnyElement {
+    let base = div()
+        .size(px(18.))
+        .flex_none()
+        .mx(px(3.))
+        .rounded(px(5.))
+        .flex()
+        .items_center()
+        .justify_center();
+    if on {
+        base.bg(rgb(theme.accent))
+            .child(vector_icons::render_sidebar_icon(
+                "check",
+                13.,
+                theme::readable(0xffffff, theme.accent),
+            ))
+            .into_any_element()
+    } else {
+        base.border_2()
+            .border_color(rgb(theme::readable(theme.muted, row_bg)))
+            .into_any_element()
     }
 }
 

@@ -387,6 +387,7 @@ fn action(
                     characters: r.characters,
                     words: r.words,
                     pinned: r.pinned,
+                    checked: None,
                 })
             })
             .collect::<Result<Vec<_>, StorageError>>()?;

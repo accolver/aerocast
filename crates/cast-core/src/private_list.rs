@@ -82,6 +82,8 @@ pub struct PrivateRow {
     pub characters: usize,
     pub words: usize,
     pub pinned: bool,
+    /// Checkbox state for multi-select lists; `None` renders a normal row.
+    pub checked: Option<bool>,
     pub item: ListItem,
     pub preview: Zeroizing<String>,
 }
@@ -90,6 +92,10 @@ impl Drop for PrivateRow {
     fn drop(&mut self) {
         self.item.title.zeroize();
         self.item.subtitle.zeroize();
+        self.group.zeroize();
+        for accessory in &mut self.item.accessories {
+            accessory.text.zeroize();
+        }
     }
 }
 
@@ -105,6 +111,9 @@ impl Drop for ViewFrame {
                     item.title.zeroize();
                     item.subtitle.zeroize();
                     zeroize_icon(&mut item.icon);
+                    for accessory in &mut item.accessories {
+                        accessory.text.zeroize();
+                    }
                 }
             }
             FrameKind::List {
@@ -114,10 +123,16 @@ impl Drop for ViewFrame {
                 ..
             } => {
                 query.zeroize();
+                for section in sections.iter_mut() {
+                    section.title.zeroize();
+                }
                 for item in sections.iter_mut().flat_map(|s| &mut s.items) {
                     item.title.zeroize();
                     item.subtitle.zeroize();
                     zeroize_icon(&mut item.icon);
+                    for accessory in &mut item.accessories {
+                        accessory.text.zeroize();
+                    }
                 }
                 if let Some(pane) = detail_pane {
                     pane.markdown.zeroize();
@@ -206,6 +221,30 @@ impl ViewFrame {
             }
         }
         sections
+    }
+
+    /// Multi-select state when any private row carries a checkbox.
+    pub(super) fn checklist(&self) -> Option<cast_protocol::Checklist> {
+        let rows = self.private.as_ref()?;
+        if !rows.iter().any(|r| r.checked.is_some()) {
+            return None;
+        }
+        let FrameKind::RootSearch { rendered_items, .. } = &self.kind else {
+            return None;
+        };
+        let mut list = cast_protocol::Checklist {
+            selected: rows.iter().filter(|r| r.checked == Some(true)).count(),
+            total: rows.iter().filter(|r| r.checked.is_some()).count(),
+            ..Default::default()
+        };
+        for item in rendered_items {
+            match rows.iter().find(|r| r.item.id == item.id).and_then(|r| r.checked) {
+                Some(true) => list.checked.push(item.id.clone()),
+                Some(false) => list.unchecked.push(item.id.clone()),
+                None => {}
+            }
+        }
+        Some(list)
     }
 
     pub(super) fn detail_pane(&self, recognize_types: bool) -> Option<DetailPane> {

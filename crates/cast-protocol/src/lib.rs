@@ -155,6 +155,8 @@ pub enum ViewNode {
         empty_state: Option<EmptyState>,
         #[serde(default)]
         filter: Option<ListFilter>,
+        #[serde(default)]
+        checklist: Option<Checklist>,
     },
     Grid {
         frame_id: FrameId,
@@ -207,6 +209,17 @@ pub struct FilterOption {
 pub struct ListFilter {
     pub options: Vec<FilterOption>,
     pub selected: String,
+}
+
+/// Multi-select presentation for a list. `checked`/`unchecked` cover the
+/// currently rendered rows; `selected`/`total` count every row, filtered or not.
+/// Rows in neither set render normally.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checklist {
+    pub checked: Vec<ItemId>,
+    pub unchecked: Vec<ItemId>,
+    pub selected: usize,
+    pub total: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

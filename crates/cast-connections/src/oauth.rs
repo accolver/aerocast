@@ -167,7 +167,7 @@ fn listen(
                     &p.issuer,
                     state,
                 );
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nReturn to AeroCast and open Manage Connections.");
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nSign-in finished. You can close this tab and return to AeroCast.");
                 if cancelled() || Instant::now() >= deadline {
                     return Err(Error::Cancelled);
                 }
