@@ -2,6 +2,8 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gpui::{RenderImage, Window};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Weak, mpsc};
 use zeroize::Zeroizing;
 
 #[derive(Default)]
@@ -27,7 +29,7 @@ impl RowImages {
         let jpeg = pane.thumbnails.get(id)?;
         self.0
             .entry(id.to_owned())
-            .or_insert_with(|| decode_jpeg_thumb(jpeg).map(|(_, _, image)| image))
+            .or_insert_with(|| decode_row_thumb(jpeg))
             .clone()
     }
 }
@@ -66,6 +68,7 @@ pub(super) fn same_selection(a: &UiSnapshot, b: &UiSnapshot) -> bool {
 struct PreviewJob {
     generation: u64,
     value: Zeroizing<String>,
+    current: Weak<()>,
 }
 
 struct PreviewResult {
@@ -75,9 +78,11 @@ struct PreviewResult {
 }
 
 impl PreviewJob {
-    fn load(self) -> PreviewResult {
+    fn load(self, classified: impl FnOnce(PreviewResult)) -> PreviewResult {
         let mut file = None;
-        let image = if self.value.starts_with("\0PNG ") {
+        let image = if self.current.strong_count() == 0 {
+            None
+        } else if self.value.starts_with("\0PNG ") {
             let thumb = self.value.split('\n').nth(1).unwrap_or("");
             decode_jpeg_thumb(thumb)
                 .or_else(|| decode_prefixed_png_thumb(thumb))
@@ -89,7 +94,14 @@ impl PreviewJob {
                     path,
                     is_image_file: true,
                     ..
-                }) => decode_file(path),
+                }) if self.current.strong_count() != 0 => {
+                    classified(PreviewResult {
+                        generation: self.generation,
+                        file: file.clone(),
+                        image: None,
+                    });
+                    decode_file(path, &self.current)
+                }
                 _ => None,
             }
         };
@@ -101,13 +113,47 @@ impl PreviewJob {
     }
 }
 
-// One driver per view. Snapshot changes invalidate both positive and negative
-// results, replacing pending work without spawning more concurrent decoders.
+// File syscalls can block indefinitely. Keep them off GPUI's shared executor,
+// with room for another selection even if a previous mount stops responding.
+static FILE_LOADERS: AtomicUsize = AtomicUsize::new(0);
+struct FileSlot;
+
+impl FileSlot {
+    fn reserve() -> Option<Self> {
+        FILE_LOADERS
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < 2).then_some(count + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+
+    fn start(self, job: PreviewJob) -> mpsc::Receiver<PreviewResult> {
+        let (send, receive) = mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("clipboard-preview".into())
+            .spawn(move || {
+                let _slot = self;
+                let result = job.load(|metadata| {
+                    let _ = send.send(metadata);
+                });
+                let _ = send.send(result);
+            });
+        receive
+    }
+}
+
+impl Drop for FileSlot {
+    fn drop(&mut self) {
+        FILE_LOADERS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct PreviewImageCache {
     generation: u64,
-    requested: bool,
-    running: bool,
+    current: Option<Arc<()>>,
+    scheduled: bool,
     pending: Option<PreviewJob>,
     file: Option<ClipboardPreviewKind>,
     image: Option<Thumbnail>,
@@ -122,7 +168,7 @@ impl PreviewImageCache {
 
     fn clear(&mut self, release: impl FnOnce(Arc<RenderImage>)) {
         self.generation = self.generation.wrapping_add(1);
-        self.requested = false;
+        self.current = None;
         self.pending = None;
         self.file = None;
         if let Some((_, _, render)) = self.image.take() {
@@ -131,23 +177,27 @@ impl PreviewImageCache {
     }
 
     fn request(&mut self, value: &str) -> bool {
-        if self.requested {
+        if self.current.is_some() {
             return false;
         }
-        self.requested = true;
+        let current = self.current.insert(Arc::new(()));
+        if !value.starts_with("\0PNG ") {
+            self.file = Some(ClipboardPreviewKind::PendingFile);
+        }
         self.pending = Some(PreviewJob {
             generation: self.generation,
             value: Zeroizing::new(value.to_owned()),
+            current: Arc::downgrade(current),
         });
-        !std::mem::replace(&mut self.running, true)
+        !std::mem::replace(&mut self.scheduled, true)
     }
 
     fn take_job(&mut self) -> Option<PreviewJob> {
+        self.scheduled = false;
         self.pending.take()
     }
 
     fn finish(&mut self, result: PreviewResult) -> bool {
-        self.running = self.pending.is_some();
         if result.generation != self.generation {
             return false;
         }
@@ -156,47 +206,78 @@ impl PreviewImageCache {
         true
     }
 
-    fn cancel_pending(&mut self) {
-        self.pending = None;
-        self.requested = false;
-        self.running = false;
-    }
-
     fn schedule(&mut self, value: &str, cx: &mut Context<LauncherView>) {
         if !self.request(value) {
             return;
         }
         cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(45))
-                    .await;
-                let Ok(Some(job)) = this.update(cx, |view, _| {
+            cx.background_executor()
+                .timer(Duration::from_millis(45))
+                .await;
+            let Ok(Some(job)) = this.update(cx, |view, _| {
+                let cache = &mut view.preview_image;
+                let job = cache.take_job()?;
+                let latest = view.mailbox.latest.lock().expect("mailbox lock");
+                if !same_selection(&view.snapshot, &latest.snapshot) {
+                    cache.current = None;
+                    return None;
+                }
+                Some(job)
+            }) else {
+                return;
+            };
+            let publish = |result: PreviewResult, cx: &mut AsyncApp| {
+                let _ = this.update(cx, |view, cx| {
                     let cache = &mut view.preview_image;
-                    let latest = view.mailbox.latest.lock().expect("mailbox lock");
-                    if cache.pending.is_none() || !same_selection(&view.snapshot, &latest.snapshot) {
-                        cache.cancel_pending();
-                        return None;
+                    if cache.generation != result.generation {
+                        return;
                     }
-                    cache.take_job()
-                }) else {
-                    break;
-                };
-                let result = cx.background_spawn(async move { job.load() }).await;
-                let more = this.update(cx, |view, cx| {
-                    let cache = &mut view.preview_image;
-                    // A lock or selection change can reach the mailbox before
-                    // the next snapshot has been applied on the foreground.
                     let latest = view.mailbox.latest.lock().expect("mailbox lock");
                     if !same_selection(&view.snapshot, &latest.snapshot) {
-                        cache.cancel_pending();
+                        cache.current = None;
                     } else if cache.finish(result) {
                         cx.notify();
                     }
-                    cache.running
                 });
-                if !matches!(more, Ok(true)) {
-                    break;
+            };
+            if job.value.starts_with("\0PNG ") {
+                let result = cx.background_spawn(async move { job.load(|_| {}) }).await;
+                publish(result, cx);
+                return;
+            }
+            let current = job.current.clone();
+            let generation = job.generation;
+            let receiver = loop {
+                if current.strong_count() == 0 {
+                    return;
+                }
+                if let Some(slot) = FileSlot::reserve() {
+                    break slot.start(job);
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            };
+            let mut delay = 8;
+            let mut received = false;
+            while current.strong_count() != 0 {
+                match receiver.try_recv() {
+                    Ok(result) => {
+                        publish(result, cx);
+                        received = true;
+                        delay = 8;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        if !received {
+                            // The OS may have refused to start the loader.
+                            publish(PreviewResult { generation, file: None, image: None }, cx);
+                        }
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        cx.background_executor().timer(Duration::from_millis(delay)).await;
+                        delay = (delay * 2).min(250);
+                    }
                 }
             }
         })
@@ -204,21 +285,34 @@ impl PreviewImageCache {
     }
 }
 
-fn decode_file(path: &Path) -> Option<Thumbnail> {
+fn decode_file(path: &Path, current: &Weak<()>) -> Option<Thumbnail> {
     use std::io::Read;
     let format = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "png" => image::ImageFormat::Png,
         "jpg" | "jpeg" => image::ImageFormat::Jpeg,
         _ => return None,
     };
+    current.upgrade()?;
     let file = std::fs::File::open(path).ok()?;
+    current.upgrade()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || !(1..=MAX_FILE_BYTES).contains(&meta.len()) {
         return None;
     }
     // Also cap the read if the file grows after the metadata check.
+    current.upgrade()?;
     let mut bytes = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
-    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    let mut reader = file.take(MAX_FILE_BYTES + 1);
+    let mut chunk = Zeroizing::new([0; 32 * 1024]);
+    loop {
+        current.upgrade()?;
+        let n = reader.read(&mut *chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+    current.upgrade()?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return None;
     }
@@ -261,6 +355,28 @@ fn decode_image_bytes(
         buf
     )]));
     Some((rw, rh, render))
+}
+
+fn decode_row_thumb(line: &str) -> Option<Arc<RenderImage>> {
+    // Match cast-platform's 1800-byte row JPEG budget. Check the actual
+    // decoded dimensions as well as the untrusted envelope header.
+    if line.len() > 2410 {
+        return None;
+    }
+    let mut parts = line.strip_prefix("J:")?.splitn(3, ':');
+    let w = parts.next()?.parse::<u32>().ok()?;
+    let h = parts.next()?.parse::<u32>().ok()?;
+    if !(1..=360).contains(&w) || !(1..=240).contains(&h) {
+        return None;
+    }
+    let encoded = parts.next()?;
+    if encoded.len() > 2400 {
+        return None;
+    }
+    let bytes = Zeroizing::new(STANDARD.decode(encoded).ok()?);
+    let (actual_w, actual_h, render) =
+        decode_image_bytes(&bytes, image::ImageFormat::Jpeg, 360, 1024 * 1024)?;
+    (actual_w == w && actual_h == h).then_some(render)
 }
 
 fn decode_jpeg_thumb(thumb_line: &str) -> Option<(u32, u32, Arc<RenderImage>)> {
@@ -400,6 +516,7 @@ impl ParsedColor {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ClipboardPreviewKind {
+    PendingFile,
     Image {
         dimensions: String,
         has_ocr: bool,
@@ -742,7 +859,7 @@ pub(super) fn pane(
         }
         ClipboardPreviewKind::Color(_) => "Color",
         ClipboardPreviewKind::Url { .. } => "Link",
-        ClipboardPreviewKind::File { .. } => "File",
+        ClipboardPreviewKind::PendingFile | ClipboardPreviewKind::File { .. } => "File",
         ClipboardPreviewKind::PlainText => "Text",
     };
     info.insert(
@@ -986,7 +1103,7 @@ pub(super) fn pane(
                     .child(value.clone()),
             );
         }
-        ClipboardPreviewKind::PlainText => {
+        ClipboardPreviewKind::PendingFile | ClipboardPreviewKind::PlainText => {
             col = col.child(
                 div()
                     .id("clipboard-text")

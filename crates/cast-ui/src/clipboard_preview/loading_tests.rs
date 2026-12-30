@@ -8,7 +8,7 @@ fn invalid_previews_are_cached_until_selection_changes() {
     let mut cache = PreviewImageCache::default();
     for value in ["/nonexistent/invalid.png", "\0PNG 1×1\nP:bad"] {
         assert!(cache.request(value));
-        let result = cache.take_job().unwrap().load();
+        let result = cache.take_job().unwrap().load(|_| unreachable!());
         assert!(cache.finish(result));
         assert!(cache.image.is_none());
         assert!(!cache.request(value));
@@ -69,7 +69,21 @@ fn cold_file_is_read_only_by_worker_and_invalid_results_are_cached() {
     assert!(cache.image.is_none());
     std::fs::write(&path, STANDARD.decode(PNG).unwrap()).unwrap();
     let job = cache.take_job().unwrap();
-    let result = std::thread::spawn(move || job.load()).join().unwrap();
+    assert!(matches!(
+        cache.file,
+        Some(ClipboardPreviewKind::PendingFile)
+    ));
+    let result = job.load(|metadata| {
+        assert!(cache.finish(metadata));
+        assert!(matches!(
+            cache.file,
+            Some(ClipboardPreviewKind::File {
+                is_image_file: true,
+                ..
+            })
+        ));
+        assert!(cache.image.is_none());
+    });
     assert!(cache.finish(result));
     assert!(matches!(cache.image, Some((1, 1, _))));
     assert!(!cache.request(value));
@@ -81,7 +95,7 @@ fn cold_file_is_read_only_by_worker_and_invalid_results_are_cached() {
     file.set_len(MAX_FILE_BYTES + 1).unwrap();
     drop(file);
     assert!(cache.request(value));
-    let result = cache.take_job().unwrap().load();
+    let result = cache.take_job().unwrap().load(|_| unreachable!());
     assert!(cache.finish(result));
     assert!(cache.image.is_none());
     assert!(matches!(
@@ -97,6 +111,65 @@ fn cold_file_is_read_only_by_worker_and_invalid_results_are_cached() {
 }
 
 #[test]
+fn stalled_loader_does_not_block_new_preview_after_purge() {
+    let path = std::env::temp_dir().join(format!("stalled-{}.png", std::process::id()));
+    std::fs::write(&path, STANDARD.decode(PNG).unwrap()).unwrap();
+    let mut cache = PreviewImageCache::default();
+    assert!(cache.request(path.to_str().unwrap()));
+    let first = cache.take_job().unwrap();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let (started, ready) = std::sync::mpsc::channel();
+    let slot = FileSlot::reserve().unwrap();
+    let stalled = std::thread::spawn(move || {
+        let _slot = slot;
+        first.load(|metadata| {
+            started.send(metadata).unwrap();
+            let _ = blocked.recv();
+        })
+    });
+    let late_metadata = ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    cache.clear(|_| unreachable!());
+    assert!(cache.request(path.to_str().unwrap()), "new driver required");
+    assert!(!cache.finish(late_metadata));
+    let slot = FileSlot::reserve().expect("independent file capacity");
+    assert!(FileSlot::reserve().is_none(), "file concurrency is bounded");
+    let receiver = slot.start(cache.take_job().unwrap());
+    let metadata = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(cache.finish(metadata));
+    assert!(cache.image.is_none());
+    let result = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(cache.finish(result));
+    assert!(cache.image.is_some());
+    cache.clear(|_| {});
+    assert!(
+        cache.request(&format!("\0PNG 1×1\nP:{PNG}")),
+        "new driver required"
+    );
+    let second = cache.take_job().unwrap();
+    assert!(cache.finish(second.load(|_| unreachable!())));
+    assert!(cache.image.is_some());
+    release.send(()).unwrap();
+    let cancelled = stalled.join().unwrap();
+    assert!(
+        cancelled.image.is_none(),
+        "cancel before reading a valid PNG"
+    );
+    assert!(!cache.finish(cancelled));
+    assert!(cache.image.is_some());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn row_jpegs_accept_platform_thumbnails_and_reject_excess_or_mismatched_sizes() {
+    let png = STANDARD.decode(PNG).unwrap();
+    let envelope = cast_platform::clipboard::decode("image/png", &png, 4096).unwrap();
+    let jpeg = envelope.lines().nth(1).unwrap();
+    assert!(decode_row_thumb(jpeg).is_some());
+    assert!(decode_row_thumb(&jpeg.replace("J:1:1:", "J:2:1:")).is_none());
+    assert!(decode_row_thumb(&format!("J:1:1:{}", "A".repeat(2404))).is_none());
+}
+
+#[test]
 fn rapid_selection_replaces_pending_work_and_purge_rejects_late_pixels() {
     let value = format!("\0PNG 1×1\nP:{PNG}");
     let mut cache = PreviewImageCache::default();
@@ -104,15 +177,15 @@ fn rapid_selection_replaces_pending_work_and_purge_rejects_late_pixels() {
     let stale = cache.take_job().unwrap();
     for i in 0..100 {
         cache.clear(|_| unreachable!());
-        assert!(!cache.request(&format!("/not-selected-{i}.jpg")));
+        assert_eq!(cache.request(&format!("/not-selected-{i}.jpg")), i == 0);
     }
     cache.clear(|_| unreachable!());
     assert!(!cache.request(&value));
-    assert!(!cache.finish(stale.load()));
+    assert!(!cache.finish(stale.load(|_| unreachable!())));
     assert!(cache.image.is_none());
     let latest = cache.take_job().unwrap();
     assert!(cache.take_job().is_none());
-    let result = latest.load();
+    let result = latest.load(|_| unreachable!());
     assert!(result.image.is_some());
     cache.clear(|_| unreachable!());
     assert!(!cache.finish(result));
