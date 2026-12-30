@@ -226,6 +226,47 @@ fn contextual_search_guidance_only_appears_for_idle_empty_queries() {
 }
 
 #[test]
+fn shortcut_manager_groups_repairs_without_changing_action_targets() {
+    let owner = "builtin.shortcuts";
+    let mut state = LauncherState::new(
+        AeroCastConfig::default_for_profile(OsProfile::Macos),
+        BackendCapabilities::all(),
+    );
+    state
+        .configure_plugins([test_manifest(owner)], &HashMap::new())
+        .unwrap();
+    state.show(None, NOW, WALL);
+    state.push_search_view(PluginId::new(owner), "Search".into(), true);
+    let ticket = state.active_search().unwrap().0;
+    let mut rows = ["active", "missing"].map(|key| {
+        let mut row = entry(key);
+        row.plugin_id = PluginId::new(owner);
+        row.stable_key = StableCommandKey::new(owner, key);
+        row
+    });
+    rows[1].payload.insert("group".into(), "Repair".into());
+    assert!(state.finish_search(ticket, Ok(rows.into())));
+    let Some(ViewNode::List {
+        sections,
+        selected_index,
+        ..
+    }) = state.snapshot().active_view
+    else {
+        panic!()
+    };
+    assert_eq!(selected_index, Some(0));
+    assert_eq!(sections.len(), 2);
+    assert_eq!(sections[1].title.as_deref(), Some("Repair"));
+    let repair = &sections[1].items[0];
+    let Some(CoreEffect::ExecutePluginAction { payload, .. }) =
+        state.search_action(&repair.id, &repair.actions[0].id)
+    else {
+        panic!()
+    };
+    assert_eq!(payload["path"], "missing");
+}
+
+#[test]
 fn hotkey_context_uses_only_focused_row_and_preserves_payload() {
     let mut state = launcher();
     state.push_search_view(PluginId::new("builtin.scripts"), "Search".into(), true);

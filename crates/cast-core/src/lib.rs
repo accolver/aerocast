@@ -3675,8 +3675,8 @@ impl LauncherState {
                             .unwrap_or_else(|| if f.owner_plugin.as_str() == "builtin.connections" { "Filter connections locally…".into() } else if f.private.is_some() { "Search clipboard history…".into() } else { "Search apps, commands, calculations...".into() }),
                         query: query.clone(),
                         is_loading: f.search.as_ref().is_some_and(|s| s.loading),
-                        sections: if let Some(search) = f.search.as_ref().filter(|_| f.owner_plugin.as_str() == "builtin.settings") {
-                            search.settings_sections(rendered_items)
+                        sections: if let Some(search) = f.search.as_ref().filter(|_| matches!(f.owner_plugin.as_str(), "builtin.settings" | "builtin.shortcuts")) {
+                            search.grouped_sections(rendered_items)
                         } else if rendered_items.is_empty() {
                             Vec::new()
                         } else if f.private.is_some() {

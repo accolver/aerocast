@@ -23,7 +23,7 @@ impl Search {
     }
 
     // Keep the flattened order identical to the action payload indices.
-    pub(super) fn settings_sections(&self, items: &[ListItem]) -> Vec<ListSection> {
+    pub(super) fn grouped_sections(&self, items: &[ListItem]) -> Vec<ListSection> {
         let mut sections: Vec<ListSection> = Vec::new();
         for (item, payload) in items.iter().zip(&self.payloads) {
             let title = payload.get("group").cloned();

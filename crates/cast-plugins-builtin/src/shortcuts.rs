@@ -5,7 +5,7 @@ use cast_platform::hotkey::canonical;
 const ID: &str = "builtin.shortcuts";
 const TITLE: &str = "Manage Aliases & Hotkeys";
 const HELP: &str =
-    "Search commands, actions, keys or aliases · Enter to record · list for assigned";
+    "Search commands, keys or aliases · list for assigned · disabled for repairs";
 
 #[derive(Default)]
 struct Target {
@@ -204,6 +204,7 @@ impl BuiltinPlugin for Editor {
                 "assigned" => hotkey.is_some(),
                 "unassigned" => hotkey.is_none(),
                 "disabled" => title.is_empty(),
+                "repair" | "repairs" if title.is_empty() => true,
                 _ => text.contains(word),
             }) {
                 continue;
@@ -221,16 +222,24 @@ impl BuiltinPlugin for Editor {
                 status,
             ));
         }
-        matches.sort_unstable_by_key(|m| m.0);
+        matches.sort_unstable_by_key(|&(rank, alias, hotkey, _)| {
+            let missing = rank.3.is_empty();
+            let unassigned = needle.is_empty() && alias.is_none() && hotkey.is_none();
+            (missing, unassigned, rank)
+        });
         Ok(matches
             .into_iter()
             .take(limit)
             .map(|((_, _, secondary, title, key), alias, hotkey, status)| {
-                let browse = op == "browse" && !title.is_empty();
-                let title = if title.is_empty() {
-                    "Unavailable command"
+                let missing = title.is_empty();
+                let browse = op == "browse" && !missing;
+                let title = if missing {
+                    match alias {
+                        Some(alias) => format!("Alias {alias} · {key}"),
+                        None => key.clone(),
+                    }
                 } else {
-                    title.as_str()
+                    title.clone()
                 };
                 let label = match op {
                     "alias" => format!("Set alias {value}"),
@@ -245,14 +254,16 @@ impl BuiltinPlugin for Editor {
                     let chord = cast_config::shortcut_label(chord, self.config.general.show_hyper);
                     subtitle.push_str(&format!(" · {chord}"));
                 }
-                if let Some(alias) = alias {
-                    subtitle.push_str(&format!(" · Alias: {alias}"));
+                if !missing {
+                    if let Some(alias) = alias {
+                        subtitle.push_str(&format!(" · Alias: {alias}"));
+                    }
+                    subtitle.push_str(&format!(" · {key}"));
                 }
-                subtitle.push_str(&format!(" · {key}"));
                 let mut result = row(
                     key,
                     if table.is_empty() {
-                        title.to_string()
+                        title
                     } else {
                         format!("{label} · {title}")
                     },
@@ -289,6 +300,11 @@ impl BuiltinPlugin for Editor {
                     if browse {
                         add("copy", "Copy Command Key");
                     }
+                }
+                if missing {
+                    result
+                        .payload
+                        .insert("group".into(), "Repair unavailable bindings".into());
                 }
                 result.payload.insert("key".into(), key.clone());
                 result.payload.insert("value".into(), value.clone());
@@ -413,6 +429,50 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn shortcut_manager_prioritizes_assigned_then_active_then_repairs() {
+        let profile = cast_platform::OsProfile::Macos;
+        let mut config = AeroCastConfig::default_for_profile(profile);
+        config.aliases = BTreeMap::from([
+            ("builtin.shortcuts:z".into(), "zoom".into()),
+            ("gone:one".into(), "old".into()),
+        ]);
+        config.hotkeys = BTreeMap::from([
+            ("builtin.shortcuts:y".into(), "ctrl-y".into()),
+            ("gone:two".into(), "ctrl-g".into()),
+        ]);
+        let mut editor = Editor {
+            config,
+            profile,
+            family: profile.family(),
+            targets: BTreeMap::new(),
+        };
+        let commands = ["a", "y", "z"].map(|id| row(id, id.into(), String::new(), "run", id));
+        editor.set_shortcut_targets(&mut commands.iter());
+        let find = |q| editor.search(q, 10, &|| false).unwrap();
+        let rows = find("");
+        assert_eq!(rows[0].actions[0].id.0, "record");
+        assert_eq!(
+            rows[..3].iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
+            ["y", "z", "a"]
+        );
+        assert!(rows[..3].iter().all(|r| !r.payload.contains_key("group")));
+        let repairs = find("disabled");
+        assert_eq!(repairs.len(), 2);
+        for (row, repair) in rows[3..].iter().zip(&repairs) {
+            assert_eq!(row.payload["group"], "Repair unavailable bindings");
+            assert_eq!(row.title, repair.title);
+            assert_eq!(row.actions[0].id.0, "copy");
+            assert_eq!(find(&row.payload["key"])[0].title, row.title);
+        }
+        assert!(find("old")[0].title.contains("old"));
+        assert!(find("ctrl-g")[0].title.contains("gone:two"));
+        let hint = editor
+            .search_placeholder(&StableCommandKey::new(ID, "manage"), "manage")
+            .unwrap();
+        assert!(!hint.contains("Enter to record"));
+    }
+
     #[test]
     fn browses_each_action_and_keeps_context_and_stale_bindings_manageable() {
         let profile = cast_platform::OsProfile::Macos;
