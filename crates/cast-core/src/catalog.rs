@@ -512,6 +512,10 @@ impl LauncherState {
         }
     }
 
+    pub fn has_root_calendar(&self) -> bool {
+        !self.root_calendar.is_empty()
+    }
+
     fn set_root_rows(
         &mut self,
         ticket: QueryTicket,

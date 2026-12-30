@@ -133,13 +133,15 @@ impl BrainHost {
         let worker = lane.worker.get_or_insert_with(search::Lane::new);
         let sender = self.sender.clone();
         let epoch = self.state.lock_epoch();
+        let had_rows = self.state.has_root_calendar();
         worker.replace(Some(Box::new(move || {
             let cancelled = || serial.load(Ordering::Acquire) != seq || sender.epoch() != epoch;
             if cancelled() {
                 return;
             }
             let rows = calendar.search(&query, root, &connected, &cancelled);
-            if cancelled() {
+            // A launcher with no calendar matches needs no extra UI update.
+            if cancelled() || (root && !had_rows && !rows.as_ref().is_ok_and(|r| !r.is_empty())) {
                 return;
             }
             let _ = sender.tx.send(Box::new(move |brain| {
