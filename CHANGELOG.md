@@ -4,6 +4,7 @@
 
 ### December 29, 2026
 
+- All notifications and confirmations (such as "System command completed") now use the same top-right toast component as Settings and automatically disappear after 3 seconds.
 - Manage Connections now uses official brand icons for Google, Microsoft, and Spotify services, opens AeroCast automatically once browser sign-in finishes, and returns to the existing multi-select checklist if you haven't saved a selection yet.
 - Manage Connections is easier to read: tools are grouped by account, connected tools show a "Connected" tag, permissions are described in plain words, and choosing calendars (or labels and lists) after sign-in is a checklist with a selected count and a Save button (⌘↵).
 - Fixed Google Desktop OAuth token exchange by supporting Google's required desktop client secret (`AEROCAST_GOOGLE_DESKTOP_SECRET`), removed the truncated "Add account ·" prefix in Manage Connections, and surfaced failed browser sign-in errors when returning to Manage Connections.

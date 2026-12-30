@@ -315,6 +315,7 @@ pub struct LauncherState {
     stashed_form: Option<(SessionId, ViewFrame)>,
     toast: Option<ToastModel>,
     toast_deadline: Option<SimInstant>,
+    toast_needs_deadline: bool,
     hud: Option<HudModel>,
     pending_hud: Option<String>,
     pending_toast: Option<(ToastStyle, String)>,
@@ -389,6 +390,7 @@ impl LauncherState {
             stashed_form: None,
             toast: None,
             toast_deadline: None,
+            toast_needs_deadline: false,
             hud: None,
             pending_hud: None,
             pending_toast: None,
@@ -1008,7 +1010,10 @@ impl LauncherState {
         }
         self.toast = None;
         self.toast_deadline = None;
+        self.toast_needs_deadline = false;
     }
+
+    pub const TOAST_DURATION_MS: u64 = 3_000;
 
     pub fn show_toast(
         &mut self,
@@ -1022,16 +1027,25 @@ impl LauncherState {
             style,
             title: title.into(),
             message,
-            transient: false,
+            transient: true,
         });
+        self.toast_needs_deadline = true;
+    }
+
+    pub fn show_transient_toast(
+        &mut self,
+        style: ToastStyle,
+        title: impl Into<String>,
+        message: Option<String>,
+        now: SimInstant,
+    ) {
+        self.show_toast(style, title, message);
+        self.toast_needs_deadline = false;
+        self.toast_deadline = Some(now.saturating_add_ms(Self::TOAST_DURATION_MS));
     }
 
     pub fn show_reload_toast(&mut self, now: SimInstant) {
-        self.show_toast(ToastStyle::Success, "Config reloaded", None);
-        if let Some(toast) = &mut self.toast {
-            toast.transient = true;
-        }
-        self.toast_deadline = Some(now.saturating_add_ms(3_000));
+        self.show_transient_toast(ToastStyle::Success, "Config reloaded", None, now);
     }
 
     pub fn toast_deadline(&self) -> Option<SimInstant> {
@@ -1039,6 +1053,11 @@ impl LauncherState {
     }
 
     pub fn expire_toast(&mut self, now: SimInstant) -> bool {
+        if self.toast_needs_deadline && self.toast.is_some() {
+            self.toast_needs_deadline = false;
+            self.toast_deadline = Some(now.saturating_add_ms(Self::TOAST_DURATION_MS));
+            return false;
+        }
         if self.toast_deadline.is_some_and(|deadline| now >= deadline) {
             self.clear_toast();
             true

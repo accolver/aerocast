@@ -4129,39 +4129,7 @@ impl Render for LauncherView {
             ));
         }
         if let Some(toast) = &self.snapshot.toast {
-            use cast_protocol::ToastStyle;
-            let (mark, color) = match toast.style {
-                ToastStyle::Info => ("ⓘ", theme.accent),
-                ToastStyle::Success => ("✓", 0x16a34a),
-                ToastStyle::Warning => ("⚠", 0xd97706),
-                ToastStyle::Failure => ("✕", theme.error),
-                ToastStyle::Animated => ("…", theme.accent),
-            };
-            root = root.child(
-                div()
-                    .absolute()
-                    .when(toast.transient, |d| d.top(px(12.0)).right(px(14.0)))
-                    .when(!toast.transient, |d| d.bottom(px(50.0)).left(px(14.0)))
-                    .px(px(12.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .bg(rgb(theme.panel))
-                    .text_color(panel_text)
-                    .text_xs()
-                    .border_l_2()
-                    .border_color(rgb(color))
-                    .max_w(px(480.))
-                    .flex()
-                    .flex_col()
-                    .child(SharedString::from(format!("{mark}  {}", toast.title)))
-                    .when_some(toast.message.clone(), |d, message| {
-                        d.child(
-                            div()
-                                .text_color(panel_muted)
-                                .child(SharedString::from(message)),
-                        )
-                    }),
-            );
+            root = root.child(render_toast(toast, &theme));
         }
         if let Some(hud) = &self.snapshot.hud {
             root = root.child(
@@ -4261,6 +4229,39 @@ fn render_checkbox(on: bool, theme: &theme::Theme, row_bg: u32) -> gpui::AnyElem
             .border_color(rgb(theme::readable(theme.muted, row_bg)))
             .into_any_element()
     }
+}
+
+/// Global transient notification component anchored top-right for all confirmations and toasts.
+fn render_toast(toast: &cast_protocol::ToastModel, theme: &theme::Theme) -> gpui::Div {
+    use cast_protocol::ToastStyle;
+    let panel_text = rgb(theme::readable(theme.text, theme.panel));
+    let panel_muted = rgb(theme::readable(theme.muted, theme.panel));
+    let (mark, color) = match toast.style {
+        ToastStyle::Info => ("ⓘ", theme.accent),
+        ToastStyle::Success => ("✓", 0x16a34a),
+        ToastStyle::Warning => ("⚠", 0xd97706),
+        ToastStyle::Failure => ("✕", theme.error),
+        ToastStyle::Animated => ("…", theme.accent),
+    };
+    div()
+        .absolute()
+        .top(px(12.0))
+        .right(px(14.0))
+        .px(px(12.0))
+        .py(px(6.0))
+        .rounded(px(6.0))
+        .bg(rgb(theme.panel))
+        .text_color(panel_text)
+        .text_xs()
+        .border_l_2()
+        .border_color(rgb(color))
+        .max_w(px(480.))
+        .flex()
+        .flex_col()
+        .child(SharedString::from(format!("{mark}  {}", toast.title)))
+        .when_some(toast.message.clone(), |d, message| {
+            d.child(div().text_color(panel_muted).child(SharedString::from(message)))
+        })
 }
 
 fn render_accessories(item: &ListItem, muted: gpui::Rgba, theme: &theme::Theme) -> gpui::Div {

@@ -19,8 +19,13 @@ fn reload_toast_expires_without_clearing_a_replacement() {
 
     state.show_reload_toast(NOW.saturating_add_ms(9_000));
     state.show_toast(ToastStyle::Failure, "Failed", None);
+    // Arms a fresh 3-second deadline on the next tick instead of inheriting the previous one.
     assert!(!state.expire_toast(NOW.saturating_add_ms(12_000)));
+    assert!(state.snapshot().toast.unwrap().transient);
     assert_eq!(state.snapshot().toast.unwrap().title, "Failed");
+    assert!(!state.expire_toast(NOW.saturating_add_ms(14_999)));
+    assert!(state.expire_toast(NOW.saturating_add_ms(15_000)));
+    assert!(state.snapshot().toast.is_none());
 }
 
 fn launcher() -> LauncherState {
