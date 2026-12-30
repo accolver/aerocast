@@ -895,13 +895,15 @@ pub(super) fn pane(
             .unwrap_or_else(|| classify_preview(value))
     };
     let mut info = pane.metadata.clone();
+    // Clipboard rows lead with Source; other detail panes may have no metadata.
+    let after_source = usize::from(info.first().is_some_and(|entry| entry.label == "Source"));
     let kind_name = match &kind {
         ClipboardPreviewKind::Image {
             dimensions,
             has_ocr,
         } => {
             info.insert(
-                1,
+                after_source,
                 cast_protocol::MetadataEntry {
                     label: "Dimensions".into(),
                     value: dimensions.clone(),
@@ -915,7 +917,7 @@ pub(super) fn pane(
         ClipboardPreviewKind::PlainText => "Text",
     };
     info.insert(
-        1,
+        after_source,
         cast_protocol::MetadataEntry {
             label: "Type".into(),
             value: kind_name.into(),
