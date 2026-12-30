@@ -1,6 +1,7 @@
 //! Keyboard-first, grouped editor for AeroCast and provider preferences.
 use super::*;
 use cast_calc::currency;
+use cast_plugin_api::ListSearchResult;
 use cast_protocol::appearance::{self, COLORS, PRESETS};
 use toml_edit::{DocumentMut, Item, Table, Value};
 mod appearance_controls;
@@ -260,6 +261,32 @@ struct Appearance {
     enabled: bool,
 }
 
+const OPACITY_TITLE: &str = "Background Opacity";
+
+fn matches_appearance(query: &str, key: &str, title: &str, aliases: &str) -> bool {
+    let index = format!("appearance {title} {key} {aliases}").to_ascii_lowercase();
+    query.split_whitespace().all(|word| {
+        index.contains(word) || word.strip_prefix("theme.").is_some_and(|k| key.starts_with(k))
+    })
+}
+
+// Only recognize value-shaped suffixes. A second search word isn't an edit.
+fn appearance_edit(query: &str) -> Option<(&str, &str)> {
+    let (name, value) = query.rsplit_once(char::is_whitespace)?;
+    let name = name.trim_end();
+    let key = name.strip_prefix("theme.").unwrap_or(name);
+    if key == "opacity" || name.eq_ignore_ascii_case(OPACITY_TITLE) {
+        return value.starts_with(|c: char| c.is_ascii_digit() || c == '%')
+            .then_some(("opacity", value));
+    }
+    if COLORS.contains(&key)
+        && (value.starts_with('#') || value.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Some((key, value));
+    }
+    None
+}
+
 impl Appearance {
     fn new(config: &AeroCastConfig) -> Self {
         Self {
@@ -277,11 +304,8 @@ impl Appearance {
         let mut rows = Vec::new();
         let custom = self.enabled && COLORS.iter().any(|k| self.prefs.contains_key(*k));
         let follow = self.enabled && self.prefs.get("follow-system").is_some_and(|s| s == "on");
-        let mut push =
+        let appearance_row =
             |field: &str, title: &str, hint: &str, current: String, actions: Vec<ActionNode>| {
-                if actions.is_empty() {
-                    return;
-                }
                 let mut row = entry(title, hint, actions);
                 if matches!(field, "preset" | "light-theme" | "dark-theme") {
                     // Enter applies the focused choice, not always the first one.
@@ -299,14 +323,22 @@ impl Appearance {
                 row.payload.insert("current".into(), current);
                 row.payload
                     .insert("setting".into(), format!("theme.{field}"));
-                rows.push(row);
+                row
             };
-        let matches = |label: &str| query.split_whitespace().all(|q| label.contains(q));
+        let mut push = |key: &str, title: &str, hint: &str, current, actions: Vec<ActionNode>| {
+            if !actions.is_empty() {
+                rows.push(appearance_row(key, title, hint, current, actions));
+            }
+        };
+        let matches = |key: &str, title: &str, aliases: &str| {
+            matches_appearance(query, key, title, aliases)
+        };
+        let edit = appearance_edit(query);
         let mut presets = Vec::new();
         for p in PRESETS {
             let mode = if p.light { "Light" } else { "Dark" };
             if !matches(
-                &format!("appearance general.theme {} {} {}", p.name, p.id, mode).to_lowercase(),
+                "preset", "Theme", &format!("general.theme {} {} {}", p.name, p.id, mode),
             ) {
                 continue;
             }
@@ -343,7 +375,7 @@ impl Appearance {
             .get("opacity")
             .and_then(|s| appearance::opacity(s))
             .unwrap_or(if glass { 70 } else { 100 });
-        if matches("appearance glass blur transparency") {
+        if matches("glass", "Glass", "blur transparency") {
             let toggle = if glass {
                 action("glass:off", "Turn Off")
             } else {
@@ -358,14 +390,15 @@ impl Appearance {
             );
         }
         let alpha = |n| action(&format!("opacity:{n}"), &format!("{n}%"));
-        let choices = if matches("appearance opacity transparency") {
+        let choices = if matches("opacity", OPACITY_TITLE, "transparency") {
             [100, 95, 90, 85, 80, 70, 60, 50, 40]
                 .into_iter()
                 .map(alpha)
                 .collect()
         } else {
-            query
-                .strip_prefix("opacity ")
+            edit
+                .filter(|(key, _)| *key == "opacity")
+                .map(|(_, value)| value)
                 .and_then(|s| appearance::opacity(s.strip_suffix('%').unwrap_or(s)))
                 .map(alpha)
                 .into_iter()
@@ -373,7 +406,7 @@ impl Appearance {
         };
         push(
             "opacity",
-            "Background Opacity",
+            OPACITY_TITLE,
             "Choose a value or type “opacity 87” (40–100).",
             format!("{opacity}%"),
             choices,
@@ -386,17 +419,17 @@ impl Appearance {
                 .unwrap_or(fallback);
             let mut title = field.to_string();
             title[..1].make_ascii_uppercase();
-            let edit = if matches(&format!("appearance custom colors hex {field}")) {
-                action(&format!("edit-color:{field}"), "Edit Hex Color")
-            } else if let Some((key, value)) = query.split_once(' ')
+            let (color_action, preview) = if matches(field, &title, "custom colors hex") {
+                (action(&format!("edit-color:{field}"), "Edit Hex Color"), None)
+            } else if let Some((key, value)) = edit
                 && key == field
             {
-                let value = value.trim().strip_prefix('#').unwrap_or(value.trim());
+                let value = value.strip_prefix('#').unwrap_or(value);
                 if value.len() != 6 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
                     continue;
                 }
                 let hex = format!("#{value}").to_ascii_uppercase();
-                action(&format!("{field}:{hex}"), &format!("Apply {hex}"))
+                (action(&format!("{field}:{hex}"), &format!("Apply {hex}")), Some(hex))
             } else {
                 continue;
             };
@@ -409,7 +442,11 @@ impl Appearance {
                 "selection" => "Highlighted rows",
                 _ => "Badges, switches and highlights",
             };
-            push(field, &title, hint, format!("#{current:06X}"), vec![edit]);
+            let mut row = appearance_row(field, &title, hint, format!("#{current:06X}"), vec![color_action]);
+            if let Some(hex) = preview {
+                row.payload.insert("preview".into(), hex);
+            }
+            rows.push(row);
         }
         rows
     }
@@ -872,6 +909,29 @@ impl BuiltinPlugin for Settings {
         true
     }
 
+    fn search_list(
+        &self,
+        query: &str,
+        _filter: Option<&str>,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<ListSearchResult, String> {
+        let rows = self.search(query, limit, cancelled)?;
+        let empty_state = if rows.is_empty() && self.appearance.enabled && limit > 0 && !cancelled() {
+            appearance_edit(&query.trim().to_ascii_lowercase()).map(|(key, _)| {
+                let (title, description) = if key == "opacity" {
+                    (OPACITY_TITLE.to_owned(), "Enter a percentage from 40 to 100.")
+                } else {
+                    (format!("Edit {key}"), "Enter six hex digits, for example #7AA2F7.")
+                };
+                cast_protocol::EmptyState { title, description: description.into() }
+            })
+        } else {
+            None
+        };
+        Ok(ListSearchResult { rows, empty_state })
+    }
+
     fn search(
         &self,
         query: &str,
@@ -958,6 +1018,14 @@ impl BuiltinPlugin for Settings {
         // Multiple providers contribute to some sections. Preserve row order within
         // each section and group before core assigns positional payload IDs.
         launcher::group_rows(&mut rows);
+        // Move the matching section first without splitting it into two sidebar entries.
+        if let Some(index) = rows.iter().position(|row| row.title.eq_ignore_ascii_case(&query)) {
+            let group = rows[index].payload.get("group").cloned();
+            rows.sort_by_key(|row| {
+                let other = row.payload.get("group") != group.as_ref();
+                (other, other || !row.title.eq_ignore_ascii_case(&query))
+            });
+        }
         rows.truncate(limit);
         Ok(rows)
     }
@@ -1310,6 +1378,47 @@ mod tests {
         assert!(list("max results 201").is_empty());
         assert!(plugin.search("", 10, &|| true).unwrap().is_empty());
         assert_eq!(plugin.search("", 2, &|| false).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn appearance_search_indexes_labels_keys_and_prioritizes_exact_matches() {
+        let plugin = settings();
+        let list = |q| plugin.search(q, 100, &|| false).unwrap();
+        let opacity = &list("opacity")[0];
+        for q in ["Background Opacity", "background op", "theme.opacity"] {
+            let rows = list(q);
+            assert_eq!(rows.first().map(|r| &r.title), Some(&opacity.title), "{q}");
+            assert_eq!(rows[0].actions, opacity.actions);
+        }
+        for row in list("appearance") {
+            let key = &row.payload["setting"];
+            for q in [&row.title, key] {
+                let rows = plugin.search(q, 100, &|| false).unwrap();
+                assert_eq!(rows.first().and_then(|r| r.payload.get("setting")), Some(key), "{q}");
+            }
+        }
+        assert_eq!(plugin.search("background", 1, &|| false).unwrap()[0].title, "Background");
+        assert_eq!(list("opacity 87")[0].actions[0].id.0, "opacity:87");
+        let preview = &list("background #14161c")[0];
+        assert_eq!(preview.actions[0].id.0, "background:#14161C");
+        assert_eq!(preview.payload["preview"], "#14161C");
+    }
+
+    #[test]
+    fn appearance_search_guides_only_incomplete_edits() {
+        let plugin = settings();
+        let search = |q| plugin.search_list(q, None, 100, &|| false).unwrap();
+        for q in ["background #", "Background #141", "accent 12"] {
+            let result = search(q);
+            assert!(result.rows.is_empty());
+            assert!(result.empty_state.is_some_and(|s| s.description.contains("six hex")), "{q}");
+        }
+        for q in ["opacity 101", "background opacity 3"] {
+            assert!(search(q).empty_state.is_some_and(|s| s.description.contains("40")), "{q}");
+        }
+        for q in ["background opacity", "background unknown", "background #14161c", "opacity 87"] {
+            assert!(search(q).empty_state.is_none(), "{q}");
+        }
     }
 
     #[test]

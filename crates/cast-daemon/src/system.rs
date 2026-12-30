@@ -119,7 +119,7 @@ impl BrainHost {
             .active_search()
             .filter(|(_, owner, _)| owner.as_str() == "builtin.settings")
             .and_then(|(_, owner, query)| {
-                staged.plugins.get(owner).map(|plugin| plugin.search(query, 100, &|| false))
+                staged.plugins.get(owner).map(|plugin| plugin.search_list(query, None, 100, &|| false))
             });
         self.state.install_catalog_with_settings(
             staged.state,

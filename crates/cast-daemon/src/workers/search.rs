@@ -154,12 +154,12 @@ impl BrainHost {
                         "builtin.settings" | "builtin.shortcuts" => 4096,
                         _ => 50,
                     };
-                    let rows = plugin.search_with_filter(&query, filter.as_deref(), limit, &cancelled);
+                    let rows = plugin.search_list(&query, filter.as_deref(), limit, &cancelled);
                     if cancelled() {
                         return;
                     }
                     let _ = sender.tx.send(Box::new(move |brain| {
-                        if !cancelled() && brain.state.finish_search(ticket, rows) {
+                        if !cancelled() && brain.state.finish_list_search(ticket, rows) {
                             brain.publish_snapshot();
                         }
                     }));

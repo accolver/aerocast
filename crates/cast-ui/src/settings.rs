@@ -316,27 +316,11 @@ impl LauncherView {
         if sections.is_empty()
             && let Some(empty) = empty_state
         {
-            let edit = query.split_once(' ').and_then(|(field, _)| {
-                if cast_protocol::appearance::COLORS.contains(&field) {
-                    Some((
-                        format!("Edit {field}"),
-                        "Enter six hex digits, for example #7AA2F7.",
-                    ))
-                } else if field == "opacity" {
-                    Some((
-                        "Background opacity".into(),
-                        "Enter a percentage from 40 to 100.",
-                    ))
-                } else {
-                    None
-                }
-            });
-            let (heading, hint) = edit.unwrap_or_else(|| (empty.title.clone(), &empty.description));
-            pane = pane.items_center().justify_center().child(heading).child(
+            pane = pane.items_center().justify_center().child(empty.title.clone()).child(
                 div()
                     .text_sm()
                     .text_color(rgb(t.muted))
-                    .child(hint.to_owned()),
+                    .child(empty.description.clone()),
             );
         }
         div()
@@ -415,15 +399,8 @@ impl LauncherView {
                             ),
                     )
             }
-            Some(value) if theme::color(value).is_some() => {
-                let next = item
-                    .actions
-                    .first()?
-                    .id
-                    .0
-                    .split_once(':')
-                    .and_then(|(_, hex)| theme::color(hex).map(|color| (hex, color)));
-                let (hex, color) = next.unwrap_or((value, theme::color(value)?));
+            Some(hex) if theme::color(hex).is_some() => {
+                let color = theme::color(hex)?;
                 div()
                     .flex()
                     .items_center()

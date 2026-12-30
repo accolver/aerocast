@@ -1,6 +1,7 @@
 //! Query-scoped lists share navigation and activation validation with root,
 //! but never put results, payloads or usage records into the global catalog.
 use super::*;
+use cast_plugin_api::ListSearchResult;
 
 #[derive(Debug, Clone)]
 pub(super) struct Search {
@@ -8,6 +9,7 @@ pub(super) struct Search {
     search_on_empty: bool,
     pub loading: bool,
     error: Option<String>,
+    empty_state: Option<EmptyState>,
     payloads: Vec<BTreeMap<String, String>>,
     restore_setting: Option<String>,
     pub(super) preview_active: bool,
@@ -40,7 +42,7 @@ impl Search {
         for (item, payload) in items.iter().zip(&self.payloads) {
             let title = payload.get("group").cloned();
             let mut item = item.clone();
-            if let Some(value) = payload.get("current") {
+            if let Some(value) = payload.get("preview").or_else(|| payload.get("current")) {
                 item.accessories.push(cast_protocol::Accessory {
                     text: value.clone(),
                     tag: false,
@@ -59,6 +61,7 @@ impl Search {
     }
 
     pub fn purge(&mut self) {
+        self.empty_state = None;
         self.restore_setting = None;
         self.preview_active = false;
         for value in self.payloads.iter_mut().flat_map(|p| p.values_mut()) {
@@ -86,6 +89,8 @@ impl Search {
             ("Search failed", error.as_str())
         } else if self.loading {
             ("Searching…", "")
+        } else if let Some(empty) = &self.empty_state {
+            return empty.clone();
         } else if query.trim().is_empty() {
             self.guidance(owner)
         } else {
@@ -219,6 +224,7 @@ impl LauncherState {
                 search_on_empty,
                 loading: search_on_empty,
                 error: None,
+                empty_state: None,
                 payloads: vec![],
                 restore_setting: None,
                 preview_active: false,
@@ -357,6 +363,17 @@ impl LauncherState {
         ticket: QueryTicket,
         results: Result<Vec<CatalogEntry>, String>,
     ) -> bool {
+        self.finish_list_search(ticket, results.map(|rows| ListSearchResult {
+            rows,
+            empty_state: None,
+        }))
+    }
+
+    pub fn finish_list_search(
+        &mut self,
+        ticket: QueryTicket,
+        results: Result<ListSearchResult, String>,
+    ) -> bool {
         let Some((active, owner, _)) = self.active_search() else {
             return false;
         };
@@ -381,7 +398,8 @@ impl LauncherState {
         };
         match results {
             Err(e) => search.error = Some(e),
-            Ok(rows) => {
+            Ok(ListSearchResult { rows, empty_state }) => {
+                search.empty_state = empty_state;
                 let limit = match f.owner_plugin.as_str() {
                     "builtin.settings" | "builtin.shortcuts" => 4096,
                     _ => 100,

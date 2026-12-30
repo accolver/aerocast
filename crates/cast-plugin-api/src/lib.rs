@@ -544,6 +544,12 @@ pub enum PluginActionOutcome {
     Error(String),
 }
 
+/// A provider can explain an incomplete edit without creating an actionable row.
+pub struct ListSearchResult {
+    pub rows: Vec<CatalogEntry>,
+    pub empty_state: Option<cast_protocol::EmptyState>,
+}
+
 /// Universal Tier-0 in-process provider trait dogfooded by all built-in AeroCast plugins.
 pub trait BuiltinPlugin: Send + Sync {
     fn manifest(&self) -> PluginManifest;
@@ -596,6 +602,19 @@ pub trait BuiltinPlugin: Send + Sync {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<CatalogEntry>, String> {
         self.search(query, limit, cancelled)
+    }
+
+    fn search_list(
+        &self,
+        query: &str,
+        filter: Option<&str>,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<ListSearchResult, String> {
+        Ok(ListSearchResult {
+            rows: self.search_with_filter(query, filter, limit, cancelled)?,
+            empty_state: None,
+        })
     }
 
     /// Submit values from a `PushForm` view owned by this plugin.

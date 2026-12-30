@@ -388,6 +388,37 @@ fn disabled_command_leaves_catalog_but_is_still_editable() {
 }
 
 #[test]
+fn settings_appearance_search_routes_edits_and_clears_hints() {
+    let (mut brain, updates, _) = setup(false);
+    let session_id = brain.state.snapshot().session_id.unwrap();
+    brain.handle_intent(UiIntent::OpenSettings { session_id });
+    let settle = |brain: &mut BrainHost| {
+        updates.recv_timeout(Duration::from_secs(3)).unwrap()(brain);
+        list(brain).1
+    };
+    settle(&mut brain);
+    query(&mut brain, "background");
+    let rows = settle(&mut brain);
+    assert_eq!(rows[0].title, "Background");
+    activate(&mut brain, &rows[0], rows[0].actions[0].id.clone());
+    assert!(settle(&mut brain).is_empty());
+    assert!(matches!(brain.state.snapshot().active_view,
+        Some(ViewNode::List { empty_state: Some(hint), .. }) if hint.description.contains("six hex")));
+    query(&mut brain, "background #14161c");
+    let rows = settle(&mut brain);
+    assert_eq!(rows[0].accessories[0].text, "#14161C");
+    assert_eq!(rows[0].actions[0].id.0, "background:#14161C");
+    query(&mut brain, "Background Opacity");
+    assert_eq!(settle(&mut brain)[0].title, "Background Opacity");
+    query(&mut brain, "opacity 87");
+    assert_eq!(settle(&mut brain)[0].actions[0].id.0, "opacity:87");
+    query(&mut brain, "background nonexistent");
+    assert!(settle(&mut brain).is_empty());
+    assert!(matches!(brain.state.snapshot().active_view,
+        Some(ViewNode::List { empty_state: Some(hint), .. }) if hint.title == "No results"));
+}
+
+#[test]
 fn settings_lists_current_values_before_typing_and_after_clearing() {
     let (mut brain, updates, _) = setup(false);
     query(&mut brain, "AeroCast Settings");

@@ -195,7 +195,7 @@ impl LauncherState {
         staged: Self,
         now: SimInstant,
         wall: SimWallTime,
-        settings_rows: Option<Result<Vec<CatalogEntry>, String>>,
+        settings_rows: Option<Result<cast_plugin_api::ListSearchResult, String>>,
     ) {
         let settings = self.settings_positions();
         let preserve_settings = if settings_rows.is_some() && !settings.is_empty() {
@@ -240,7 +240,7 @@ impl LauncherState {
                 frame.frame_id = old_frame;
                 *current_query = query;
                 if let Some((ticket, _, _)) = self.active_search() {
-                    self.finish_search(ticket, rows);
+                    self.finish_list_search(ticket, rows);
                 }
             }
         }

@@ -3,12 +3,12 @@ use super::*;
 impl Appearance {
     pub(super) fn window_controls(
         &self,
-        matches: impl Fn(&str) -> bool,
+        matches: impl Fn(&str, &str, &str) -> bool,
         mut push: impl FnMut(&str, &str, &str, String, Vec<ActionNode>),
     ) {
         let get = |key: &str| self.prefs.get(key).map(String::as_str);
         let mut toggle = |key: &str, title: &str, hint: &str| {
-            if matches(&format!("appearance {}", title.to_lowercase())) {
+            if matches(key, title, "") {
                 let (current, next, label) = if get(key) == Some("on") {
                     ("On", "off", "Turn Off")
                 } else {
@@ -41,9 +41,7 @@ impl Appearance {
                 .iter()
                 .filter(|p| {
                     p.light == light
-                        && matches(
-                            &format!("appearance {title} {} {}", p.name, p.id).to_lowercase(),
-                        )
+                        && matches(key, title, &format!("{} {}", p.name, p.id))
                 })
                 .map(|p| action(&format!("{key}:{}", p.id), p.name))
                 .collect();
@@ -78,7 +76,7 @@ impl Appearance {
                 .unwrap_or(default);
             let actions = choices
                 .iter()
-                .filter(|v| matches(&format!("appearance {title} {v}").to_lowercase()))
+                .filter(|v| matches(key, title, v))
                 .map(|v| action(&format!("{key}:{}", v.to_lowercase()), v))
                 .collect();
             push(key, title, hint, current.into(), actions);
