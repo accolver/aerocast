@@ -1291,9 +1291,21 @@ fn validate_event_form(
 }
 
 #[derive(Default)]
-pub struct ConnectedEvents(Vec<ics::Event>);
+pub struct ConnectedEvents {
+    events: Vec<ics::Event>,
+    selected: bool,
+    error: Option<&'static str>,
+}
 
 impl ConnectedEvents {
+    pub fn selected(error: Option<&'static str>) -> Self {
+        Self {
+            selected: true,
+            error,
+            ..Self::default()
+        }
+    }
+
     pub fn add(
         &mut self,
         title: String,
@@ -1307,7 +1319,8 @@ impl ConnectedEvents {
             ics::Event::from_external(title, location, description, all_day, times.0, times.1)
         {
             event.link = video.iter().find_map(|url| meeting(url)).or(event.link);
-            self.0.push(event);
+            self.selected = true;
+            self.events.push(event);
         }
     }
 }
@@ -1334,7 +1347,7 @@ impl LauncherCalendar {
             cancelled,
             now,
             TimeZone::system(),
-            &connected.0,
+            connected,
             home,
         )?;
         if home {
@@ -1502,7 +1515,15 @@ impl Calendar {
         now: Timestamp,
         local: TimeZone,
     ) -> Result<Vec<CatalogEntry>, String> {
-        self.agenda_with(query, limit, cancelled, now, local, &[], false)
+        self.agenda_with(
+            query,
+            limit,
+            cancelled,
+            now,
+            local,
+            &ConnectedEvents::default(),
+            false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1513,7 +1534,7 @@ impl Calendar {
         cancelled: &dyn Fn() -> bool,
         now: Timestamp,
         local: TimeZone,
-        connected: &[ics::Event],
+        connected: &ConnectedEvents,
         home: bool,
     ) -> Result<Vec<CatalogEntry>, String> {
         if self.backend.is_session_locked() {
@@ -1535,14 +1556,14 @@ impl Calendar {
                 !self.display.local_disabled && !self.display.hidden_sources.contains(path)
             })
             .collect();
-        if sources.is_empty() && self.feeds.is_empty() && !ek_active && connected.is_empty() {
+        if sources.is_empty() && self.feeds.is_empty() && !ek_active && !connected.selected {
             if self.display.local_disabled
                 || self.display.feeds_paused
                 || !self.display.hidden_sources.is_empty()
             {
                 return Ok(vec![]);
             }
-            return Err("Configure calendar.sources, calendar.feeds, or plugins.\"builtin.calendar\".preferences.sources in ~/.aerocast.toml".into());
+            return Err("Select calendars in Manage Connections or add calendar sources in ~/.aerocast.toml".into());
         }
         if sources.len() + self.feeds.len() > 16 {
             return Err("Configure at most 16 calendars".into());
@@ -1656,7 +1677,7 @@ impl Calendar {
             }
             match self.load_feed(feed, &local, cancelled) {
                 Ok(events) => source_batches.push(events),
-                Err(_) if !connected.is_empty() => continue,
+                Err(_) if connected.selected => continue,
                 Err(e) => return Err(e),
             }
         }
@@ -1672,7 +1693,7 @@ impl Calendar {
             match self.load_eventkit(since, until, &local, cancelled) {
                 Ok(events) => source_batches.push(events),
                 Err(err) => {
-                    if connected.is_empty()
+                    if !connected.selected
                         && (self.display.auto_lead.is_some()
                             || self.eventkit == EventKitMode::Always
                             || (sources.is_empty() && self.feeds.is_empty()))
@@ -1686,7 +1707,7 @@ impl Calendar {
         for (index, events) in source_batches
             .iter()
             .map(|v| v.as_slice())
-            .chain([connected])
+            .chain([connected.events.as_slice()])
             .enumerate()
         {
             for (number, event) in events.iter().enumerate() {
@@ -1789,6 +1810,11 @@ impl Calendar {
                     }
                 })?;
             }
+        }
+        if rows.is_empty()
+            && let Some(error) = connected.error
+        {
+            return Err(error.into());
         }
         Ok(rows.into_values().collect())
     }

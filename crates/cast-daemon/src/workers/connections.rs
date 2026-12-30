@@ -25,17 +25,25 @@ pub(super) struct Lane {
 }
 
 impl Lane {
-    pub(super) fn load_agenda(&mut self, sender: BrainSender, epoch: u64,
+    pub(super) fn load_agenda(
+        &mut self,
+        sender: BrainSender,
+        epoch: u64,
         invalid: impl Fn() -> bool + Send + 'static,
-        done: impl FnOnce(&mut BrainHost, cast_plugins_builtin::ConnectedEvents) + Send + 'static) -> bool {
+        done: impl FnOnce(&mut BrainHost, cast_plugins_builtin::ConnectedEvents) + Send + 'static,
+    ) -> bool {
         let session = self.session.clone();
         let generation = self.generation.clone();
         let seq = generation.load(Ordering::Acquire);
         let queue = self.queue.get_or_insert_with(|| bounded_lane(2));
         queue.try_send(Box::new(move || {
-            let cancelled = || invalid() || generation.load(Ordering::Acquire) != seq
-                || !sender.monitored.load(Ordering::Acquire);
-            if cancelled() { return; }
+            let cancelled = || {
+                invalid() || generation.load(Ordering::Acquire) != seq
+                    || !sender.monitored.load(Ordering::Acquire)
+            };
+            if cancelled() {
+                return;
+            }
             let mut current = session.lock().unwrap().take().unwrap_or_default();
             let result = (|| {
                 #[cfg(not(test))]
@@ -47,13 +55,27 @@ impl Lane {
             })();
             {
                 let mut slot = session.lock().unwrap();
-                if cancelled() { return; }
-                if !matches!(result, Err(Error::Locked)) { *slot = Some(current); }
+                if cancelled() {
+                    return;
+                }
+                if !matches!(result, Err(Error::Locked)) {
+                    *slot = Some(current);
+                }
             }
-            let mut events = cast_plugins_builtin::ConnectedEvents::default();
-            for event in result.unwrap_or_default() {
-                events.add(event.title, (event.start, event.end), event.all_day,
-                    event.location, event.description, event.video);
+            let mut events = match &result {
+                Ok(None) => cast_plugins_builtin::ConnectedEvents::default(),
+                Ok(Some(_)) => cast_plugins_builtin::ConnectedEvents::selected(None),
+                Err(e) => cast_plugins_builtin::ConnectedEvents::selected(Some(message(*e))),
+            };
+            for event in result.ok().flatten().unwrap_or_default() {
+                events.add(
+                    event.title,
+                    (event.start, event.end),
+                    event.all_day,
+                    event.location,
+                    event.description,
+                    event.video,
+                );
             }
             let _ = sender.tx.send(Box::new(move |brain| {
                 if !invalid() && generation.load(Ordering::Acquire) == seq

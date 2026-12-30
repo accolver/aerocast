@@ -33,7 +33,7 @@ fn calendar_home_limits_to_verified_calls_and_search_merges_sources() {
     }
     let search = |query, home| {
         calendar
-            .agenda_with(query, 10, &|| false, now, TimeZone::UTC, &events.0, home)
+            .agenda_with(query, 10, &|| false, now, TimeZone::UTC, &events, home)
             .unwrap()
     };
     let home = search("", true);
