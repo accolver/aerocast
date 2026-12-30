@@ -1857,7 +1857,17 @@ impl Calendar {
                             ),
                         )
                     };
-                    if !event.location.is_empty() && !event.location.contains("://") {
+                    let mut title = event.title.clone();
+                    if self.display.desktop {
+                        title = widgets::desktop_text(&title);
+                        if title.is_empty() {
+                            title = "Untitled event".into();
+                        }
+                        let room = widgets::desktop_text(&event.location);
+                        if !room.is_empty() {
+                            label.push_str(&format!(" · {room}"));
+                        }
+                    } else if !event.location.is_empty() && !event.location.contains("://") {
                         label.push_str(&format!(" · {}", event.location));
                     }
                     let mut payload = BTreeMap::from([payload]);
@@ -1868,7 +1878,7 @@ impl Calendar {
                     rows.insert(
                         key,
                         CatalogEntry {
-                            title: event.title.clone(),
+                            title,
                             subtitle: Some(label),
                             category: badge,
                             actions: vec![action],

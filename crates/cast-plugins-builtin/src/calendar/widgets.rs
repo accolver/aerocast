@@ -73,6 +73,7 @@ struct Widgets {
 struct Snapshot {
     track: Option<(String, String)>,
     task_error: Option<String>,
+    calendar_failed: bool,
 }
 
 pub(crate) fn plugin(
@@ -136,6 +137,34 @@ fn configured_widgets(config: &AeroCastConfig, backend: Arc<dyn PlatformBackend>
         tasks,
         snapshot: Mutex::default(),
     }
+}
+
+/// Omit the whole token, including any credentials, query or fragment.
+pub(super) fn desktop_text(text: &str) -> String {
+    text.split_whitespace()
+        .filter(|word| {
+            let lower = word.to_ascii_lowercase();
+            if ["//", "www.", "mailto:", "tel:", "data:"]
+                .iter()
+                .any(|prefix| lower.contains(prefix))
+            {
+                return false;
+            }
+            // A pasted invite may omit its scheme, even inside punctuation.
+            !lower
+                .split(['/', '?', '#', ':', '(', ')', '[', ']', '<', '>', ','])
+                .any(|part| {
+                    part.trim_matches('.')
+                        .rsplit_once('.')
+                        .is_some_and(|(host, suffix)| {
+                            !host.is_empty()
+                                && suffix.len() >= 2
+                                && suffix.bytes().all(|b| b.is_ascii_alphabetic())
+                        })
+                })
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub(super) fn desktop_time(
@@ -231,7 +260,7 @@ impl DesktopWidgets {
                     Kind::Today if snapshot.task_error.is_some() => "Check your Todoist connection",
                     Kind::Today => "No more tasks due today",
                     Kind::Playing => "No track available",
-                    _ if result.is_err() => "Check your calendar sources",
+                    _ if snapshot.calendar_failed => "Check your calendar sources",
                     Kind::Next => "No upcoming events",
                     Kind::Schedule => "Nothing else scheduled",
                 };
@@ -523,7 +552,12 @@ impl BuiltinPlugin for Widgets {
                         }
                     }
                 }
-                Err(message) => errors.push(message),
+                Err(message) => {
+                    if self.calendar.display.desktop {
+                        self.snapshot.lock().unwrap().calendar_failed = true;
+                    }
+                    errors.push(message);
+                }
             }
         }
         let mut rows = vec![];
@@ -691,6 +725,85 @@ mod tests {
     }
 
     #[test]
+    fn desktop_redacts_embedded_links_from_titles_and_rooms() {
+        let backend = Arc::new(cast_platform::MockPlatformBackend::default());
+        let mut cfg = AeroCastConfig::default_for_profile(backend.profile());
+        cfg.calendar.eventkit = "off".into();
+        cfg.plugin_overrides
+            .entry(ID.into())
+            .or_default()
+            .preferences
+            .insert("disable-local".into(), "true".into());
+        let mut calendar = configured(&cfg, backend);
+        calendar.display.desktop = true;
+        let now: Timestamp = "2026-03-01T23:38:00Z".parse().unwrap();
+        let at = |n: i64| {
+            now.checked_add(n.minutes())
+                .unwrap()
+                .to_zoned(TimeZone::UTC)
+        };
+        let mut events = ConnectedEvents::default();
+        for (i, link) in ["meet.google.com/abc-defg-hij", "https://zoom.us/j/123"]
+            .into_iter()
+            .enumerate()
+        {
+            events.add(
+                format!("Planning ({link})"),
+                (at(10 + i as i64), at(40)),
+                false,
+                format!("Studio 2 {link}"),
+                String::new(),
+                vec![],
+            );
+        }
+        let rows = calendar
+            .agenda_with("", 10, &|| false, now, TimeZone::UTC, &events, false)
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.title, "Planning");
+            let detail = row.subtitle.unwrap();
+            assert!(detail.ends_with(" · Studio 2"), "{detail}");
+            assert!(!detail.contains("google") && !detail.contains("zoom"));
+        }
+    }
+
+    #[test]
+    fn desktop_local_midnight_and_dst_use_wall_clock_ranges() {
+        let zone = TimeZone::get("America/New_York").unwrap();
+        let now: Timestamp = "2026-03-08T04:45:00Z".parse().unwrap();
+        let at = |n: i64| now.checked_add(n.minutes()).unwrap();
+        let label = |n, end| {
+            desktop_time(
+                now,
+                &at(n).to_zoned(zone.clone()),
+                at(end),
+                false,
+                &relative_time_badge(now, at(n), &zone),
+            )
+        };
+        assert_eq!(label(10, 40), "In 10 min · 23:55–Mar 8 00:25");
+        assert_eq!(label(20, 50), "Mar 8 · 00:05–00:35");
+        assert_eq!(label(105, 165), "Mar 8 · 01:30–03:30");
+    }
+
+    #[test]
+    fn desktop_task_success_does_not_mask_calendar_failure() {
+        let backend = Arc::new(cast_platform::MockPlatformBackend::default());
+        let mut cfg = AeroCastConfig::default_for_profile(backend.profile());
+        cfg.calendar.eventkit = "off".into();
+        let mut widgets = configured_widgets(&cfg, backend);
+        widgets.calendar.sources = vec!["missing.ics".into()];
+        widgets.calendar.display.desktop = true;
+        widgets.order = vec![Kind::Today, Kind::Next, Kind::Schedule];
+        widgets.tasks = Some(Box::new(Tasks));
+        let sections = DesktopWidgets(widgets).refresh(&|| false);
+        assert_eq!(sections[0].items[0].0, "Email Sam");
+        assert_eq!(sections[1].empty, "Check your calendar sources");
+        assert_eq!(sections[2].empty, "Check your calendar sources");
+    }
+
+    #[test]
     fn desktop_follows_order_interval_lock_and_dependency_state() {
         let backend = Arc::new(cast_platform::MockPlatformBackend::default());
         let mut cfg = AeroCastConfig::default_for_profile(backend.profile());
@@ -785,6 +898,11 @@ mod tests {
             payload: &BTreeMap<String, String>,
             _: Option<&str>,
         ) -> PluginActionOutcome {
+            if key.as_str() == "builtin.todoist:my-tasks" && action == "open" {
+                return PluginActionOutcome::PushSearch {
+                    placeholder: HINT.into(),
+                };
+            }
             assert_eq!(key.as_str(), "builtin.todoist:task-2-0");
             assert_eq!(action, "open");
             assert_eq!(payload["task"], "123");
@@ -806,7 +924,7 @@ mod tests {
             tasks: Some(Box::new(Tasks)),
             snapshot: Mutex::new(Snapshot {
                 track: Some(("Track".into(), "Artist".into())),
-                task_error: None,
+                ..Snapshot::default()
             }),
         };
         assert!(widgets.search_root("", 10, &|| false).unwrap().is_empty());
