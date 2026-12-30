@@ -4478,8 +4478,7 @@ fn render_action_panel(
                 })
                 .child(
                     div().flex().items_center().gap(px(8.)).min_w_0()
-                        .when_some(["preset:", "light-theme:", "dark-theme:"].iter()
-                            .find_map(|prefix| act.id.0.strip_prefix(*prefix)), |d, id| {
+                        .when_some(action_labels::preset_id(&act.id.0), |d, id| {
                             let colors = cast_protocol::appearance::lookup(id).colors;
                             d.child(div().flex().rounded(px(4.)).overflow_hidden()
                                 .border_1().border_color(rgb(theme.border))

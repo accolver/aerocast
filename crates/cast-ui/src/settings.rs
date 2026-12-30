@@ -15,7 +15,8 @@ pub(super) fn primary(
     let title = match first.id.0.as_str() {
         "record-launcher" => "Record",
         "toggle-plugin" => &first.title,
-        _ if alternatives.iter().any(|a| {
+        // A single search match still needs the picker's guard for custom/system themes.
+        _ if action_labels::preset_id(&first.id.0).is_some() || alternatives.iter().any(|a| {
             !matches!(a.id.0.as_str(), "reset-setting" | "launcher:reset")
         }) => {
             let label = match first.id.0.as_str() {

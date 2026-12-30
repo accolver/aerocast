@@ -1,5 +1,10 @@
 use cast_protocol::{ActionPanelModel, SessionId, UiIntent};
 
+pub(super) fn preset_id(action: &str) -> Option<&str> {
+    let (field, id) = action.split_once(':')?;
+    matches!(field, "preset" | "light-theme" | "dark-theme").then_some(id)
+}
+
 pub(super) fn enter(
     panel: &ActionPanelModel,
     session_id: SessionId,

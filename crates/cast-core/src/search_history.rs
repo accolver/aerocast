@@ -216,6 +216,40 @@ mod tests {
     }
 
     #[test]
+    fn theme_picker_single_search_result_waits_for_navigation_and_enter() {
+        for mode in ["System", "Custom · AeroCast Light"] {
+            let mut state = launcher("");
+            state.push_search_view(PluginId::new("builtin.settings"), "Settings".into(), true);
+            type_query(&mut state, "Tokyo Night");
+            let (ticket, _, _) = state.active_search().unwrap();
+            let mut theme = row("builtin.settings", "Theme", "preset:tokyo-night");
+            theme.payload.insert("setting".into(), "theme.preset".into());
+            theme.payload.insert("current".into(), mode.into());
+            assert!(state.finish_search(ticket, Ok(vec![theme])));
+            send(&mut state, |session_id, frame_id, view_gen, items| {
+                UiIntent::ToggleSelectionActionPanel {
+                    session_id,
+                    frame_id,
+                    view_gen,
+                    target_item_id: items[0].id.clone(),
+                }
+            });
+            let enter = |state: &LauncherState| {
+                state.snapshot().action_panel.unwrap().run_selected(ticket.session)
+            };
+            assert!(enter(&state).is_none());
+            state.assert_invariants().unwrap();
+            send(&mut state, |session_id, _, _, _| UiIntent::ActionPanelMove {
+                session_id, delta: 1,
+            });
+            let effects = state.handle_intent(enter(&state).unwrap(), SimInstant(2), SimWallTime(2));
+            assert!(matches!(effects.as_slice(),
+                [CoreEffect::ExecutePluginAction { action_id, .. }] if action_id.0 == "preset:tokyo-night"
+            ));
+        }
+    }
+
+    #[test]
     fn theme_picker_requires_navigation_before_replacing_system_or_custom() {
         for mode in ["System", "Custom · AeroCast Light"] {
             let mut state = launcher("");

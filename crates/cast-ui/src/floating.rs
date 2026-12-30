@@ -579,6 +579,29 @@ fn settings_primary_custom_exclusions_open_actions() {
 }
 
 #[test]
+fn theme_picker_single_search_result_still_opens_choices() {
+    use cast_protocol::{ActionId, ItemId, SessionId, ViewGen};
+    for id in ["preset:tokyo-night", "dark-theme:tokyo-night", "light-theme:light"] {
+        let mut s = list_snapshot();
+        let Some(ViewNode::List { settings, sections, .. }) = &mut s.active_view else {
+            unreachable!()
+        };
+        *settings = true;
+        let item = &mut sections[0].items[1];
+        assert_eq!(item.actions.len(), 1);
+        item.actions[0].id = ActionId(id.into());
+        item.actions[0].title = "Tokyo Night".into();
+        let intent = UiIntent::ToggleSelectionActionPanel {
+            session_id: SessionId(7),
+            frame_id: FrameId(4),
+            view_gen: ViewGen(8),
+            target_item_id: ItemId("Second".into()),
+        };
+        assert_eq!(primary(&s), Some(("Choose Value".into(), false, intent)), "{id}");
+    }
+}
+
+#[test]
 fn settings_primary_distinguishes_direct_actions_from_value_choices() {
     for (id, title, alternative, expected) in [
         ("set:true", "Turn On", "reset-setting", "Turn On"),
