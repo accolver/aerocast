@@ -138,6 +138,40 @@ fn configured_widgets(config: &AeroCastConfig, backend: Arc<dyn PlatformBackend>
     }
 }
 
+pub(super) fn desktop_time(
+    now: Timestamp,
+    start: &Zoned,
+    end: Timestamp,
+    all_day: bool,
+    badge: &str,
+) -> String {
+    let zone = start.time_zone();
+    let today = now.to_zoned(zone.clone()).date() == start.date();
+    let prefix = if !today {
+        start.strftime("%b %-d").to_string()
+    } else if all_day {
+        return "All day".into();
+    } else if let Some(minutes) = badge.strip_suffix('m') {
+        format!("{minutes} min")
+    } else {
+        badge.to_owned()
+    };
+    if all_day {
+        return format!("{prefix} · All day");
+    }
+    let mut label = format!("{prefix} · {}", start.strftime("%H:%M"));
+    if end > start.timestamp() {
+        let end = end.to_zoned(zone.clone());
+        let fmt = if end.date() == start.date() {
+            "%H:%M"
+        } else {
+            "%b %-d %H:%M"
+        };
+        label.push_str(&format!("–{}", end.strftime(fmt)));
+    }
+    label
+}
+
 /// A private instance keeps background refreshes from invalidating action IDs
 /// in an open Widget Previews list.
 pub struct DesktopWidgets(Widgets);
@@ -153,7 +187,8 @@ impl DesktopWidgets {
         {
             return None;
         }
-        let widgets = configured_widgets(config, backend);
+        let mut widgets = configured_widgets(config, backend);
+        widgets.calendar.display.desktop = true;
         (!widgets.order.is_empty()).then_some(Self(widgets))
     }
 
@@ -202,6 +237,7 @@ impl DesktopWidgets {
                 };
                 cast_protocol::DesktopSection {
                     heading,
+                    title_lines: if *kind == Kind::Next { 2 } else { 1 },
                     items,
                     empty,
                 }
@@ -607,6 +643,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn desktop_meetings_use_local_dates_rooms_and_no_private_links() {
+        let backend = Arc::new(cast_platform::MockPlatformBackend::default());
+        let mut cfg = AeroCastConfig::default_for_profile(backend.profile());
+        cfg.calendar.eventkit = "off".into();
+        cfg.plugin_overrides
+            .entry(ID.into())
+            .or_default()
+            .preferences
+            .insert("disable-local".into(), "true".into());
+        cfg.plugin_overrides
+            .entry(WIDGETS.into())
+            .or_default()
+            .preferences
+            .insert("desktop".into(), "true".into());
+        let widgets = DesktopWidgets::new(&cfg, backend).unwrap();
+        let now: Timestamp = "2026-03-01T23:38:00Z".parse().unwrap();
+        let local = TimeZone::get("America/New_York").unwrap();
+        let mut events = ConnectedEvents::default();
+        let title = "Product planning with London and Montreal teams";
+        for (minutes, room) in [(10_i64, "Studio 2"), (600, "https://zoom.us/j/123")] {
+            let at = |n: i64| {
+                now.checked_add(n.minutes())
+                    .unwrap()
+                    .to_zoned(local.clone())
+            };
+            events.add(
+                title.into(),
+                (at(minutes), at(minutes + 30)),
+                false,
+                room.into(),
+                "Private notes".into(),
+                vec!["https://meet.google.com/abc-defg-hij".into()],
+            );
+        }
+        let rows = widgets
+            .0
+            .calendar
+            .agenda_with("", 10, &|| false, now, local, &events, false)
+            .unwrap();
+        assert_eq!(rows[0].title, title);
+        assert_eq!(
+            rows[0].subtitle.as_deref(),
+            Some("In 10 min · 18:48–19:18 · Studio 2")
+        );
+        assert_eq!(rows[1].subtitle.as_deref(), Some("Mar 2 · 04:38–05:08"));
+    }
+
+    #[test]
     fn desktop_follows_order_interval_lock_and_dependency_state() {
         let backend = Arc::new(cast_platform::MockPlatformBackend::default());
         let mut cfg = AeroCastConfig::default_for_profile(backend.profile());
@@ -628,6 +712,8 @@ mod tests {
         let widgets = DesktopWidgets::new(&cfg, backend.clone()).unwrap();
         assert_eq!(widgets.interval(), Duration::from_secs(120));
         let sections = widgets.refresh(&|| false);
+        assert_eq!(sections[0].title_lines, 1);
+        assert_eq!(sections[1].title_lines, 2);
         assert_eq!(
             sections.iter().map(|s| s.heading).collect::<Vec<_>>(),
             ["My Schedule", "Next Event"]

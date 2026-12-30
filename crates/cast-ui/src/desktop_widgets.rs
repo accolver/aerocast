@@ -200,7 +200,8 @@ impl Render for PanelView {
                         .py(px(6.))
                         .child(
                             div()
-                                .truncate()
+                                .line_clamp(section.title_lines)
+                                .text_ellipsis()
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(title),
                         )

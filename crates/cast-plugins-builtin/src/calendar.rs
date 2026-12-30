@@ -102,6 +102,7 @@ struct DisplayOptions {
     meetings_only: bool,
     local_disabled: bool,
     menu: Option<widgets::Menu>,
+    desktop: bool,
     auto_lead: Option<i64>,
 }
 
@@ -180,6 +181,7 @@ fn configured(config: &AeroCastConfig, backend: Arc<dyn PlatformBackend>) -> Cal
             meetings_only: enabled("meetings-only"),
             local_disabled: enabled("disable-local"),
             menu: None,
+            desktop: false,
             auto_lead: None,
         },
         sources,
@@ -1818,8 +1820,10 @@ impl Calendar {
                     }
                     let date = start.to_zoned(local.clone());
                     let badge = relative_time_badge(now, start, &local);
-                    let mut label = if event.all_day {
-                        format!("{} · All day", date.strftime("%a %Y-%m-%d"))
+                    let mut label = if self.display.desktop {
+                        widgets::desktop_time(now, &date, end, event.all_day, &badge)
+                    } else if event.all_day {
+                        format!("{badge} · {} · All day", date.strftime("%a %Y-%m-%d"))
                     } else {
                         let end = end.to_zoned(local.clone());
                         let mut label = date.strftime("%a %Y-%m-%d %H:%M").to_string();
@@ -1831,11 +1835,15 @@ impl Calendar {
                             };
                             label.push_str(&format!("–{}", end.strftime(fmt)));
                         }
-                        label
+                        format!("{badge} · {label}")
                     };
-                    label = format!("{badge} · {label}");
                     let (action, payload) = if let Some(url) = &event.link {
-                        label.push_str(&format!(" · Join {}", url.host_str().unwrap_or_default()));
+                        if !self.display.desktop {
+                            label.push_str(&format!(
+                                " · Join {}",
+                                url.host_str().unwrap_or_default()
+                            ));
+                        }
                         (
                             action("join", "Join Meeting"),
                             ("meeting".into(), url.to_string()),
@@ -1849,8 +1857,7 @@ impl Calendar {
                             ),
                         )
                     };
-                    if !event.location.is_empty() && !event.location.to_lowercase().contains("://")
-                    {
+                    if !event.location.is_empty() && !event.location.contains("://") {
                         label.push_str(&format!(" · {}", event.location));
                     }
                     let mut payload = BTreeMap::from([payload]);

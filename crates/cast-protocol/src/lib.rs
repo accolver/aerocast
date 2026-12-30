@@ -13,6 +13,7 @@ pub mod appearance;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesktopSection {
     pub heading: &'static str,
+    pub title_lines: usize,
     pub items: Vec<(String, String)>,
     pub empty: &'static str,
 }
