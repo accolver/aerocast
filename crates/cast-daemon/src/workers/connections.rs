@@ -328,8 +328,8 @@ fn hidden_connection_error_surfaces_once_on_reopen_and_clears_on_lock() {
     brain.connection_action(StableCommandKey::new(ID, "manage"), "connections");
     assert!(brain.workers.connections.active.is_some());
     let seq = brain.workers.connections.generation.load(Ordering::Acquire);
-    brain.state.hide(true, SimInstant(1_000));
-    brain.finish_connection_job(epoch, seq, owner.clone(), Err(Error::Cancelled));
+    brain.state.hide(true, brain.now_monotonic());
+    brain.finish_connection_job(epoch, seq, owner.clone(), Err(Error::Cancelled), false);
     assert!(brain.workers.connections.pending_error.is_none());
 
     brain.state.show(None, SimInstant(2_000), SimWallTime(2));
@@ -338,7 +338,7 @@ fn hidden_connection_error_surfaces_once_on_reopen_and_clears_on_lock() {
     assert!(brain.workers.connections.active.is_some());
     let seq = brain.workers.connections.generation.load(Ordering::Acquire);
     brain.state.hide(true, SimInstant(3_000));
-    brain.finish_connection_job(epoch, seq, owner.clone(), Err(Error::Denied));
+    brain.finish_connection_job(epoch, seq, owner.clone(), Err(Error::Denied), false);
     assert!(matches!(
         brain.workers.connections.pending_error,
         Some((e_epoch, _, Error::Denied)) if e_epoch == epoch
@@ -374,7 +374,7 @@ fn hidden_connection_error_surfaces_once_on_reopen_and_clears_on_lock() {
     let seq = brain.workers.connections.generation.load(Ordering::Acquire);
     brain.workers.connections.pending_error = Some((epoch, Instant::now(), Error::Offline));
     brain.state.hide(true, SimInstant(5_000));
-    brain.finish_connection_job(epoch, seq, owner.clone(), Ok(vec![]));
+    brain.finish_connection_job(epoch, seq, owner.clone(), Ok(vec![]), false);
     assert!(brain.workers.connections.pending_error.is_none());
 
     // Expired TTL and wrong epoch errors are discarded rather than displayed.
@@ -400,6 +400,60 @@ fn hidden_connection_error_surfaces_once_on_reopen_and_clears_on_lock() {
     brain.workers.connections.pending_error = Some((epoch, Instant::now(), Error::Offline));
     brain.change_lock(true);
     assert!(brain.workers.connections.pending_error.is_none());
+}
+
+#[test]
+fn connect_completion_reopens_hidden_overlay_with_result() {
+    use cast_platform::MockPlatformBackend;
+    use cast_protocol::ViewNode;
+    let (sender, _updates) = BrainSender::channel(0);
+    sender.simulate_awake();
+    let backend: Arc<dyn PlatformBackend> = Arc::new(MockPlatformBackend::default());
+    let (mut state, plugins) = index_catalog(
+        AeroCastConfig::default_for_profile(OsProfile::LinuxX11),
+        &backend,
+        vec![],
+        &HashMap::new(),
+        CatalogLoad::Startup,
+    )
+    .unwrap();
+    state.show(None, SimInstant(0), SimWallTime(0));
+    let mailbox = UiMailbox::new(state.snapshot(), |_| {});
+    let store = Arc::new(Mutex::new(None));
+    let mut brain = BrainHost {
+        state,
+        plugins,
+        mailbox,
+        backend,
+        boot_instant: Instant::now(),
+        workers: Workers::new(&sender, store.clone()),
+        store,
+        sender,
+    };
+    let owner = PluginId::new(ID);
+    let epoch = brain.state.lock_epoch();
+    brain.connection_action(StableCommandKey::new(ID, "manage"), "connections");
+    let seq = brain.workers.connections.generation.load(Ordering::Acquire);
+    brain.state.hide(false, brain.now_monotonic());
+    assert!(!brain.state.is_visible());
+
+    let picker_row = Row {
+        checked: Some(false),
+        ..Row::new("Family", "", "Select", Intent::manage())
+    };
+    brain.finish_connection_job(epoch, seq, owner, Ok(vec![picker_row]), true);
+    assert!(brain.state.is_visible());
+    assert!(brain.workers.connections.pending_error.is_none());
+    let Some(ViewNode::List {
+        sections,
+        checklist: Some(c),
+        ..
+    }) = brain.state.snapshot().active_view
+    else {
+        panic!("expected checklist view");
+    };
+    assert_eq!(c.total, 1);
+    assert_eq!(sections[0].items[0].title, "Family");
 }
 impl BrainHost {
     pub(super) fn connection_action(&mut self, key: StableCommandKey, action: &str) {
@@ -479,6 +533,7 @@ impl BrainHost {
         // Quick picker edits re-render in place: no placeholder, so the
         // filter text and cursor survive.
         let quick = intent.is_quick();
+        let bring_to_front = intent.is_connect();
         if !quick {
             let waiting = lane.display(vec![Row {
                 icon: "refresh-cw",
@@ -543,7 +598,7 @@ impl BrainHost {
                 }
             }
             let _ = sender.tx.send(Box::new(move |brain| {
-                brain.finish_connection_job(epoch, seq, owner, result);
+                brain.finish_connection_job(epoch, seq, owner, result, bring_to_front);
             }));
         };
         if queue.try_send(Box::new(job)).is_err() {
@@ -573,14 +628,48 @@ impl BrainHost {
         seq: u64,
         owner: PluginId,
         result: Result<Vec<Row>, Error>,
+        bring_to_front: bool,
     ) {
-        let lane = &mut self.workers.connections;
-        if self.sender.epoch() != epoch || lane.generation.load(Ordering::Acquire) != seq {
-            return;
-        }
-        let Some(ticket) = lane.active.take() else {
+        let Some(ticket) = ({
+            let lane = &mut self.workers.connections;
+            if self.sender.epoch() != epoch || lane.generation.load(Ordering::Acquire) != seq {
+                return;
+            }
+            lane.active.take()
+        }) else {
             return;
         };
+        if bring_to_front && !matches!(result, Err(Error::Cancelled)) {
+            let visible = self.state.is_visible()
+                || self.state.show(None, self.now_monotonic(), self.now_wall());
+            if visible {
+                self.state.clear_stashed_form();
+                let err_copy = result.as_ref().err().copied();
+                let rows = self
+                    .workers
+                    .connections
+                    .display(result.unwrap_or_else(|e| vec![error_row(e)]));
+                let displayed = if self.state.same_frame(ticket)
+                    && self.state.private_owner() == Some(owner.clone())
+                {
+                    self.state.reconcile_private_list(ticket, &owner, rows)
+                } else {
+                    self.state.show_private_list(owner.clone(), rows);
+                    self.state.private_owner() == Some(owner)
+                };
+                if displayed {
+                    self.workers.connections.pending_error = None;
+                    self.publish_snapshot();
+                    return;
+                }
+                if let Some(e) = err_copy {
+                    self.workers.connections.pending_error = Some((epoch, Instant::now(), e));
+                }
+                return;
+            }
+            // If locked or blur-bouncing, fall through so `pending_error` is preserved.
+        }
+        let lane = &mut self.workers.connections;
         let hidden = !self.state.is_visible();
         let attached =
             self.state.same_frame(ticket) && self.state.private_owner() == Some(owner.clone());

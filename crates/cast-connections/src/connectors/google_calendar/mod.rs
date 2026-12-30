@@ -17,8 +17,12 @@ const WEEK: i64 = 7 * 24 * 60 * 60;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct List<T> {
+    #[serde(default = "empty_vec")]
     items: Vec<T>,
     next_page_token: Option<String>,
+}
+fn empty_vec<T>() -> Vec<T> {
+    Vec::new()
 }
 
 #[derive(Deserialize)]

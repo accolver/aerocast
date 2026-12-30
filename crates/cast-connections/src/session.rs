@@ -98,6 +98,9 @@ impl Intent {
     pub fn is_cancel(&self) -> bool {
         matches!(self.0, Cancel)
     }
+    pub fn is_connect(&self) -> bool {
+        matches!(self.0, Connect(_, _))
+    }
 }
 pub struct Row {
     pub title: String,
@@ -146,15 +149,29 @@ fn row(title: &str, detail: &str, action: &'static str, cmd: Command) -> Row {
     Row::new(title, detail, action, Intent(cmd))
 }
 fn feature_icon(id: &str) -> &'static str {
-    match id.split_once('.').map_or(id, |(_, f)| f) {
-        "calendar" | "meet" => "calendar",
-        "gmail" | "mail" | "teams" => "message-square",
-        "tasks" | "todo" => "check-square",
-        "drive" | "onedrive" | "sharepoint" => "folder",
-        "onenote" => "file-text",
-        "youtube" => "play",
-        "playlists" => "music",
+    match id {
+        "google.calendar" => "brand-google-calendar",
+        "google.gmail" => "brand-gmail",
+        "google.drive" => "brand-google-drive",
+        "google.tasks" => "brand-google-tasks",
+        "google.meet" => "brand-google-meet",
+        "google.youtube" => "brand-youtube",
+        "microsoft.calendar" | "microsoft.mail" => "brand-outlook",
+        "microsoft.teams" => "brand-teams",
+        "microsoft.onedrive" => "brand-onedrive",
+        "microsoft.onenote" => "brand-onenote",
+        "microsoft.sharepoint" => "brand-sharepoint",
+        "microsoft.todo" => "brand-todo",
+        "spotify.playlists" => "brand-spotify",
         _ => "link",
+    }
+}
+fn provider_icon(id: &str) -> &'static str {
+    match id {
+        "google" => "brand-google",
+        "microsoft" => "brand-microsoft",
+        "spotify" => "brand-spotify",
+        _ => "globe",
     }
 }
 fn provider_name(id: &str) -> &'static str {
@@ -583,7 +600,7 @@ impl Session {
             t.expires > Instant::now() && w.grants.iter().any(|g| g.id == *id && !g.reconnect)
         });
         if self.picker.as_ref().is_some_and(|x| {
-            x.created.elapsed() > Duration::from_secs(300) || x.baseline != w.previous
+            x.created.elapsed() > Duration::from_secs(1800) || x.baseline != w.previous
         }) {
             self.picker = None;
         }
@@ -608,40 +625,49 @@ impl Session {
             }
             Cancel => self.picker = None,
             Consent(id, expected) => {
-                let d = adapter(id)?.spec();
-                let p = provider(d.provider)?;
-                p.registration()?;
-                let section = format!("Connect {}", d.title);
-                let who = provider_name(p.id);
-                return Ok(vec![
-                    row(
-                        &format!("Continue with {who}"),
-                        &format!(
-                            "Opens your browser to sign in. Read-only. {} After you approve, come back here to choose what to show.",
-                            d.permission
-                        ),
-                        "Continue in browser",
-                        Connect(id, expected),
-                    )
-                    .in_group(&section)
-                    .with_icon("globe"),
-                    row(
-                        "What AeroCast can see",
-                        &permission_summary(&[p.baseline, d.scopes].concat()),
-                        "Back",
-                        Cancel,
-                    )
-                    .in_group(&section)
-                    .with_icon("info"),
-                    row(
-                        "Cancel",
-                        "Nothing is connected until you finish sign-in.",
-                        "Cancel",
-                        Cancel,
-                    )
-                    .in_group(&section)
-                    .with_icon("log-out"),
-                ]);
+                // If OAuth already succeeded for this feature and no selection was
+                // saved yet, jump straight back to its checklist instead of
+                // forcing another browser sign-in.
+                if expected.is_none()
+                    && self.picker.as_ref().is_some_and(|p| p.grant.feature == id)
+                {
+                    // Fall through to the picker renderer below.
+                } else {
+                    let d = adapter(id)?.spec();
+                    let p = provider(d.provider)?;
+                    p.registration()?;
+                    let section = format!("Connect {}", d.title);
+                    let who = provider_name(p.id);
+                    return Ok(vec![
+                        row(
+                            &format!("Continue with {who}"),
+                            &format!(
+                                "Opens your browser to sign in. Read-only. {} After you approve, AeroCast will open so you can choose what to show.",
+                                d.permission
+                            ),
+                            "Continue in browser",
+                            Connect(id, expected),
+                        )
+                        .in_group(&section)
+                        .with_icon(provider_icon(p.id)),
+                        row(
+                            "What AeroCast can see",
+                            &permission_summary(&[p.baseline, d.scopes].concat()),
+                            "Back",
+                            Cancel,
+                        )
+                        .in_group(&section)
+                        .with_icon("info"),
+                        row(
+                            "Cancel",
+                            "Nothing is connected until you finish sign-in.",
+                            "Cancel",
+                            Cancel,
+                        )
+                        .in_group(&section)
+                        .with_icon("log-out"),
+                    ]);
+                }
             }
             Connect(id, expected) => {
                 self.picker = None;
@@ -913,7 +939,7 @@ impl Session {
                                     "Open",
                                     Manual(p.manual),
                                 )
-                                .with_icon("globe"),
+                                .with_icon(provider_icon(p.id)),
                             );
                             break;
                         }
@@ -1096,7 +1122,7 @@ impl Session {
                             Manual(p.manual),
                         )
                         .in_group(section)
-                        .with_icon("globe"),
+                        .with_icon(provider_icon(p.id)),
                     );
                 }
                 rows.push(

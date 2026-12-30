@@ -361,6 +361,7 @@ impl AssetSource for IconAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         Ok(ICONS
             .iter()
+            .chain(super::brand_icons::ASSETS.iter())
             .find(|(p, _)| *p == path)
             .map(|(_, bytes)| Cow::Borrowed(*bytes)))
     }
@@ -368,6 +369,7 @@ impl AssetSource for IconAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         Ok(ICONS
             .iter()
+            .chain(super::brand_icons::ASSETS.iter())
             .filter(|(p, _)| p.starts_with(path))
             .map(|(p, _)| SharedString::from(*p))
             .collect())
@@ -575,6 +577,9 @@ fn render_framed_icon(
             text_badge(label, badge_bg, m)
         }
         IconSpec::Symbol(s) => {
+            if let Some(brand) = super::brand_icons::render(s.trim(), m.box_size) {
+                return brand;
+            }
             let path = resolve_symbol(s).unwrap_or("icons/command.svg");
             svg_badge(path, badge_bg, m)
         }

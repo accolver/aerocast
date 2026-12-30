@@ -123,6 +123,14 @@ fn events_pin_the_window_and_respect_remaining_across_pages() {
 }
 
 #[test]
+fn omitted_items_field_treated_as_empty_page() {
+    let mut client = fixture(json!({}));
+    let page = GoogleCalendar.fetch(&mut client, "selected", bounds(), None).unwrap();
+    assert!(page.items.is_empty());
+    assert!(page.next.is_none());
+}
+
+#[test]
 fn empty_and_invalid_pages_are_distinct() {
     let mut client = fixture(json!({"items":[]}));
     let page = GoogleCalendar
@@ -130,7 +138,6 @@ fn empty_and_invalid_pages_are_distinct() {
         .unwrap();
     assert!(page.items.is_empty() && page.next.is_none());
     for value in [
-        json!({}),
         json!({"items":[],"nextPageToken":"https://evil.invalid"}),
         json!({"items":[{"status":"confirmed","start":{"date":"2026-02-30"},"end":{"date":"2026-03-03"}}]}),
         json!({"items":[{"status":"confirmed","start":{"date":"2026-01-01"},"end":{"dateTime":"2026-01-02T00:00:00Z"}}]}),

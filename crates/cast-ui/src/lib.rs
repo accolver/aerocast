@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 mod clipboard_preview;
+mod brand_icons;
 mod calculator;
 mod shortcut_recorder;
 mod form_pickers;

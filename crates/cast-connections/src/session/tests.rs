@@ -572,7 +572,7 @@ fn manage_lists_clean_connector_titles_without_add_account_prefix() {
     assert!(!rows[0].title.starts_with("Add account"));
     assert_eq!(rows[0].action, "Set up");
     assert_eq!(rows[0].group.as_deref(), Some("Available"));
-    assert_eq!(rows[0].icon, "message-square");
+    assert_eq!(rows[0].icon, "brand-gmail");
 }
 
 #[test]
@@ -705,4 +705,13 @@ fn unknown_scopes_never_render_raw() {
 fn stay_without_active_picker_fails_closed() {
     let (mut s, mut db, mut f) = (Session::default(), db(), Fake::default());
     assert!(matches!(run(&mut s, &mut db, &mut f, Stay), Err(Error::Cancelled)));
+}
+
+#[test]
+fn consent_reopens_pending_picker_instead_of_restarting_oauth() {
+    let (mut s, mut db, mut f) = (Session::default(), db(), Fake::default());
+    run(&mut s, &mut db, &mut f, Connect("google.gmail", None)).unwrap();
+    let reopened = run(&mut s, &mut db, &mut f, Consent("google.gmail", None)).unwrap();
+    assert!(reopened.iter().any(|r| r.title == "Inbox" && r.checked == Some(false)));
+    assert!(!reopened.iter().any(|r| r.title == "Continue with Google"));
 }
