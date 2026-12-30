@@ -3417,21 +3417,13 @@ impl Render for LauncherView {
                                     let mb_opt = self.mailbox.clone();
                                     let fid_opt = f.id.clone();
                                     let val_opt = opt_val.clone();
-                                    let chip_bg = if selected { theme.accent } else { theme.bg };
                                     row = row.child(
-                                        div()
+                                        focus::choice(&theme, selected, false, 5.)
                                             .id(SharedString::from(format!(
                                                 "form-dd-{idx}-{opt_i}"
                                             )))
                                             .px(px(8.0))
                                             .py(px(4.0))
-                                            .rounded(px(5.0))
-                                            .bg(rgb(chip_bg))
-                                            .text_xs()
-                                            .text_color(rgb(theme::readable(
-                                                if selected { 0xffffff } else { theme.text },
-                                                chip_bg,
-                                            )))
                                             .cursor_pointer()
                                             .on_mouse_down(
                                                 gpui::MouseButton::Left,
@@ -3487,24 +3479,16 @@ impl Render for LauncherView {
                                 let next_csv = next_tags.join(",");
                                 let mb_tag = self.mailbox.clone();
                                 let fid_tag = f.id.clone();
-                                let chip_bg = if selected { theme.accent } else { theme.bg };
                                 let chip_label = if selected {
                                     format!("✓ {opt_label}")
                                 } else {
                                     format!("+ {opt_label}")
                                 };
                                 row = row.child(
-                                    div()
+                                    focus::choice(&theme, selected, false, 999.)
                                         .id(SharedString::from(format!("form-tag-{idx}-{opt_i}")))
                                         .px(px(8.0))
                                         .py(px(4.0))
-                                        .rounded(px(999.0))
-                                        .bg(rgb(chip_bg))
-                                        .text_xs()
-                                        .text_color(rgb(theme::readable(
-                                            if selected { 0xffffff } else { theme.text },
-                                            chip_bg,
-                                        )))
                                         .cursor_pointer()
                                         .on_mouse_down(
                                             gpui::MouseButton::Left,
@@ -3850,31 +3834,18 @@ impl Render for LauncherView {
                                         if let Some((date, day_num)) = cell {
                                             let is_sel = selected_date == Some(*date);
                                             let is_today = *date == today;
-                                            let day_bg =
-                                                if is_sel { theme.accent } else { theme.bg };
-                                            let day_fg = theme::readable(
-                                                if is_sel { 0xffffff } else { theme.text },
-                                                day_bg,
-                                            );
                                             let day_str = form_pickers::format_date(*date);
                                             let day_fid = f.id.clone();
                                             week_row = week_row.child(
-                                                div()
+                                                focus::choice(&theme, is_sel, is_today, 5.)
                                                     .id(SharedString::from(format!(
                                                         "form-cal-d-{idx}-{week_i}-{col_i}"
                                                     )))
                                                     .flex_1()
                                                     .py(px(4.0))
-                                                    .rounded(px(5.0))
-                                                    .bg(rgb(day_bg))
-                                                    .when(is_today && !is_sel, |d| {
-                                                        d.border_1().border_color(rgb(theme.accent))
-                                                    })
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .text_xs()
-                                                    .text_color(rgb(day_fg))
                                                     .cursor_pointer()
                                                     .on_mouse_down(
                                                         gpui::MouseButton::Left,
