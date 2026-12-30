@@ -201,6 +201,19 @@ pub(super) fn desktop_time(
     label
 }
 
+fn desktop_row(row: &CatalogEntry) -> (String, String) {
+    let subtitle = row.subtitle.as_deref().unwrap_or_default();
+    let detail = subtitle
+        .strip_prefix(&row.category)
+        .unwrap_or(subtitle)
+        .trim_start_matches(" · ");
+    let mut title = desktop_text(&row.title);
+    if title.is_empty() {
+        title = "Untitled".into();
+    }
+    (title, desktop_text(detail))
+}
+
 /// A private instance keeps background refreshes from invalidating action IDs
 /// in an open Widget Previews list.
 pub struct DesktopWidgets(Widgets);
@@ -247,14 +260,7 @@ impl DesktopWidgets {
                     .iter()
                     .flatten()
                     .filter(|r| r.category == heading)
-                    .map(|row| {
-                        let subtitle = row.subtitle.as_deref().unwrap_or_default();
-                        let detail = subtitle
-                            .strip_prefix(heading)
-                            .unwrap_or(subtitle)
-                            .trim_start_matches(" · ");
-                        (row.title.clone(), detail.to_owned())
-                    })
+                    .map(desktop_row)
                     .collect();
                 let empty = match kind {
                     Kind::Today if snapshot.task_error.is_some() => "Check your Todoist connection",
@@ -722,6 +728,21 @@ mod tests {
             Some("In 10 min · 18:48–19:18 · Studio 2")
         );
         assert_eq!(rows[1].subtitle.as_deref(), Some("Mar 2 · 04:38–05:08"));
+    }
+
+    #[test]
+    fn desktop_task_and_media_rows_hide_links_in_both_fields() {
+        let title = "Planning https://zoom.us/j/123?pwd=secret";
+        let detail = "Team meet.google.com/abc-defg-hij";
+        let task = CatalogEntry {
+            title: title.into(),
+            category: Kind::Today.label().into(),
+            subtitle: Some(format!("{} · {detail}", Kind::Today.label())),
+            ..preview()
+        };
+        for row in [task, track_row(title.into(), detail)] {
+            assert_eq!(desktop_row(&row), ("Planning".into(), "Team".into()));
+        }
     }
 
     #[test]
