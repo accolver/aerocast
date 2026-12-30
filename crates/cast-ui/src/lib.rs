@@ -4153,6 +4153,7 @@ impl Render for LauncherView {
             None => div().flex_1(),
         };
 
+        let content = content.min_h_0().overflow_hidden();
         let footer = self.floating_controls(&theme, cx);
         let loading = matches!(
             self.snapshot.active_view,
@@ -4237,7 +4238,7 @@ impl Render for LauncherView {
                     )
                 },
             )
-            .child(content.min_h_0().overflow_hidden())
+            .child(content)
             .child(footer);
 
         if self.filter_menu_open
