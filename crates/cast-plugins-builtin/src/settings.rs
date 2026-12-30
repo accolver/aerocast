@@ -275,12 +275,26 @@ impl Appearance {
 
     fn rows(&self, query: &str) -> Vec<CatalogEntry> {
         let mut rows = Vec::new();
+        let custom = self.enabled && COLORS.iter().any(|k| self.prefs.contains_key(*k));
+        let follow = self.enabled && self.prefs.get("follow-system").is_some_and(|s| s == "on");
         let mut push =
             |field: &str, title: &str, hint: &str, current: String, actions: Vec<ActionNode>| {
                 if actions.is_empty() {
                     return;
                 }
                 let mut row = entry(title, hint, actions);
+                if matches!(field, "preset" | "light-theme" | "dark-theme") {
+                    // Enter applies the focused choice, not always the first one.
+                    row.actions[0].shortcut = None;
+                    let saved = match field {
+                        "preset" if follow || custom => None,
+                        "preset" => Some(self.preset),
+                        _ => Some(appearance::system_preset(&self.prefs, field == "light-theme")),
+                    };
+                    if let Some(preset) = saved {
+                        row.payload.insert("current-action".into(), format!("{field}:{}", preset.id));
+                    }
+                }
                 row.payload.insert("group".into(), "Appearance".into());
                 row.payload.insert("current".into(), current);
                 row.payload
@@ -288,8 +302,6 @@ impl Appearance {
                 rows.push(row);
             };
         let matches = |label: &str| query.split_whitespace().all(|q| label.contains(q));
-        let custom = self.enabled && COLORS.iter().any(|k| self.prefs.contains_key(*k));
-        let follow = self.enabled && self.prefs.get("follow-system").is_some_and(|s| s == "on");
         let mut presets = Vec::new();
         for p in PRESETS {
             let mode = if p.light { "Light" } else { "Dark" };
@@ -1246,6 +1258,30 @@ mod tests {
             .unwrap();
         assert_eq!(reset.actions[0].id.0, "reset-search-history");
         assert_ne!(reset.payload["setting"], toggle.payload["setting"]);
+    }
+
+    #[test]
+    fn theme_picker_reports_saved_ids_and_distinguishes_system_and_custom() {
+        let mut config = AeroCastConfig::default_for_profile(OsProfile::LinuxX11);
+        config.general.theme = "light".into();
+        let mut appearance = Appearance::new(&config);
+        appearance.enabled = true;
+        appearance.prefs.insert("dark-theme".into(), "nord".into());
+        let rows = appearance.rows("");
+        for (key, id) in [
+            ("theme.preset", "preset:light"),
+            ("theme.light-theme", "light-theme:light"),
+            ("theme.dark-theme", "dark-theme:nord"),
+        ] {
+            let row = rows.iter().find(|r| r.payload["setting"] == key).unwrap();
+            assert_eq!(row.payload["current-action"], id);
+            assert!(row.actions.iter().all(|a| a.shortcut.is_none()));
+        }
+        for key in ["follow-system", "background"] {
+            appearance.prefs.insert(key.into(), "on".into());
+            assert!(!appearance.rows("")[0].payload.contains_key("current-action"));
+            appearance.prefs.remove(key);
+        }
     }
 
     #[test]

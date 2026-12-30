@@ -28,6 +28,7 @@ mod clipboard_preview;
 mod brand_icons;
 mod calculator;
 mod shortcut_recorder;
+mod action_labels;
 mod form_pickers;
 #[path = "components/adaptive_grid.rs"]
 mod adaptive_grid;
@@ -4529,12 +4530,20 @@ fn render_action_panel(
     if let Some(recorder) = &ap.recorder {
         return shortcut_recorder::render(recorder, ap.revision, session_id, theme, mailbox);
     }
+    let themes = ap.theme_picker.is_some();
+    let width = if ap.target_item_id.is_none() {
+        540.
+    } else if themes {
+        420.
+    } else {
+        330.
+    };
     let mut col = div()
         .absolute()
         .occlude()
         .bottom(px(footer::HEIGHT))
         .right(px(9.0))
-        .w(px(if ap.target_item_id.is_none() { 540.0 } else { 330.0 }))
+        .w(px(width))
         .p(px(7.0))
         .rounded(px(18.0))
         .shadow_md()
@@ -4544,8 +4553,13 @@ fn render_action_panel(
         .flex()
         .flex_col()
         .gap(px(2.0));
+    let current = ap.theme_picker.as_ref().and_then(|picker| picker.current.as_ref());
     if ap.actions.is_empty() {
-        col = col.child(div().p(px(9.)).child("No matching actions"));
+        col = col.child(div().p(px(9.)).child(if themes {
+            "No matching themes"
+        } else {
+            "No matching actions"
+        }));
     }
 
     // Keep selection visible even for large, filtered system pickers.
@@ -4614,20 +4628,25 @@ fn render_action_panel(
                         })
                         .child(div().truncate().child(SharedString::from(act.title.clone()))),
                 )
-                .when_some(act.shortcut.clone(), |d, sc| {
-                    d.child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::readable(theme.muted, surface)))
-                            .child(SharedString::from(sc)),
-                    )
-                }),
+                .child(
+                    div().flex().items_center().gap(px(8.)).flex_shrink_0().text_xs()
+                        .text_color(rgb(theme::readable(theme.muted, surface)))
+                        .when(current == Some(&act.id), |d| {
+                            d.child(vector_icons::render_sidebar_icon(
+                                "check", 14., theme::readable(theme.accent, surface),
+                            )).child("Current")
+                        })
+                        .when_some(act.shortcut.as_deref(), |d, sc| {
+                            d.child(action_labels::shortcut(sc, cfg!(target_os = "macos")))
+                        })
+                        .when(themes && selected, |d| d.child("Apply ↵")),
+                ),
             format!("action-row-{i}"),
             rgb(surface).alpha(if selected { 1.0 } else { 0.0 }),
             hover,
         ));
     }
-    col.child(floating::search_line(&ap.filter_query, theme))
+    col.child(floating::search_line(&ap.filter_query, action_labels::placeholder(themes), theme))
         .when_some(shortcut_recorder::assign(ap, session_id, theme, mailbox), |col, button| col.child(button))
 }
 

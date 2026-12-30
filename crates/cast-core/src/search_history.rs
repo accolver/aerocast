@@ -216,6 +216,42 @@ mod tests {
     }
 
     #[test]
+    fn theme_picker_opens_and_reopens_on_saved_action() {
+        let mut state = launcher("");
+        state.push_search_view(PluginId::new("builtin.settings"), "Settings".into(), true);
+        let (ticket, _, _) = state.active_search().unwrap();
+        let mut theme = row("builtin.settings", "Theme", "preset:dark");
+        theme.actions.extend(row("builtin.settings", "Theme", "preset:light").actions);
+        theme.payload.insert("setting".into(), "theme.preset".into());
+        theme.payload.insert("current-action".into(), "preset:light".into());
+        assert!(state.finish_search(ticket, Ok(vec![theme])));
+        let toggle = |session_id, frame_id, _, _: &[ListItem]| UiIntent::ToggleActionPanel {
+            session_id, frame_id,
+        };
+        send(&mut state, toggle);
+        let panel = state.snapshot().action_panel.unwrap();
+        assert_eq!(panel.selected_index, Some(1));
+        assert!(matches!(panel.run_selected(ticket.session),
+            Some(UiIntent::ActionPanelRunSelected { action_id, .. }) if action_id.0 == "preset:light"));
+        send(&mut state, |session_id, _, _, _| UiIntent::ActionPanelMove { session_id, delta: -1 });
+        let moved = state.snapshot().action_panel.unwrap();
+        assert_eq!(moved.selected_index, Some(0));
+        let saved = Some(ActionId("preset:light".into()));
+        assert_eq!(moved.theme_picker.unwrap().current, saved);
+        for (query, expected) in [("zzz", None), ("", Some(1)), ("dark", Some(0))] {
+            send(&mut state, |session_id, _, _, _| UiIntent::ActionPanelQueryChanged {
+                session_id, query: query.into(),
+            });
+            let filtered = state.snapshot().action_panel.unwrap();
+            assert_eq!(filtered.selected_index, expected);
+            assert_eq!(filtered.theme_picker.unwrap().current, saved);
+        }
+        send(&mut state, |session_id, _, _, _| UiIntent::Escape { session_id });
+        send(&mut state, toggle);
+        assert_eq!(state.snapshot().action_panel.unwrap().selected_index, Some(1));
+    }
+
+    #[test]
     fn search_history_rejects_free_text_and_can_be_reset_in_settings() {
         let mut state = launcher("[search]\nsearch-history = true");
         for query in ["sfr", "safari secret", "https://example.com", "123456"] {

@@ -206,6 +206,7 @@ struct ViewFrame {
 
 #[derive(Debug, Clone)]
 struct ActionPanelState {
+    theme_picker: Option<cast_protocol::ThemePicker>,
     recorder: Option<cast_protocol::ShortcutRecorder>,
     revision: u64,
     system: HashMap<ActionId, cast_platform::system::SystemAction>,
@@ -214,6 +215,16 @@ struct ActionPanelState {
     filtered_actions: Vec<ActionNode>,
     selected_index: Option<usize>,
     target_item_id: Option<ItemId>,
+}
+
+fn initial_action_index(
+    actions: &[ActionNode],
+    picker: Option<&cast_protocol::ThemePicker>,
+) -> Option<usize> {
+    picker
+        .and_then(|p| p.current.as_ref())
+        .and_then(|id| actions.iter().position(|a| a.id == *id))
+        .or_else(|| (!actions.is_empty()).then_some(0))
 }
 
 #[derive(Debug, Clone)]
@@ -2679,14 +2690,18 @@ impl LauncherState {
                             *action_panel = None;
                         } else if !actions.is_empty() {
                             self.next_view_gen += 1;
+                            let theme_picker = frame.search.as_ref()
+                                .filter(|_| frame.owner_plugin.as_str() == "builtin.settings")
+                                .and_then(|search| search.theme_picker(frame.selected_index?));
                             *action_panel = Some(ActionPanelState {
+                                selected_index: initial_action_index(actions, theme_picker.as_ref()),
+                                theme_picker,
                                 recorder: None,
                                 revision: self.next_view_gen,
                                 system: HashMap::new(),
                                 filter_query: String::new(),
                                 filtered_actions: actions.to_vec(),
                                 all_actions: actions.to_vec(),
-                                selected_index: Some(0),
                                 target_item_id: target_id,
                             });
                             self.append_favorite_actions();
@@ -2716,11 +2731,9 @@ impl LauncherState {
                             })
                             .cloned()
                             .collect();
-                        ap.selected_index = if ap.filtered_actions.is_empty() {
-                            None
-                        } else {
-                            Some(0)
-                        };
+                        ap.selected_index = initial_action_index(
+                            &ap.filtered_actions, ap.theme_picker.as_ref(),
+                        );
                     }
                 }
             }
@@ -3871,6 +3884,7 @@ impl LauncherState {
                         })
                         .collect(),
                     action_panel: action_panel.as_ref().map(|ap| ActionPanelModel {
+                        theme_picker: ap.theme_picker.clone(),
                         recorder: ap.recorder.clone(),
                         revision: ap.revision,
                         filter_query: ap.filter_query.clone(),

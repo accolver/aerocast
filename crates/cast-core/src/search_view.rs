@@ -14,6 +14,18 @@ pub(super) struct Search {
 }
 
 impl Search {
+    pub(super) fn theme_picker(&self, index: usize) -> Option<cast_protocol::ThemePicker> {
+        let payload = self.payloads.get(index)?;
+        match payload.get("setting")?.as_str() {
+            "theme.preset" | "theme.light-theme" | "theme.dark-theme" => {
+                Some(cast_protocol::ThemePicker {
+                    current: payload.get("current-action").cloned().map(ActionId),
+                })
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn selected_setting(&self, index: usize) -> Option<&str> {
         let payload = self.payloads.get(index)?;
         payload

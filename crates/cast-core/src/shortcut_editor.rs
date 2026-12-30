@@ -72,6 +72,7 @@ impl LauncherState {
         };
         self.next_view_gen += 1;
         *action_panel = Some(ActionPanelState {
+            theme_picker: None,
             revision: self.next_view_gen,
             recorder: Some(ShortcutRecorder {
                 current: if key == LAUNCHER {

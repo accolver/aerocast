@@ -289,12 +289,20 @@ pub struct ActionNode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionPanelModel {
     #[serde(default)]
+    pub theme_picker: Option<ThemePicker>,
+    #[serde(default)]
     pub recorder: Option<ShortcutRecorder>,
     pub revision: u64,
     pub filter_query: String,
     pub actions: Vec<ActionNode>,
     pub selected_index: Option<usize>,
     pub target_item_id: Option<ItemId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThemePicker {
+    /// System and custom palettes have no matching fixed preset.
+    pub current: Option<ActionId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -89,7 +89,10 @@ pub(super) fn assign(
             .py(px(6.))
             .rounded(px(7.))
             .text_sm()
-            .text_color(rgb(theme::readable(theme.accent, theme.panel)))
+            .text_color(rgb(theme::readable(
+                if panel.theme_picker.is_some() { theme.muted } else { theme.accent },
+                theme.panel,
+            )))
             .cursor_pointer()
             .hover(move |d| d.bg(hover))
             .on_mouse_down(gpui::MouseButton::Left, move |_, _, _| {

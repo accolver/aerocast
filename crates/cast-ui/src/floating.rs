@@ -57,7 +57,7 @@ fn pill_surface(t: &Theme) -> Div {
         .text_color(rgb(theme::readable(t.text, t.panel)))
 }
 
-pub(super) fn search_line(query: &str, t: &Theme) -> Div {
+pub(super) fn search_line(query: &str, placeholder: &str, t: &Theme) -> Div {
     div()
         .border_t_1()
         .border_color(rgb(t.border))
@@ -66,7 +66,7 @@ pub(super) fn search_line(query: &str, t: &Theme) -> Div {
         .truncate()
         .child(render_editable_text(
             query,
-            "Search for actions…",
+            placeholder,
             true,
             true,
             rgb(theme::readable(t.text, t.panel)),
@@ -409,7 +409,11 @@ impl LauncherView {
             pill = pill.child(hover_button(
                 button("actions-button")
                     .text_color(rgb(theme::readable(t.muted, t.panel)))
-                    .child("Actions")
+                    .child(if self.snapshot.action_panel.as_ref().is_some_and(|p| p.theme_picker.is_some()) {
+                        "Themes"
+                    } else {
+                        "Actions"
+                    })
                     .child(keycap(modifier, t))
                     .when(
                         !cfg!(target_os = "macos") && navigation::vim(self.mailbox.navigation_mode()),
@@ -485,7 +489,7 @@ impl LauncherView {
                 pop = pop.child(div().p(px(9.)).child("No matching actions"));
             }
             layer = layer.child(motion::menu_open(
-                pop.child(search_line(&menu.query, t)),
+                pop.child(search_line(&menu.query, action_labels::placeholder(false), t)),
                 "launcher-menu-entrance",
             ));
         }
