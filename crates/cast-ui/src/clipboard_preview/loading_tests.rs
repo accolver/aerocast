@@ -110,8 +110,69 @@ fn cold_file_is_read_only_by_worker_and_invalid_results_are_cached() {
     std::fs::remove_file(path).unwrap();
 }
 
+static POOL_TEST: Mutex<()> = Mutex::new(());
+
+#[test]
+fn exhausted_pool_stops_waiting_and_clipboard_images_still_load() {
+    let _guard = POOL_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let _slots = [FileSlot::reserve().unwrap(), FileSlot::reserve().unwrap()];
+    let mut cache = PreviewImageCache::default();
+    assert!(cache.request("/local/photo.png"));
+    let mut load = FileLoad::Waiting(cache.take_job().unwrap());
+    assert!(matches!(load.poll(Duration::ZERO, false), FileStep::Wait));
+    assert!(matches!(
+        load.poll(Duration::from_millis(500), false),
+        FileStep::Fallback
+    ));
+    cache.fallback();
+    assert!(matches!(cache.file, Some(ClipboardPreviewKind::PlainText)));
+    assert!(!cache.request("/local/photo.png"));
+    assert!(cache.take_job().is_none());
+    cache.clear(|_| unreachable!());
+    assert!(cache.request(&format!("\0PNG 1×1\nP:{PNG}")));
+    let result = cache.take_job().unwrap().load(|_| unreachable!());
+    assert!(cache.finish(result));
+    assert!(cache.image.is_some());
+}
+
+#[test]
+fn stalled_read_stops_waiting_even_after_metadata_arrives() {
+    let mut cache = PreviewImageCache::default();
+    assert!(cache.request("/mounted/slow.png"));
+    let job = cache.take_job().unwrap();
+    let file = ClipboardPreviewKind::File {
+        name: "slow.png".into(),
+        size_bytes: 512,
+        is_dir: false,
+        is_image_file: true,
+        path: "/mounted/slow.png".into(),
+    };
+    assert!(cache.finish(PreviewResult {
+        generation: job.generation,
+        file: Some(file.clone()),
+        image: None,
+    }));
+    let (_blocked, receiver) = mpsc::channel();
+    let mut load = FileLoad::Reading(receiver);
+    assert!(matches!(load.poll(Duration::ZERO, true), FileStep::Wait));
+    assert!(matches!(
+        load.poll(Duration::from_secs(3), true),
+        FileStep::Fallback
+    ));
+    cache.fallback();
+    assert!(job.current.upgrade().is_none());
+    assert!(!cache.finish(PreviewResult {
+        generation: job.generation,
+        file: None,
+        image: None,
+    }));
+    assert_eq!(cache.file, Some(file));
+    assert!(!cache.request("/mounted/slow.png"));
+}
+
 #[test]
 fn stalled_loader_does_not_block_new_preview_after_purge() {
+    let _guard = POOL_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let path = std::env::temp_dir().join(format!("stalled-{}.png", std::process::id()));
     std::fs::write(&path, STANDARD.decode(PNG).unwrap()).unwrap();
     let mut cache = PreviewImageCache::default();

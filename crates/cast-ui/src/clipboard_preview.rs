@@ -65,6 +65,7 @@ pub(super) fn same_selection(a: &UiSnapshot, b: &UiSnapshot) -> bool {
         && selection(a).is_some_and(|key| Some(key) == selection(b))
 }
 
+#[derive(Default)]
 struct PreviewJob {
     generation: u64,
     value: Zeroizing<String>,
@@ -133,10 +134,10 @@ impl FileSlot {
         let _ = std::thread::Builder::new()
             .name("clipboard-preview".into())
             .spawn(move || {
-                let _slot = self;
                 let result = job.load(|metadata| {
                     let _ = send.send(metadata);
                 });
+                drop(self);
                 let _ = send.send(result);
             });
         receive
@@ -146,6 +147,50 @@ impl FileSlot {
 impl Drop for FileSlot {
     fn drop(&mut self) {
         FILE_LOADERS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+enum FileLoad {
+    Waiting(PreviewJob),
+    Reading(mpsc::Receiver<PreviewResult>),
+}
+
+enum FileStep {
+    Wait,
+    Publish(PreviewResult),
+    Fallback,
+    Done,
+}
+
+impl FileLoad {
+    fn deadline(&self) -> Duration {
+        match self {
+            Self::Waiting(_) => Duration::from_millis(250),
+            Self::Reading(_) => Duration::from_secs(2),
+        }
+    }
+
+    fn poll(&mut self, elapsed: Duration, received: bool) -> FileStep {
+        let expired = elapsed >= self.deadline();
+        if let Self::Waiting(job) = self {
+            if expired {
+                return FileStep::Fallback;
+            }
+            let Some(slot) = FileSlot::reserve() else {
+                return FileStep::Wait;
+            };
+            *self = Self::Reading(slot.start(std::mem::take(job)));
+        }
+        let Self::Reading(receiver) = self else {
+            unreachable!()
+        };
+        match receiver.try_recv() {
+            Ok(result) => FileStep::Publish(result),
+            Err(mpsc::TryRecvError::Empty) if expired => FileStep::Fallback,
+            Err(mpsc::TryRecvError::Empty) => FileStep::Wait,
+            Err(mpsc::TryRecvError::Disconnected) if received => FileStep::Done,
+            Err(mpsc::TryRecvError::Disconnected) => FileStep::Fallback,
+        }
     }
 }
 
@@ -206,6 +251,16 @@ impl PreviewImageCache {
         true
     }
 
+    fn fallback(&mut self) {
+        // Invalidate any late output and cancel the worker between syscalls.
+        // Keep this selection cached so repaints don't restart timed-out I/O.
+        self.generation = self.generation.wrapping_add(1);
+        self.current = Some(Arc::new(()));
+        if matches!(self.file, Some(ClipboardPreviewKind::PendingFile)) {
+            self.file = Some(ClipboardPreviewKind::PlainText);
+        }
+    }
+
     fn schedule(&mut self, value: &str, cx: &mut Context<LauncherView>) {
         if !self.request(value) {
             return;
@@ -226,56 +281,53 @@ impl PreviewImageCache {
             }) else {
                 return;
             };
-            let publish = |result: PreviewResult, cx: &mut AsyncApp| {
+            let generation = job.generation;
+            let publish = |result: Option<PreviewResult>, cx: &mut AsyncApp| {
                 let _ = this.update(cx, |view, cx| {
                     let cache = &mut view.preview_image;
-                    if cache.generation != result.generation {
+                    if cache.generation != generation {
                         return;
                     }
                     let latest = view.mailbox.latest.lock().expect("mailbox lock");
                     if !same_selection(&view.snapshot, &latest.snapshot) {
                         cache.current = None;
-                    } else if cache.finish(result) {
+                    } else if let Some(result) = result {
+                        if cache.finish(result) {
+                            cx.notify();
+                        }
+                    } else {
+                        cache.fallback();
                         cx.notify();
                     }
                 });
             };
             if job.value.starts_with("\0PNG ") {
                 let result = cx.background_spawn(async move { job.load(|_| {}) }).await;
-                publish(result, cx);
+                publish(Some(result), cx);
                 return;
             }
             let current = job.current.clone();
-            let generation = job.generation;
-            let receiver = loop {
-                if current.strong_count() == 0 {
-                    return;
-                }
-                if let Some(slot) = FileSlot::reserve() {
-                    break slot.start(job);
-                }
-                cx.background_executor()
-                    .timer(Duration::from_millis(100))
-                    .await;
-            };
+            let mut load = FileLoad::Waiting(job);
+            let started = Instant::now();
             let mut delay = 8;
             let mut received = false;
             while current.strong_count() != 0 {
-                match receiver.try_recv() {
-                    Ok(result) => {
-                        publish(result, cx);
+                match load.poll(started.elapsed(), received) {
+                    FileStep::Publish(result) => {
+                        publish(Some(result), cx);
                         received = true;
                         delay = 8;
                     }
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        if !received {
-                            // The OS may have refused to start the loader.
-                            publish(PreviewResult { generation, file: None, image: None }, cx);
-                        }
+                    FileStep::Done => break,
+                    FileStep::Fallback => {
+                        publish(None, cx);
                         break;
                     }
-                    Err(mpsc::TryRecvError::Empty) => {
-                        cx.background_executor().timer(Duration::from_millis(delay)).await;
+                    FileStep::Wait => {
+                        let remaining = load.deadline().saturating_sub(started.elapsed());
+                        cx.background_executor()
+                            .timer(Duration::from_millis(delay).min(remaining))
+                            .await;
                         delay = (delay * 2).min(250);
                     }
                 }
