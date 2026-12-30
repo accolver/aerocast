@@ -1886,8 +1886,9 @@ impl LauncherState {
                 if frame_id != frame.frame_id {
                     // Preserve type-ahead across opening a search command, but
                     // never transfer a selection/replacement to another frame.
-                    if typed && frame.search.is_some() && action_panel.is_none()
-                        && stack.first().is_some_and(|f| f.frame_id == frame_id)
+                    if typed && panel_revision.is_none() && frame.search.is_some() && action_panel.is_none()
+                        && stack.first().is_some_and(|f| f.frame_id == frame_id
+                            && matches!(&f.kind, FrameKind::RootSearch { query, .. } if *query == expected))
                         && let Some(insert) = query.strip_prefix(&expected)
                     {
                         return self.handle_intent(UiIntent::EditQuery {

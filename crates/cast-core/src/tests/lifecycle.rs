@@ -444,6 +444,20 @@ fn hotkey_keeps_live_todoist_form_and_resumes_only_its_own_draft() {
 }
 
 #[test]
+fn native_editor_only_transfers_typing_from_the_matching_root_query() {
+    for (revision, expected, result) in [(Some(9), "", ""), (None, "stale", ""), (None, "", "x")] {
+        let mut state = launcher();
+        let (root, _) = state.active_root_query().unwrap();
+        state.push_search_view(PluginId::new("builtin.scripts"), "Search".into(), true);
+        state.handle_intent(UiIntent::ReplaceQuery {
+            session_id: root.session, frame_id: root.frame, panel_revision: revision,
+            serial: 1, expected: expected.into(), query: format!("{expected}x"), typed: true,
+        }, NOW, WALL);
+        assert_eq!(state.active_search().unwrap().2, result);
+    }
+}
+
+#[test]
 fn native_editor_scopes_panel_edits_to_the_opening_revision() {
     let mut state = launcher();
     state.push_detail(PluginId::new("builtin.scripts"), "Result".into(), "content".into(), vec![]);

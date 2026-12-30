@@ -42,6 +42,41 @@ impl Drop for Buffer {
 }
 
 impl Buffer {
+    fn boundary_after(&self, pos: usize) -> usize {
+        if pos >= self.text.len() {
+            return self.text.len();
+        }
+        self.text
+            .grapheme_indices(true)
+            .find(|(i, _)| *i >= pos)
+            .map_or(self.text.len(), |(i, _)| i)
+    }
+
+    fn native_range(&self, range: Range<usize>) -> Range<usize> {
+        let r = bytes(&self.text, range);
+        if self.marked.is_some() {
+            return r;
+        }
+        let end = self.boundary_after(r.end);
+        let start = if r.is_empty() {
+            end
+        } else {
+            self.text
+                .grapheme_indices(true)
+                .rev()
+                .find(|(i, _)| *i <= r.start)
+                .map_or(0, |(i, _)| i)
+        };
+        start..end
+    }
+
+    fn normalize(&mut self) {
+        if self.marked.is_none() {
+            self.head = self.boundary_after(self.head);
+            self.anchor = self.boundary_after(self.anchor);
+        }
+    }
+
     fn selection(&self) -> Range<usize> {
         self.head.min(self.anchor)..self.head.max(self.anchor)
     }
@@ -70,7 +105,13 @@ impl Buffer {
             return;
         }
         let target = range
-            .map(|r| bytes(&self.text, r))
+            .map(|r| {
+                if mark {
+                    bytes(&self.text, r)
+                } else {
+                    self.native_range(r)
+                }
+            })
             .or_else(|| self.marked.clone())
             .unwrap_or_else(|| self.selection());
         let start = target.start;
@@ -82,6 +123,7 @@ impl Buffer {
             self.anchor = anchor;
             self.head = head;
             self.marked = None;
+            self.normalize();
             return;
         }
         if mark && self.marked.as_ref() != Some(&target) {
@@ -115,6 +157,7 @@ impl Buffer {
             self.anchor = start + r.start;
             self.head = start + r.end;
         }
+        self.normalize();
     }
 
     fn step(&mut self, forward: bool, word: bool, extend: bool) {
@@ -247,6 +290,15 @@ pub(super) struct Editor {
     pub(super) results: bool,
     scroll: Pixels,
     focused_field: Option<(FrameId, usize)>,
+    suspended: Option<Suspended>,
+}
+
+struct Suspended {
+    target: Target,
+    text: Zeroizing<String>,
+    anchor: usize,
+    head: usize,
+    results: bool,
 }
 
 impl Editor {
@@ -256,6 +308,36 @@ impl Editor {
         } else {
             (query.len(), query.len())
         }
+    }
+
+    // Routing is based on the latest published target, not the last paint.
+    // Never route a key from a hidden or replaced session into another one.
+    fn prepare_input(
+        &mut self,
+        mailbox: &UiMailbox,
+        painted: &UiSnapshot,
+        menu: Option<&floating::Menu>,
+    ) -> Option<(UiSnapshot, u64, Option<u64>)> {
+        let state = mailbox.latest.lock().expect("mailbox lock");
+        let latest = &state.snapshot;
+        if !state.purged
+            && painted.visible
+            && painted.session_id == latest.session_id
+            && painted.lock_epoch == latest.lock_epoch
+        {
+            let input = target(latest, menu);
+            let changed =
+                input.as_ref().map(|(t, _)| t) != target(painted, menu).as_ref().map(|(t, _)| t);
+            self.sync(input, latest.edit_ack);
+            // Advance the painted identity too: a blink or selection redraw
+            // must not rebind the editor to the previous frame.
+            if changed && latest.visible {
+                return Some((latest.clone(), state.confetti_seq, state.confetti_epoch));
+            }
+        } else {
+            self.sync(None, painted.edit_ack);
+        }
+        None
     }
 
     fn sync(&mut self, input: Option<(Target, &str)>, ack: u64) {
@@ -277,6 +359,29 @@ impl Editor {
                 return;
             }
         }
+        let overlay = matches!(target.field, Field::Menu | Field::Panel(_));
+        let mut suspended = self.suspended.take().filter(|s| {
+            s.target.session == target.session
+                && s.target.frame == target.frame
+                && s.target.epoch == target.epoch
+        });
+        if overlay
+            && let Some(old) = self.target.as_ref()
+            && old.session == target.session
+            && old.frame == target.frame
+            && old.epoch == target.epoch
+            && !matches!(old.field, Field::Panel(_) | Field::Menu)
+            && self.buffer.marked.is_none()
+            && !self.password()
+        {
+            suspended = Some(Suspended {
+                target: old.clone(),
+                text: self.committed.clone(),
+                anchor: self.buffer.anchor,
+                head: self.buffer.head,
+                results: self.results,
+            });
+        }
         let multiline = matches!(
             target.field,
             Field::Form {
@@ -294,6 +399,16 @@ impl Editor {
         self.buffer.multiline = multiline;
         self.buffer.text.push_str(text);
         self.buffer.jump(text.len(), false);
+        if overlay {
+            self.suspended = suspended;
+        } else if let Some(saved) = suspended
+            && self.target.as_ref() == Some(&saved.target)
+            && *saved.text == text
+        {
+            self.buffer.anchor = saved.anchor;
+            self.buffer.head = saved.head;
+            self.results = saved.results;
+        }
     }
 
     fn password(&self) -> bool {
@@ -305,6 +420,32 @@ impl Editor {
 }
 
 impl LauncherView {
+    /// Register once on the launcher, including while focus is on a picker.
+    /// The next Tab can move into an input before GPUI repaints the field.
+    pub(super) fn input_surface(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let view = cx.entity();
+        gpui::canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                let handle = view.read(cx).focus_handle.clone();
+                window.handle_input(&handle, gpui::ElementInputHandler::new(bounds, view), cx);
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full()
+    }
+
+    pub(super) fn prepare_dispatch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((snapshot, seq, epoch)) =
+            self.editor
+                .prepare_input(&self.mailbox, &self.snapshot, self.app_menu.as_ref())
+        {
+            self.apply_snapshot(snapshot, window, seq, epoch);
+            cx.notify();
+        }
+    }
+
     pub(super) fn sync_editor(&mut self) {
         self.mailbox.sync_form_input(&mut self.snapshot);
         self.editor.sync(
@@ -400,7 +541,6 @@ impl LauncherView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.sync_editor();
         if !self.current_input() {
             return false;
         }
@@ -506,6 +646,14 @@ fn line_range(text: &str, pos: usize) -> Range<usize> {
 }
 
 impl EntityInputHandler for LauncherView {
+    fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
+        let state = self.mailbox.latest.lock().expect("mailbox lock");
+        !state.purged
+            && state.snapshot.session_id == self.snapshot.session_id
+            && state.snapshot.lock_epoch == self.snapshot.lock_epoch
+            && target(&state.snapshot, self.app_menu.as_ref()).is_some()
+    }
+
     fn text_for_range(
         &mut self,
         range: Range<usize>,
@@ -547,7 +695,7 @@ impl EntityInputHandler for LauncherView {
             return;
         }
         let b = &mut self.editor.buffer;
-        let r = bytes(&b.text, range);
+        let r = b.native_range(range);
         b.anchor = r.start;
         b.head = r.end;
         self.reset_cursor();
@@ -564,6 +712,7 @@ impl EntityInputHandler for LauncherView {
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.current_input() && self.editor.buffer.marked.take().is_some() {
             self.editor.buffer.before_mark = None;
+            self.editor.buffer.normalize();
             self.edited(false, window, cx);
         }
     }
@@ -574,6 +723,9 @@ impl EntityInputHandler for LauncherView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if range.is_none() && self.editor.buffer.marked.is_none() {
+            self.prepare_dispatch(window, cx);
+        }
         if !self.current_input() {
             return;
         }
@@ -589,6 +741,9 @@ impl EntityInputHandler for LauncherView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if range.is_none() && self.editor.buffer.marked.is_none() {
+            self.prepare_dispatch(window, cx);
+        }
         if !self.current_input() {
             return;
         }
@@ -596,6 +751,9 @@ impl EntityInputHandler for LauncherView {
         self.edited(false, window, cx);
     }
     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.buffer.marked.is_none() {
+            self.prepare_dispatch(window, cx);
+        }
         if self.current_input()
             && let Some(text) = item.text()
         {
@@ -703,8 +861,8 @@ fn scroll_x(width: Pixels, caret: Pixels, content: Pixels, previous: Pixels) -> 
         .max(caret - visible)
 }
 
-/// Email addresses wrap as whole comma-delimited tokens. A single oversized
-/// token still scrolls horizontally, just like a long URL.
+/// Prefer whole addresses/words. Split a token only if it exceeds an entire
+/// row, at the last measured grapheme boundary that fits.
 fn ranges(
     text: &str,
     addresses: bool,
@@ -715,20 +873,133 @@ fn ranges(
     let mut start = 0;
     for line in text.split('\n') {
         let end = start + line.len();
-        if addresses {
-            let mut next = start;
-            for token in line.split_inclusive(',') {
-                if next > start && measure(&text[start..next + token.len()]) > width {
-                    rows.push(start..next);
-                    start = next;
-                }
-                next += token.len();
+        let mut next = start;
+        for token in line.split_inclusive(|c: char| {
+            if addresses {
+                c == ','
+            } else {
+                c.is_whitespace()
             }
+        }) {
+            let token_end = next + token.len();
+            if next > start && measure(&text[start..token_end]) > width {
+                rows.push(start..next);
+                start = next;
+            }
+            if start == next && measure(token) > width {
+                let mut ends: Vec<_> = token
+                    .grapheme_indices(true)
+                    .map(|(i, g)| next + i + g.len())
+                    .collect();
+                let mut remaining = ends.as_mut_slice();
+                while !remaining.is_empty() {
+                    // Bound the amount of text shaped per probe for large pastes.
+                    let mut n = 16.min(remaining.len());
+                    while n < remaining.len() && measure(&text[start..remaining[n - 1]]) <= width {
+                        n = (n * 2).min(remaining.len());
+                    }
+                    let fit = remaining[..n]
+                        .partition_point(|end| measure(&text[start..*end]) <= width)
+                        .max(1);
+                    if fit == remaining.len() {
+                        break;
+                    }
+                    let split = remaining[fit - 1];
+                    rows.push(start..split);
+                    start = split;
+                    remaining = &mut remaining[fit..];
+                }
+            }
+            next = token_end;
         }
         rows.push(start..end);
         start = end + 1;
     }
     rows
+}
+
+// Let the form grow with its content up to a bounded viewport. Measurement
+// and paint use the same font, available width, and break algorithm.
+struct WrappedHeight {
+    text: String,
+    addresses: bool,
+    line_height: f32,
+}
+
+impl gpui::Element for WrappedHeight {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        _: &mut App,
+    ) -> (gpui::LayoutId, ()) {
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::relative(1.).into();
+        let text = std::mem::take(&mut self.text);
+        let addresses = self.addresses;
+        let font = window.text_style();
+        let font_size = font.font_size.to_pixels(window.rem_size());
+        let height = px(self.line_height).max(font_size * 1.25);
+        let id = window.request_measured_layout(style, move |known, available, window, _| {
+            let width = known.width.unwrap_or_else(|| match available.width {
+                gpui::AvailableSpace::Definite(width) => width,
+                _ => px(0.),
+            });
+            let min = if addresses { 1 } else { 2 };
+            let count = if width <= px(3.) {
+                min
+            } else {
+                ranges(&text, addresses, width - px(3.), |s| {
+                    let run = gpui::TextRun {
+                        len: s.len(),
+                        font: font.font(),
+                        color: font.color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    window
+                        .text_system()
+                        .shape_line(s.to_owned().into(), font_size, &[run], None)
+                        .width
+                })
+                .len()
+                .clamp(min, 6)
+            };
+            size(width, height * count as f32)
+        });
+        (id, ())
+    }
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
 }
 
 impl LauncherView {
@@ -777,11 +1048,12 @@ impl LauncherView {
         let layout = std::rc::Rc::new(std::cell::RefCell::new(None::<std::rc::Rc<Layout>>));
         let cached = layout.clone();
         let line_height = height + 4.;
-        let rows = if multiline || (addresses && s.contains(',')) {
-            2
-        } else {
-            1
-        };
+        let wrap = multiline || addresses;
+        let measured = wrap.then(|| WrappedHeight {
+            text: display.clone(),
+            addresses,
+            line_height,
+        });
         let canvas = gpui::canvas(
             |_, _, _| (),
             move |bounds, _, window, cx| {
@@ -801,7 +1073,17 @@ impl LauncherView {
                         .shape_line(text.to_owned().into(), font_size, &[run], None)
                 };
                 let width = bounds.size.width;
-                let spans = ranges(&display, addresses, width, |t| shape(t).width);
+                let line_height = if wrap {
+                    line_height.max(f32::from(font_size) * 1.25)
+                } else {
+                    line_height
+                };
+                let rows = ((f32::from(bounds.size.height) / line_height).round() as usize).max(1);
+                let spans = if wrap {
+                    ranges(&display, addresses, width - px(3.), |t| shape(t).width)
+                } else {
+                    std::iter::once(0..display.len()).collect()
+                };
                 let current = spans.partition_point(|r| r.start <= head).saturating_sub(1);
                 let first = (current + 1).saturating_sub(rows);
                 let mut scroll = px(0.);
@@ -838,12 +1120,6 @@ impl LauncherView {
                 });
                 *cached.borrow_mut() = Some(layout.clone());
                 if active {
-                    let handle = view.read(cx).focus_handle.clone();
-                    window.handle_input(
-                        &handle,
-                        gpui::ElementInputHandler::new(bounds, view.clone()),
-                        cx,
-                    );
                     view.update(cx, |v, _| {
                         v.editor.layout = Some(layout.clone());
                         v.editor.scroll = scroll;
@@ -890,8 +1166,11 @@ impl LauncherView {
             },
         )
         .w_full()
-        .h(px(line_height * rows as f32));
+        .when(wrap, |c| c.absolute().inset_0().h_full())
+        .when(!wrap, |c| c.h(px(line_height)));
         div()
+            .relative()
+            .when_some(measured, |d, m| d.child(m))
             .w_full()
             .min_w_0()
             .overflow_hidden()
@@ -966,6 +1245,155 @@ impl LauncherView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn committed_joiner_and_native_replacement_respect_graphemes() {
+        let mut b = Buffer::default();
+        b.replace("👩👩");
+        b.step(false, false, false);
+        b.replace("\u{200d}");
+        b.delete(false, false);
+        assert_eq!(b.text, "");
+        b.replace("e\u{301}x");
+        b.insert(Some(1..2), "é", false, None);
+        assert_eq!(b.text, "éx");
+    }
+
+    #[test]
+    fn panel_roundtrip_restores_only_the_same_underlying_selection() {
+        let root = Target {
+            session: cast_protocol::SessionId(1),
+            frame: FrameId(2),
+            epoch: 1,
+            field: Field::Search,
+        };
+        for (field, epoch, value, expected) in [
+            (Field::Menu, 1, "ab", "axb"),
+            (Field::Panel(1), 1, "ab", "axb"),
+            (Field::Panel(1), 2, "ab", "abx"),
+            (Field::Menu, 1, "cd", "cdx"),
+        ] {
+            let mut e = Editor::default();
+            e.sync(Some((root.clone(), "ab")), 0);
+            e.buffer.step(false, false, false);
+            e.sync(
+                Some((
+                    Target {
+                        field,
+                        ..root.clone()
+                    },
+                    "",
+                )),
+                0,
+            );
+            e.sync(
+                Some((
+                    Target {
+                        epoch,
+                        ..root.clone()
+                    },
+                    value,
+                )),
+                0,
+            );
+            e.buffer.replace("x");
+            assert_eq!(e.buffer.text, expected);
+        }
+    }
+
+    #[test]
+    fn native_dispatch_uses_latest_field_or_search_before_repaint() {
+        use cast_protocol::{FormField, SessionId, ViewGen};
+        let mut painted = UiSnapshot::hidden(1);
+        painted.visible = true;
+        painted.session_id = Some(SessionId(1));
+        let field = |id: &str, kind| FormField {
+            id: id.into(),
+            kind,
+            label: String::new(),
+            placeholder: String::new(),
+            value: String::new(),
+            required: false,
+        };
+        painted.active_view = Some(ViewNode::Form {
+            frame_id: FrameId(1),
+            view_gen: ViewGen(1),
+            title: String::new(),
+            submit_label: String::new(),
+            fields: vec![
+                field("date", FormFieldKind::DatePicker),
+                field("name", FormFieldKind::Text),
+            ],
+            focused_index: 0,
+            validation_errors: Default::default(),
+        });
+        let mailbox = UiMailbox::new(painted.clone(), |_| {});
+        let mut e = Editor::default();
+        assert!(e.prepare_input(&mailbox, &painted, None).is_none());
+        assert!(e.target.is_none());
+        mailbox.emit(UiIntent::FormMoveFocus {
+            session_id: SessionId(1),
+            frame_id: FrameId(1),
+            delta: 1,
+        });
+        painted = e.prepare_input(&mailbox, &painted, None).unwrap().0;
+        assert!(
+            matches!(e.target.as_ref().map(|t| &t.field), Some(Field::Form {id,..}) if id=="name")
+        );
+        let mut next = painted.clone();
+        next.active_view = Some(ViewNode::List {
+            frame_id: FrameId(2),
+            view_gen: ViewGen(2),
+            query: "ab".into(),
+            search_placeholder: String::new(),
+            settings: false,
+            sections: vec![],
+            selected_index: None,
+            is_loading: false,
+            empty_state: None,
+            filter: None,
+            checklist: None,
+            detail_pane: None,
+        });
+        mailbox.publish(BrainToUi::Snapshot(next));
+        painted = e.prepare_input(&mailbox, &painted, None).unwrap().0;
+        assert!(matches!(
+            painted.active_view,
+            Some(ViewNode::List {
+                frame_id: FrameId(2),
+                ..
+            })
+        ));
+        e.buffer.replace("x");
+        assert_eq!(e.buffer.text, "abx");
+        painted.session_id = Some(SessionId(2));
+        assert!(e.prepare_input(&mailbox, &painted, None).is_none());
+        assert!(e.target.is_none());
+    }
+
+    #[test]
+    fn spacious_attendees_wrap_each_oversized_address_before_clipping() {
+        let text = "averylongaddressfromdesign@ourcompany.example, reviewer@example.org";
+        let measure = |s: &str| px(s.len() as f32 * 19. * 0.52);
+        let spans = ranges(text, true, px(357.), measure);
+        assert!(spans.iter().all(|r| measure(&text[r.clone()]) <= px(357.)));
+        assert_eq!(
+            spans.into_iter().map(|r| &text[r]).collect::<String>(),
+            text
+        );
+    }
+
+    #[test]
+    fn notes_soft_wrap_at_measured_words_and_graphemes() {
+        let text = "one two\n👩🏽‍💻abcd";
+        let rows = ranges(text, false, px(5.), |s| {
+            px(s.graphemes(true)
+                .map(|g| if g.is_ascii() { 1. } else { 3. })
+                .sum())
+        });
+        let lines: Vec<_> = rows.into_iter().map(|r| &text[r]).collect();
+        assert_eq!(lines, ["one ", "two", "👩🏽‍💻ab", "cd"]);
+    }
 
     #[test]
     fn correction_and_reverse_selection_before_echo() {

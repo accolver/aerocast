@@ -1388,6 +1388,7 @@ impl Focusable for LauncherView {
 impl LauncherView {
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, _cx: &mut Context<Self>) {
         self.search_requested = false;
+        self.prepare_dispatch(_window, _cx);
         self.reset_cursor();
         let Some(session_id) = self.snapshot.session_id else {
             return;
@@ -4048,6 +4049,7 @@ impl Render for LauncherView {
             .text_base()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            .child(self.input_surface(cx))
             .size_full()
             .bg(bg)
             .overflow_hidden()
