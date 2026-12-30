@@ -14,6 +14,14 @@ Selections limit requests locally. Both GETs use `https://www.googleapis.com`:
   memory; only the broker stores selections and credentials. No external
   actions: the adapter cannot verify a browser account from a shared calendar ID.
 
+**Optional event creation (v2)** uses a separate, account-bound consent step.
+Register `https://www.googleapis.com/auth/calendar.events` in addition to the
+read-only scopes. The upgraded grant replaces `calendar.events.readonly` with
+`calendar.events` and keeps `calendar.calendarlist.readonly`. The broker saves
+names and IDs of selected owner/writer calendars in the encrypted vault, and
+only the built-in event form can request an [Events.insert](https://developers.google.com/workspace/calendar/api/v3/reference/events/insert)
+on one of those calendars. Meet still uses only the read adapter.
+
 ## Registration and release gates
 
 AeroCast release owner: enable Calendar API, configure consent and complete

@@ -138,6 +138,15 @@ fn tenant_links(drive: bool) -> Result<&'static [&'static str]> {
 pub(crate) fn validate(d: Definition) -> Result<()> {
     const GRAPH: &[&str] = &["https://graph.microsoft.com"];
     let (provider, scopes, origins, links): (&str, &[&str], &[&str], &[&str]) = match d.id {
+        "google.calendar" if d.version == 2 => (
+            "google",
+            &[
+                "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+                "https://www.googleapis.com/auth/calendar.events",
+            ],
+            &["https://www.googleapis.com"],
+            &[],
+        ),
         "google.calendar" | "google.meet" => (
             "google",
             &[

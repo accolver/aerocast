@@ -255,7 +255,7 @@ pub(super) struct Workers {
     pub(super) extension_watch: Option<Arc<()>>,
     pub(crate) expander: expander::AutoExpander,
     actions: SyncSender<Job>,
-    pending_todoist: std::sync::Weak<(cast_protocol::SessionId, cast_protocol::FrameId)>,
+    pending_submit: std::sync::Weak<(cast_protocol::SessionId, cast_protocol::FrameId)>,
     inline: SyncSender<Job>,
     clipboard: SyncSender<Job>,
     storage: SyncSender<Job>,
@@ -293,7 +293,7 @@ impl Workers {
             extension_watch: None,
             expander: expander::AutoExpander::disabled(),
             actions: lane(),
-            pending_todoist: Default::default(),
+            pending_submit: Default::default(),
             inline: bounded_lane(1),
             clipboard: lane(),
             storage,
@@ -307,9 +307,9 @@ impl Workers {
         self.revision.fetch_add(1, Ordering::AcqRel);
     }
 
-    pub fn repeats_todoist_submit(&self, intent: &UiIntent) -> bool {
+    pub fn repeats_submit(&self, intent: &UiIntent) -> bool {
         matches!(intent, UiIntent::FormSubmit { session_id, frame_id }
-            if self.pending_todoist.upgrade().is_some_and(|pending| *pending == (*session_id, *frame_id)))
+            if self.pending_submit.upgrade().is_some_and(|pending| *pending == (*session_id, *frame_id)))
     }
 
     pub fn revoke_activation(&self) {
@@ -507,9 +507,17 @@ impl BrainHost {
                     };
                     // The queued job owns this guard through result delivery.
                     // Cancellation and queue rejection release it on drop.
-                    let pending = (plugin_id.as_str() == "builtin.todoist").then(|| {
+                    let calendar = plugin_id.as_str() == "builtin.calendar"
+                        && stable_key.as_str() == "builtin.calendar:create";
+                    let connected = calendar && values.0.get("destination").is_some_and(|v| v.starts_with("connected:"));
+                    let active = self.state.plugins().is_active(&PluginId::new(cast_plugins_builtin::connections::ID));
+                    if connected && !active {
+                        self.state.show_toast(ToastStyle::Failure, "Connections disabled", None);
+                        continue;
+                    }
+                    let pending = (calendar || plugin_id.as_str() == "builtin.todoist").then(|| {
                         let guard = Arc::new((session_id, frame_id));
-                        self.workers.pending_todoist = Arc::downgrade(&guard);
+                        self.workers.pending_submit = Arc::downgrade(&guard);
                         guard
                     });
                     let cancelled = self.action_cancellation(true);
@@ -517,11 +525,17 @@ impl BrainHost {
                     let backend = self.backend.clone();
                     let store = self.store.clone();
                     let reload = sender.reload_ticket();
-                    Self::schedule(&mut self.state, &self.workers.actions, move || {
+                    let writer = connected.then(|| self.workers.connections.calendar_writer());
+                    let queue = if connected { self.workers.connections.queue() } else { &self.workers.actions };
+                    Self::schedule(&mut self.state, queue, move || {
                         if cancelled() {
                             return;
                         }
-                        let mut outcome = plugin.submit_form(&stable_key, &values.0, &cancelled);
+                        let mut outcome = if let Some(write) = writer {
+                            write(&sender, &values.0, &|| cancelled() || backend.is_session_locked())
+                        } else {
+                            plugin.submit_form(&stable_key, &values.0, &cancelled)
+                        };
                         drop(values);
                         if matches!(outcome, PluginActionOutcome::ReloadConfig) {
                             match sender.reload(&backend, &store, reload) {
@@ -813,6 +827,9 @@ impl BrainHost {
                     self.workers.sync_ticket(if recorder { active } else { ticket });
                     let cancelled = self.action_cancellation(ticket.is_some());
                     let stale = (!dismissed).then(|| self.workers.search.cancellation());
+                    let add_calendars = stable_key.as_str() == "builtin.calendar:create"
+                        && plugin_id.as_str() == "builtin.calendar"
+                        && self.state.plugins().is_active(&PluginId::new(cast_plugins_builtin::connections::ID));
                     let cancelled = move || cancelled() || stale.as_ref().is_some_and(|f| f());
                     let sender = self.sender.clone();
                     let backend = self.backend.clone();
@@ -829,6 +846,9 @@ impl BrainHost {
                             fallback_text.as_deref(),
                             &cancelled,
                         );
+                        if add_calendars && !cancelled() {
+                            connections::add_calendars(&sender, &mut outcome);
+                        }
                         // The edit may already be durable even if the view has closed.
                         // Epoch and revision checks still guard the staged catalog.
                         if matches!(outcome, PluginActionOutcome::ReloadConfig) {

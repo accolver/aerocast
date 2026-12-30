@@ -9,6 +9,7 @@ use zeroize::Zeroizing;
 
 pub(crate) enum Request<'a> {
     Get(&'a str),
+    InsertEvent(&'a str, &'a Value),
     Form(&'a [(&'a str, &'a str)]),
 }
 pub(crate) trait Transport {
@@ -47,6 +48,12 @@ impl Transport for Direct {
         let auth = matches!(request, Request::Form(_));
         let response = match request {
             Request::Get(token) => self.client.get(url).bearer_auth(token),
+            Request::InsertEvent(token, event) => self
+                .client
+                .post(url)
+                .bearer_auth(token)
+                .header("Content-Type", "application/json")
+                .body(event.to_string()),
             Request::Form(fields) => self.client.post(url).form(fields),
         }
         .send()

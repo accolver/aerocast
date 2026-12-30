@@ -3812,7 +3812,10 @@ impl LauncherState {
                             match fields.iter().find(|field| field.id == "destination").map(|field| field.value.as_str()) {
                                 Some("google") => "Review in Google Calendar".into(),
                                 Some("ical") => "Open in Calendar".into(),
-                                Some("local") => "Save Event".into(),
+                                Some("local") => "Create Event".into(),
+                                Some(id) if id.starts_with("connected:")
+                                    && fields.iter().any(|f| f.id == "attendees" && !f.value.trim().is_empty()) =>
+                                    "Create & Send Invites".into(),
                                 _ => submit_label.clone(),
                             }
                         } else {

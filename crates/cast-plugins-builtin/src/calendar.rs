@@ -16,8 +16,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use url::Url;
 
-mod ics;
 pub(super) mod auto_join;
+mod ics;
 #[cfg(test)]
 mod tests;
 pub(super) mod widgets;
@@ -274,14 +274,28 @@ fn default_event_date_time(now: &Zoned) -> (String, String) {
 fn create_event_form(default_date: &str, default_time: &str) -> PluginActionOutcome {
     PluginActionOutcome::PushForm {
         title: CREATE_TITLE.into(),
-        submit_label: "Continue".into(),
+        submit_label: "Create Event".into(),
         fields: vec![
             FormField {
                 id: "title".into(),
                 label: "Title".into(),
-                placeholder: "Team standup".into(),
+                placeholder: "Event title".into(),
                 kind: FormFieldKind::Text,
                 value: String::new(),
+                required: true,
+            },
+            FormField {
+                id: "destination".into(),
+                label: "Calendar".into(),
+                placeholder: String::new(),
+                kind: FormFieldKind::Dropdown {
+                    options: vec![
+                        ("local".into(), "Local calendar (.ics)".into()),
+                        ("ical".into(), "Open in Calendar".into()),
+                        ("google".into(), "Google Calendar (browser draft)".into()),
+                    ],
+                },
+                value: "local".into(),
                 required: true,
             },
             FormField {
@@ -294,7 +308,7 @@ fn create_event_form(default_date: &str, default_time: &str) -> PluginActionOutc
             },
             FormField {
                 id: "time".into(),
-                label: "Start Time".into(),
+                label: "Start".into(),
                 placeholder: "9:30 AM".into(),
                 kind: FormFieldKind::TimePicker,
                 value: default_time.to_string(),
@@ -309,32 +323,26 @@ fn create_event_form(default_date: &str, default_time: &str) -> PluginActionOutc
                         ("15".into(), "15 min".into()),
                         ("30".into(), "30 min".into()),
                         ("45".into(), "45 min".into()),
-                        ("60".into(), "60 min".into()),
-                        ("90".into(), "90 min".into()),
-                        ("120".into(), "120 min".into()),
+                        ("60".into(), "1 hour".into()),
+                        ("90".into(), "1 hour 30 min".into()),
+                        ("120".into(), "2 hours".into()),
                     ],
                 },
                 value: "30".into(),
                 required: true,
             },
             FormField {
-                id: "destination".into(),
-                label: "Add to".into(),
-                placeholder: String::new(),
-                kind: FormFieldKind::Dropdown {
-                    options: vec![
-                        ("local".into(), "Local .ics".into()),
-                        ("ical".into(), "Open in Calendar".into()),
-                        ("google".into(), "Google Calendar".into()),
-                    ],
-                },
-                value: "local".into(),
-                required: true,
+                id: "attendees".into(),
+                label: "Attendees".into(),
+                placeholder: "Add email addresses, separated by commas".into(),
+                kind: FormFieldKind::Text,
+                value: String::new(),
+                required: false,
             },
             FormField {
                 id: "location".into(),
                 label: "Location".into(),
-                placeholder: "Conference room or meeting link".into(),
+                placeholder: "Add location or meeting link".into(),
                 kind: FormFieldKind::Text,
                 value: String::new(),
                 required: false,
@@ -1093,21 +1101,31 @@ impl BuiltinPlugin for Calendar {
     }
 }
 
-struct ValidatedEventForm<'a> {
-    title: &'a str,
-    date: Date,
-    time: Option<Time>,
-    duration_mins: i64,
-    location: &'a str,
-    notes: &'a str,
+pub struct ValidatedEventForm<'a> {
+    pub title: &'a str,
+    pub date: Date,
+    pub time: Option<Time>,
+    pub duration_mins: i64,
+    pub location: &'a str,
+    pub notes: &'a str,
+    pub attendees: Vec<&'a str>,
+}
+
+impl ValidatedEventForm<'_> {
+    pub fn start(&self, zone: TimeZone) -> Result<Option<Timestamp>, String> {
+        self.time
+            .map(|time| {
+                jiff::civil::DateTime::from_parts(self.date, time)
+                    .to_zoned(zone)
+                    .map(|z| z.timestamp())
+                    .map_err(|e| e.to_string())
+            })
+            .transpose()
+    }
 }
 
 fn google_event_url(form: &ValidatedEventForm<'_>, zone: TimeZone) -> Result<String, String> {
-    let dates = if let Some(time) = form.time {
-        let start = jiff::civil::DateTime::from_parts(form.date, time)
-            .to_zoned(zone)
-            .map_err(|e| e.to_string())?
-            .timestamp();
+    let dates = if let Some(start) = form.start(zone)? {
         let end = start
             .checked_add(form.duration_mins.minutes())
             .map_err(|e| e.to_string())?;
@@ -1133,6 +1151,10 @@ fn google_event_url(form: &ValidatedEventForm<'_>, zone: TimeZone) -> Result<Str
         .append_pair("dates", &dates)
         .append_pair("location", form.location)
         .append_pair("details", form.notes);
+    if !form.attendees.is_empty() {
+        url.query_pairs_mut()
+            .append_pair("add", &form.attendees.join(","));
+    }
     Ok(url.into())
 }
 
@@ -1187,7 +1209,7 @@ fn parse_event_time_field(raw: &str) -> Result<Option<Time>, ()> {
     Err(())
 }
 
-fn validate_event_form(
+pub fn validate_event_form(
     values: &BTreeMap<String, String>,
 ) -> Result<ValidatedEventForm<'_>, BTreeMap<String, String>> {
     let mut errors = BTreeMap::new();
@@ -1276,6 +1298,46 @@ fn validate_event_form(
         );
     }
 
+    let mut attendees = Vec::new();
+    for email in values
+        .get("attendees")
+        .into_iter()
+        .flat_map(|s| s.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let valid = email.len() <= 254
+            && email.split_once('@').is_some_and(|(local, domain)| {
+                !local.is_empty()
+                    && local.len() <= 64
+                    && !local.starts_with('.')
+                    && !local.ends_with('.')
+                    && !local.contains("..")
+                    && local
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+                    && domain.contains('.')
+                    && domain.split('.').all(|part| {
+                        !part.is_empty()
+                            && !part.starts_with('-')
+                            && !part.ends_with('-')
+                            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    })
+            });
+        if !valid || attendees.len() >= 100 {
+            errors.insert(
+                "attendees".into(),
+                "Enter up to 100 valid email addresses, separated by commas".into(),
+            );
+            break;
+        }
+        if !attendees
+            .iter()
+            .any(|other: &&str| other.eq_ignore_ascii_case(email))
+        {
+            attendees.push(email);
+        }
+    }
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -1285,6 +1347,7 @@ fn validate_event_form(
         date: parsed_date.expect("validated date"),
         time: parsed_time.expect("validated time"),
         duration_mins: parsed_duration.expect("validated duration"),
+        attendees,
         location,
         notes,
     })
@@ -1328,6 +1391,7 @@ impl Calendar {
                 date: form.date,
                 time: form.time,
                 duration_mins: form.duration_mins,
+                attendees: &form.attendees,
                 location: form.location,
                 notes: form.notes,
             },

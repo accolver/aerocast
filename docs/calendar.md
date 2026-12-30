@@ -125,10 +125,11 @@ meetings-only = "false"
 Opens a native Form with:
 
 - **Title** (required, 1–512 chars)
+- **Calendar** (local file, connected Google calendar, Calendar import, or Google browser draft)
 - **Date** (required, `YYYY-MM-DD`, defaults to today)
 - **Start Time** (12- or 24-hour time, or All Day)
 - **Duration** (`15`, `30`, `45`, `60`, `90`, or `120` min)
-- **Add to** (Local .ics, Open in Calendar, or Google Calendar)
+- **Attendees** (optional, comma-separated email addresses)
 - **Location** (optional)
 - **Notes** (optional)
 
@@ -141,6 +142,14 @@ and opens the system handler (normally Apple Calendar on macOS). Choose the cale
 and confirm the import there. **Google Calendar** sends the event fields in a
 prefilled browser URL. Check the signed-in account and click Save in Google Calendar.
 Neither handoff appends a second copy to the local calendar or grants read access.
+
+**Direct Google creation:** In a build with Google Calendar configured, open
+**Manage Connections**, connect Google Calendar, then choose **Enable event creation**
+on that account. Approve Google's event access and select the calendars to use.
+Only selected calendars with owner or writer access appear in the form. Choose
+the account and calendar and press **Create Event** to save and send invitations.
+Existing read-only connections still work without the upgrade. Local `.ics`
+files include attendees but do not send invitations.
 
 ## Recognized Meeting Links
 

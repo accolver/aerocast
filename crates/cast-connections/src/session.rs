@@ -8,7 +8,9 @@ use std::{
 };
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
+mod calendar;
 mod shortcuts;
+pub use calendar::{CalendarEvent, calendar_destinations};
 #[cfg(test)]
 mod tests;
 
@@ -27,11 +29,14 @@ struct Grant {
     feature: String,
     version: u32,
     selected: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    writable: Vec<(String, String)>,
     revision: u64,
     reconnect: bool,
 }
 impl Grant {
     fn matches(&self, p: &Provider, d: Definition) -> bool {
+        let d = self.consent_spec(d);
         self.issuer == p.issuer
             && p.registration()
                 .ok()
@@ -64,6 +69,9 @@ enum Command {
     Manage,
     Consent(&'static str, Option<String>),
     Connect(&'static str, Option<String>),
+    ReviewWrite(String),
+    EnableWrite(String),
+    Insert(String, CalendarEvent),
     Configure(String),
     Toggle(usize),
     Stay,
@@ -99,7 +107,7 @@ impl Intent {
         matches!(self.0, Cancel)
     }
     pub fn is_connect(&self) -> bool {
-        matches!(self.0, Connect(_, _))
+        matches!(self.0, Connect(_, _) | EnableWrite(_))
     }
 }
 pub struct Row {
@@ -201,6 +209,7 @@ fn scope_label(scope: &str) -> &'static str {
         "offline_access" => "Stay signed in",
         "calendar.calendarlist.readonly" => "List of your calendars",
         "calendar.events.readonly" => "Events on your calendars",
+        "calendar.events" => "Read, create, edit and delete events on your calendars",
         "gmail.metadata" => "Email senders, subjects and labels (no message bodies)",
         "tasks.readonly" => "Your task lists and tasks",
         "drive.metadata.readonly" => "File names and details in Drive (no file contents)",
@@ -401,13 +410,25 @@ impl Session {
         if let Some(token) = new {
             self.access.insert(g.id.clone(), token);
         }
+        let mut writable = Vec::new();
+        let capture_roles = g.feature == "google.calendar" && g.version == 2;
         let result = self.scoped(w, a.spec(), g, None, provisional, |client| {
             let mut choices = vec![];
             let mut seen = HashSet::new();
             let mut cursor = None;
             for _ in 0..10 {
                 client.check()?;
-                let page = a.resources(client, cursor.as_deref())?;
+                let page = if capture_roles {
+                    connector_google_calendar::discover_calendars(
+                        client,
+                        cursor.as_deref(),
+                        |id, label| {
+                            writable.push((id.to_owned(), clean(label)));
+                        },
+                    )?
+                } else {
+                    a.resources(client, cursor.as_deref())?
+                };
                 for r in page.items {
                     if r.id.is_empty()
                         || r.id.len() > 1024
@@ -428,6 +449,7 @@ impl Session {
         if provisional {
             self.access.remove(&g.id);
         }
+        g.writable = writable;
         result
     }
     fn load(&mut self, w: &mut Work<'_>, a: &dyn Adapter, g: &mut Grant) -> Result<Vec<Row>> {
@@ -481,6 +503,29 @@ impl Session {
         provisional: bool,
         run: impl FnOnce(&mut dyn Client) -> Result<T>,
     ) -> Result<T> {
+        let cancelled = w.cancelled;
+        self.authorized(w, d, g, resource, provisional, |send| {
+            run(&mut Scoped {
+                spec: d,
+                resource,
+                children: HashSet::new(),
+                cancelled,
+                read: &mut |url| send(url, None),
+            })
+        })
+    }
+
+    fn authorized<T>(
+        &mut self,
+        w: &mut Work<'_>,
+        d: Definition,
+        g: &mut Grant,
+        resource: Option<&str>,
+        provisional: bool,
+        run: impl FnOnce(
+            &mut dyn FnMut(Url, Option<&serde_json::Value>) -> Result<serde_json::Value>,
+        ) -> Result<T>,
+    ) -> Result<T> {
         let p = provider(d.provider)?;
         let grant_spec = if d.id == "google.meet" {
             let parent = connector_google_calendar::connector().definition();
@@ -489,62 +534,60 @@ impl Session {
         } else {
             d
         };
+        let grant_spec = g.consent_spec(grant_spec);
         if !g.matches(&p, grant_spec)
             || resource.is_some_and(|r| !g.selected.iter().any(|s| s == r))
         {
             return Err(Error::Denied);
         }
-        let cancelled = w.cancelled;
         let budget = self.budgets.entry(g.account.clone()).or_default();
-        let result = run(&mut Scoped {
-            spec: d,
-            resource,
-            children: HashSet::new(),
-            cancelled,
-            read: &mut |url| {
-                for attempt in 0..2 {
+        let result = run(&mut |url, insert| {
+            for attempt in 0..2 {
+                w.check()?;
+                budget.take()?;
+                if !self
+                    .access
+                    .get(&g.id)
+                    .is_some_and(|t| t.expires > Instant::now())
+                {
+                    let token = renew(&p, grant_spec, w.http, &g.refresh, &g.scopes)?;
                     w.check()?;
-                    budget.take()?;
-                    if !self
-                        .access
-                        .get(&g.id)
-                        .is_some_and(|t| t.expires > Instant::now())
-                    {
-                        let token = renew(&p, grant_spec, w.http, &g.refresh, &g.scopes)?;
-                        w.check()?;
-                        let identity = identify(&p, w.http, &token).map_err(|e| {
-                            if token.refresh.is_some() {
-                                Error::Reconnect
-                            } else {
-                                e
-                            }
-                        })?;
-                        if identity.subject != g.subject {
-                            return Err(Error::Reconnect);
-                        }
-                        w.check()?;
-                        if provisional {
-                            if let Some(refresh) = &token.refresh {
-                                g.refresh.zeroize();
-                                g.refresh = refresh.to_string();
-                            }
-                            g.scopes = token.scopes.clone();
-                            self.access.insert(g.id.clone(), token);
+                    let identity = identify(&p, w.http, &token).map_err(|e| {
+                        if token.refresh.is_some() {
+                            Error::Reconnect
                         } else {
-                            w.rotate(g, token, &mut self.access)?;
+                            e
                         }
+                    })?;
+                    if identity.subject != g.subject {
+                        return Err(Error::Reconnect);
                     }
                     w.check()?;
-                    let token = self.access.get(&g.id).ok_or(Error::Reconnect)?;
-                    match w.http.send(url.clone(), Request::Get(&token.access)) {
-                        Err(Error::Reconnect) if attempt == 0 => {
-                            self.access.remove(&g.id);
+                    if provisional {
+                        if let Some(refresh) = &token.refresh {
+                            g.refresh.zeroize();
+                            g.refresh = refresh.to_string();
                         }
-                        other => return other,
+                        g.scopes = token.scopes.clone();
+                        self.access.insert(g.id.clone(), token);
+                    } else {
+                        w.rotate(g, token, &mut self.access)?;
                     }
                 }
-                Err(Error::Reconnect)
-            },
+                w.check()?;
+                let token = self.access.get(&g.id).ok_or(Error::Reconnect)?;
+                let request = match insert {
+                    Some(event) => Request::InsertEvent(&token.access, event),
+                    None => Request::Get(&token.access),
+                };
+                match w.http.send(url.clone(), request) {
+                    Err(Error::Reconnect) if attempt == 0 => {
+                        self.access.remove(&g.id);
+                    }
+                    other => return other,
+                }
+            }
+            Err(Error::Reconnect)
         });
         if !w.http.retry_after().is_zero() {
             budget.pause = Some((Instant::now(), w.http.retry_after()));
@@ -628,8 +671,7 @@ impl Session {
                 // If OAuth already succeeded for this feature and no selection was
                 // saved yet, jump straight back to its checklist instead of
                 // forcing another browser sign-in.
-                if expected.is_none()
-                    && self.picker.as_ref().is_some_and(|p| p.grant.feature == id)
+                if expected.is_none() && self.picker.as_ref().is_some_and(|p| p.grant.feature == id)
                 {
                     // Fall through to the picker renderer below.
                 } else {
@@ -669,10 +711,43 @@ impl Session {
                     ]);
                 }
             }
-            Connect(id, expected) => {
+            ReviewWrite(id) => {
+                let g = w.grant(&id)?;
+                let d = calendar::write_spec(adapter(&g.feature)?.spec())?;
+                return Ok(vec![
+                    row(
+                        &format!("Enable event creation · {}", g.label),
+                        d.permission,
+                        "Continue in browser",
+                        EnableWrite(id),
+                    ),
+                    row(
+                        "Requested permissions",
+                        &permission_summary(&[provider(d.provider)?.baseline, d.scopes].concat()),
+                        "Back",
+                        Cancel,
+                    ),
+                    row("Cancel", "Keep current access", "Cancel", Cancel),
+                ]);
+            }
+            Insert(target, event) => {
+                let d = calendar::write_spec(adapter("google.calendar")?.spec())?;
+                self.insert_calendar_event(&mut w, d, &target, event)?;
+                return Ok(vec![]);
+            }
+            command @ (Connect(..) | EnableWrite(_)) => {
                 self.picker = None;
+                let (id, expected, write) = match command {
+                    EnableWrite(old) => ("google.calendar", Some(old), true),
+                    Connect(id, expected) => (id, expected, false),
+                    _ => unreachable!(),
+                };
                 let a = adapter(id)?;
-                let d = a.spec();
+                let d = if write {
+                    calendar::write_spec(a.spec())?
+                } else {
+                    a.spec()
+                };
                 let p = provider(d.provider)?;
                 let (mut token, identity) = authorize(&p, d, w.http, cancelled, open)?;
                 w.check()?;
@@ -680,6 +755,7 @@ impl Session {
                 let known = w.grants.iter().find(|g| {
                     g.issuer == p.issuer && g.client == client && g.subject == identity.subject
                 });
+                let mut selected = vec![];
                 if let Some(old) = expected {
                     let old = w.grant(&old)?;
                     if old.feature != id
@@ -688,6 +764,9 @@ impl Session {
                         || old.client != client
                     {
                         return Err(Error::Denied);
+                    }
+                    if write {
+                        selected = old.selected.clone();
                     }
                 }
                 let mut grant = Grant {
@@ -702,11 +781,15 @@ impl Session {
                     refresh: token.refresh.take().ok_or(Error::Reconnect)?.to_string(),
                     feature: id.into(),
                     version: d.version,
-                    selected: vec![],
+                    selected,
+                    writable: vec![],
                     revision: 1,
                     reconnect: false,
                 };
                 let choices = self.discover(&mut w, a, &mut grant, Some(token))?;
+                grant
+                    .selected
+                    .retain(|id| choices.iter().any(|r| &r.id == id));
                 self.picker = Some(Picker {
                     grant,
                     baseline: w.previous.clone(),
@@ -748,6 +831,7 @@ impl Session {
                     self.picker = Some(picker);
                 } else {
                     let mut g = picker.grant.clone();
+                    g.writable.retain(|(id, _)| g.selected.contains(id));
                     drop(picker);
                     g.revision += 1;
                     w.grants.retain(|old| {
@@ -772,7 +856,11 @@ impl Session {
                     row("Manage Connections", &g.label, "Back", Manage),
                     row(
                         "Change selection",
-                        &format!("{} selected · choose what {} shows", g.selected.len(), a.spec().title),
+                        &format!(
+                            "{} selected · choose what {} shows",
+                            g.selected.len(),
+                            a.spec().title
+                        ),
                         "Edit",
                         Configure(id.clone()),
                     )
@@ -814,17 +902,19 @@ impl Session {
                     }
                 }
                 if let Some(c) = self.cache.get(&id).filter(|c| c.revision == g.revision) {
-                    rows.push(row(
-                        if c.rows.is_empty() {
-                            "No results"
-                        } else {
-                            "Refresh"
-                        },
-                        &format!("{} · Updated {}s ago", g.label, c.when.elapsed().as_secs()),
-                        "Refresh",
-                        Refresh(id),
-                    )
-                    .with_icon("refresh-cw"));
+                    rows.push(
+                        row(
+                            if c.rows.is_empty() {
+                                "No results"
+                            } else {
+                                "Refresh"
+                            },
+                            &format!("{} · Updated {}s ago", g.label, c.when.elapsed().as_secs()),
+                            "Refresh",
+                            Refresh(id),
+                        )
+                        .with_icon("refresh-cw"),
+                    );
                     rows.extend(
                         c.rows
                             .iter()
@@ -971,8 +1061,22 @@ impl Session {
             let mut rows = vec![];
             for (i, r) in p.choices.iter().enumerate() {
                 let on = p.grant.selected.contains(&r.id);
-                let mut item = row(&r.label, "", if on { "Deselect" } else { "Select" }, Toggle(i))
-                    .in_group(&section);
+                let access = if p.grant.feature == "google.calendar" && p.grant.version == 2 {
+                    if p.grant.writable.iter().any(|(id, _)| id == &r.id) {
+                        "Can create events"
+                    } else {
+                        "Read only"
+                    }
+                } else {
+                    ""
+                };
+                let mut item = row(
+                    &r.label,
+                    access,
+                    if on { "Deselect" } else { "Select" },
+                    Toggle(i),
+                )
+                .in_group(&section);
                 item.checked = Some(on);
                 rows.push(with_save(item));
             }
@@ -988,7 +1092,8 @@ impl Session {
                     .with_icon("info"),
                 );
             }
-            let permission = adapter(&p.grant.feature).map_or("", |a| a.spec().permission);
+            let permission =
+                adapter(&p.grant.feature).map_or("", |a| p.grant.consent_spec(a.spec()).permission);
             rows.push(with_save(
                 row("About this access", permission, "OK", Stay)
                     .in_group("Setup")
@@ -997,7 +1102,10 @@ impl Session {
             rows.push(with_save(
                 row(
                     "Cancel setup",
-                    &format!("Discard this sign-in for {}. Nothing is saved.", p.grant.label),
+                    &format!(
+                        "Discard this sign-in for {}. Nothing is saved.",
+                        p.grant.label
+                    ),
                     "Cancel",
                     Cancel,
                 )
@@ -1018,7 +1126,11 @@ impl Session {
         let mut heading: HashMap<&str, String> = HashMap::new();
         for g in &grants {
             heading.entry(g.account.as_str()).or_insert_with(|| {
-                format!("{} · {}", g.label, provider_name(issuer_provider(&g.issuer)))
+                format!(
+                    "{} · {}",
+                    g.label,
+                    provider_name(issuer_provider(&g.issuer))
+                )
             });
         }
         // Two accounts with the same email and provider get a distinguishing suffix.
@@ -1033,7 +1145,8 @@ impl Session {
                 heading.insert(account, format!("{base} · account {count}"));
             }
         }
-        let rank: HashMap<&str, usize> = accounts.iter().enumerate().map(|(i, a)| (*a, i)).collect();
+        let rank: HashMap<&str, usize> =
+            accounts.iter().enumerate().map(|(i, a)| (*a, i)).collect();
         grants.sort_by(|a, b| {
             rank[a.account.as_str()]
                 .cmp(&rank[b.account.as_str()])
@@ -1067,6 +1180,18 @@ impl Session {
                         .with_icon(icon)
                         .with_badge("Connected"),
                     );
+                    if d.id == "google.calendar" && g.version == 1 {
+                        rows.push(
+                            row(
+                                "Enable event creation",
+                                &g.label,
+                                "Review permissions",
+                                ReviewWrite(id.clone()),
+                            )
+                            .in_group(section)
+                            .with_icon(icon),
+                        );
+                    }
                     if d.id == "google.calendar" && meet_view(d).is_ok() {
                         rows.push(
                             row(
@@ -1099,7 +1224,11 @@ impl Session {
                             d.title,
                             "Needs reconnecting. Permissions or app registration changed.",
                             "Reconnect",
-                            Consent(d.id, Some(id.clone())),
+                            if d.id == "google.calendar" && g.version == 2 {
+                                ReviewWrite(id.clone())
+                            } else {
+                                Consent(d.id, Some(id.clone()))
+                            },
                         )
                         .in_group(section)
                         .with_icon(icon)
@@ -1119,7 +1248,10 @@ impl Session {
                 .with_icon("power"),
             );
             // Account-wide actions appear once, after the account's last tool.
-            if grants.get(n + 1).is_none_or(|next| next.account != g.account) {
+            if grants
+                .get(n + 1)
+                .is_none_or(|next| next.account != g.account)
+            {
                 if let Ok(p) = provider(issuer_provider(&g.issuer)) {
                     let who = provider_name(p.id);
                     rows.push(

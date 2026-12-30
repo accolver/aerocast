@@ -64,14 +64,14 @@ fn repeated_return_is_ignored_only_while_the_same_todoist_form_is_pending() {
     let (sender, _updates) = BrainSender::channel(0);
     let mut workers = Workers::new(&sender, Arc::new(Mutex::new(None)));
     let guard = Arc::new((SessionId(7), FrameId(11)));
-    workers.pending_todoist = Arc::downgrade(&guard);
+    workers.pending_submit = Arc::downgrade(&guard);
     let submit = |session_id, frame_id| UiIntent::FormSubmit {
         session_id: SessionId(session_id),
         frame_id: FrameId(frame_id),
     };
-    assert!(workers.repeats_todoist_submit(&submit(7, 11)));
-    assert!(!workers.repeats_todoist_submit(&submit(8, 11)));
-    assert!(!workers.repeats_todoist_submit(&submit(7, 12)));
+    assert!(workers.repeats_submit(&submit(7, 11)));
+    assert!(!workers.repeats_submit(&submit(8, 11)));
+    assert!(!workers.repeats_submit(&submit(7, 12)));
     drop(guard);
-    assert!(!workers.repeats_todoist_submit(&submit(7, 11)));
+    assert!(!workers.repeats_submit(&submit(7, 11)));
 }
