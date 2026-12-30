@@ -216,6 +216,47 @@ mod tests {
     }
 
     #[test]
+    fn theme_picker_requires_navigation_before_replacing_system_or_custom() {
+        for mode in ["System", "Custom · AeroCast Light"] {
+            let mut state = launcher("");
+            state.push_search_view(PluginId::new("builtin.settings"), "Settings".into(), true);
+            let (ticket, _, _) = state.active_search().unwrap();
+            let mut theme = row("builtin.settings", "Theme", "preset:dark");
+            theme.actions.extend(row("builtin.settings", "Theme", "preset:light").actions);
+            theme.payload.insert("setting".into(), "theme.preset".into());
+            theme.payload.insert("current".into(), mode.into());
+            assert!(state.finish_search(ticket, Ok(vec![theme])));
+            send(&mut state, |session_id, frame_id, _, _| {
+                UiIntent::ToggleActionPanel { session_id, frame_id }
+            });
+            let enter = |state: &mut LauncherState| {
+                let panel = state.snapshot().action_panel.unwrap();
+                panel.run_selected(ticket.session).map(|intent| {
+                    state.handle_intent(intent, SimInstant(2), SimWallTime(2))
+                })
+            };
+            assert!(enter(&mut state).is_none(), "{mode} replaced on open");
+            for query in ["light", "missing", ""] {
+                send(&mut state, |session_id, _, _, _| UiIntent::ActionPanelQueryChanged {
+                    session_id, query: query.into(),
+                });
+                assert!(enter(&mut state).is_none(), "{mode} replaced by filter");
+                state.assert_invariants().unwrap();
+            }
+            let navigate = |state: &mut LauncherState, delta| {
+                send(state, |session_id, _, _, _| UiIntent::ActionPanelMove { session_id, delta });
+            };
+            navigate(&mut state, 1);
+            assert_eq!(state.snapshot().action_panel.unwrap().selected_index, Some(0));
+            navigate(&mut state, 1);
+            assert!(matches!(
+                enter(&mut state).unwrap().as_slice(),
+                [CoreEffect::ExecutePluginAction { action_id, .. }] if action_id.0 == "preset:light"
+            ));
+        }
+    }
+
+    #[test]
     fn theme_picker_opens_and_reopens_on_saved_action() {
         let mut state = launcher("");
         state.push_search_view(PluginId::new("builtin.settings"), "Settings".into(), true);

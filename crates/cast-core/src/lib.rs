@@ -221,6 +221,11 @@ fn initial_action_index(
     actions: &[ActionNode],
     picker: Option<&cast_protocol::ThemePicker>,
 ) -> Option<usize> {
+    // A fixed choice would replace Follow System or custom colors. Require
+    // explicit navigation even when the filter leaves just one match.
+    if picker.is_some_and(|p| p.current.is_none()) {
+        return None;
+    }
     picker
         .and_then(|p| p.current.as_ref())
         .and_then(|id| actions.iter().position(|a| a.id == *id))
@@ -2746,8 +2751,13 @@ impl LauncherState {
                 } = &mut self.overlay
                 {
                     if *cur_sid == session_id {
-                        ap.selected_index =
-                            move_bounded_index(ap.selected_index, ap.filtered_actions.len(), delta);
+                        let len = ap.filtered_actions.len();
+                        ap.selected_index = match ap.selected_index {
+                            None if len > 0 && delta > 0 => Some(0),
+                            None if len > 0 && delta < 0 => Some(len - 1),
+                            None => None,
+                            index => move_bounded_index(index, len, delta),
+                        };
                     }
                 }
             }
@@ -3966,6 +3976,7 @@ impl LauncherState {
             if let Some(ap) = action_panel {
                 match (ap.filtered_actions.is_empty(), ap.selected_index) {
                     (true, Some(_)) => return Err(InvariantError::SelectionOutOfBounds),
+                    (false, None) if ap.theme_picker.as_ref().is_some_and(|p| p.current.is_none()) => {}
                     (false, None) => return Err(InvariantError::SelectionOutOfBounds),
                     (false, Some(i)) if i >= ap.filtered_actions.len() => {
                         return Err(InvariantError::SelectionOutOfBounds)

@@ -1481,7 +1481,9 @@ impl LauncherView {
                     });
                 }
                 "enter" => {
-                    if let Some(intent) = ap.run_selected(session_id) {
+                    if let Some(intent) = action_labels::enter(
+                        ap, session_id, &event.keystroke, cfg!(target_os = "macos"),
+                    ) {
                         self.mailbox.emit(intent);
                     }
                 }
@@ -4604,7 +4606,7 @@ fn render_action_panel(
                                 "check", 14., theme::readable(theme.accent, surface),
                             )).child("Current")
                         })
-                        .when_some(act.shortcut.as_deref(), |d, sc| {
+                        .when_some(act.shortcut.as_deref().filter(|sc| *sc != "Enter" || selected), |d, sc| {
                             d.child(action_labels::shortcut(sc, cfg!(target_os = "macos")))
                         })
                         .when(themes && selected, |d| d.child("Apply ↵")),

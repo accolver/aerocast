@@ -11,6 +11,7 @@ linux-x11 = ["gpui_platform/x11"]
 
 [dependencies]
 cast-config.workspace = true
+cast-platform.workspace = true
 cast-protocol.workspace = true
 cast-script.workspace = true
 gpui.workspace = true
@@ -31,7 +32,6 @@ objc2-foundation.workspace = true
 raw-window-handle = "0.6"
 
 [dev-dependencies]
-cast-platform.workspace = true
 cast-plugins-builtin.workspace = true
 
 [lints]
