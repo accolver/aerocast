@@ -1122,6 +1122,7 @@ fn build_launcher_view(
             cursor_visible: true,
             result_status: accessibility::Results::default(),
             editor: Default::default(),
+            search_requested: false,
         }
     })
 }
@@ -1160,6 +1161,7 @@ struct LauncherView {
     cursor_visible: bool,
     result_status: accessibility::Results,
     editor: editor::Editor,
+    search_requested: bool,
 }
 
 impl LauncherView {
@@ -1250,6 +1252,7 @@ impl LauncherView {
             self.action_panel_scroll_accum = 0.0;
         }
         clear_private_text(&mut self.snapshot);
+        self.search_requested = false;
         self.snapshot = next_snap;
         self.sync_editor();
         self.sync_confetti(confetti_seq, confetti_epoch);
@@ -1384,6 +1387,7 @@ impl Focusable for LauncherView {
 
 impl LauncherView {
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.search_requested = false;
         self.reset_cursor();
         let Some(session_id) = self.snapshot.session_id else {
             return;
@@ -2487,7 +2491,7 @@ impl Render for LauncherView {
                             .items_center()
                             .justify_between()
                             .gap(px(12.0))
-                            .child(self.search_field("Search", query, selected_index.is_none())
+                            .child(self.search_field("Search", query, self.editor.selection(query), selected_index.is_none())
                                 .aria_placeholder(search_placeholder.clone())
                                 .flex_1().min_w_0().text_lg().child(search_display))
                             .when_some(filter_pill, |d, pill| d.child(pill)),
@@ -2817,7 +2821,7 @@ impl Render for LauncherView {
                             .items_center()
                             .justify_between()
                             .gap(px(12.0))
-                            .child(self.search_field("Search", query, selected_index.is_none())
+                            .child(self.search_field("Search", query, self.editor.selection(query), selected_index.is_none())
                                 .aria_placeholder(search_placeholder.clone())
                                 .flex_1().min_w_0().text_lg().child(search_display))
                             .when_some(filter_pill, |d, pill| d.child(pill)),
@@ -4172,9 +4176,9 @@ impl Render for LauncherView {
         if let (Some(ap), Some(session)) = (&self.snapshot.action_panel, self.snapshot.session_id) {
             let search = self.panel_search(&ap.filter_query, action_labels::placeholder(ap.theme_picker.is_some()), &theme, cx);
             root = root.child(motion::menu_open(
-                render_action_panel(ap, &theme, self.mailbox.clone(), session, search, self.snapshot.confirmation.is_none())
+                render_action_panel(ap, &theme, self.mailbox.clone(), session, search, self.snapshot.confirmation.is_none(), self.search_requested, self.editor.selection(&ap.filter_query))
                     .on_scroll(cx.listener(Self::on_action_panel_scroll)),
-                ("actions-entrance", ap.revision),
+                "actions-entrance",
             ));
         }
         if let (Some(confirm), Some(session)) =
@@ -4362,6 +4366,8 @@ fn render_action_panel(
     session_id: cast_protocol::SessionId,
     search: gpui::Div,
     foreground: bool,
+    search_requested: bool,
+    selection: (usize, usize),
 ) -> gpui::Stateful<gpui::Div> {
     if let Some(recorder) = &ap.recorder {
         return shortcut_recorder::render(recorder, ap.revision, session_id, theme, mailbox)
@@ -4447,7 +4453,7 @@ fn render_action_panel(
                 .id(SharedString::from(format!("action-{}", act.id.0)))
                 .clickable(gpui::Role::MenuItem, &act.title)
                 .aria_selected(selected)
-                .at_focus(foreground && selected)
+                .at_focus(foreground && selected && !search_requested)
                 .when(selected, |d| d.child(focus::mark(theme, surface)))
                 .px(px(9.0))
                 .py(px(6.0))
@@ -4495,14 +4501,15 @@ fn render_action_panel(
                         })
                         .when(themes && selected, |d| d.child("Apply ↵")),
                 ),
-            format!("action-row-{i}"),
+            "action-row",
             rgb(surface).alpha(if selected { 1.0 } else { 0.0 }),
             hover,
         ));
     }
     let assign = shortcut_recorder::assign(ap, session_id, theme, mailbox.clone());
     col.child(search.id("action-search")
-        .search(action_labels::placeholder(themes), &ap.filter_query, foreground && ap.selected_index.is_none(), move |query, _| {
+        .search(action_labels::placeholder(themes), &ap.filter_query, selection,
+            foreground && (ap.selected_index.is_none() || search_requested), move |query, _| {
             mailbox.emit(UiIntent::ActionPanelQueryChanged { session_id, query });
         }))
         .when_some(assign, |col, button| col.child(button))

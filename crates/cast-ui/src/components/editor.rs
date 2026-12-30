@@ -250,6 +250,14 @@ pub(super) struct Editor {
 }
 
 impl Editor {
+    pub(crate) fn selection(&self, query: &str) -> (usize, usize) {
+        if self.buffer.text.as_str() == query {
+            (self.buffer.anchor, self.buffer.head)
+        } else {
+            (query.len(), query.len())
+        }
+    }
+
     fn sync(&mut self, input: Option<(Target, &str)>, ack: u64) {
         self.serial = self.serial.max(ack);
         let Some((target, text)) = input else {

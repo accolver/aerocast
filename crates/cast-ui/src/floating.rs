@@ -193,6 +193,7 @@ impl LauncherView {
     }
 
     fn toggle_menu(&mut self, cx: &mut Context<Self>) {
+        self.search_requested = false;
         self.filter_menu_open = false;
         self.open_calendar = None;
         self.app_menu = self.app_menu.is_none().then(Menu::default);
@@ -473,7 +474,7 @@ impl LauncherView {
                         .when(i == menu.index, |d| d.child(focus::mark(t, t.selection)))
                         .clickable(gpui::Role::MenuItem, entry.label())
                         .aria_selected(i == menu.index)
-                        .at_focus(foreground && i == menu.index)
+                        .at_focus(foreground && i == menu.index && !self.search_requested)
                         .flex()
                         .items_center()
                         .gap(px(8.))
@@ -500,7 +501,8 @@ impl LauncherView {
             }
             layer = layer.child(motion::menu_open(
                 pop.child(self.panel_search(&menu.query, action_labels::placeholder(false), t, cx).id("menu-search")
-                    .search("Search menu", &menu.query, foreground && menu.selected().is_none(), move |query, cx| {
+                    .search("Search menu", &menu.query, self.editor.selection(&menu.query),
+                        foreground && (menu.selected().is_none() || self.search_requested), move |query, cx| {
                         let _ = entity.update(cx, |view, cx| {
                             if let Some(menu) = &mut view.app_menu {
                                 menu.search(query);

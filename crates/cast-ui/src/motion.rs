@@ -81,9 +81,14 @@ pub(super) fn hover(
     base: Rgba,
     over: Rgba,
 ) -> Hover {
+    // The spring wraps the row, so its ID is also part of the descendant's
+    // AccessKit node ID. Follow the row across filtering and sorting.
+    let id = gpui::Element::id(&row)
+        .map(|key| SharedString::from(format!("spring:{key}")))
+        .unwrap_or_else(|| id.into());
     Hover {
         row,
-        id: id.into(),
+        id,
         base,
         over,
     }
@@ -113,6 +118,18 @@ impl RenderOnce for Hover {
             move |row, value| row.bg(hover_fill(base, over, value)),
         )
     }
+}
+
+#[cfg(test)]
+#[test]
+fn accessibility_hover_ancestor_survives_reordering() {
+    let key = |name: &'static str, index| {
+        let fill = gpui::rgb(0);
+        hover(gpui::div().id(name), format!("row-{index}"), fill, fill).id
+    };
+    use gpui::InteractiveElement;
+    assert_eq!(key("action-open", 2), key("action-open", 0));
+    assert_ne!(key("setting-theme", 0), key("setting-font", 0));
 }
 
 #[cfg(test)]

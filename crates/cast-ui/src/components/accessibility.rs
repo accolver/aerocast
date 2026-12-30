@@ -3,7 +3,7 @@
 use super::*;
 use gpui::{
     AccessibleAction as Action, Role, Toggled,
-    accesskit::{ActionData, Live, Node},
+    accesskit::{ActionData, Live, Node, NodeId, TextPosition, TextSelection},
 };
 
 pub(super) trait Accessible: StatefulInteractiveElement + Sized {
@@ -38,15 +38,24 @@ pub(super) trait Accessible: StatefulInteractiveElement + Sized {
         control.aria_label(name.to_owned()).at_focus(active)
     }
 
-    fn option(self, name: &str, selected: bool, foreground: bool, action: Option<&str>) -> Self {
+    fn option(
+        self,
+        name: &str,
+        selected: bool,
+        foreground: bool,
+        action: Option<&str>,
+        subtitle: Option<&str>,
+    ) -> Self {
         let option = self
             .role(Role::ListBoxOption)
             .aria_label(name.to_owned())
             .aria_selected(selected)
             .at_focus(selected && foreground);
-        match action {
-            Some(title) => option.aria_description(format!("Enter: {title}")),
-            None => option,
+        match (subtitle.filter(|s| !s.is_empty()), action) {
+            (Some(path), Some(title)) => option.aria_description(format!("{path}. Enter: {title}")),
+            (Some(path), None) => option.aria_description(path.to_owned()),
+            (None, Some(title)) => option.aria_description(format!("Enter: {title}")),
+            (None, None) => option,
         }
     }
 
@@ -54,13 +63,29 @@ pub(super) trait Accessible: StatefulInteractiveElement + Sized {
         self,
         name: &str,
         query: &str,
+        selection: (usize, usize),
         active: bool,
         replace: impl Fn(String, &mut App) + 'static,
     ) -> Self {
+        let text = SharedString::from(query.to_owned());
         self.role(Role::SearchInput)
             .aria_label(name.to_owned())
-            .aria_value(query.to_owned())
+            .aria_value(text.clone())
             .at_focus(active)
+            .a11y_synthetic_children(move |tree| {
+                let id = tree.synthetic_node_id("query");
+                let run = search_run(tree.parent_node(), id, &text, selection);
+                tree.push_child(id, run);
+            })
+            .on_a11y_action(Action::Focus, |_, window, cx| {
+                if let Some(view) = window.root::<LauncherView>().flatten() {
+                    view.update(cx, |view, cx| {
+                        view.focus_handle.focus(window, cx);
+                        view.search_requested = true;
+                        cx.notify();
+                    });
+                }
+            })
             .on_a11y_action(Action::SetValue, move |data, _, cx| {
                 if let Some(ActionData::Value(value)) = data {
                     replace(value.to_string(), cx);
@@ -69,13 +94,46 @@ pub(super) trait Accessible: StatefulInteractiveElement + Sized {
     }
 
     fn live(self, role: Role, label: String) -> Self {
+        let label = SharedString::from(label);
         self.role(role)
-            .aria_label(label)
+            .aria_label(label.clone())
+            .aria_value(label)
             .a11y_synthetic_children(|tree| configure_live(tree.parent_node()))
     }
 }
 
 impl<E: StatefulInteractiveElement> Accessible for E {}
+
+/// Editor offsets are UTF-8 bytes, in (anchor, caret) order. AccessKit
+/// positions address characters in a text run, even when the query is empty.
+fn search_run(parent: &mut Node, id: NodeId, query: &str, (anchor, caret): (usize, usize)) -> Node {
+    let mut run = Node::new(Role::TextRun);
+    run.set_value(query);
+    let mut lengths = Vec::new();
+    let mut words = Vec::new();
+    let mut space = true;
+    for (i, ch) in query.chars().enumerate() {
+        lengths.push(ch.len_utf8() as u8);
+        if space
+            && !ch.is_whitespace()
+            && let Ok(start) = u8::try_from(i)
+        {
+            words.push(start);
+        }
+        space = ch.is_whitespace();
+    }
+    run.set_character_lengths(lengths);
+    run.set_word_starts(words);
+    let position = |offset: usize| TextPosition {
+        node: id,
+        character_index: query[..query.floor_char_boundary(offset)].chars().count(),
+    };
+    parent.set_text_selection(TextSelection {
+        anchor: position(anchor),
+        focus: position(caret),
+    });
+    run
+}
 
 fn result_dispatch(
     mb: UiMailbox,
@@ -135,8 +193,9 @@ pub(super) fn result(
         .option(
             &item.title,
             selected,
-            foreground,
+            foreground && !view.search_requested,
             action.map(|a| a.title.as_str()),
+            item.subtitle.as_deref(),
         )
         .when(foreground, |d| {
             d.on_a11y_action(Action::Click, move |_, _, _| click(true))
@@ -173,22 +232,31 @@ impl LauncherView {
         &self,
         name: &str,
         query: &str,
+        selection: (usize, usize),
         empty: bool,
     ) -> gpui::Stateful<gpui::Div> {
         let mb = self.mailbox.clone();
         let target = self.snapshot.session_id.zip(self.active_frame_id());
         let foreground = self.results_foreground();
-        div()
-            .id("launcher-search")
-            .search(name, query, foreground && empty, move |query, _| {
-                if foreground && let Some((session_id, frame_id)) = target {
+        let field = div().id("launcher-search");
+        if !foreground {
+            return field;
+        }
+        field.search(
+            name,
+            query,
+            selection,
+            empty || self.search_requested,
+            move |query, _| {
+                if let Some((session_id, frame_id)) = target {
                     mb.emit(UiIntent::QueryChanged {
                         session_id,
                         frame_id,
                         query,
                     });
                 }
-            })
+            },
+        )
     }
 }
 
@@ -253,15 +321,66 @@ mod tests {
 
     #[test]
     fn search_exposes_current_query_and_accepts_replacement() {
-        let node = inspect(
-            div()
-                .id("search")
-                .search("Search settings", "色", true, |_, _| {}),
-        );
+        let node =
+            inspect(
+                div()
+                    .id("search")
+                    .search("Search settings", "色", (3, 3), true, |_, _| {}),
+            );
         assert_eq!(node.role(), Role::SearchInput);
         assert_eq!(node.label(), Some("Search settings"));
         assert_eq!(node.value(), Some("色"));
         assert!(node.supports_action(Action::SetValue));
+        assert!(node.supports_action(Action::Focus));
+    }
+
+    #[test]
+    fn live_messages_are_both_named_and_valued() {
+        for role in [Role::Status, Role::Alert] {
+            let node = inspect(div().id("live").live(role, "Check date".into()));
+            assert_eq!(node.label(), Some("Check date"));
+            assert_eq!(node.value(), node.label());
+        }
+    }
+
+    #[test]
+    fn search_run_matches_unicode_caret_and_reverse_selection() {
+        use gpui::accesskit::NodeId;
+        let id = NodeId(42);
+        let mut node = Node::new(Role::SearchInput);
+        let run = search_run(&mut node, id, "ré 🦀", (8, 1));
+        assert_eq!(run.role(), Role::TextRun);
+        assert_eq!(run.value(), Some("ré 🦀"));
+        assert_eq!(run.character_lengths(), &[1, 2, 1, 4]);
+        assert_eq!(run.word_starts(), &[0, 3]);
+        let selection = node.text_selection().unwrap();
+        assert_eq!(selection.focus.node, id);
+        assert_eq!(selection.anchor.node, id);
+        assert_eq!(selection.anchor.character_index, 4);
+        assert_eq!(selection.focus.character_index, 1);
+        let empty = search_run(&mut node, id, "", (0, 0));
+        assert_eq!(empty.value(), Some(""));
+        assert!(empty.character_lengths().is_empty());
+        let caret = node.text_selection().unwrap();
+        assert_eq!(caret.anchor, caret.focus);
+        assert_eq!(caret.focus.character_index, 0);
+    }
+
+    #[test]
+    fn duplicate_filenames_include_the_path_and_action() {
+        for path in ["/a/test.rs", "/b/test.rs"] {
+            let option =
+                inspect(
+                    div()
+                        .id("result")
+                        .option("test.rs", true, true, Some("Open"), Some(path)),
+                );
+            assert_eq!(option.label(), Some("test.rs"));
+            assert_eq!(
+                option.description(),
+                Some(format!("{path}. Enter: Open").as_str())
+            );
+        }
     }
 
     #[test]
@@ -294,7 +413,7 @@ mod tests {
             let node = inspect(
                 div()
                     .id("item")
-                    .option("Mail", selected, true, Some("Open")),
+                    .option("Mail", selected, true, Some("Open"), None),
             );
             assert_eq!(node.role(), Role::ListBoxOption);
             assert_eq!(node.label(), Some("Mail"));

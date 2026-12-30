@@ -168,7 +168,7 @@ impl LauncherView {
                         "Clear"
                     }),
             )
-            .child(self.search_field("Search settings", query, selected_index.is_none())
+            .child(self.search_field("Search settings", query, self.editor.selection(query), selected_index.is_none())
                 .flex_1().overflow_hidden().whitespace_nowrap().child(
                 self.input_line(cx, None,
                     query,
@@ -233,9 +233,9 @@ impl LauncherView {
             let hover = t.translucent_selection();
             sidebar = sidebar.child(motion::hover(
                 div()
-                    .id(("settings-group", first))
+                    .id(format!("settings-group-{title}"))
                     .when(active, |d| d.child(focus::mark(t, bg)))
-                    .option(title, active, false, None)
+                    .option(title, active, false, None, None)
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -263,7 +263,7 @@ impl LauncherView {
                                 .child(section.items.len().to_string()),
                         )
                     }),
-                format!("settings-group-{first}"),
+                "settings-group",
                 if active { hover } else { hover.alpha(0.0) },
                 hover,
             ));
@@ -449,7 +449,7 @@ impl LauncherView {
         Some(motion::hover(
             div()
                 .id(SharedString::from(format!("setting-{}", item.id.0)))
-                .setting(&item.title, current, selected && self.results_foreground())
+                .setting(&item.title, current, selected && self.results_foreground() && !self.search_requested)
                 .when_some(item.subtitle.clone(), |d, hint| d.aria_description(hint))
                 .when(selected, |d| d.child(focus::mark(t, bg)))
                 .w_full()
@@ -489,7 +489,7 @@ impl LauncherView {
                         }),
                 )
                 .child(control.flex_shrink_0()),
-            format!("setting-row-{index}"),
+            "setting-row",
             row_fill,
             hover,
         ))
