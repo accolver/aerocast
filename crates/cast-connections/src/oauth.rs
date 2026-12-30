@@ -58,6 +58,28 @@ fn callback_binds_origin_path_issuer_state_and_consumes_listener() {
     assert!(TcpStream::connect(host).is_err());
 }
 
+#[test]
+fn listen_handles_delayed_fragmented_loopback_request() {
+    use std::net::TcpStream;
+    let p = providers::provider("google").unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let host = listener.local_addr().unwrap();
+    let redirect = endpoint(&format!("http://{host}/oauth/google")).unwrap();
+    let client = std::thread::spawn(move || {
+        let mut s = TcpStream::connect(host).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        s.write_all(b"GET /oauth/google?code=frag&state=xyz ").unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        s.write_all(format!("HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+            .unwrap();
+    });
+    let start = Instant::now();
+    let code = listen(listener, &redirect, &p, "xyz", &|| false).unwrap();
+    client.join().unwrap();
+    assert_eq!(code.as_str(), "frag");
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
 fn callback(raw: &str, redirect: &Url, issuer: &str, state: &str) -> Result<Secret> {
     let mut lines = raw.split("\r\n");
     let target = lines
@@ -118,6 +140,9 @@ fn listen(
             }
             _ => return Err(Error::Offline),
         };
+        // On macOS/BSD, accepted sockets inherit O_NONBLOCK from the listener;
+        // restore blocking mode so read/write timeouts work as intended.
+        stream.set_nonblocking(false).map_err(|_| Error::Offline)?;
         let timeout = Some(Duration::from_millis(500));
         stream
             .set_read_timeout(timeout)
@@ -160,7 +185,8 @@ pub(crate) fn authorize(
     cancelled: &dyn Fn() -> bool,
     open: &dyn Fn(&str) -> Result<()>,
 ) -> Result<(Token, Identity)> {
-    let client = p.registration()?;
+    let reg = p.registration()?;
+    let client = reg.client_id;
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|_| Error::Offline)?;
     let addr = listener.local_addr().map_err(|_| Error::Offline)?;
     let redirect = endpoint(&format!("http://{addr}/oauth/{}", p.id))?;
@@ -242,12 +268,13 @@ pub(crate) fn renew(
     refresh: &str,
     scopes: &[String],
 ) -> Result<Token> {
+    let reg = p.registration()?;
     exchange(
         p,
         d,
         http,
         &[
-            ("client_id", p.registration()?),
+            ("client_id", reg.client_id),
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh),
         ],
@@ -272,7 +299,12 @@ fn exchange(
     fields: &[(&str, &str)],
     previous: Option<&[String]>,
 ) -> Result<Token> {
-    let v = http.send(endpoint(&p.token)?, Request::Form(fields))?;
+    let reg = p.registration()?;
+    let mut form = fields.to_vec();
+    if let Some(secret) = reg.client_secret {
+        form.push(("client_secret", secret));
+    }
+    let v = http.send(endpoint(&p.token)?, Request::Form(&form))?;
     let mut r: Response = serde_json::from_value(v).map_err(|_| Error::Invalid)?;
     let scopes = r
         .scope

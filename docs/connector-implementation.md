@@ -139,14 +139,17 @@ policy added by integration before activation. Unsupported providers stay off.
 
 Select reviewed IDs at build time with `AEROCAST_CONNECTIONS` (comma-separated,
 empty by default, for example `google.calendar` without Gmail). Also supply
-public build-time identifiers: `AEROCAST_GOOGLE_DESKTOP_ID` (Google desktop,
-`openid email` for verified subject), or `AEROCAST_MICROSOFT_DESKTOP_ID`
-and `AEROCAST_MICROSOFT_TENANT` (one tenant UUID, Graph `User.Read` and
-`offline_access`). Use distinct development and release registrations per
-platform. Redirect: `http://127.0.0.1:<ephemeral>/oauth/<provider>`. No client
-secret, password, token, configurable endpoint or relay. Leave identifiers
-unset until issuer rules, redirect, refresh, provider review and platform
-behavior are verified. Gmail and Drive need independent restricted-scope
+public build-time identifiers: `AEROCAST_GOOGLE_DESKTOP_ID` and
+`AEROCAST_GOOGLE_DESKTOP_SECRET` (Google Desktop OAuth requires its
+non-confidential installed-app `client_secret` on `/token` exchange and refresh
+alongside PKCE S256; `openid email` for verified subject), or
+`AEROCAST_MICROSOFT_DESKTOP_ID` and `AEROCAST_MICROSOFT_TENANT` (one tenant
+UUID, Graph `User.Read` and `offline_access`). Use distinct development and
+release registrations per platform. Redirect:
+`http://127.0.0.1:<ephemeral>/oauth/<provider>`. No confidential server secret,
+password, token, configurable endpoint or relay. Leave identifiers unset until
+issuer rules, redirect, refresh, provider review and platform behavior are
+verified. Gmail and Drive need independent restricted-scope
 review. Pin `AEROCAST_SHAREPOINT_ORIGIN=https://TENANT.sharepoint.com`
 for SharePoint and optionally `AEROCAST_ONEDRIVE_ORIGIN=https://TENANT-my.sharepoint.com`
 to allow original OneDrive links (replace TENANT with the approved lowercase slug).

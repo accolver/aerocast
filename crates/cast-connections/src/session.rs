@@ -33,7 +33,9 @@ struct Grant {
 impl Grant {
     fn matches(&self, p: &Provider, d: Definition) -> bool {
         self.issuer == p.issuer
-            && Some(self.client.as_str()) == p.client
+            && p.registration()
+                .ok()
+                .is_some_and(|r| r.client_id == self.client)
             && self.audience == p.audience
             && self.feature == d.id
             && self.version == d.version
@@ -530,7 +532,7 @@ impl Session {
                 let p = provider(d.provider)?;
                 let (mut token, identity) = authorize(&p, d, w.http, cancelled, open)?;
                 w.check()?;
-                let client = p.registration()?;
+                let client = p.registration()?.client_id;
                 let known = w.grants.iter().find(|g| {
                     g.issuer == p.issuer && g.client == client && g.subject == identity.subject
                 });
@@ -862,7 +864,11 @@ impl Session {
                         "Edit selection",
                         Configure(id.clone()),
                     ));
-                } else if Some(g.client.as_str()) == p.client {
+                } else if p
+                    .registration()
+                    .ok()
+                    .is_some_and(|r| r.client_id == g.client)
+                {
                     rows.push(row(
                         &label,
                         "Permission or registration changed",
@@ -897,7 +903,7 @@ impl Session {
             }
             if provider(d.provider)?.registration().is_ok() {
                 rows.push(row(
-                    &format!("Add account · {}", d.title),
+                    d.title,
                     d.permission,
                     "Review permissions",
                     Consent(d.id, None),

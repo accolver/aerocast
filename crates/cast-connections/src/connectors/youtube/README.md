@@ -21,13 +21,13 @@ Integration: allow only the declared routes at `https://youtube.googleapis.com`
 unit per request/page, shared default 10,000/day. No search or polling.
 
 AeroCast must enable YouTube Data API v3, register separate development/release
-Google Desktop clients per OS (`AEROCAST_GOOGLE_DESKTOP_ID`), complete consent
+Google Desktop clients per OS (`AEROCAST_GOOGLE_DESKTOP_ID` and `AEROCAST_GOOGLE_DESKTOP_SECRET`), complete consent
 and scope verification, and review [YouTube policies](https://developers.google.com/youtube/terms/developer-policies)
 including attribution and refresh/deletion of encrypted channel selections.
 [Native OAuth](https://developers.google.com/identity/protocols/oauth2/native-app):
 system browser, code + PKCE S256, `http://127.0.0.1:<port>/oauth/google`.
-Google documents optional client secret; verify secretless exchange, refresh,
-exact callback and Brand Account behavior on macOS/Linux before activation.
+Google Desktop OAuth requires its non-confidential `client_secret` on `/token`;
+verify exchange, refresh, exact callback and Brand Account behavior on macOS/Linux before activation.
 Disconnect purges local data; broker revocation at `https://oauth2.googleapis.com/revoke`
 may affect shared Google grants ([manual removal](https://myaccount.google.com/connections)).
 Documentation checked; synthetic fixtures only, no live verification.

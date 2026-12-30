@@ -22,9 +22,9 @@ writes or remote search (`q` is unavailable). All calls are GETs to
 The release owner must enable Gmail API and configure separate development
 and release [Desktop clients](https://developers.google.com/identity/protocols/oauth2/native-app)
 per OS (Windows, macOS, Linux). Use system browser, S256 PKCE, ephemeral
-`http://127.0.0.1:<port>/oauth/google`, no secret or relay. Verify exchange,
-refresh and callback on each OS before enabling `AEROCAST_GOOGLE_DESKTOP_ID`
-and adding `google.gmail` to `AEROCAST_CONNECTIONS`. Request `openid email`
+`http://127.0.0.1:<port>/oauth/google`, no relay. Verify exchange,
+refresh and callback on each OS before enabling `AEROCAST_GOOGLE_DESKTOP_ID` +
+`AEROCAST_GOOGLE_DESKTOP_SECRET` and adding `google.gmail` to `AEROCAST_CONNECTIONS`. Request `openid email`
 for [Google identity](https://developers.google.com/identity/openid-connect/openid-connect)
 (issuer + `sub`, verified email for display) and separately consent Gmail
 from Calendar. Workspace admins may block access. Complete [restricted-scope

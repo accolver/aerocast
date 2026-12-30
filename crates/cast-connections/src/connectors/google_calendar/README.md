@@ -19,10 +19,11 @@ Selections limit requests locally. Both GETs use `https://www.googleapis.com`:
 AeroCast release owner: enable Calendar API, configure consent and complete
 [scope review](https://developers.google.com/workspace/calendar/api/auth).
 Use separate development/release **Desktop app** registrations per platform
-(macOS, Windows, Linux). Set `AEROCAST_GOOGLE_DESKTOP_ID` and opt in with
-`AEROCAST_CONNECTIONS=google.calendar`. [Native OAuth](https://developers.google.com/identity/protocols/oauth2/native-app):
-system browser, PKCE S256, `http://127.0.0.1:<port>/oauth/google`, no secret
-or relay. Confirm callback path, exchange and refresh per OS before release.
+(macOS, Windows, Linux). Set `AEROCAST_GOOGLE_DESKTOP_ID` and
+`AEROCAST_GOOGLE_DESKTOP_SECRET` (Google Desktop OAuth requires its
+non-confidential installed-app `client_secret` on `/token` exchange and refresh)
+and opt in with `AEROCAST_CONNECTIONS=google.calendar`. [Native OAuth](https://developers.google.com/identity/protocols/oauth2/native-app):
+system browser, PKCE S256, `http://127.0.0.1:<port>/oauth/google`, no relay. Confirm callback path, exchange and refresh per OS before release.
 No incremental authorization. [Identity](https://developers.google.com/identity/openid-connect/openid-connect):
 `openid email`, Google issuer + `sub`, desktop client audience, verified email
 for display; personal or Workspace subject to admin policy.

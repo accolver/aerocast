@@ -20,10 +20,10 @@ Release owner: [enable and configure Chat](https://developers.google.com/workspa
 (name, icon, description), Workspace Business/Enterprise with Chat enabled,
 tenant policy permitting access, sensitive-scope review for external release.
 Separate dev/release [Desktop clients](https://developers.google.com/identity/protocols/oauth2/native-app)
-per macOS/Windows/Linux: `AEROCAST_GOOGLE_DESKTOP_ID`, browser PKCE S256,
-`http://127.0.0.1:<port>/oauth/google`, no secret. Broker `openid email`,
+per macOS/Windows/Linux: `AEROCAST_GOOGLE_DESKTOP_ID` + `AEROCAST_GOOGLE_DESKTOP_SECRET`, browser PKCE S256,
+`http://127.0.0.1:<port>/oauth/google`. Broker `openid email`,
 Google issuer + `sub`, desktop audience, verified email. Local disconnect
 purges data; `https://oauth2.googleapis.com/revoke` may revoke sibling grants.
 Official docs checked 2026-12-29. Provider policy, opt-in, callback path,
-secretless exchange/refresh and multi-account testing still need integration
+exchange/refresh and multi-account testing still need integration
 and verification before release.

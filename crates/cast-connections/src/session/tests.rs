@@ -264,11 +264,12 @@ impl Transport for Fake {
             Request::Form(fields) => {
                 assert_eq!(url.host_str(), Some("oauth2.googleapis.com"));
                 let fields: HashMap<_, _> = fields.iter().copied().collect();
-                assert!(!fields.contains_key("client_secret"));
                 if url.path() == "/revoke" {
+                    assert!(!fields.contains_key("client_secret"));
                     self.revoked += 1;
                     return Ok(Value::Null);
                 }
+                assert_eq!(fields.get("client_secret"), Some(&"offline-public-secret"));
                 if fields["grant_type"] == "refresh_token" {
                     self.renewals += 1;
                 } else {
@@ -308,6 +309,7 @@ fn browser(url: &str) -> Result<()> {
     assert_eq!(url.host_str(), Some("accounts.google.com"));
     let params: HashMap<_, _> = url.query_pairs().collect();
     assert_eq!(params["code_challenge_method"], "S256");
+    assert!(!params.contains_key("client_secret"));
     assert_eq!(params["scope"], format!("openid email {SCOPE}"));
     let redirect = Url::parse(&params["redirect_uri"]).unwrap();
     let host = format!("127.0.0.1:{}", redirect.port().unwrap());
@@ -364,6 +366,7 @@ fn two_subjects_denial_rotation_retry_and_disconnect() {
     let bytes = db.connection_vault().unwrap().unwrap();
     assert!(!String::from_utf8_lossy(&bytes).contains("session-only"));
     assert!(!String::from_utf8_lossy(&bytes).contains("Synthetic header"));
+    assert!(!String::from_utf8_lossy(&bytes).contains("offline-public-secret"));
     run(&mut s, &mut db, &mut f, Read(id.clone())).unwrap();
     assert_eq!(f.reads, 1);
     f.failure = Some(Error::Reconnect);
@@ -513,4 +516,59 @@ fn rotation_follows_only_shared_credentials_and_local_disable_never_revokes() {
     assert_eq!(f.revoked, 0);
     assert!(s.cache.is_empty());
     assert_eq!(saved(&db)[0].feature, "google.calendar");
+}
+
+#[test]
+fn google_requires_desktop_secret_and_non_google_omits_it() {
+    let mut half = provider("google").unwrap();
+    half.client_secret = None;
+    assert_eq!(half.registration().err(), Some(Error::Unsupported));
+    half.client_secret = Some("   ");
+    assert_eq!(half.registration().err(), Some(Error::Unsupported));
+
+    let (mut s, mut db, mut f) = (Session::default(), db(), Fake::default());
+    setup(&mut s, &mut db, &mut f);
+    let g = saved(&db).pop().unwrap();
+    assert!(!g.matches(&half, Mail.definition()));
+
+    let mut spotify = provider("spotify").unwrap();
+    spotify.client = Some("spotify-public-id");
+    assert!(spotify.registration().unwrap().client_secret.is_none());
+    struct AssertNoSecret;
+    impl Transport for AssertNoSecret {
+        fn send(&mut self, url: Url, request: Request<'_>) -> Result<Value> {
+            assert_eq!(url.as_str(), "https://accounts.spotify.com/api/token");
+            let Request::Form(fields) = request else {
+                panic!("expected form post");
+            };
+            assert!(!fields.iter().any(|(k, _)| *k == "client_secret"));
+            Ok(json!({
+                "access_token": "tok",
+                "refresh_token": "ref",
+                "token_type": "Bearer",
+                "scope": "playlist-read-private",
+                "expires_in": 3600
+            }))
+        }
+    }
+    let d = connector_spotify::connector().definition();
+    let tok = renew(
+        &spotify,
+        d,
+        &mut AssertNoSecret,
+        "old-ref",
+        &["playlist-read-private".into()],
+    )
+    .unwrap();
+    assert_eq!(tok.access.as_str(), "tok");
+}
+
+#[test]
+fn manage_lists_clean_connector_titles_without_add_account_prefix() {
+    let (mut s, mut db, mut f) = (Session::default(), db(), Fake::default());
+    let rows = run(&mut s, &mut db, &mut f, Manage).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].title, "Mail");
+    assert!(!rows[0].title.starts_with("Add account"));
+    assert_eq!(rows[0].action, "Review permissions");
 }

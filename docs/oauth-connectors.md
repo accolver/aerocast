@@ -51,8 +51,13 @@ Assess each provider **before** promising a connector:
 | Confidential client secret, hosted callback or hosted webhook required for the feature | Do not ship that flow. Offer a documented local alternative if available, or mark the feature unsupported. |
 
 A shipped desktop binary cannot keep an OAuth client secret confidential. Public
-registration values are not proof of client identity. Never embed a privileged
-secret, silently proxy a request or ask users for their provider passwords.
+registration values are not proof of client identity. Never embed a confidential
+server secret, silently proxy a request or ask users for their provider passwords.
+Where a provider's native desktop registration requires a non-confidential
+installed-app `client_secret` alongside PKCE S256 (such as Google Desktop OAuth
+clients at `oauth2.googleapis.com/token`), treat it strictly as a non-secret
+build-time identifier and send it only in the HTTPS token POST body, never in
+authorize URLs, logs, UI or the local vault.
 Native OS accounts, files and manually supplied tokens remain separate adapters.
 Bring-your-own registration may be useful for enterprise deployments, but is
 not a prerequisite for ordinary users.

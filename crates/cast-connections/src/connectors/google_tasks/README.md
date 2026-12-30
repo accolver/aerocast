@@ -18,11 +18,11 @@ Up to 50 rows or ten pages per list; results can be partial. Google documents
 **Activation pending.** AeroCast's registration owner must enable Tasks API,
 review consent/verification and tenant policies, and allowlist the definition,
 scope and API origin. Use separate dev/release Desktop IDs per platform
-(`AEROCAST_GOOGLE_DESKTOP_ID`), `openid email` for verified Google issuer +
+(`AEROCAST_GOOGLE_DESKTOP_ID` and `AEROCAST_GOOGLE_DESKTOP_SECRET`), `openid email` for verified Google issuer +
 subject, personal or permitted Workspace accounts. [Google native OAuth](https://developers.google.com/identity/protocols/oauth2/native-app)
 documents system browser, S256 PKCE, loopback on macOS/Linux/Windows and
-optional client secret. Verify the broker's ephemeral IPv4 `/oauth/google`
-redirect and secretless exchange/refresh before enabling. No incremental
+non-confidential Desktop client secrets for `/token` exchange and refresh. Verify
+the broker's ephemeral IPv4 `/oauth/google` redirect, exchange and refresh before enabling. No incremental
 installed-app consent; re-consent for scope changes. Local disable clears
 rows; Google token revocation affects all project scopes, including other tools.
 No live account validation performed.

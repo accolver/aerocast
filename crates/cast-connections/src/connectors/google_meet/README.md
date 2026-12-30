@@ -24,8 +24,8 @@ Rows, codes and cursors are view-only in memory. Broker limits: 32 selections,
 
 AeroCast release owner: enable Calendar API and review consent/domain restrictions.
 Reuse [Desktop OAuth](https://developers.google.com/identity/protocols/oauth2/native-app)
-(`AEROCAST_GOOGLE_DESKTOP_ID`, separate dev/release per OS, system browser,
-S256 PKCE, `http://127.0.0.1:<port>/oauth/google`, no secret). Broker verifies
+(`AEROCAST_GOOGLE_DESKTOP_ID` and `AEROCAST_GOOGLE_DESKTOP_SECRET`, separate dev/release per OS, system browser,
+S256 PKCE, `http://127.0.0.1:<port>/oauth/google`). Broker verifies
 issuer, desktop audience and `sub` with `openid email`; Workspace policy applies.
 Verify exchange, refresh and callback on macOS, Windows and Linux before release.
 Disable clears local rows; provider revocation can invalidate the shared grant.

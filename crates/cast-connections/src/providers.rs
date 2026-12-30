@@ -1,8 +1,14 @@
 use super::*;
 
+pub(crate) struct Registration {
+    pub client_id: &'static str,
+    pub client_secret: Option<&'static str>,
+}
+
 pub(crate) struct Provider {
     pub id: &'static str,
     pub client: Option<&'static str>,
+    pub client_secret: Option<&'static str>,
     pub issuer: String,
     pub authorize: String,
     pub token: String,
@@ -13,7 +19,8 @@ pub(crate) struct Provider {
     pub audience: &'static str,
 }
 
-// Only public, build-time registration identifiers. No endpoint overrides.
+// Build-time desktop client identifiers. No endpoint overrides or confidential server secrets.
+// Google Desktop OAuth clients require their non-confidential client_secret on /token requests.
 pub(crate) fn provider(id: &str) -> Result<Provider> {
     match id {
         "google" => Ok(Provider {
@@ -22,6 +29,11 @@ pub(crate) fn provider(id: &str) -> Result<Provider> {
                 Some("offline-public-id")
             } else {
                 option_env!("AEROCAST_GOOGLE_DESKTOP_ID")
+            },
+            client_secret: if cfg!(test) {
+                Some("offline-public-secret")
+            } else {
+                option_env!("AEROCAST_GOOGLE_DESKTOP_SECRET")
             },
             issuer: "https://accounts.google.com".into(),
             authorize: "https://accounts.google.com/o/oauth2/v2/auth".into(),
@@ -35,6 +47,7 @@ pub(crate) fn provider(id: &str) -> Result<Provider> {
         "spotify" => Ok(Provider {
             id: "spotify",
             client: option_env!("AEROCAST_SPOTIFY_DESKTOP_ID"),
+            client_secret: None,
             issuer: "https://accounts.spotify.com".into(),
             authorize: "https://accounts.spotify.com/authorize".into(),
             token: "https://accounts.spotify.com/api/token".into(),
@@ -59,6 +72,7 @@ pub(crate) fn provider(id: &str) -> Result<Provider> {
             Ok(Provider {
                 id: "microsoft",
                 client: option_env!("AEROCAST_MICROSOFT_DESKTOP_ID").filter(|_| valid),
+                client_secret: None,
                 issuer: format!("{base}/v2.0"),
                 authorize: format!("{base}/oauth2/v2.0/authorize"),
                 token: format!("{base}/oauth2/v2.0/token"),
@@ -74,10 +88,20 @@ pub(crate) fn provider(id: &str) -> Result<Provider> {
 }
 
 impl Provider {
-    pub fn registration(&self) -> Result<&'static str> {
-        self.client
-            .filter(|s| !s.trim().is_empty())
-            .ok_or(Error::Unsupported)
+    pub fn registration(&self) -> Result<Registration> {
+        let client_id = self
+            .client
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(Error::Unsupported)?;
+        let client_secret = self.client_secret.map(str::trim).filter(|s| !s.is_empty());
+        if self.id == "google" && client_secret.is_none() {
+            return Err(Error::Unsupported);
+        }
+        Ok(Registration {
+            client_id,
+            client_secret,
+        })
     }
 }
 

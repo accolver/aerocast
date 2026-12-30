@@ -12,11 +12,12 @@ Google controls browser sign-in and access; the viewer cannot force the OAuth
 account. No browser account index or identity hint is forwarded.
 
 **Release gate:** enable Drive API, register Desktop clients per platform and
-environment (`AEROCAST_GOOGLE_DESKTOP_ID`), and review the broker policy, API
-and viewer origins before enabling `AEROCAST_CONNECTIONS=google.drive`.
-Use system-browser authorization code, S256 PKCE and ephemeral IPv4 loopback.
-Google documents optional client secrets for exchange and refresh; verify
-secretless exchange, refresh and `/oauth/google` callback before release.
+environment (`AEROCAST_GOOGLE_DESKTOP_ID` and `AEROCAST_GOOGLE_DESKTOP_SECRET`),
+and review the broker policy, API and viewer origins before enabling
+`AEROCAST_CONNECTIONS=google.drive`. Use system-browser authorization code,
+S256 PKCE and ephemeral IPv4 loopback. Google Desktop OAuth requires its
+non-confidential `client_secret` for `/token` exchange and refresh; verify
+exchange, refresh and `/oauth/google` callback before release.
 Request only `https://www.googleapis.com/auth/drive.metadata.readonly` for
 this feature. It covers metadata across Drive, beyond displayed results.
 `drive.file` cannot list arbitrary recent files. Require restricted-scope

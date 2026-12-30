@@ -6,6 +6,8 @@ use cast_core::{PrivateRow, QueryTicket};
 use cast_plugins_builtin::connections::ID;
 use cast_protocol::{ActionId, ActionNode, IconSpec, ItemId, ListItem, StableCommandKey};
 
+const PENDING_ERROR_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
 #[derive(Default)]
 pub(super) struct Lane {
     session: Arc<Mutex<Option<Session>>>,
@@ -13,6 +15,7 @@ pub(super) struct Lane {
     generation: Arc<AtomicU64>,
     intents: HashMap<String, Intent>,
     active: Option<QueryTicket>,
+    pending_error: Option<(u64, Instant, Error)>,
 }
 
 impl Lane {
@@ -20,6 +23,7 @@ impl Lane {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.intents.clear();
         self.active = None;
+        self.pending_error = None;
         // A busy worker drops its local session when it observes cancellation.
         self.session.lock().unwrap().take();
     }
@@ -149,6 +153,115 @@ fn private_launcher_activation_filters_locally_and_rejects_late_completion() {
     assert!(brain.state.private_owner().is_none());
     assert!(brain.workers.connections.intents.is_empty());
 }
+
+#[test]
+fn hidden_connection_error_surfaces_once_on_reopen_and_clears_on_lock() {
+    use cast_platform::MockPlatformBackend;
+    use cast_protocol::ViewNode;
+    let (sender, _updates) = BrainSender::channel(0);
+    sender.simulate_awake();
+    let backend: Arc<dyn PlatformBackend> = Arc::new(MockPlatformBackend::default());
+    let (mut state, plugins) = index_catalog(
+        AeroCastConfig::default_for_profile(OsProfile::LinuxX11),
+        &backend,
+        vec![],
+        &HashMap::new(),
+        CatalogLoad::Startup,
+    )
+    .unwrap();
+    state.show(None, SimInstant(0), SimWallTime(0));
+    let mailbox = UiMailbox::new(state.snapshot(), |_| {});
+    let store = Arc::new(Mutex::new(None));
+    let mut brain = BrainHost {
+        state,
+        plugins,
+        mailbox,
+        backend,
+        boot_instant: Instant::now(),
+        workers: Workers::new(&sender, store.clone()),
+        store,
+        sender,
+    };
+    let owner = PluginId::new(ID);
+    let epoch = brain.state.lock_epoch();
+
+    // Exercise the real hidden-completion handler: Denied is captured, Cancelled is ignored.
+    brain.connection_action(StableCommandKey::new(ID, "manage"), "connections");
+    assert!(brain.workers.connections.active.is_some());
+    let seq = brain.workers.connections.generation.load(Ordering::Acquire);
+    brain.state.hide(true, SimInstant(1_000));
+    brain.finish_connection_job(epoch, seq, owner.clone(), Err(Error::Cancelled));
+    assert!(brain.workers.connections.pending_error.is_none());
+
+    brain.state.show(None, SimInstant(2_000), SimWallTime(2));
+    assert!(brain.state.is_visible());
+    brain.connection_action(StableCommandKey::new(ID, "manage"), "connections");
+    assert!(brain.workers.connections.active.is_some());
+    let seq = brain.workers.connections.generation.load(Ordering::Acquire);
+    brain.state.hide(true, SimInstant(3_000));
+    brain.finish_connection_job(epoch, seq, owner.clone(), Err(Error::Denied));
+    assert!(matches!(
+        brain.workers.connections.pending_error,
+        Some((e_epoch, _, Error::Denied)) if e_epoch == epoch
+    ));
+
+    // Reopening Manage Connections surfaces the error once and consumes it.
+    brain.state.show(None, SimInstant(4_000), SimWallTime(4));
+    brain.connection_action(StableCommandKey::new(ID, "manage"), "connections");
+    assert!(brain.workers.connections.pending_error.is_none());
+    let Some(ViewNode::List { sections, .. }) = brain.state.snapshot().active_view else {
+        panic!("expected private list view");
+    };
+    let titles: Vec<_> = sections
+        .iter()
+        .flat_map(|s| &s.items)
+        .map(|i| i.title.as_str())
+        .collect();
+    assert_eq!(titles, vec![message(Error::Denied)]);
+
+    // A second Manage Connections open dispatches normally instead of re-showing the error.
+    brain.connection_action(StableCommandKey::new(ID, "manage"), "connections");
+    let Some(ViewNode::List { sections, .. }) = brain.state.snapshot().active_view else {
+        panic!("expected waiting private list view");
+    };
+    let titles: Vec<_> = sections
+        .iter()
+        .flat_map(|s| &s.items)
+        .map(|i| i.title.as_str())
+        .collect();
+    assert_eq!(titles, vec!["Cancel"]);
+
+    // Hidden Ok completion clears any stale pending error.
+    let seq = brain.workers.connections.generation.load(Ordering::Acquire);
+    brain.workers.connections.pending_error = Some((epoch, Instant::now(), Error::Offline));
+    brain.state.hide(true, SimInstant(5_000));
+    brain.finish_connection_job(epoch, seq, owner.clone(), Ok(vec![]));
+    assert!(brain.workers.connections.pending_error.is_none());
+
+    // Expired TTL and wrong epoch errors are discarded rather than displayed.
+    brain.state.show(None, SimInstant(6_000), SimWallTime(6));
+    brain.workers.connections.pending_error = Some((
+        epoch,
+        Instant::now() - PENDING_ERROR_TTL - std::time::Duration::from_secs(1),
+        Error::Offline,
+    ));
+    brain.connection_action(StableCommandKey::new(ID, "manage"), "connections");
+    assert!(brain.workers.connections.pending_error.is_none());
+    let Some(ViewNode::List { sections, .. }) = brain.state.snapshot().active_view else {
+        panic!("expected waiting private list view");
+    };
+    let titles: Vec<_> = sections
+        .iter()
+        .flat_map(|s| &s.items)
+        .map(|i| i.title.as_str())
+        .collect();
+    assert_eq!(titles, vec!["Cancel"]);
+
+    // Lock clears any pending error.
+    brain.workers.connections.pending_error = Some((epoch, Instant::now(), Error::Offline));
+    brain.change_lock(true);
+    assert!(brain.workers.connections.pending_error.is_none());
+}
 impl BrainHost {
     pub(super) fn connection_action(&mut self, key: StableCommandKey, action: &str) {
         let owner = PluginId::new(ID);
@@ -186,6 +299,24 @@ impl BrainHost {
             }
             _ => return,
         };
+        if action == "connections" && lane.active.is_none() {
+            if let Some((err_epoch, when, err)) = lane.pending_error {
+                if err_epoch == epoch && when.elapsed() <= PENDING_ERROR_TTL {
+                    let rows = lane.display(vec![Row {
+                        title: message(err).into(),
+                        detail: "Manage Connections".into(),
+                        action: "Back",
+                        intent: Intent::manage(),
+                    }]);
+                    self.state.show_private_list(owner.clone(), rows);
+                    if self.state.private_owner() == Some(owner.clone()) {
+                        self.workers.connections.pending_error = None;
+                    }
+                    return;
+                }
+                lane.pending_error = None;
+            }
+        }
         let waiting = lane.display(vec![Row {
             title: "Cancel".into(),
             detail: "Working… If sign-in opens, return here to finish setup.".into(),
@@ -204,6 +335,7 @@ impl BrainHost {
         if lane.active.replace(ticket).is_some() && action == "connections" {
             return;
         }
+        lane.pending_error = None;
         let generation = lane.generation.clone();
         let seq = generation.fetch_add(1, Ordering::AcqRel) + 1;
         let sender = self.sender.clone();
@@ -243,35 +375,57 @@ impl BrainHost {
                 }
             }
             let _ = sender.tx.send(Box::new(move |brain| {
-                let lane = &mut brain.workers.connections;
-                if brain.sender.epoch() != epoch || generation.load(Ordering::Acquire) != seq {
-                    return;
-                }
-                let Some(ticket) = lane.active.take() else {
-                    return;
-                };
-                if !brain.state.same_frame(ticket)
-                    || brain.state.private_owner() != Some(owner.clone())
-                {
-                    return;
-                }
-                let rows = lane.display(result.unwrap_or_else(|e| {
-                    vec![Row {
-                        title: message(e).into(),
-                        detail: "Manage Connections".into(),
-                        action: "Back",
-                        intent: Intent::manage(),
-                    }]
-                }));
-                if brain.state.reconcile_private_list(ticket, &owner, rows) {
-                    brain.publish_snapshot();
-                }
+                brain.finish_connection_job(epoch, seq, owner, result);
             }));
         };
         if queue.try_send(Box::new(job)).is_err() {
             lane.active = None;
             self.state
                 .show_toast(ToastStyle::Warning, "Connections busy · Try again", None);
+        }
+    }
+
+    fn finish_connection_job(
+        &mut self,
+        epoch: u64,
+        seq: u64,
+        owner: PluginId,
+        result: Result<Vec<Row>, Error>,
+    ) {
+        let lane = &mut self.workers.connections;
+        if self.sender.epoch() != epoch || lane.generation.load(Ordering::Acquire) != seq {
+            return;
+        }
+        let Some(ticket) = lane.active.take() else {
+            return;
+        };
+        let hidden = !self.state.is_visible();
+        let attached =
+            self.state.same_frame(ticket) && self.state.private_owner() == Some(owner.clone());
+        if hidden || !attached {
+            match result {
+                Err(Error::Cancelled) => {}
+                Err(e) => {
+                    lane.pending_error = Some((epoch, Instant::now(), e));
+                }
+                Ok(_) => lane.pending_error = None,
+            }
+            if !attached {
+                return;
+            }
+        } else {
+            lane.pending_error = None;
+        }
+        let rows = lane.display(result.unwrap_or_else(|e| {
+            vec![Row {
+                title: message(e).into(),
+                detail: "Manage Connections".into(),
+                action: "Back",
+                intent: Intent::manage(),
+            }]
+        }));
+        if self.state.reconcile_private_list(ticket, &owner, rows) {
+            self.publish_snapshot();
         }
     }
 }
