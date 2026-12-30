@@ -11,8 +11,10 @@ Selections limit requests locally. Both GETs use `https://www.googleapis.com`:
   instances, status, title and [start/end](https://developers.google.com/workspace/calendar/api/v3/reference/events).
   Timed rows use system time; all-day dates remain floating. Session limits:
   32 selections, 10 pages and 50 rows per selection. Rows and cursors stay in
-  memory; only the broker stores selections and credentials. No external
-  actions: the adapter cannot verify a browser account from a shared calendar ID.
+  memory; only the broker stores selections and credentials. The launcher
+  additionally reads location, description, response status and conference
+  details for local search and verified meeting actions. Calendar IDs do not
+  identify browser accounts, so no account-specific web links are constructed.
 
 ## Registration and release gates
 

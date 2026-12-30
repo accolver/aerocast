@@ -265,7 +265,8 @@ pub(super) fn parse(
                             .insert(original.timestamp());
                     }
                     if !cancellation
-                        && !get("STATUS").is_some_and(|p| p.value.trim().eq_ignore_ascii_case("CANCELLED"))
+                        && !get("STATUS")
+                            .is_some_and(|p| p.value.trim().eq_ignore_ascii_case("CANCELLED"))
                         && let Some(event) = Event::from_fields(&fields, local)
                     {
                         events.push((uid.filter(|_| replacement.is_none()), event));
@@ -375,7 +376,6 @@ impl Event {
         })
     }
 
-    #[cfg(any(target_os = "macos", test))]
     pub(super) fn from_external(
         title: String,
         location: String,
@@ -406,12 +406,19 @@ impl Event {
         } else {
             title
         };
-        let location = clean(&location, 4096);
-        let description = clean(&description, 16384);
         let link = [location.as_str(), description.as_str()]
             .into_iter()
-            .flat_map(str::split_whitespace)
-            .find_map(|s| meeting(s.trim_matches(['<', '>', '(', ')', '[', ']', ',', '.', '"'])));
+            .flat_map(|s| {
+                s.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
+            })
+            .find_map(|s| {
+                meeting(
+                    &s.trim_matches(['(', ')', '[', ']', ',', '.'])
+                        .replace("&amp;", "&"),
+                )
+            });
+        let location = clean(&location, 4096);
+        let description = clean(&description, 16384);
         Some(Self {
             title,
             location,

@@ -6,6 +6,8 @@
     reason = "OAuth deadlines, token lifetimes and rate limits use the real monotonic clock"
 )]
 mod oauth;
+mod agenda;
+pub use agenda::Occurrence;
 mod providers;
 mod session;
 mod transport;

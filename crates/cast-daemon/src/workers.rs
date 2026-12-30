@@ -7,6 +7,7 @@ mod snippets;
 use super::*;
 mod search;
 mod connections;
+mod agenda;
 mod desktop_services;
 use cast_platform::FrontmostApp;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -249,6 +250,7 @@ pub(super) struct Workers {
     connections: connections::Lane,
     desktop: desktop_services::Services,
     search: search::Lane,
+    agenda: agenda::Lane,
     scripts: scripts::Scripts,
     history: history::History,
     pub(crate) extensions: extensions::ExtensionManager,
@@ -287,6 +289,7 @@ impl Workers {
             connections: Default::default(),
             desktop: Default::default(),
             search: search::Lane::new(),
+            agenda: Default::default(),
             scripts: Default::default(),
             history: history::History::new(sender.clone()),
             extensions: extensions::ExtensionManager::new(sender.clone(), ext_store),
@@ -345,6 +348,7 @@ impl BrainHost {
     fn change_lock(&mut self, locked: bool) {
         if locked {
             self.workers.connections.purge();
+            self.workers.agenda.clear();
             self.workers.desktop.stop();
             self.workers.history.lock();
             self.workers.expander.clear();

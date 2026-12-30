@@ -305,6 +305,7 @@ pub struct LauncherState {
     ranked: Vec<ListItem>,
     inline_results: BTreeMap<PluginId, (QueryGen, InlineProviderResult)>,
     root_file_results: Vec<RootFileRow>,
+    root_calendar: Vec<RootFileRow>,
     frecency: HashMap<StableCommandKey, FrecencyRecord>,
     favorites: Vec<StableCommandKey>,
     root_suggestions: HashSet<StableCommandKey>,
@@ -378,6 +379,7 @@ impl LauncherState {
             ranked: Vec::new(),
             inline_results: BTreeMap::new(),
             root_file_results: Vec::new(),
+            root_calendar: Vec::new(),
             frecency: HashMap::new(),
             favorites: Vec::new(),
             root_suggestions: HashSet::new(),
@@ -794,7 +796,12 @@ impl LauncherState {
     }
 
     pub(crate) fn purge_root_files(&mut self) {
-        for row in &mut self.root_file_results {
+        Self::purge_rows(&mut self.root_file_results);
+        Self::purge_rows(&mut self.root_calendar);
+    }
+
+    pub(crate) fn purge_rows(rows: &mut Vec<RootFileRow>) {
+        for row in rows.iter_mut() {
             row.item.title.zeroize();
             row.item.subtitle.zeroize();
             zeroize_icon(&mut row.item.icon);
@@ -802,7 +809,7 @@ impl LauncherState {
                 value.zeroize();
             }
         }
-        self.root_file_results.clear();
+        rows.clear();
     }
 
     pub fn toggle(
@@ -3128,6 +3135,7 @@ impl LauncherState {
                     if let Some(row) = self
                         .root_file_results
                         .iter()
+                        .chain(&self.root_calendar)
                         .find(|r| r.item.id == target_item_id)
                         .filter(|r| self.plugins.is_active(&r.plugin_id))
                     {
@@ -3672,7 +3680,9 @@ impl LauncherState {
                                 if is_file {
                                     seen_files = true;
                                 }
-                                let title = if is_fallback {
+                                let title = if item.id.0.starts_with("root_calendar:") {
+                                    Some(if empty_root { "Up Next" } else { "Calendar" }.into())
+                                } else if is_fallback {
                                     Some(format!("Use \"{}\" with…", query.trim()))
                                 } else if item.id.0.starts_with("catalog:")
                                     && favorites.contains_key(&item.stable_key)
@@ -3940,7 +3950,7 @@ impl LauncherState {
                 return Err(InvariantError::DisabledPluginEntry);
             }
         }
-        for row in &self.root_file_results {
+        for row in self.root_file_results.iter().chain(&self.root_calendar) {
             if !self.plugins.is_active(&row.plugin_id) {
                 return Err(InvariantError::DisabledPluginEntry);
             }
@@ -5599,6 +5609,48 @@ mod tests {
             "subsequence 'cat' must not match category 'Application'"
         );
         assert!(state.assert_invariants().is_ok());
+    }
+
+    #[test]
+    fn calendar_home_enter_dispatches_private_meeting_and_rejects_stale_rows() {
+        let mut state = LauncherState::new(
+            AeroCastConfig::default_for_profile(OsProfile::Macos),
+            BackendCapabilities::GLOBAL_HOTKEYS,
+        );
+        state.plugins.register(test_manifest("builtin.calendar"), true, 10).unwrap();
+        state.show(None, SimInstant(1), SimWallTime(1000));
+        let (ticket, _) = state.active_root_query().unwrap();
+        let row = CatalogEntry {
+            plugin_id: PluginId::new("builtin.calendar"),
+            stable_key: StableCommandKey::new("builtin.calendar", "search"),
+            title: "Daily sync".into(),
+            subtitle: Some("In 5m".into()),
+            keywords: vec![],
+            category: "Event".into(),
+            priority: 0,
+            icon: IconSpec::Symbol("calendar".into()),
+            actions: vec![ActionNode {
+                id: ActionId("join".into()), title: "Join Meeting".into(),
+                shortcut: Some("Enter".into()), destructive: false, section: None,
+            }],
+            payload: BTreeMap::from([("meeting".into(), "https://meet.google.com/abc-defg-hij".into())]),
+        };
+        assert!(state.set_root_calendar(ticket, vec![row.clone()]));
+        let snap = state.snapshot();
+        let ViewNode::List { frame_id, view_gen, sections, selected_index, .. } = snap.active_view.unwrap() else { panic!() };
+        assert_eq!(selected_index, Some(0));
+        assert_eq!(sections[0].title.as_deref(), Some("Up Next"));
+        let session_id = snap.session_id.unwrap();
+        let effects = state.handle_intent(UiIntent::ActivateSelection {
+            session_id, frame_id, view_gen, target_item_id: sections[0].items[0].id.clone(),
+            action_id: ActionId("join".into()),
+        }, SimInstant(2), SimWallTime(1000));
+        assert!(matches!(&effects[..], [CoreEffect::ExecutePluginAction { payload, .. }] if payload == &row.payload));
+        state.handle_intent(UiIntent::QueryChanged {
+            session_id, frame_id, query: "other".into(),
+        }, SimInstant(3), SimWallTime(1000));
+        assert!(state.root_calendar.is_empty());
+        assert!(!state.set_root_calendar(ticket, vec![row]));
     }
 
     #[test]

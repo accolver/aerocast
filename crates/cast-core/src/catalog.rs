@@ -498,6 +498,30 @@ impl LauncherState {
 
     /// Merge bounded root-level file search or path browsing rows without polluting the catalog or frecency.
     pub fn set_root_file_results(&mut self, ticket: QueryTicket, rows: Vec<CatalogEntry>) -> bool {
+        self.set_root_rows(ticket, rows, false)
+    }
+
+    pub fn set_root_calendar(&mut self, ticket: QueryTicket, rows: Vec<CatalogEntry>) -> bool {
+        self.set_root_rows(ticket, rows, true)
+    }
+
+    pub fn clear_root_calendar(&mut self) {
+        if !self.root_calendar.is_empty() {
+            Self::purge_rows(&mut self.root_calendar);
+            self.render_ranked(false);
+        }
+    }
+
+    pub fn has_root_calendar(&self) -> bool {
+        !self.root_calendar.is_empty()
+    }
+
+    fn set_root_rows(
+        &mut self,
+        ticket: QueryTicket,
+        rows: Vec<CatalogEntry>,
+        calendar: bool,
+    ) -> bool {
         if !matches!(
             &self.overlay,
             OverlayState::Visible {
@@ -515,8 +539,25 @@ impl LauncherState {
             return false;
         }
         let mut next = Vec::new();
-        for row in rows.into_iter().take(50) {
+        for row in rows
+            .into_iter()
+            .take(if calendar && query.trim().is_empty() {
+                1
+            } else {
+                50
+            })
+        {
+            if calendar != (row.plugin_id.as_str() == "builtin.calendar") {
+                continue;
+            }
             let enabled = match row.plugin_id.as_str() {
+                "builtin.calendar" => {
+                    !is_path_query(query.trim())
+                        && row.stable_key.as_str() == "builtin.calendar:search"
+                        && row.actions.first().is_some_and(|a| {
+                            a.id.0 == "join" || (!query.trim().is_empty() && a.id.0 == "copy")
+                        })
+                }
                 "builtin.files" => self.config.search.include_files,
                 "builtin.contacts" => {
                     self.config.search.include_contacts && !is_path_query(query.trim())
@@ -541,12 +582,22 @@ impl LauncherState {
                 continue;
             }
             let tag_text = match &row.icon {
+                _ if calendar && row.actions[0].id.0 == "join" => "Join Meeting",
+                _ if calendar => "Event",
                 _ if row.plugin_id.as_str() == "builtin.contacts" => "Contact",
                 cast_protocol::IconSpec::FilePath { is_dir: true, .. } => "Folder",
                 _ => "File",
             };
             let item = ListItem {
-                id: ItemId(format!("root_file:{}:{}", ticket.generation.0, next.len())),
+                id: if calendar {
+                    ItemId(format!(
+                        "root_calendar:{}:{}",
+                        self.next_view_gen,
+                        next.len()
+                    ))
+                } else {
+                    ItemId(format!("root_file:{}:{}", ticket.generation.0, next.len()))
+                },
                 stable_key: row.stable_key,
                 title: row.title,
                 subtitle: row.subtitle,
@@ -563,11 +614,16 @@ impl LauncherState {
                 payload: row.payload,
             });
         }
-        if next.is_empty() && self.root_file_results.is_empty() {
+        let target = if calendar {
+            &mut self.root_calendar
+        } else {
+            &mut self.root_file_results
+        };
+        if next.is_empty() && target.is_empty() {
             return false;
         }
-        self.purge_root_files();
-        self.root_file_results = next;
+        Self::purge_rows(target);
+        *target = next;
         self.render_ranked(true);
         debug_assert!(self.assert_invariants().is_ok());
         true
@@ -839,6 +895,17 @@ impl LauncherState {
                 items.clear();
             }
         }
+        if !scoped && !path_mode && !self.root_calendar.is_empty() {
+            let at = if q_trim.is_empty() {
+                0
+            } else {
+                items.len().min(3)
+            };
+            items.splice(
+                at..at,
+                self.root_calendar.iter().map(|row| row.item.clone()),
+            );
+        }
         // 3. Multi-Fallback commands: show ALL configured fallback_commands in configured order
         //    whenever query is non-empty (at the bottom of root search, or as the primary section
         //    when no local/inline matches exist).
@@ -884,7 +951,17 @@ impl LauncherState {
                 let new_sel = if new_len == 0 {
                     None
                 } else {
-                    Some(frame.selected_index.unwrap_or(0).min(new_len - 1))
+                    let old = frame.selected_index.unwrap_or(0);
+                    let preserved = if old > 0
+                        && let FrameKind::RootSearch { rendered_items, .. } = &frame.kind
+                    {
+                        rendered_items
+                            .get(old)
+                            .and_then(|row| items.iter().position(|i| i.id == row.id))
+                    } else {
+                        None
+                    };
+                    Some(preserved.unwrap_or(old).min(new_len - 1))
                 };
                 // Preserve view_gen on pure tail-append where the selected item and prefix up to it
                 // are unchanged, so fast Enter activations are not dropped when async file results

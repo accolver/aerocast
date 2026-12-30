@@ -69,6 +69,7 @@ mod ai;
 mod browser;
 mod calc_history;
 mod calendar;
+pub use calendar::{LauncherCalendar, ConnectedEvents};
 pub use calendar::auto_join::{AutoJoin, JoinedMeetings};
 pub use calendar::widgets::DesktopWidgets;
 mod camera;

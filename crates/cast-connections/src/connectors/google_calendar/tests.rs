@@ -65,6 +65,24 @@ fn discovery_is_account_scoped_and_uses_only_the_page_token() {
 }
 
 #[test]
+fn calendar_agenda_projects_video_and_skips_declined_invites() {
+    let mut event = json!({"status":"confirmed","summary":"Review",
+        "start":{"dateTime":"1970-01-01T00:30:00Z"}, "end":{"dateTime":"1970-01-01T01:00:00Z"},
+        "conferenceData":{"entryPoints":[{"entryPointType":"phone","uri":"tel:123"},
+            {"entryPointType":"video","uri":"https://zoom.us/j/123"}]}});
+    let accepted = event.clone();
+    event["attendees"] = json!([{"self":true,"responseStatus":"declined"}]);
+    let mut client = fixture(json!({"items":[event,accepted]}));
+    let mut page = GoogleCalendar
+        .fetch(&mut client, "selected", bounds(), None)
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    let occurrence = page.items.pop().unwrap().occurrence().unwrap();
+    assert_eq!(occurrence.video, ["https://zoom.us/j/123"]);
+    assert_eq!(occurrence.start.timestamp().as_second(), 1800);
+}
+
+#[test]
 fn events_pin_the_window_and_respect_remaining_across_pages() {
     let spec = connector().definition();
     let events = &spec.operations[1];

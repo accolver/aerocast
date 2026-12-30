@@ -56,6 +56,20 @@ fn event(id: &str) -> Value {
 }
 
 #[test]
+fn calendar_projects_teams_link_but_not_body_or_declines() {
+    let mut accepted = event("Accepted");
+    accepted["onlineMeeting"]["joinUrl"] = json!("https://teams.microsoft.com/meet/123");
+    let mut declined = event("Declined");
+    declined["responseStatus"] = json!({"response":"declined"});
+    let mut client = Fixture::new(json!({"value":[declined, accepted]}));
+    let mut page = Outlook.fetch(&mut client, "Work", bounds(), None).unwrap();
+    assert_eq!(page.items.len(), 1);
+    let occurrence = page.items.pop().unwrap().occurrence().unwrap();
+    assert_eq!(occurrence.video, ["https://teams.microsoft.com/meet/123"]);
+    assert!(occurrence.description.is_empty());
+}
+
+#[test]
 fn discovery_only_lists_calendars_and_replays_cursor() {
     let adapter = connector();
     let d = adapter.definition();
@@ -67,7 +81,7 @@ fn discovery_only_lists_calendars_and_replays_cursor() {
     );
     assert_eq!(
         d.operations[1].query[0],
-        "$select=id,subject,start,end,isAllDay,isCancelled"
+        "$select=id,subject,start,end,isAllDay,isCancelled,onlineMeeting,location,responseStatus"
     );
     let mut c = Fixture::new(json!({
         "value":[{"id":"Work=","name":"Work"}],
@@ -90,7 +104,7 @@ fn discovery_only_lists_calendars_and_replays_cursor() {
 
 const NEXT: &str = concat!(
     "https://graph.microsoft.com/v1.0/me/calendars/Work%3D/calendarView?",
-    "$select=id,subject,start,end,isAllDay,isCancelled&$orderby=start%2FdateTime&$top=50",
+    "$select=id,subject,start,end,isAllDay,isCancelled,onlineMeeting,location,responseStatus&$orderby=start%2FdateTime&$top=50",
     "&startDateTime=1970-01-01T00:00:00Z&endDateTime=1970-01-08T00:00:00Z&$skiptoken=A%2BB%3D"
 );
 

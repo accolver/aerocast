@@ -91,6 +91,14 @@ impl Preferences {
             ),
             field(
                 CAL,
+                "launcher",
+                "Calendar in Launcher",
+                "Search events from home and show a joinable meeting up to 15 minutes early.",
+                "true",
+                Toggle,
+            ),
+            field(
+                CAL,
                 "disable-local",
                 "Hide Local Calendars",
                 "Exclude local .ics files from schedule and widgets.",

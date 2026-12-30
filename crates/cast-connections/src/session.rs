@@ -9,6 +9,7 @@ use std::{
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 mod shortcuts;
+mod agenda;
 #[cfg(test)]
 mod tests;
 

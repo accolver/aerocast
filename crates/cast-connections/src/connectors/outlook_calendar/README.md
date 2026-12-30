@@ -20,9 +20,10 @@ across calendars. No mail, bodies, attachments or writes.
 - `https://graph.microsoft.com/v1.0` · [list calendars](https://learn.microsoft.com/en-us/graph/api/user-list-calendars)
   for ID/name choices; [calendarView](https://learn.microsoft.com/en-us/graph/api/calendar-list-calendarview)
   per selected ID for seven days of occurrences. Show subject and local start
-  or all-day label, skip cancellations. On-demand private rows only, no cache.
+  or all-day label, skip cancellations and declines. The launcher also uses
+  location and `onlineMeeting.joinUrl` for search and verified join actions.
 - Open the [original Outlook item](https://learn.microsoft.com/en-us/graph/api/resources/event#weblink)
-  using its mailbox item ID. Join there; no external meeting links. Browser
+  using its mailbox item ID from the private connection view. Browser
   sign-in may be necessary. The broker binds activation to the grant revision.
 - [Paging](https://learn.microsoft.com/en-us/graph/paging): require unchanged
   route and query plus one continuation. Broker caps 10 pages, 50 rows per
