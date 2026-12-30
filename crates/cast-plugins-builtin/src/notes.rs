@@ -12,7 +12,7 @@ use std::{
 
 const ID: &str = "builtin.notes";
 const DEFAULT_DIR: &str = "~/Documents/AeroCast Notes";
-const PLACEHOLDER: &str = "Search notes, enter a title to create, or type + text to capture…";
+const PLACEHOLDER: &str = "Search notes or enter a new title…";
 const PREVIEW_BYTES: u64 = 256 * 1024;
 const INVALID: &str = "Invalid note or action";
 

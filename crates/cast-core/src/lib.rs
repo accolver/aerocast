@@ -3747,7 +3747,7 @@ impl LauncherState {
                             f.detail_pane(self.config.clipboard.recognize_types)
                         },
                         empty_state: Some(if let Some(search) = &f.search {
-                            search.empty(query)
+                            search.empty(&f.owner_plugin, query)
                         } else {
                             EmptyState {
                                 title: "No Results".into(),

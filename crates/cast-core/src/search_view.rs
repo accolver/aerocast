@@ -55,13 +55,27 @@ impl Search {
         self.payloads.clear();
     }
 
-    pub fn empty(&self, query: &str) -> EmptyState {
+    fn guidance(&self, owner: &PluginId) -> (&str, &str) {
+        match owner.as_str() {
+            "builtin.files" => (
+                "Find a file by name or path",
+                "Try a filename like report.pdf",
+            ),
+            "builtin.notes" => (
+                "Quick Capture",
+                "Type + Buy train tickets to capture a note.",
+            ),
+            _ => ("Start typing", self.placeholder.as_str()),
+        }
+    }
+
+    pub fn empty(&self, owner: &PluginId, query: &str) -> EmptyState {
         let (title, description) = if let Some(error) = &self.error {
             ("Search failed", error.as_str())
         } else if self.loading {
             ("Searching…", "")
         } else if query.trim().is_empty() {
-            ("Start typing", self.placeholder.as_str())
+            self.guidance(owner)
         } else {
             ("No results", "Try a different query")
         };

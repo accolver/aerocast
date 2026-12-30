@@ -178,6 +178,54 @@ fn hotkey_secondary_resolves_exact_action_before_changing_views() {
 }
 
 #[test]
+fn contextual_search_guidance_only_appears_for_idle_empty_queries() {
+    fn empty(state: &LauncherState) -> EmptyState {
+        let Some(ViewNode::List {
+            empty_state: Some(empty),
+            ..
+        }) = state.snapshot().active_view
+        else {
+            panic!("expected search list");
+        };
+        empty
+    }
+
+    for (id, example) in [
+        ("builtin.files", "report.pdf"),
+        ("builtin.notes", "+ Buy train tickets"),
+    ] {
+        let mut state = launcher();
+        state
+            .configure_plugins([test_manifest(id)], &HashMap::new())
+            .unwrap();
+        assert!(state.show(None, NOW, WALL));
+        state.push_search_view(PluginId::new(id), "Find…".into(), id == "builtin.notes");
+        let ticket = state.active_search().unwrap().0;
+        if id == "builtin.notes" {
+            assert_eq!(empty(&state).title, "Searching…");
+            assert!(state.finish_search(ticket, Err("Unavailable".into())));
+            assert_eq!(empty(&state).title, "Search failed");
+            assert_eq!(empty(&state).description, "Unavailable");
+            assert!(state.refresh_active_search());
+            assert!(state.finish_search(state.active_search().unwrap().0, Ok(vec![])));
+        }
+        let hint = empty(&state);
+        assert!(hint.description.contains(example), "{id}: {hint:?}");
+        state.handle_intent(
+            UiIntent::QueryChanged {
+                session_id: ticket.session,
+                frame_id: ticket.frame,
+                query: "missing".into(),
+            },
+            NOW,
+            WALL,
+        );
+        assert!(state.finish_search(state.active_search().unwrap().0, Ok(vec![])));
+        assert_eq!(empty(&state).title, "No results");
+    }
+}
+
+#[test]
 fn hotkey_context_uses_only_focused_row_and_preserves_payload() {
     let mut state = launcher();
     state.push_search_view(PluginId::new("builtin.scripts"), "Search".into(), true);

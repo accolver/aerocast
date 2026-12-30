@@ -701,9 +701,9 @@ impl BuiltinPlugin for FilesPlugin {
     fn search_placeholder(&self, key: &StableCommandKey, action: &str) -> Option<&'static str> {
         (key.as_str() == "builtin.files:search" && action == "search").then_some(
             if self.options.as_ref().is_ok_and(|o| o.search_contents) {
-                "Search files by name, path or contents…"
+                "Search files and contents…"
             } else {
-                "Search files by name or path…"
+                "Search files…"
             },
         )
     }
