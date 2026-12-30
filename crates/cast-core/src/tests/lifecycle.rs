@@ -13,7 +13,10 @@ fn reload_toast_expires_without_clearing_a_replacement() {
     assert!(state.snapshot().toast.is_none());
 
     state.show_reload_toast(NOW.saturating_add_ms(4_000));
+    let first_id = state.snapshot().toast.unwrap().id;
     state.show_reload_toast(NOW.saturating_add_ms(5_000));
+    let second_id = state.snapshot().toast.unwrap().id;
+    assert_ne!(first_id, second_id, "each toast gets a fresh animation id");
     assert!(!state.expire_toast(NOW.saturating_add_ms(7_000)));
     assert!(state.expire_toast(NOW.saturating_add_ms(8_000)));
 

@@ -316,6 +316,7 @@ pub struct LauncherState {
     toast: Option<ToastModel>,
     toast_deadline: Option<SimInstant>,
     toast_needs_deadline: bool,
+    toast_seq: u64,
     hud: Option<HudModel>,
     pending_hud: Option<String>,
     pending_toast: Option<(ToastStyle, String)>,
@@ -391,6 +392,7 @@ impl LauncherState {
             toast: None,
             toast_deadline: None,
             toast_needs_deadline: false,
+            toast_seq: 0,
             hud: None,
             pending_hud: None,
             pending_toast: None,
@@ -1023,7 +1025,9 @@ impl LauncherState {
     ) {
         self.clear_toast();
         self.hud = None;
+        self.toast_seq = self.toast_seq.wrapping_add(1);
         self.toast = Some(ToastModel {
+            id: self.toast_seq,
             style,
             title: title.into(),
             message,

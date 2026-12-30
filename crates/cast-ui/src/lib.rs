@@ -4243,11 +4243,7 @@ fn render_toast(toast: &cast_protocol::ToastModel, theme: &theme::Theme) -> gpui
         ToastStyle::Failure => ("✕", theme.error),
         ToastStyle::Animated => ("…", theme.accent),
     };
-    let anim_id = SharedString::from(format!(
-        "toast:{}:{}",
-        toast.title,
-        toast.message.as_deref().unwrap_or("")
-    ));
+    let anim_id = SharedString::from(format!("toast:{}", toast.id));
     let card = div()
         .absolute()
         .top(px(12.0))

@@ -351,6 +351,8 @@ pub enum ToastStyle {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToastModel {
+    #[serde(default)]
+    pub id: u64,
     pub style: ToastStyle,
     pub title: String,
     pub message: Option<String>,
