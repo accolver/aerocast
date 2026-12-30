@@ -5,6 +5,19 @@
 ### December 30, 2026
 
 - Top-left navigation breadcrumbs now always display human-readable names (such as "Themes") instead of internal dot-separated plugin IDs, and navigating through options in the Theme Editor live-previews each option while pressing Escape cancels and restores your previous theme.
+- Keyboard focus and the selected result are easier to see across themes.
+- Settings now shows the same primary action for Enter, the row and the footer.
+- Desktop widgets give meeting times, room names and long event titles more space.
+- Empty Files and Notes searches now show examples of what to type.
+- Color Picker tiles keep HEX codes readable and show RGB and HSL for the selected color.
+- Results and form fields stay above the launcher controls as you move through them.
+- Settings and command shortcuts now open from compact mode even when the command isn’t a favorite.
+- Searching Settings for “Background Opacity” now finds the percentage control.
+- Manage Aliases & Hotkeys prioritizes available commands and groups unavailable bindings for repair.
+- Theme pickers open on the saved preset and mark it while you browse.
+- Clipboard image previews load in the background as you move through history.
+- You can move the caret, select and replace text, and paste into launcher searches and forms.
+- Screen readers can identify launcher controls, selected results and validation messages.
 
 ### December 29, 2026
 
