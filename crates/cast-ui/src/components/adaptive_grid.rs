@@ -1,4 +1,5 @@
-use cast_protocol::{IconSpec, ListItem};
+use super::vector_icons::{GRID_METRICS, IconMetrics, LIST_METRICS};
+use cast_protocol::{IconSpec, ListItem, ListSection};
 use gpui::{Div, Rgba, SharedString, div, prelude::*, px};
 
 pub(super) struct Labels<'a> {
@@ -34,7 +35,33 @@ impl<'a> Labels<'a> {
 }
 
 pub(super) const PADDING: f32 = 8.;
-pub(super) const GAP: f32 = 4.;
+const GAP: f32 = 4.;
+
+pub(super) fn movement(key: &str, cols: i32) -> Option<i32> {
+    Some(match key {
+        "right" => 1,
+        "left" => -1,
+        "down" => cols,
+        "up" => -cols,
+        "pagedown" => 3 * cols,
+        "pageup" => -3 * cols,
+        _ => return None,
+    })
+}
+
+pub(super) fn selected_detail(sections: &[ListSection], index: Option<usize>) -> Option<String> {
+    let labels = Labels::new(super::results::item_at(sections, index?)?);
+    Some(format!("{} · {}", labels.subtitle?, labels.detail?))
+}
+
+pub(super) struct Row {
+    pub height: f32,
+    pub heading: f32,
+    pub tile: f32,
+    pub padding: f32,
+    pub gap: f32,
+    pub icon: IconMetrics,
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Metrics {
@@ -44,10 +71,26 @@ pub(super) struct Metrics {
 }
 
 impl Metrics {
+    // A section starts in the same virtual slot as any other row. Pay for its
+    // heading locally with the compact icon, tighter padding and a smaller gutter.
+    pub fn row(self, header: bool) -> Row {
+        let height = self.tile + 10.;
+        let heading = if header { self.line + 2. } else { 0. };
+        let gutter = if header { 6. } else { 10. };
+        Row {
+            height,
+            heading,
+            tile: height - gutter - heading,
+            padding: if header { PADDING / 2. } else { PADDING },
+            gap: if header { GAP / 2. } else { GAP },
+            icon: if header { LIST_METRICS } else { GRID_METRICS },
+        }
+    }
+
     pub fn new(cols: usize, size: f32, lines: usize) -> Self {
         let font = (size * 0.75).max(12.);
         let line = (font * 1.5).ceil();
-        let content = super::vector_icons::GRID_ICON_SIZE + (line + GAP) * lines as f32;
+        let content = GRID_METRICS.box_size + (line + GAP) * lines as f32;
         let minimum = if cols <= 4 { 96. } else { 84. };
         Self {
             font,
@@ -106,6 +149,45 @@ mod tests {
     }
 
     #[test]
+    fn grid_down_right_updates_selected_detail_across_sections() {
+        let sections = [0..5, 5..12].map(|range| ListSection {
+            title: Some("Palette".into()),
+            items: range
+                .map(|n| ListItem {
+                    id: ItemId(n.to_string()),
+                    stable_key: StableCommandKey::new("builtin.dev", "color-picker"),
+                    title: format!("Blue · #{n:06X}"),
+                    subtitle: Some(format!("rgb(0, 0, {n}) · hsl(240, 100%, 1%)")),
+                    icon: IconSpec::Badge {
+                        text: "■".into(),
+                        accent: format!("#{n:06X}"),
+                    },
+                    accessories: vec![],
+                    actions: vec![],
+                })
+                .collect(),
+        });
+        let mut index = 0;
+        for (key, expected) in [("down", 5), ("right", 6)] {
+            index += movement(key, 5).unwrap();
+            let selected = Some(index as usize);
+            let layout = crate::results::Layout::new(&sections, 5, selected);
+            assert_eq!(layout.selected, Some(1));
+            let row = layout.row(layout.selected.unwrap(), &sections).unwrap();
+            assert!(row.header);
+            assert_eq!(row.absolute, 5);
+            assert!(!layout.row(2, &sections).unwrap().header);
+            assert_eq!(
+                selected_detail(&sections, selected),
+                Some(format!(
+                    "#00000{expected} · rgb(0, 0, {expected}) · hsl(240, 100%, 1%)"
+                ))
+            );
+        }
+        assert_eq!(selected_detail(&sections, None), None);
+    }
+
+    #[test]
     fn labels_fit_with_swatch_padding_and_borders_at_every_setting() {
         for scale in [0.9, 1., 1.125] {
             for base in 13..=19 {
@@ -114,12 +196,23 @@ mod tests {
                 for cols in 2..=8 {
                     for lines in 1..=3 {
                         let metrics = Metrics::new(cols, size, lines);
-                        let available = metrics.tile - 36. - 18. - 4. * lines as f32;
                         assert!(metrics.line >= line);
-                        assert!(
-                            available >= metrics.line * lines as f32,
-                            "{cols} columns, {size}px: {available}px for {lines} lines of {line}px"
-                        );
+                        let plain = metrics.row(false);
+                        for header in [false, true] {
+                            let row = metrics.row(header);
+                            assert_eq!(row.height, plain.height, "heading tax at {size}px");
+                            assert_eq!(row.height, metrics.tile + 10.);
+                            assert!(row.heading + row.tile + 6. <= row.height);
+                            if header {
+                                assert!(row.heading >= metrics.line + 2.);
+                            } else {
+                                assert_eq!(row.tile, plain.tile);
+                                assert_eq!(row.heading, 0.);
+                            }
+                            let content =
+                                row.icon.box_size + (metrics.line + row.gap) * lines as f32;
+                            assert!(row.tile >= content + 2. * (row.padding + 1.));
+                        }
                     }
                 }
             }

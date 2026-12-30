@@ -1900,43 +1900,16 @@ impl LauncherView {
         }) = &self.snapshot.active_view
         {
             let cols = (*columns).clamp(2, 8) as i32;
+            if let Some(delta) = adaptive_grid::movement(key, cols) {
+                self.mailbox.emit(UiIntent::MoveSelection {
+                    session_id,
+                    frame_id: *frame_id,
+                    view_gen: *view_gen,
+                    delta,
+                });
+                return;
+            }
             match key {
-                "right" => self.mailbox.emit(UiIntent::MoveSelection {
-                    session_id,
-                    frame_id: *frame_id,
-                    view_gen: *view_gen,
-                    delta: 1,
-                }),
-                "left" => self.mailbox.emit(UiIntent::MoveSelection {
-                    session_id,
-                    frame_id: *frame_id,
-                    view_gen: *view_gen,
-                    delta: -1,
-                }),
-                "down" => self.mailbox.emit(UiIntent::MoveSelection {
-                    session_id,
-                    frame_id: *frame_id,
-                    view_gen: *view_gen,
-                    delta: cols,
-                }),
-                "up" => self.mailbox.emit(UiIntent::MoveSelection {
-                    session_id,
-                    frame_id: *frame_id,
-                    view_gen: *view_gen,
-                    delta: -cols,
-                }),
-                "pagedown" => self.mailbox.emit(UiIntent::MoveSelection {
-                    session_id,
-                    frame_id: *frame_id,
-                    view_gen: *view_gen,
-                    delta: 3 * cols,
-                }),
-                "pageup" => self.mailbox.emit(UiIntent::MoveSelection {
-                    session_id,
-                    frame_id: *frame_id,
-                    view_gen: *view_gen,
-                    delta: -3 * cols,
-                }),
                 "enter" => {
                     if let Some(item) = selected_index.and_then(|i| results::item_at(sections, i)) {
                         let action_idx = if mod_pressed && mods.shift {
@@ -2792,7 +2765,7 @@ impl Render for LauncherView {
                             }),
                     );
                 } else if layout.rows != 0 {
-                    use adaptive_grid::{Labels, Metrics, GAP, PADDING};
+                    use adaptive_grid::{Labels, Metrics, PADDING};
                     let lines = sections
                         .iter()
                         .flat_map(|s| &s.items)
@@ -2809,12 +2782,7 @@ impl Render for LauncherView {
                     let first = populated.next();
                     let multiple = populated.next().is_some();
                     let heading = first.filter(|_| !multiple).and_then(|s| s.title.clone());
-                    let detail = selected_index
-                        .and_then(|i| results::item_at(sections, i))
-                        .and_then(|item| {
-                            let labels = Labels::new(item);
-                            Some(format!("{} · {}", labels.subtitle?, labels.detail?))
-                        });
+                    let detail = adaptive_grid::selected_detail(sections, *selected_index);
                     if heading.is_some() || detail.is_some() {
                         grid_body = grid_body.child(
                             div()
@@ -2844,9 +2812,7 @@ impl Render for LauncherView {
                                 }),
                         );
                     }
-                    let row_h = metrics.tile + 10. + if multiple && layout.titled {
-                        metrics.line + GAP - PADDING
-                    } else { 0. };
+                    let row_h = metrics.row(false).height;
                     let theme = theme.clone();
                     let rows = gpui::uniform_list(
                         "grid-results",
@@ -2869,7 +2835,7 @@ impl Render for LauncherView {
                                 };
                                 let sec = &sections[row.section];
                                 let header = multiple && row.header;
-                                let tile_h = row_h - 10. - if header { metrics.line + GAP } else { 0. };
+                                let geometry = metrics.row(header);
                                 let Some(chunk) = sec
                                     .items
                                     .get(row.start..(row.start + cols).min(sec.items.len()))
@@ -2899,6 +2865,7 @@ impl Render for LauncherView {
                                         native_icon,
                                         &theme,
                                         grid_badge,
+                                        geometry.icon,
                                     );
 
                                     let mb_click = view.mailbox.clone();
@@ -2913,9 +2880,9 @@ impl Render for LauncherView {
                                             .id(SharedString::from(format!("grid-tile-{idx}")))
                                             .flex_1()
                                             .min_w_0()
-                                            .h(px(tile_h))
+                                            .h(px(geometry.tile))
                                             .px(px(PADDING))
-                                            .py(px(if header { PADDING / 2. } else { PADDING }))
+                                            .py(px(geometry.padding))
                                             .rounded(px(10.0))
                                             .bg(rgb(tile_bg))
                                             .when(selected, |d| d.border_2())
@@ -2925,7 +2892,7 @@ impl Render for LauncherView {
                                             .flex_col()
                                             .items_center()
                                             .justify_center()
-                                            .gap(px(GAP))
+                                            .gap(px(geometry.gap))
                                             .cursor_pointer()
                                             .on_mouse_down(
                                                 gpui::MouseButton::Left,
@@ -2975,7 +2942,7 @@ impl Render for LauncherView {
                                 let mut container = div().w_full().h(px(row_h)).flex().flex_col();
                                 if header {
                                     container = container.child(
-                                        div().h(px(metrics.line + GAP)).truncate()
+                                        div().h(px(geometry.heading)).truncate()
                                             .text_size(px(metrics.font)).line_height(px(metrics.line))
                                             .text_color(text_muted).child(
                                             SharedString::from(

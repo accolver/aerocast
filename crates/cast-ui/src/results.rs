@@ -27,7 +27,6 @@ pub(super) struct Layout {
     cols: usize,
     pub rows: usize,
     pub selected: Option<usize>,
-    pub titled: bool,
 }
 
 pub(super) struct Row {
@@ -44,7 +43,6 @@ impl Layout {
             cols,
             rows: 0,
             selected: None,
-            titled: false,
         };
         let mut first_item = 0;
         for (index, section) in sections.iter().enumerate() {
@@ -57,7 +55,6 @@ impl Layout {
                 first_item,
                 first_row: result.rows,
             });
-            result.titled |= section.title.is_some();
             result.rows += usize::from(cols == 1 && section.title.is_some());
             if let Some(i) = selection.filter(|i| (first_item..first_item + count).contains(i)) {
                 result.selected = Some(result.rows + (i - first_item) / cols);

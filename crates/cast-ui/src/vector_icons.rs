@@ -15,15 +15,15 @@ use std::sync::Arc;
 
 /// Fixed icon geometry for a given presentation surface (list row vs. grid tile).
 #[derive(Clone, Copy)]
-struct IconMetrics {
-    box_size: f32,
+pub(super) struct IconMetrics {
+    pub(super) box_size: f32,
     glyph_size: f32,
     radius: f32,
     emoji_size: f32,
     badge_text_size: f32,
 }
 
-const LIST_METRICS: IconMetrics = IconMetrics {
+pub(super) const LIST_METRICS: IconMetrics = IconMetrics {
     box_size: 22.0,
     glyph_size: 14.0,
     radius: 6.0,
@@ -31,9 +31,8 @@ const LIST_METRICS: IconMetrics = IconMetrics {
     badge_text_size: 10.0,
 };
 
-pub(super) const GRID_ICON_SIZE: f32 = 36.;
-const GRID_METRICS: IconMetrics = IconMetrics {
-    box_size: GRID_ICON_SIZE,
+pub(super) const GRID_METRICS: IconMetrics = IconMetrics {
+    box_size: 36.,
     glyph_size: 20.0,
     radius: 8.0,
     emoji_size: 26.0,
@@ -512,8 +511,9 @@ pub(crate) fn render_grid_icon(
     native_icon: Option<Arc<RenderImage>>,
     theme: &Theme,
     badge_bg: u32,
+    metrics: IconMetrics,
 ) -> AnyElement {
-    render_framed_icon(&item.icon, native_icon, theme, badge_bg, GRID_METRICS)
+    render_framed_icon(&item.icon, native_icon, theme, badge_bg, metrics)
 }
 
 fn render_framed_icon(
