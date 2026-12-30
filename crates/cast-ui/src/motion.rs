@@ -25,6 +25,32 @@ pub(super) fn menu_open(
     )
 }
 
+pub(super) fn toast_opacity(progress: f32) -> f32 {
+    let t = progress.clamp(0.0, 1.0);
+    if t <= 0.0 || t >= 1.0 {
+        0.0
+    } else if t < 0.06 {
+        let u = t / 0.06;
+        1.0 - (1.0 - u).powi(3)
+    } else if t > 0.92 {
+        let u = (t - 0.92) / 0.08;
+        (1.0 - u.powi(2)).max(0.0)
+    } else {
+        1.0
+    }
+}
+
+pub(super) fn toast(
+    el: impl IntoElement + Styled + 'static,
+    id: impl Into<gpui::ElementId>,
+) -> impl IntoElement {
+    el.with_animation(
+        id,
+        Animation::new(Duration::from_millis(3_000)),
+        |el, progress| el.opacity(toast_opacity(progress)),
+    )
+}
+
 pub(super) fn hover_fill(base: Rgba, over: Rgba, progress: f32) -> Rgba {
     if progress <= 0.0 {
         return base;
@@ -86,5 +112,19 @@ impl RenderOnce for Hover {
                 .with_epsilon(0.01),
             move |row, value| row.bg(hover_fill(base, over, value)),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::toast_opacity;
+
+    #[test]
+    fn toast_fades_in_holds_and_fades_out() {
+        assert_eq!(toast_opacity(0.0), 0.0);
+        assert!(toast_opacity(0.03) > 0.0 && toast_opacity(0.03) < 1.0);
+        assert_eq!(toast_opacity(0.5), 1.0);
+        assert!(toast_opacity(0.96) > 0.0 && toast_opacity(0.96) < 1.0);
+        assert_eq!(toast_opacity(1.0), 0.0);
     }
 }

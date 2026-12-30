@@ -4232,7 +4232,7 @@ fn render_checkbox(on: bool, theme: &theme::Theme, row_bg: u32) -> gpui::AnyElem
 }
 
 /// Global transient notification component anchored top-right for all confirmations and toasts.
-fn render_toast(toast: &cast_protocol::ToastModel, theme: &theme::Theme) -> gpui::Div {
+fn render_toast(toast: &cast_protocol::ToastModel, theme: &theme::Theme) -> gpui::AnyElement {
     use cast_protocol::ToastStyle;
     let panel_text = rgb(theme::readable(theme.text, theme.panel));
     let panel_muted = rgb(theme::readable(theme.muted, theme.panel));
@@ -4243,7 +4243,12 @@ fn render_toast(toast: &cast_protocol::ToastModel, theme: &theme::Theme) -> gpui
         ToastStyle::Failure => ("✕", theme.error),
         ToastStyle::Animated => ("…", theme.accent),
     };
-    div()
+    let anim_id = SharedString::from(format!(
+        "toast:{}:{}",
+        toast.title,
+        toast.message.as_deref().unwrap_or("")
+    ));
+    let card = div()
         .absolute()
         .top(px(12.0))
         .right(px(14.0))
@@ -4261,7 +4266,8 @@ fn render_toast(toast: &cast_protocol::ToastModel, theme: &theme::Theme) -> gpui
         .child(SharedString::from(format!("{mark}  {}", toast.title)))
         .when_some(toast.message.clone(), |d, message| {
             d.child(div().text_color(panel_muted).child(SharedString::from(message)))
-        })
+        });
+    motion::toast(card, anim_id).into_any_element()
 }
 
 fn render_accessories(item: &ListItem, muted: gpui::Rgba, theme: &theme::Theme) -> gpui::Div {
