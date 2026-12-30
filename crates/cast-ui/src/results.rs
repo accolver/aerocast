@@ -93,6 +93,10 @@ pub(super) struct Scroll {
 }
 
 impl Scroll {
+    pub fn viewport_changed(&mut self) {
+        self.last = None;
+    }
+
     pub fn follow(&mut self, index: Option<usize>, row: Option<usize>) {
         // Never snap a wheel-scrolled viewport back on caret redraws.
         if self.last != Some((index, row)) {
@@ -101,4 +105,25 @@ impl Scroll {
                 .scroll_to_item(row.unwrap_or(0), ScrollStrategy::Nearest);
         }
     }
+}
+
+#[test]
+fn footer_refollows_selection_after_compact_resize_but_not_on_redraw() {
+    let mut scroll = Scroll::default();
+    let handle = scroll.handle.clone();
+    let pending = || {
+        handle
+            .0
+            .borrow_mut()
+            .deferred_scroll_to_item
+            .take()
+            .map(|s| s.item_index)
+    };
+    scroll.follow(Some(9), Some(10));
+    assert_eq!(pending(), Some(10));
+    scroll.follow(Some(9), Some(10));
+    assert_eq!(pending(), None);
+    scroll.viewport_changed();
+    scroll.follow(Some(9), Some(10));
+    assert_eq!(pending(), Some(10));
 }

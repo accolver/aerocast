@@ -154,11 +154,13 @@ impl Theme {
             && snapshot.confirmation.is_none()
             && let Some(cast_protocol::ViewNode::List { sections, .. }) = &snapshot.active_view
         {
-            let rows = sections
-                .iter()
-                .map(|s| s.items.len() + usize::from(s.title.is_some()))
-                .sum::<usize>();
-            height = height.min(124. + 2. * self.size + rows as f32 * self.row_height());
+            let rows = super::results::Layout::new(sections, 1, None).rows;
+            height = height.min(super::footer::compact_height(
+                snapshot,
+                self.size,
+                rows,
+                self.row_height(),
+            ));
         }
         gpui::size(
             gpui::px(super::OVERLAY_WIDTH * self.scale),

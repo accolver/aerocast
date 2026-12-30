@@ -166,7 +166,7 @@ fn virtual_list_wheel_moves_selection_and_consumes_native_scroll() {
 
 #[test]
 fn both_result_surfaces_have_lazy_wheel_scrolling_and_selection_tracking() {
-    let render = between("impl Render for LauncherView", "fn render_action_panel");
+    let render = between("impl Render for LauncherView", "\"detail-content\"");
     assert_eq!(render.matches("uniform_list(").count(), 2);
     assert_eq!(render.matches(".track_scroll(").count(), 2);
     let mut scroll = results::Scroll::default();

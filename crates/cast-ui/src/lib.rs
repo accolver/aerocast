@@ -36,6 +36,8 @@ pub use desktop_widgets::{DesktopAction, DesktopPanel};
 mod floating;
 #[path = "components/focus.rs"]
 mod focus;
+#[path = "components/footer.rs"]
+mod footer;
 mod icons;
 mod vector_icons;
 #[cfg(target_os = "macos")]
@@ -1092,6 +1094,9 @@ fn build_launcher_view(
             last_shown_at: initially_visible.then(Instant::now),
             icons: icons::IconCache::default(),
             scroll: results::Scroll::default(),
+            viewport: None,
+            form_scroll: gpui::ScrollHandle::new(),
+            form_focus: None,
             settings_nav: gpui::ScrollHandle::new(),
             settings_group: None,
             list_scroll_accum: 0.0,
@@ -1124,6 +1129,9 @@ struct LauncherView {
     last_shown_at: Option<Instant>,
     icons: icons::IconCache,
     scroll: results::Scroll,
+    viewport: Option<gpui::Size<Pixels>>,
+    form_scroll: gpui::ScrollHandle,
+    form_focus: Option<(usize, Option<usize>, bool, usize)>,
     settings_nav: gpui::ScrollHandle,
     settings_group: Option<usize>,
     list_scroll_accum: f32,
@@ -1199,6 +1207,11 @@ impl LauncherView {
         };
         if reset_frame || query_changed {
             self.scroll = results::Scroll::default();
+            self.settings_group = None;
+        }
+        if reset_frame {
+            self.form_scroll = gpui::ScrollHandle::new();
+            self.form_focus = None;
         }
         self.clipboard_icons.retain(&next_snap, window);
         if reset_frame
@@ -2363,6 +2376,15 @@ impl Render for LauncherView {
         }
 
         let session_id = self.snapshot.session_id;
+        // Compact mode and its menus resize asynchronously. Recheck focus
+        // when the actual viewport changes, not just when resize is requested.
+        let viewport = _window.viewport_size();
+        if self.viewport != Some(viewport) {
+            self.viewport = Some(viewport);
+            self.scroll.viewport_changed();
+            self.settings_group = None;
+            self.form_focus = None;
+        }
         let content = match &self.snapshot.active_view {
             Some(ViewNode::List { settings: true, .. }) => self.settings_panel(&theme, cx),
             Some(ViewNode::List {
@@ -2395,7 +2417,8 @@ impl Render for LauncherView {
 
                 let mut list_col = div()
                     .id("list-scroll")
-                    .flex_1().flex().flex_col().gap(px(2.0)).p(px(8.0))
+                    .flex_1().flex().flex_col().gap(px(2.0))
+                    .when(layout.rows != 0 || !theme.compact_home(&self.snapshot), |d| d.p(px(8.0)))
                     .on_scroll(cx.listener(Self::on_list_scroll));
                 if layout.rows == 0 {
                     if !*is_loading && !theme.compact_home(&self.snapshot) && let Some(empty) = empty_state {
@@ -2421,11 +2444,10 @@ impl Render for LauncherView {
                 } else {
                     let theme = theme.clone();
                     let height = theme.row_height();
-                    let trailing_spacers = ((52.0 / height).ceil() as usize).max(1);
                     let rows =
                         gpui::uniform_list(
                             "list-results",
-                            layout.rows + trailing_spacers,
+                            layout.rows,
                             cx.processor(move |view, range: std::ops::Range<usize>, _window, cx| {
                                 let Some(ViewNode::List {
                                     sections,
@@ -2442,8 +2464,7 @@ impl Render for LauncherView {
                                 let mut rows = Vec::with_capacity(range.len());
                                 for index in range {
                                     let Some(row) = layout.row(index, sections) else {
-                                        rows.push(div().h(px(height)));
-                                        continue;
+                                        break;
                                     };
                                     let section = &sections[row.section];
                                     let container = div()
@@ -2777,7 +2798,7 @@ impl Render for LauncherView {
                     let theme = theme.clone();
                     let rows = gpui::uniform_list(
                         "grid-results",
-                        layout.rows + 1,
+                        layout.rows,
                         cx.processor(move |view, range: std::ops::Range<usize>, _window, _| {
                             let Some(ViewNode::Grid {
                                 sections,
@@ -2792,8 +2813,7 @@ impl Render for LauncherView {
                             let mut rows = Vec::with_capacity(range.len());
                             for index in range {
                                 let Some(row) = layout.row(index, sections) else {
-                                    rows.push(div().h(px(tile_h)));
-                                    continue;
+                                    break;
                                 };
                                 let sec = &sections[row.section];
                                 let Some(chunk) = sec
@@ -3062,8 +3082,7 @@ impl Render for LauncherView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .px(px(16.0))
-                    .pt(px(14.0))
-                    .pb(px(64.0))
+                    .py(px(14.0))
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
@@ -3167,13 +3186,25 @@ impl Render for LauncherView {
                             .child(SharedString::from(submit_label.clone())),
                     ));
 
+                // Fields are direct scroll children, including expanded pickers.
+                // Follow changes without undoing manual scrolling on caret blinks.
+                let focus = (
+                    *focused_index,
+                    self.form_menu,
+                    self.open_calendar.is_some(),
+                    validation_errors.len(),
+                );
+                if self.form_focus != Some(focus) && *focused_index < fields.len() {
+                    self.form_scroll.scroll_to_item(*focused_index);
+                    self.form_focus = Some(focus);
+                }
                 let mut fields_col = div()
                     .id("form-fields-scroll")
+                    .track_scroll(&self.form_scroll)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .p(px(if calendar { 24. } else { 16. }))
-                    .pb(px(64.0))
                     .flex()
                     .flex_col()
                     .when(calendar, |d| d.items_center())
@@ -4157,7 +4188,7 @@ impl Render for LauncherView {
                 humanize_breadcrumb(raw)
             })
             .collect();
-        let mut root = div()
+        let mut root = footer::root(&self.snapshot)
             .when_some(theme.family.clone(), |d, family| d.font_family(family))
             .text_base()
             .track_focus(&self.focus_handle)
@@ -4205,7 +4236,7 @@ impl Render for LauncherView {
                     )
                 },
             )
-            .child(content)
+            .child(content.min_h_0().overflow_hidden())
             .child(footer);
 
         if self.filter_menu_open
@@ -4465,7 +4496,7 @@ fn render_action_panel(
     let mut col = div()
         .absolute()
         .occlude()
-        .bottom(px(49.0))
+        .bottom(px(footer::HEIGHT))
         .right(px(9.0))
         .w(px(if ap.target_item_id.is_none() { 540.0 } else { 330.0 }))
         .p(px(7.0))
