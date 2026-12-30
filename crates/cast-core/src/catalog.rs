@@ -376,14 +376,14 @@ impl LauncherState {
             .iter()
             .any(|existing| existing.id == target_item_id)
         {
-            self.ranked.push(item.clone());
+            self.ranked.push(item);
             self.render_ranked(false);
         }
         if let OverlayState::Visible { pending_command, stack, .. } = &mut self.overlay
             && let Some(ViewFrame { kind: FrameKind::RootSearch { rendered_items, .. }, .. }) = stack.last()
             && !rendered_items.iter().any(|row| row.id == target_item_id)
         {
-            *pending_command = Some(Box::new((ticket.frame, item, action_id.clone())));
+            *pending_command = Some((ticket.frame, id, action_id.clone()));
         }
         Ok(Some(UiIntent::Activate {
             session_id: ticket.session,
@@ -837,7 +837,7 @@ impl LauncherState {
         self.render_ranked(false);
     }
 
-    fn catalog_item(&self, id: EntryId) -> ListItem {
+    pub(super) fn catalog_item(&self, id: EntryId) -> ListItem {
         let entry = &self.entries[id];
         ListItem {
             id: ItemId(format!("catalog:{}", id.data().as_ffi())),

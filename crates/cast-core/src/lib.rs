@@ -256,7 +256,7 @@ enum OverlayState {
         // A pushed view belongs to this activation only if its frame ID matches.
         catalog_target: Option<(FrameId, EntryId, ActionId)>,
         // An explicit shortcut can target a command omitted from compact home.
-        pending_command: Option<Box<(FrameId, ListItem, ActionId)>>,
+        pending_command: Option<(FrameId, EntryId, ActionId)>,
         stack: Vec<ViewFrame>,
         action_panel: Option<ActionPanelState>,
         confirmation: Option<ConfirmationState>,
@@ -3135,14 +3135,23 @@ impl LauncherState {
                     return effects;
                 }
 
+                // Resolve a one-shot shortcut against the current catalog. Replacement
+                // invalidates its generational entry ID even if the key is reused.
+                let direct = match &mut self.overlay {
+                    OverlayState::Visible { session_id: current, pending_command, .. }
+                        if *current == session_id => pending_command.take(),
+                    _ => None,
+                }.and_then(|(frame, id, action)| {
+                    (frame == frame_id && action == action_id && self.entries.contains_key(id))
+                        .then(|| self.catalog_item(id))
+                });
                 let resolved = if let OverlayState::Visible {
                     session_id: cur_sid,
                     stack,
                     action_panel: None,
                     confirmation: None,
-                    pending_command,
                     ..
-                } = &mut self.overlay
+                } = &self.overlay
                 {
                     if *cur_sid != session_id {
                         None
@@ -3156,13 +3165,8 @@ impl LauncherState {
                                 rendered_items,
                             } = &frame.kind
                             {
-                                let direct = pending_command.take();
                                 let item = rendered_items.iter().find(|it| it.id == target_item_id)
-                                    .or_else(|| {
-                                        let (frame, item, action) = direct.as_deref()?;
-                                        (*frame == frame_id && item.id == target_item_id
-                                            && *action == action_id && query.is_empty()).then_some(item)
-                                    })?;
+                                    .or_else(|| direct.as_ref().filter(|item| item.id == target_item_id && query.is_empty()))?;
                                 let action = item.actions.iter().find(|a| a.id == action_id)?;
                                 Some((item.stable_key.clone(), item.title.clone(), action.destructive, query.clone()))
                             } else {

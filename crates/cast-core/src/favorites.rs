@@ -267,6 +267,21 @@ mod tests {
     }
 
     #[test]
+    fn compact_command_expires_when_the_catalog_changes() {
+        let mut state = launcher(true, &[]);
+        state.config.plugin_overrides.entry("builtin.themes".into()).or_default()
+            .preferences.insert("window-mode".into(), "compact".into());
+        let key = StableCommandKey::new("builtin.apps", "Gamma");
+        let intent = state.focus_command(&key, None, SimInstant(10), SimWallTime(10))
+            .unwrap().unwrap();
+        let mut replacement = state.entries[state.by_key[&key]].clone();
+        replacement.actions[0].destructive = true;
+        state.set_plugin_entries(&PluginId::new("builtin.apps"), vec![replacement], SimWallTime(11)).unwrap();
+        let effects = state.handle_intent(intent, SimInstant(12), SimWallTime(12));
+        assert!(!effects.iter().any(|e| matches!(e, CoreEffect::ExecutePluginAction { .. })));
+    }
+
+    #[test]
     fn compact_home_accepts_explicit_commands_outside_favorites() {
         for favorites in [false, true] {
             let mut state = launcher(true, &["builtin.apps:Beta"]);
