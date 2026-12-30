@@ -121,6 +121,7 @@ fn calendar_saved_grant_refreshes_and_reads_only_the_selection() {
         fn send(&mut self, url: Url, request: Request<'_>) -> Result<Value> {
             let d = connector_google_calendar::agenda_spec();
             match request {
+                Request::InsertEvent(..) => panic!("Agenda reads must never create events"),
                 Request::Form(_) => Ok(json!({"access_token":"bearer", "token_type":"Bearer",
                     "scope":d.scopes.join(" "), "expires_in":3600})),
                 Request::Get(_) if url.host_str() == Some("openidconnect.googleapis.com") => {

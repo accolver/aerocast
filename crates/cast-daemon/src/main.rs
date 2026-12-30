@@ -168,7 +168,7 @@ impl BrainHost {
 
     fn handle_intent(&mut self, intent: UiIntent) {
         // Repeated Return must not cancel an in-flight POST and start another.
-        if self.workers.repeats_todoist_submit(&intent) {
+        if self.workers.repeats_submit(&intent) {
             return;
         }
         self.workers.revoke_activation();

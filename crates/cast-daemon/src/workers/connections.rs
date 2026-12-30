@@ -25,6 +25,72 @@ pub(super) struct Lane {
 }
 
 impl Lane {
+    pub(super) fn queue(&mut self) -> &SyncSender<Job> {
+        self.queue.get_or_insert_with(|| bounded_lane(2))
+    }
+
+    pub(super) fn calendar_writer(
+        &self,
+    ) -> impl FnOnce(
+        &BrainSender,
+        &std::collections::BTreeMap<String, String>,
+        &dyn Fn() -> bool,
+    ) -> PluginActionOutcome
+    + Send
+    + 'static {
+        let session = self.session.clone();
+        let generation = self.generation.clone();
+        let seq = generation.load(Ordering::Acquire);
+        move |sender, values, cancelled| {
+            let cancelled = || {
+                cancelled()
+                    || !sender.monitored.load(Ordering::Acquire)
+                    || generation.load(Ordering::Acquire) != seq
+            };
+            let form = match cast_plugins_builtin::validate_event_form(values) {
+                Ok(form) => form,
+                Err(errors) => return PluginActionOutcome::FormValidationErrors(errors),
+            };
+            let start = match form.start(jiff::tz::TimeZone::system()) {
+                Ok(start) => start,
+                Err(e) => return PluginActionOutcome::Error(e),
+            };
+            let intent = Intent::create_event(
+                values["destination"].clone(),
+                cast_connections::CalendarEvent {
+                    title: form.title.into(),
+                    date: form.date,
+                    start,
+                    minutes: form.duration_mins,
+                    location: form.location.into(),
+                    notes: form.notes.into(),
+                    attendees: form.attendees.into_iter().map(str::to_owned).collect(),
+                },
+            );
+            let mut current = session.lock().unwrap().take().unwrap_or_default();
+            let result = connection_store(sender).and_then(|mut db| {
+                current.run(&mut db, intent, &cancelled, &|_| Err(Error::Denied))
+            });
+            {
+                let mut slot = session.lock().unwrap();
+                if !cancelled() && !matches!(result, Err(Error::Locked)) {
+                    *slot = Some(current);
+                }
+            }
+            match result {
+                Ok(_) => PluginActionOutcome::Done {
+                    hide_overlay: false,
+                    hud: Some("Event created in Google Calendar".into()),
+                    toast: None,
+                },
+                Err(Error::Offline | Error::Invalid) => PluginActionOutcome::Error(
+                    "Couldn’t confirm creation. Check Google Calendar before retrying.".into(),
+                ),
+                Err(e) => PluginActionOutcome::Error(message(e).into()),
+            }
+        }
+    }
+
     pub(super) fn load_agenda(
         &mut self,
         sender: BrainSender,
@@ -35,7 +101,7 @@ impl Lane {
         let session = self.session.clone();
         let generation = self.generation.clone();
         let seq = generation.load(Ordering::Acquire);
-        let queue = self.queue.get_or_insert_with(|| bounded_lane(2));
+        let queue = self.queue();
         queue.try_send(Box::new(move || {
             let cancelled = || {
                 invalid() || generation.load(Ordering::Acquire) != seq
@@ -164,6 +230,33 @@ impl Lane {
         out
     }
 }
+fn connection_store(sender: &BrainSender) -> Result<Store, Error> {
+    if !sender.monitored.load(Ordering::Acquire) {
+        return Err(Error::Locked);
+    }
+    let epoch = sender.epoch();
+    #[cfg(not(test))]
+    let mut store = Store::open(&store_path()).map_err(|_| Error::Locked)?;
+    #[cfg(test)]
+    let mut store = Store::memory().map_err(|_| Error::Locked)?;
+    history::unlock_secrets(&mut store, epoch, sender).map_err(|_| Error::Locked)?;
+    Ok(store)
+}
+
+pub(super) fn add_calendars(sender: &BrainSender, outcome: &mut PluginActionOutcome) {
+    use cast_protocol::FormFieldKind;
+    if let PluginActionOutcome::PushForm { fields, .. } = outcome
+        && let Some(field) = fields.iter_mut().find(|f| f.id == "destination")
+        && let FormFieldKind::Dropdown { options } = &mut field.kind
+        && cast_connections::available()
+            .iter()
+            .any(|d| d.id == "google.calendar")
+        && let Ok(mut store) = connection_store(sender)
+        && let Ok(destinations) = cast_connections::calendar_destinations(&mut store)
+    {
+        options.splice(1..1, destinations);
+    }
+}
 fn message(e: Error) -> &'static str {
     match e {
         Error::Cancelled => "Setup cancelled or expired",
@@ -281,9 +374,17 @@ fn checklist_rows_map_secondary_save_and_reuse_keys_only_for_quick_edits() {
     let mut lane = Lane::default();
     let first = lane.display(rows());
     assert_eq!(first[0].checked, Some(false));
-    let actions: Vec<_> = first[0].item.actions.iter().map(|a| a.id.0.as_str()).collect();
+    let actions: Vec<_> = first[0]
+        .item
+        .actions
+        .iter()
+        .map(|a| a.id.0.as_str())
+        .collect();
     assert_eq!(actions, ["choose", "secondary"]);
-    assert_eq!(first[0].item.actions[1].shortcut.as_deref(), Some("Cmd+Enter"));
+    assert_eq!(
+        first[0].item.actions[1].shortcut.as_deref(),
+        Some("Cmd+Enter")
+    );
     assert_eq!(first[1].item.actions.len(), 1);
     assert_eq!(lane.secondary.len(), 1);
     let ids = |rows: &[PrivateRow]| rows.iter().map(|r| r.item.id.0.clone()).collect::<Vec<_>>();
@@ -339,8 +440,15 @@ fn in_flight_job_ignores_edits_but_allows_cancel() {
     lane.secondary.insert("row-edit".into(), Intent::manage());
     brain.connection_action(StableCommandKey::new(ID, "row-edit"), "secondary");
     let lane = &brain.workers.connections;
-    assert_eq!(lane.generation.load(Ordering::Acquire), before, "edit must not supersede");
-    assert!(lane.intents.contains_key("row-edit"), "ignored edit keeps row intents intact");
+    assert_eq!(
+        lane.generation.load(Ordering::Acquire),
+        before,
+        "edit must not supersede"
+    );
+    assert!(
+        lane.intents.contains_key("row-edit"),
+        "ignored edit keeps row intents intact"
+    );
     // Cancel is the one intent allowed to supersede the in-flight job.
     let cancel = brain
         .workers
@@ -627,7 +735,7 @@ impl BrainHost {
         let sender = self.sender.clone();
         let backend = self.backend.clone();
         let session = lane.session.clone();
-        let queue = lane.queue.get_or_insert_with(|| bounded_lane(2));
+        let queue = lane.queue();
         let job = move || {
             let cancelled = || {
                 sender.epoch() != epoch
@@ -639,11 +747,7 @@ impl BrainHost {
             }
             let mut current = session.lock().unwrap().take().unwrap_or_default();
             let result = (|| {
-                #[cfg(not(test))]
-                let mut store = Store::open(&store_path()).map_err(|_| Error::Locked)?;
-                #[cfg(test)]
-                let mut store = Store::memory().map_err(|_| Error::Locked)?;
-                history::unlock_secrets(&mut store, epoch, &sender).map_err(|_| Error::Locked)?;
+                let mut store = connection_store(&sender)?;
                 current.run(&mut store, intent, &cancelled, &|url| {
                     if cancelled() {
                         return Err(Error::Cancelled);

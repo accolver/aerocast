@@ -328,6 +328,7 @@ END:VEVENT",
 fn google_drafts_encode_fields_and_cross_midnight_with_exclusive_end() {
     let mut form = ValidatedEventForm {
         title: "R&D + Review",
+        attendees: vec!["a+b@example.com"],
         date: Date::constant(2026, 12, 31),
         time: Some(Time::constant(23, 45, 0, 0)),
         duration_mins: 30,
@@ -344,6 +345,7 @@ fn google_drafts_encode_fields_and_cross_midnight_with_exclusive_end() {
     let q = params(&form);
     assert_eq!(q["dates"], "20261231T234500Z/20270101T001500Z");
     assert_eq!(q["text"], form.title);
+    assert_eq!(q["add"], "a+b@example.com");
     assert_eq!(q["location"], form.location);
     assert_eq!(q["details"], form.notes);
     form.time = None;
@@ -382,22 +384,23 @@ fn calendar_create_event_push_form_and_submit_round_trip() {
         field_ids,
         vec![
             "title",
+            "destination",
             "date",
             "time",
             "duration",
-            "destination",
+            "attendees",
             "location",
             "notes"
         ]
     );
-    assert_eq!(fields[1].kind, FormFieldKind::DatePicker);
-    assert_eq!(fields[1].value.len(), 10);
-    assert!(Date::strptime("%Y-%m-%d", &fields[1].value).is_ok());
-    assert_eq!(fields[2].kind, FormFieldKind::TimePicker);
-    assert!(fields[2].value.ends_with(" AM") || fields[2].value.ends_with(" PM"));
-    let default_time = parse_event_time_field(&fields[2].value).unwrap().unwrap();
+    assert_eq!(fields[2].kind, FormFieldKind::DatePicker);
+    assert_eq!(fields[2].value.len(), 10);
+    assert!(Date::strptime("%Y-%m-%d", &fields[2].value).is_ok());
+    assert_eq!(fields[3].kind, FormFieldKind::TimePicker);
+    assert!(fields[3].value.ends_with(" AM") || fields[3].value.ends_with(" PM"));
+    let default_time = parse_event_time_field(&fields[3].value).unwrap().unwrap();
     assert!(matches!(default_time.minute(), 0 | 30));
-    assert_eq!(fields[3].value, "30");
+    assert_eq!(fields[4].value, "30");
 
     // Validation failures return per-field FormValidationErrors and do not create the file.
     for (bad_date, bad_time, bad_dur, expected_key) in [
@@ -431,6 +434,7 @@ fn calendar_create_event_push_form_and_submit_round_trip() {
         ("date".into(), "2026-12-233".into()),
         ("time".into(), "39999999".into()),
         ("duration".into(), "2000".into()),
+        ("attendees".into(), "guest@example.org\r\nSUMMARY:Injected".into()),
         ("location".into(), "Room\x07A".into()),
         ("notes".into(), "Agenda\x00note".into()),
     ]);
@@ -442,6 +446,7 @@ fn calendar_create_event_push_form_and_submit_round_trip() {
                 && errors.contains_key("date")
                 && errors.contains_key("time")
                 && errors.contains_key("duration")
+                && errors.contains_key("attendees")
                 && errors.contains_key("location")
                 && errors.contains_key("notes")
     ));
@@ -450,6 +455,7 @@ fn calendar_create_event_push_form_and_submit_round_trip() {
     // Valid event creates the ICS file with proper escaping & folding and parses back cleanly.
     let values = BTreeMap::from([
         ("title".into(), "Architecture, Sync; Q2".into()),
+        ("attendees".into(), "guest@example.org, GUEST@example.org".into()),
         ("date".into(), "2026-03-05".into()),
         ("time".into(), "09:30".into()),
         ("duration".into(), "45".into()),
@@ -470,6 +476,8 @@ fn calendar_create_event_push_form_and_submit_round_trip() {
     ));
 
     let raw = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(raw.matches("ATTENDEE:mailto:").count(), 1);
+    assert!(raw.contains("ATTENDEE:mailto:guest@example.org\r\n"));
     assert!(raw.contains("BEGIN:VCALENDAR\r\n"));
     assert!(raw.contains("BEGIN:VEVENT\r\n"));
     assert!(raw.contains("UID:"));

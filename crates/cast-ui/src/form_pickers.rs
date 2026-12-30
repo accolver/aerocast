@@ -1,7 +1,25 @@
 //! Pure local-timezone date and time helpers for native `Form` pickers.
 
 use jiff::civil::Date;
-use jiff::{Span, Zoned};
+use jiff::{Span, ToSpan, Zoned};
+
+pub fn event_end(date: &str, time: &str, duration: &str) -> Option<String> {
+    let date = parse_date_prefix(date)?;
+    let (h, m) = parse_time(time)?;
+    let start = date
+        .at(h as i8, m as i8, 0, 0)
+        .to_zoned(jiff::tz::TimeZone::system())
+        .ok()?;
+    let end = start
+        .checked_add(duration.parse::<i64>().ok()?.minutes())
+        .ok()?;
+    let clock = format_time_12h_canonical(end.hour() as u8, end.minute() as u8);
+    Some(if end.date() == date {
+        format!("Ends {clock}")
+    } else {
+        format!("Ends {} at {clock}", end.strftime("%a, %b %d"))
+    })
+}
 
 pub const ALL_DAY_VALUE: &str = "all-day";
 const MONTH_NAMES: [&str; 12] = [
@@ -253,6 +271,15 @@ pub fn pop_word(s: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_end_distinguishes_midnight_and_all_day() {
+        assert_eq!(
+            event_end("2026-12-29", "11:30 PM", "60").as_deref(),
+            Some("Ends Wed, Dec 30 at 12:30 AM")
+        );
+        assert_eq!(event_end("2026-12-29", ALL_DAY_VALUE, "60"), None);
+    }
 
     #[test]
     fn parse_date_prefix_handles_exact_iso_and_invalid() {

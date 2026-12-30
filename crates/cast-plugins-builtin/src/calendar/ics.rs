@@ -708,6 +708,7 @@ pub(super) struct NewEvent<'a> {
     pub date: Date,
     pub time: Option<Time>,
     pub duration_mins: i64,
+    pub attendees: &'a [&'a str],
     pub location: &'a str,
     pub notes: &'a str,
 }
@@ -807,6 +808,9 @@ pub(super) fn format_vevent(event: &NewEvent<'_>, stamp: Timestamp) -> Result<St
         dtend_line,
         format!("SUMMARY:{}", escape_ics_text(event.title.trim())),
     ];
+    for email in event.attendees {
+        lines.push(format!("ATTENDEE:mailto:{email}"));
+    }
     let location = event.location.trim();
     if !location.is_empty() {
         lines.push(format!("LOCATION:{}", escape_ics_text(location)));

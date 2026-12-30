@@ -261,6 +261,7 @@ impl Transport for Fake {
     fn send(&mut self, url: Url, request: Request<'_>) -> Result<Value> {
         assert_eq!(url.scheme(), "https");
         match request {
+            Request::InsertEvent(..) => panic!("Unexpected calendar write"),
             Request::Form(fields) => {
                 assert_eq!(url.host_str(), Some("oauth2.googleapis.com"));
                 let fields: HashMap<_, _> = fields.iter().copied().collect();
@@ -305,12 +306,15 @@ impl Transport for Fake {
     }
 }
 fn browser(url: &str) -> Result<()> {
+    callback(url, SCOPE)
+}
+fn callback(url: &str, scope: &str) -> Result<()> {
     let url = Url::parse(url).unwrap();
     assert_eq!(url.host_str(), Some("accounts.google.com"));
     let params: HashMap<_, _> = url.query_pairs().collect();
     assert_eq!(params["code_challenge_method"], "S256");
     assert!(!params.contains_key("client_secret"));
-    assert_eq!(params["scope"], format!("openid email {SCOPE}"));
+    assert_eq!(params["scope"], format!("openid email {scope}"));
     let redirect = Url::parse(&params["redirect_uri"]).unwrap();
     let host = format!("127.0.0.1:{}", redirect.port().unwrap());
     let req = format!(
@@ -321,6 +325,118 @@ fn browser(url: &str) -> Result<()> {
     let mut stream = TcpStream::connect(&host).unwrap();
     stream.write_all(req.as_bytes()).unwrap();
     Ok(())
+}
+
+#[test]
+fn calendar_upgrade_limits_inserts_to_selected_writable_calendars() {
+    struct CalendarApi {
+        scopes: String,
+        posts: Vec<(Url, Value)>,
+    }
+    impl Transport for CalendarApi {
+        fn send(&mut self, url: Url, request: Request<'_>) -> Result<Value> {
+            match request {
+                Request::Form(_) => Ok(json!({"access_token":"test","refresh_token":"refresh",
+                    "token_type":"Bearer","scope":self.scopes,"expires_in":3600})),
+                Request::Get("test") if url.host_str() == Some("openidconnect.googleapis.com") => {
+                    Ok(json!({"sub":"account","email_verified":true,"email":"work@example.org"}))
+                }
+                Request::Get("test") => {
+                    assert_eq!(url.path(), "/calendar/v3/users/me/calendarList");
+                    assert!(url.as_str().contains("accessRole"));
+                    Ok(json!({"items":[
+                        {"id":"team@example.org","summary":"Team","accessRole":"writer"},
+                        {"id":"holidays","summary":"Holidays","accessRole":"reader"},
+                        {"id":"personal","summary":"Personal","accessRole":"owner"}
+                    ]}))
+                }
+                Request::InsertEvent("test", body) => {
+                    self.posts.push((url, body.clone()));
+                    Ok(json!({"id":"created"}))
+                }
+                _ => panic!("Unexpected calendar request"),
+            }
+        }
+    }
+    let mut db = db();
+    let mut s = Session::default();
+    let calendar = connector_google_calendar::connector();
+    let read = calendar.definition();
+    let write = calendar::write_spec(read).unwrap();
+    let adapters: Vec<Box<dyn Adapter>> = vec![Box::new(calendar)];
+    let mut api = CalendarApi {
+        scopes: read.scopes.join(" "),
+        posts: vec![],
+    };
+    let run = |s: &mut Session, db: &mut Store, api: &mut CalendarApi, cmd| {
+        let scopes = api.scopes.clone();
+        s.execute(
+            db,
+            Intent(cmd),
+            &|| false,
+            &|url| callback(url, &scopes),
+            api,
+            &adapters,
+        )
+    };
+    for cmd in [Connect(read.id, None), Toggle(0), Save] {
+        run(&mut s, &mut db, &mut api, cmd).unwrap();
+    }
+    let old = saved(&db).remove(0);
+    assert!(!old.matches(&provider("google").unwrap(), write));
+    let review = run(&mut s, &mut db, &mut api, ReviewWrite(old.id.clone())).unwrap();
+    assert!(review[1].detail.contains("create, edit and delete"));
+    api.scopes = write.scopes.join(" ");
+    for cmd in [review[0].intent.0.clone(), Toggle(1), Save] {
+        run(&mut s, &mut db, &mut api, cmd).unwrap();
+    }
+    let g = saved(&db).remove(0);
+    assert!(g.matches(&provider("google").unwrap(), read));
+    let targets: Vec<_> = g.destinations().collect();
+    assert_eq!(targets.len(), 1);
+    let key = targets[0].0.clone();
+    assert!(targets[0].2.contains("Team"));
+    let mut event = CalendarEvent {
+        title: "Meeting".into(),
+        date: jiff::civil::Date::constant(2026, 12, 31),
+        start: Some("2026-12-31T23:45:00Z".parse().unwrap()),
+        minutes: 30,
+        attendees: vec!["a@example.org".into()],
+        location: "Office".into(),
+        notes: "Agenda".into(),
+    };
+    run(
+        &mut s,
+        &mut db,
+        &mut api,
+        Insert(key.clone(), event.clone()),
+    )
+    .unwrap();
+    let (url, body) = &api.posts[0];
+    assert_eq!(
+        url.as_str(),
+        "https://www.googleapis.com/calendar/v3/calendars/team@example.org/events?fields=id&sendUpdates=all"
+    );
+    assert_eq!(body["end"]["dateTime"], "2027-01-01T00:15:00Z");
+    assert_eq!(body["attendees"][0]["email"], "a@example.org");
+    event.start = None;
+    event.attendees.clear();
+    run(
+        &mut s,
+        &mut db,
+        &mut api,
+        Insert(key.clone(), event.clone()),
+    )
+    .unwrap();
+    assert_eq!(api.posts[1].1["end"], json!({"date":"2027-01-01"}));
+    for cmd in [Configure(g.id.clone()), Toggle(0), Save] {
+        run(&mut s, &mut db, &mut api, cmd).unwrap();
+    }
+    assert!(matches!(
+        run(&mut s, &mut db, &mut api, Insert(key, event)),
+        Err(Error::Denied)
+    ));
+    assert_eq!(api.posts.len(), 2);
 }
 fn run(s: &mut Session, db: &mut Store, f: &mut Fake, cmd: Command) -> Result<Vec<Row>> {
     s.execute(db, Intent(cmd), &|| false, &browser, f, &[Box::new(Mail)])
@@ -606,16 +722,22 @@ fn setup_and_manage_views_use_plain_language_sections_and_status() {
     assert!(picker.iter().all(|r| r.secondary.is_none()));
     assert_eq!(picker.last().unwrap().title, "Cancel setup");
     let again = run(&mut s, &mut db, &mut f, Save).unwrap();
-    assert!(again.iter().any(|r| r.title == "Inbox" && r.checked == Some(false)));
+    assert!(
+        again
+            .iter()
+            .any(|r| r.title == "Inbox" && r.checked == Some(false))
+    );
 
     let picked = run(&mut s, &mut db, &mut f, Toggle(0)).unwrap();
     let inbox = picked.iter().find(|r| r.title == "Inbox").unwrap();
     assert_eq!(inbox.checked, Some(true));
     assert_eq!(inbox.action, "Deselect");
     // Every picker row, including Setup rows, can save with ⌘↵.
-    assert!(picked
-        .iter()
-        .all(|r| r.secondary.as_ref().is_some_and(|(label, _)| *label == "Save")));
+    assert!(picked.iter().all(|r| {
+        r.secondary
+            .as_ref()
+            .is_some_and(|(label, _)| *label == "Save")
+    }));
     assert_eq!(picked.len(), picker.len(), "row positions stay stable");
 
     let manage = run(&mut s, &mut db, &mut f, Save).unwrap();
@@ -628,11 +750,18 @@ fn setup_and_manage_views_use_plain_language_sections_and_status() {
     assert_eq!(mail.group.as_deref(), Some("same@example.invalid · Google"));
     assert_eq!(mail.action, "Open");
     assert_eq!(
-        manage.iter().filter(|r| r.title == "Disconnect account").count(),
+        manage
+            .iter()
+            .filter(|r| r.title == "Disconnect account")
+            .count(),
         1
     );
     // A connected tool is offered only as "another account", not as fresh setup.
-    assert!(!manage.iter().any(|r| r.group.as_deref() == Some("Available")));
+    assert!(
+        !manage
+            .iter()
+            .any(|r| r.group.as_deref() == Some("Available"))
+    );
     let another = manage
         .iter()
         .find(|r| r.group.as_deref() == Some("Add another account"))
@@ -686,7 +815,10 @@ fn manage_groups_by_account_and_disambiguates_same_email() {
     // Filtering to one tool keeps the account heading and account actions.
     let filtered = run(&mut s, &mut db, &mut f, Feature("google.gmail".into())).unwrap();
     assert_eq!(
-        filtered.iter().filter(|r| r.title == "Disconnect account").count(),
+        filtered
+            .iter()
+            .filter(|r| r.title == "Disconnect account")
+            .count(),
         2
     );
     assert!(!filtered.iter().any(|r| r.title == "Turn off this tool"));
@@ -694,9 +826,16 @@ fn manage_groups_by_account_and_disambiguates_same_email() {
 
 #[test]
 fn unknown_scopes_never_render_raw() {
-    assert_eq!(scope_label("https://example.invalid/auth/secret.write"), "Other read-only access");
     assert_eq!(
-        permission_summary(&["openid", "email", "https://www.googleapis.com/auth/userinfo.email"]),
+        scope_label("https://example.invalid/auth/secret.write"),
+        "Other read-only access"
+    );
+    assert_eq!(
+        permission_summary(&[
+            "openid",
+            "email",
+            "https://www.googleapis.com/auth/userinfo.email"
+        ]),
         "Your account email"
     );
 }
@@ -704,7 +843,10 @@ fn unknown_scopes_never_render_raw() {
 #[test]
 fn stay_without_active_picker_fails_closed() {
     let (mut s, mut db, mut f) = (Session::default(), db(), Fake::default());
-    assert!(matches!(run(&mut s, &mut db, &mut f, Stay), Err(Error::Cancelled)));
+    assert!(matches!(
+        run(&mut s, &mut db, &mut f, Stay),
+        Err(Error::Cancelled)
+    ));
 }
 
 #[test]
@@ -712,6 +854,10 @@ fn consent_reopens_pending_picker_instead_of_restarting_oauth() {
     let (mut s, mut db, mut f) = (Session::default(), db(), Fake::default());
     run(&mut s, &mut db, &mut f, Connect("google.gmail", None)).unwrap();
     let reopened = run(&mut s, &mut db, &mut f, Consent("google.gmail", None)).unwrap();
-    assert!(reopened.iter().any(|r| r.title == "Inbox" && r.checked == Some(false)));
+    assert!(
+        reopened
+            .iter()
+            .any(|r| r.title == "Inbox" && r.checked == Some(false))
+    );
     assert!(!reopened.iter().any(|r| r.title == "Continue with Google"));
 }

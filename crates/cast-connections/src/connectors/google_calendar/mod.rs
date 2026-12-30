@@ -29,6 +29,7 @@ fn empty_vec<T>() -> Vec<T> {
 #[serde(rename_all = "camelCase")]
 struct Calendar {
     id: String,
+    access_role: Option<String>,
     summary: String,
     summary_override: Option<String>,
 }
@@ -171,7 +172,10 @@ fn schedule(start: EventTime, end: EventTime) -> Result<Schedule> {
         }
         _ => {}
     }
-    tracing::warn!(connector = "google.calendar", reason = "invalid_event_schedule");
+    tracing::warn!(
+        connector = "google.calendar",
+        reason = "invalid_event_schedule"
+    );
     Err(Error::Invalid)
 }
 
@@ -189,7 +193,11 @@ fn list<T: serde::de::DeserializeOwned>(
     let data = client.get(operation, &params)?;
     client.check()?;
     let page: List<T> = serde_json::from_value(data).map_err(|_| {
-        tracing::warn!(connector = "google.calendar", operation, reason = "page_deserialize_failed");
+        tracing::warn!(
+            connector = "google.calendar",
+            operation,
+            reason = "page_deserialize_failed"
+        );
         Error::Invalid
     })?;
     if let Some(token) = page.next_page_token.as_deref()
@@ -202,6 +210,38 @@ fn list<T: serde::de::DeserializeOwned>(
         return Err(Error::Invalid);
     }
     Ok(page)
+}
+
+pub(crate) fn discover_calendars(
+    client: &mut dyn Client,
+    cursor: Option<&str>,
+    mut writable: impl FnMut(&str, &str),
+) -> Result<Page<Resource>> {
+    let page = list::<Calendar>(client, "list_calendars", &[], cursor)?;
+    let mut items = Vec::new();
+    for calendar in page.items {
+        client.check()?;
+        let label = calendar
+            .summary_override
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(calendar.summary);
+        let id = calendar.id;
+        if matches!(id.trim(), "" | "." | "..")
+            || id.contains(['/', '\\', '%'])
+            || id.chars().any(char::is_control)
+            || label.trim().is_empty()
+        {
+            return Err(Error::Invalid);
+        }
+        if matches!(calendar.access_role.as_deref(), Some("owner" | "writer")) {
+            writable(&id, &label);
+        }
+        items.push(Resource { id, label });
+    }
+    Ok(Page {
+        items,
+        next: page.next_page_token,
+    })
 }
 
 impl Connector for GoogleCalendar {
@@ -227,7 +267,7 @@ impl Connector for GoogleCalendar {
                     path: "/calendar/v3/users/me/calendarList",
                     query: &[
                         "minAccessRole=reader",
-                        "fields=nextPageToken,items(id,summary,summaryOverride)",
+                        "fields=nextPageToken,items(id,summary,summaryOverride,accessRole)",
                         "pageToken",
                     ],
                 },
@@ -252,28 +292,7 @@ impl Connector for GoogleCalendar {
     }
 
     fn discover(&self, client: &mut dyn Client, cursor: Option<&str>) -> Result<Page<Resource>> {
-        let page = list::<Calendar>(client, "list_calendars", &[], cursor)?;
-        let mut items = Vec::new();
-        for calendar in page.items {
-            client.check()?;
-            let label = calendar
-                .summary_override
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(calendar.summary);
-            let id = calendar.id;
-            if matches!(id.trim(), "" | "." | "..")
-                || id.contains(['/', '\\', '%'])
-                || id.chars().any(char::is_control)
-                || label.trim().is_empty()
-            {
-                return Err(Error::Invalid);
-            }
-            items.push(Resource { id, label });
-        }
-        Ok(Page {
-            items,
-            next: page.next_page_token,
-        })
+        discover_calendars(client, cursor, |_, _| {})
     }
 
     fn fetch(
@@ -322,13 +341,19 @@ impl Connector for GoogleCalendar {
                 "cancelled" => continue,
                 "confirmed" | "tentative" => {}
                 _ => {
-                    tracing::warn!(connector = "google.calendar", reason = "unexpected_event_status");
+                    tracing::warn!(
+                        connector = "google.calendar",
+                        reason = "unexpected_event_status"
+                    );
                     return Err(Error::Invalid);
                 }
             }
             let schedule = schedule(
                 event.start.ok_or_else(|| {
-                    tracing::warn!(connector = "google.calendar", reason = "missing_event_start");
+                    tracing::warn!(
+                        connector = "google.calendar",
+                        reason = "missing_event_start"
+                    );
                     Error::Invalid
                 })?,
                 event.end.ok_or_else(|| {

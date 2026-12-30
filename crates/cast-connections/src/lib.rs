@@ -11,7 +11,7 @@ pub use agenda::Occurrence;
 mod providers;
 mod session;
 mod transport;
-pub use session::{Intent, Row, Session, available};
+pub use session::{CalendarEvent, Intent, Row, Session, available, calendar_destinations};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

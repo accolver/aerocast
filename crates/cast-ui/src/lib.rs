@@ -1099,6 +1099,7 @@ fn build_launcher_view(
             app_menu: None,
             filter_menu_open: false,
             open_calendar: None,
+            form_menu: None,
             confetti: initial_confetti,
             last_confetti_seq: confetti_seq,
             cursor_epoch: Instant::now(),
@@ -1130,6 +1131,7 @@ struct LauncherView {
     app_menu: Option<floating::Menu>,
     filter_menu_open: bool,
     open_calendar: Option<(FrameId, String, i16, i8)>,
+    form_menu: Option<usize>,
     confetti: Option<ConfettiOverlay>,
     last_confetti_seq: u64,
     cursor_epoch: Instant,
@@ -1215,6 +1217,7 @@ impl LauncherView {
         }
         if dismiss_menus {
             self.open_calendar = None;
+            self.form_menu = None;
             self.app_menu = None;
             self.list_scroll_accum = 0.0;
         }
@@ -1494,6 +1497,10 @@ impl LauncherView {
         }
 
         // 3. Active View navigation
+        if self.form_menu.take().is_some() {
+            _cx.notify();
+            if key == "escape" { return; }
+        }
         if key == "escape" {
             if self.filter_menu_open {
                 self.filter_menu_open = false;
@@ -1538,9 +1545,24 @@ impl LauncherView {
                 }),
                 _ => {
                     if let Some(field) = fields.get(*focused_index) {
-                        let is_space =
-                            key == "space" || event.keystroke.key_char.as_deref() == Some(" ");
-                        match &field.kind {
+                            let is_space =
+                                key == "space" || event.keystroke.key_char.as_deref() == Some(" ");
+                            let calendar = self.snapshot.breadcrumbs.last().is_some_and(|id| id == "builtin.calendar");
+                            match &field.kind {
+                                FormFieldKind::Dropdown { .. } if calendar && field.id == "duration"
+                                    && fields.iter().any(|f| f.id == "time" && form_pickers::is_all_day(&f.value)) => {}
+                                FormFieldKind::TimePicker if calendar && is_space => {
+                                    self.mailbox.emit(UiIntent::FormEditField {
+                                        session_id,
+                                        frame_id: *frame_id,
+                                        field_id: field.id.clone(),
+                                        value: if form_pickers::is_all_day(&field.value) {
+                                            "9:00 AM".into()
+                                        } else {
+                                            form_pickers::ALL_DAY_VALUE.into()
+                                        },
+                                    });
+                                }
                             FormFieldKind::Checkbox
                             | FormFieldKind::Dropdown { .. }
                             | FormFieldKind::TagPicker { .. } => {
@@ -3091,11 +3113,15 @@ impl Render for LauncherView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(16.0))
-                    .pb(px(52.0))
+                    .p(px(if calendar { 24. } else { 16. }))
+                    .pb(px(64.0))
                     .flex()
                     .flex_col()
-                    .gap(px(if calendar { 8.0 } else { 12.0 }));
+                    .when(calendar, |d| d.items_center())
+                    .gap(px(if calendar { 14.0 } else { 12.0 }));
+
+                let value = |id: &str| fields.iter().find(|f| f.id == id).map_or("", |f| f.value.as_str());
+                let all_day = calendar && form_pickers::is_all_day(value("time"));
 
                 for (idx, f) in fields.iter().enumerate() {
                     let is_focused = idx == *focused_index;
@@ -3111,6 +3137,7 @@ impl Render for LauncherView {
                     let label_row = div()
                         .flex()
                         .items_center()
+                        .when(calendar, |d| d.justify_end())
                         .gap(px(4.0))
                         .child(
                             div()
@@ -3118,7 +3145,7 @@ impl Render for LauncherView {
                                 .text_color(if is_focused { text_primary } else { text_muted })
                                 .child(SharedString::from(f.label.clone())),
                         )
-                        .when(f.required, |d| {
+                        .when(f.required && !calendar, |d| {
                             d.child(div().text_xs().text_color(rgb(theme.error)).child("*"))
                         });
 
@@ -3177,6 +3204,64 @@ impl Render for LauncherView {
                                         .child(SharedString::from(hint)),
                                 )
                                 .into_any_element()
+                        }
+                        FormFieldKind::Dropdown { .. } if all_day && f.id == "duration" => {
+                            div().flex().items_center().h(px(36.)).px(px(12.))
+                                .text_sm().text_color(panel_muted).child("1 day")
+                                .when(is_focused, |d| d.rounded(px(12.)).border_1().border_color(field_border))
+                                .into_any_element()
+                        }
+                        FormFieldKind::Dropdown { options } if calendar => {
+                            let open = self.form_menu == Some(idx);
+                            let duration = f.id == "duration";
+                            let selected = options.iter().find(|(v, _)| v == &f.value)
+                                .map_or(f.placeholder.as_str(), |(_, label)| label.as_str());
+                            let end = duration.then(|| form_pickers::event_end(
+                                value("date"), value("time"), &f.value)).flatten();
+                            let button = div()
+                                .id(SharedString::from(format!("form-field-{idx}")))
+                                .flex().items_center().gap(px(9.)).h(px(36.)).px(px(12.))
+                                .rounded(px(12.)).bg(rgb(theme.panel)).border_1().border_color(field_border)
+                                .text_sm().text_color(panel_text).cursor_pointer()
+                                .when(!duration, |d| d.child(div().size(px(10.)).rounded_full()
+                                    .bg(rgb(if f.value.starts_with("connected:") || f.value == "google" { 0x4285f4 } else { theme.accent }))))
+                                .child(div().flex_1().truncate().child(SharedString::from(selected.to_owned())))
+                                .when_some(end, |d, end| d.child(div().text_xs().text_color(panel_muted).child(end)))
+                                .child(div().text_color(panel_muted).child(if open { "▴" } else { "▾" }))
+                                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |view, _, _, cx| {
+                                    cx.stop_propagation();
+                                    view.open_calendar = None;
+                                    view.form_menu = (!open).then_some(idx);
+                                    if let Some(session_id) = view.snapshot.session_id {
+                                        view.mailbox.emit(UiIntent::FormFocusField { session_id, frame_id: fid, index: idx });
+                                    }
+                                    cx.notify();
+                                }));
+                            let mut wrapper = div().flex().flex_col().gap(px(4.)).child(button);
+                            if open {
+                                let mut menu = div().id("event-options").max_h(px(180.)).overflow_y_scroll()
+                                    .p(px(4.)).rounded(px(12.)).bg(rgb(theme.panel)).border_1().border_color(border);
+                                for (i, (key, label)) in options.iter().enumerate() {
+                                    let field_id = f.id.clone();
+                                    let chosen = key.clone();
+                                    let checked = key == &f.value;
+                                    menu = menu.child(div().id(("event-option", i)).px(px(9.)).py(px(6.))
+                                        .rounded(px(8.)).cursor_pointer().text_sm().text_color(panel_text)
+                                        .hover(|d| d.bg(rgb(theme.bg)))
+                                        .child(format!("{}  {label}", if checked { "✓" } else { "　" }))
+                                        .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |view, _, _, cx| {
+                                            cx.stop_propagation();
+                                            view.form_menu = None;
+                                            if let Some(session_id) = view.snapshot.session_id {
+                                                view.mailbox.emit(UiIntent::FormEditField { session_id, frame_id: fid,
+                                                    field_id: field_id.clone(), value: chosen.clone() });
+                                            }
+                                            cx.notify();
+                                        })));
+                                }
+                                wrapper = wrapper.child(menu);
+                            }
+                            wrapper.into_any_element()
                         }
                         FormFieldKind::Dropdown { options } => {
                             let mut row = div()
@@ -3325,10 +3410,10 @@ impl Render for LauncherView {
                             let mb_focus = self.mailbox.clone();
                             div()
                                 .id(SharedString::from(format!("form-field-{idx}")))
-                                .min_h(px(72.0))
+                                .min_h(px(if calendar { 60. } else { 72. }))
                                 .px(px(10.0))
                                 .py(px(8.0))
-                                .rounded(px(6.0))
+                                .rounded(px(if calendar { 12. } else { 6. }))
                                 .bg(rgb(theme.panel))
                                 .when(is_focused, |d| d.border_2())
                                 .when(!is_focused, |d| d.border_1())
@@ -3428,26 +3513,25 @@ impl Render for LauncherView {
                             };
                             let cal_btn = div()
                                 .id(SharedString::from(format!("form-date-{idx}-cal")))
-                                .px(px(7.0))
+                                .px(px(if calendar { 2. } else { 7. }))
                                 .py(px(3.0))
                                 .rounded(px(5.0))
-                                .bg(rgb(cal_btn_bg))
-                                .border_1()
-                                .border_color(border)
+                                .when(!calendar, |d| d.bg(rgb(cal_btn_bg)).border_1().border_color(border))
                                 .text_xs()
-                                .text_color(rgb(theme::readable(
+                                .text_color(if calendar { panel_muted } else { rgb(theme::readable(
                                     if open_cal.is_some() {
                                         0xffffff
                                     } else {
                                         theme.text
                                     },
                                     cal_btn_bg,
-                                )))
+                                )) })
                                 .cursor_pointer()
                                 .on_mouse_down(
                                     gpui::MouseButton::Left,
                                     cx.listener(move |view, _ev, _win, cx| {
                                         cx.stop_propagation();
+                                        view.form_menu = None;
                                         if let Some(sid) = view.snapshot.session_id {
                                             view.mailbox.emit(UiIntent::FormFocusField {
                                                 session_id: sid,
@@ -3471,7 +3555,9 @@ impl Render for LauncherView {
                                         cx.notify();
                                     }),
                                 )
-                                .child(if open_cal.is_some() {
+                                .child(if calendar {
+                                    if open_cal.is_some() { "▴" } else { "▾" }
+                                } else if open_cal.is_some() {
                                     "Calendar ▴"
                                 } else {
                                     "Calendar ▾"
@@ -3481,7 +3567,8 @@ impl Render for LauncherView {
                                 .id(SharedString::from(format!("form-field-{idx}")))
                                 .px(px(10.0))
                                 .py(px(6.0))
-                                .rounded(px(6.0))
+                                .rounded(px(if calendar { 12. } else { 6. }))
+                                .when(calendar, |d| d.h(px(36.)))
                                 .bg(rgb(theme.panel))
                                 .when(is_focused, |d| d.border_2())
                                 .when(!is_focused, |d| d.border_1())
@@ -3503,7 +3590,10 @@ impl Render for LauncherView {
                                         }
                                     }),
                                 )
-                                .child(
+                                .child(if let Some(date) = selected_date.filter(|_| calendar && !is_focused) {
+                                    div().text_sm().text_color(panel_text)
+                                        .child(date.strftime("%A, %B %-d, %Y").to_string())
+                                } else {
                                     div()
                                         .font_family("monospace")
                                         .text_sm()
@@ -3516,15 +3606,16 @@ impl Render for LauncherView {
                                             panel_muted,
                                             theme.accent,
                                             15.0,
-                                        )),
-                                )
+                                        ))
+                                })
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .gap(px(4.0))
-                                        .child(date_btn(cx, "today", "Today", today_str))
-                                        .child(date_btn(cx, "tomorrow", "Tomorrow", tomorrow_str))
+                                        .when(!calendar || is_focused, |d| d
+                                            .child(date_btn(cx, "today", "Today", today_str))
+                                            .child(date_btn(cx, "tomorrow", "Tomorrow", tomorrow_str)))
                                         .child(cal_btn),
                                 );
 
@@ -3777,7 +3868,8 @@ impl Render for LauncherView {
                                 .id(SharedString::from(format!("form-field-{idx}")))
                                 .px(px(10.0))
                                 .py(px(6.0))
-                                .rounded(px(6.0))
+                                .rounded(px(if calendar { 12. } else { 6. }))
+                                .when(calendar, |d| d.h(px(36.)))
                                 .bg(rgb(theme.panel))
                                 .when(is_focused, |d| d.border_2())
                                 .when(!is_focused, |d| d.border_1())
@@ -3804,6 +3896,8 @@ impl Render for LauncherView {
                                         .text_sm()
                                         .text_color(panel_text)
                                         .child("All Day")
+                                } else if calendar && !is_focused {
+                                    div().text_sm().text_color(panel_text).child(f.value.clone())
                                 } else {
                                     div()
                                         .font_family("monospace")
@@ -3824,7 +3918,7 @@ impl Render for LauncherView {
                                         .flex()
                                         .items_center()
                                         .gap(px(4.0))
-                                        .child(time_btn(
+                                        .when(!calendar || (is_focused && !is_all_day), |d| d.child(time_btn(
                                             cx,
                                             "am",
                                             "AM",
@@ -3837,11 +3931,11 @@ impl Render for LauncherView {
                                             "PM",
                                             pm_val,
                                             !is_all_day && active_pm == Some(true),
-                                        ))
+                                        )))
                                         .child(time_btn(
                                             cx,
                                             "allday",
-                                            "All Day",
+                                            if calendar && is_all_day { "Use time" } else { "All Day" },
                                             all_day_toggle_val,
                                             is_all_day,
                                         )),
@@ -3890,7 +3984,8 @@ impl Render for LauncherView {
                                 .id(SharedString::from(format!("form-field-{idx}")))
                                 .px(px(10.0))
                                 .py(px(6.0))
-                                .rounded(px(6.0))
+                                .rounded(px(if calendar { 12. } else { 6. }))
+                                .when(calendar, |d| d.h(px(36.)))
                                 .bg(rgb(theme.panel))
                                 .when(is_focused, |d| d.border_2())
                                 .when(!is_focused, |d| d.border_1())
@@ -3922,6 +4017,7 @@ impl Render for LauncherView {
 
                     fields_col = fields_col.child(
                         div()
+                            .when(calendar, |d| d.w_full().max_w(px(534.)).pr(px(42.)))
                             .flex()
                             .flex_col()
                             .flex_none()
@@ -3929,9 +4025,8 @@ impl Render for LauncherView {
                             .child(if calendar {
                                 div()
                                     .flex()
-                                    .gap(px(12.))
-                                    .items_center()
-                                    .child(label_row.w(px(82.)).flex_none())
+                                    .gap(px(22.))
+                                    .child(label_row.w(px(86.)).h(px(36.)).flex_none())
                                     .child(div().flex_1().min_w_0().child(control))
                             } else {
                                 div()
@@ -3945,7 +4040,8 @@ impl Render for LauncherView {
                                 d.child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(theme.error))
+                                    .text_color(rgb(theme.error))
+                                    .when(calendar, |d| d.ml(px(108.)))
                                         .child(SharedString::from(e)),
                                 )
                             }),
@@ -3957,7 +4053,7 @@ impl Render for LauncherView {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .child(header)
+                    .when(!calendar, |d| d.child(header))
                     .child(fields_col)
             }
             None => div().flex_1(),
@@ -4010,7 +4106,8 @@ impl Render for LauncherView {
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|view, _ev, _win, cx| {
-                    if view.open_calendar.take().is_some() || view.filter_menu_open {
+                    let menu = view.form_menu.take();
+                    if view.open_calendar.take().is_some() || view.filter_menu_open || menu.is_some() {
                         view.filter_menu_open = false;
                         cx.notify();
                     }

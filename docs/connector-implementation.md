@@ -121,6 +121,7 @@ modules together. Never relax minimum scopes to make an adapter work.
 | Slug | Definition ID | Provider | Allowed feature scopes |
 | --- | --- | --- | --- |
 | `google_calendar` | `google.calendar` | `google` | `https://www.googleapis.com/auth/calendar.calendarlist.readonly`, `https://www.googleapis.com/auth/calendar.events.readonly` |
+| `google_calendar` (optional event creation) | `google.calendar` v2 | `google` | `https://www.googleapis.com/auth/calendar.calendarlist.readonly`, `https://www.googleapis.com/auth/calendar.events` |
 | `gmail` | `google.gmail` | `google` | `https://www.googleapis.com/auth/gmail.metadata` |
 | `outlook_calendar` | `microsoft.calendar` | `microsoft` | `Calendars.ReadBasic` |
 | `outlook_mail` | `microsoft.mail` | `microsoft` | `Mail.ReadBasic` |
