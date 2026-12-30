@@ -122,18 +122,20 @@ fn checklist_save(s: &UiSnapshot) -> Option<Option<UiIntent>> {
 
 fn primary(s: &UiSnapshot) -> Option<(String, bool, UiIntent)> {
     let session_id = s.session_id?;
-    if let Some(ViewNode::List { settings: true, sections, selected_index: Some(i), frame_id, view_gen, .. }) = &s.active_view
-        && let Some(item) = results::item_at(sections, *i)
-        && item.actions.len() > 1
-    {
-        return Some(("Choose Value".into(), false, UiIntent::ToggleSelectionActionPanel {
-            session_id,
-            frame_id: *frame_id,
-            view_gen: *view_gen,
-            target_item_id: item.id.clone(),
-        }));
-    }
     match s.active_view.as_ref()? {
+        ViewNode::List {
+            settings: true,
+            sections,
+            selected_index,
+            frame_id,
+            view_gen,
+            ..
+        } => {
+            let item = results::item_at(sections, (*selected_index)?)?;
+            let (title, destructive, intent) =
+                settings::primary(item, session_id, *frame_id, *view_gen)?;
+            Some((title.into(), destructive, intent))
+        }
         ViewNode::List {
             sections,
             selected_index,
@@ -491,8 +493,8 @@ impl LauncherView {
     }
 }
 
-#[test]
-fn floating_primary_tracks_painted_selection() {
+#[cfg(test)]
+fn list_snapshot() -> UiSnapshot {
     use cast_protocol::{
         ActionId, ActionNode, ItemId, ListSection, SessionId, StableCommandKey, ViewGen,
     };
@@ -531,6 +533,55 @@ fn floating_primary_tracks_painted_selection() {
         filter: None,
         checklist: None,
     });
+    s
+}
+
+#[test]
+fn settings_primary_distinguishes_direct_actions_from_value_choices() {
+    use cast_protocol::{ActionId, ItemId, SessionId, ViewGen};
+    for (id, title, alternative, expected) in [
+        ("set:true", "Turn On", "reset-setting", "Turn On"),
+        ("set:false", "Turn Off", "reset-setting", "Turn Off"),
+        ("record-launcher", "Record Launcher Hotkey", "launcher:hotkey:mod-space", "Record"),
+        ("launcher:hotkey:ctrl-space", "Set to ctrl-space", "launcher:reset", "Set to ctrl-space"),
+        ("toggle-plugin", "Disable", "configure", "Disable"),
+        ("set:25", "Set to 25", "set:50", "Choose Value"),
+    ] {
+        let mut s = list_snapshot();
+        let Some(ViewNode::List { settings, sections, .. }) = &mut s.active_view else {
+            unreachable!()
+        };
+        *settings = true;
+        let actions = &mut sections[0].items[1].actions;
+        actions[0].id = ActionId(id.into());
+        actions[0].title = title.into();
+        let mut other = actions[0].clone();
+        other.id = ActionId(alternative.into());
+        actions.push(other);
+        let intent = if expected == "Choose Value" {
+            UiIntent::ToggleSelectionActionPanel {
+                session_id: SessionId(7),
+                frame_id: FrameId(4),
+                view_gen: ViewGen(8),
+                target_item_id: ItemId("Second".into()),
+            }
+        } else {
+            UiIntent::ActivateSelection {
+                session_id: SessionId(7),
+                frame_id: FrameId(4),
+                view_gen: ViewGen(8),
+                target_item_id: ItemId("Second".into()),
+                action_id: ActionId(id.into()),
+            }
+        };
+        assert_eq!(primary(&s), Some((expected.into(), false, intent)), "{id}");
+    }
+}
+
+#[test]
+fn floating_primary_tracks_painted_selection() {
+    use cast_protocol::{ActionId, ItemId, SessionId, ViewGen};
+    let mut s = list_snapshot();
     assert_eq!(
         primary(&s),
         Some((

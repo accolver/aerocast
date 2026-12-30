@@ -1,15 +1,47 @@
 use super::*;
-use cast_protocol::ListSection;
+use cast_protocol::{ListSection, SessionId, ViewGen};
 use gpui::Div;
 use theme::{Theme, readable};
 
-fn opens_picker(item: &cast_protocol::ListItem) -> bool {
-    item.actions.len() > 1
-        && item.actions[1].id.0 != "reset-setting"
-        && !matches!(
-            item.actions[0].id.0.as_str(),
-            "toggle-plugin" | "record-launcher"
-        )
+pub(super) fn primary(
+    item: &ListItem,
+    session_id: SessionId,
+    frame_id: FrameId,
+    view_gen: ViewGen,
+) -> Option<(&str, bool, UiIntent)> {
+    let (first, alternatives) = item.actions.split_first()?;
+    let target_item_id = item.id.clone();
+    // Reset is available in Actions, but doesn't make a single value a picker.
+    let title = match first.id.0.as_str() {
+        "record-launcher" => "Record",
+        "toggle-plugin" => &first.title,
+        _ if alternatives.iter().any(|a| {
+            !matches!(a.id.0.as_str(), "reset-setting" | "launcher:reset")
+        }) => {
+            return Some((
+                "Choose Value",
+                false,
+                UiIntent::ToggleSelectionActionPanel {
+                    session_id,
+                    frame_id,
+                    view_gen,
+                    target_item_id,
+                },
+            ));
+        }
+        _ => &first.title,
+    };
+    Some((
+        title,
+        first.destructive,
+        UiIntent::ActivateSelection {
+            session_id,
+            frame_id,
+            view_gen,
+            target_item_id,
+            action_id: first.id.clone(),
+        },
+    ))
 }
 
 // Section offsets keep sidebar clicks and keyboard navigation in the same
@@ -55,11 +87,19 @@ impl LauncherView {
                     index: starts[(next - 1 + step) % starts.len()],
                 });
             }
-            "enter" if results::item_at(sections, *i).is_some_and(opens_picker) => {
-                self.mailbox.emit(UiIntent::ToggleActionPanel {
-                    session_id,
-                    frame_id: *frame_id,
-                });
+            "enter" => {
+                let Some((_, _, intent)) = results::item_at(sections, *i)
+                    .and_then(|item| primary(item, session_id, *frame_id, *view_gen))
+                else {
+                    return false;
+                };
+                // Leave modified Enter shortcuts for secondary actions to the list.
+                if (key.modifiers.platform || key.modifiers.control)
+                    && matches!(intent, UiIntent::ActivateSelection { .. })
+                {
+                    return false;
+                }
+                self.mailbox.emit(intent);
             }
             _ if quick_select_index(
                 key.key.as_str(),
@@ -340,22 +380,7 @@ impl LauncherView {
         let last = index + 1 == first + group.items.len();
         let (frame_id, view_gen) = (*frame_id, *view_gen);
         let mb = self.mailbox.clone();
-        let action = if opens_picker(item) {
-            UiIntent::ToggleSelectionActionPanel {
-                session_id,
-                frame_id,
-                view_gen,
-                target_item_id: item.id.clone(),
-            }
-        } else {
-            UiIntent::ActivateSelection {
-                session_id,
-                frame_id,
-                view_gen,
-                target_item_id: item.id.clone(),
-                action_id: item.actions.first()?.id.clone(),
-            }
-        };
+        let (title, _, action) = primary(item, session_id, frame_id, view_gen)?;
         let selected = *selected_index == Some(index);
         let bg = if selected {
             t.effective_selection()
@@ -429,13 +454,10 @@ impl LauncherView {
                 .text_sm()
                 .bg(rgb(t.bg))
                 .text_color(rgb(t.text))
-                .child(if opens_picker(item) {
+                .child(if matches!(action, UiIntent::ToggleSelectionActionPanel { .. }) {
                     format!("{value}   ▾")
                 } else {
-                    format!(
-                        "{value}  →  {}",
-                        item.actions[0].title.trim_start_matches("Set to ")
-                    )
+                    format!("{value}  →  {}", title.trim_start_matches("Set to "))
                 }),
             None => div().child("↗"),
         };

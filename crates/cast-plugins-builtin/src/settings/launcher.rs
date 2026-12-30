@@ -120,9 +120,9 @@ impl Controls {
                 "General",
                 "Launcher Hotkey",
                 if family == "macos" {
-                    "Type “launcher hotkey cmd+opt+space”. Restart to apply."
+                    "Restart to apply changes."
                 } else {
-                    "Type “launcher hotkey ctrl+space” or choose a preset."
+                    "Show or hide AeroCast."
                 },
                 "general.hotkey",
                 actions,
