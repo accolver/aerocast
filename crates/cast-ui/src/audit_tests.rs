@@ -382,3 +382,31 @@ fn settings_surfaces_stay_translucent_when_glass_enabled() {
         "settings sidebar must not paint an opaque wall over the glass backdrop"
     );
 }
+
+#[test]
+fn breadcrumbs_never_render_dot_references() {
+    for (input, expected) in [
+        ("builtin.themes", Some("Themes")),
+        ("builtin.calc-history", Some("Calc History")),
+        ("builtin.ai", Some("AI")),
+        ("ext.github", Some("Github")),
+        ("com.acme.my_tool", Some("My Tool")),
+        ("author.cool-ext", Some("Cool Ext")),
+        ("Themes", Some("Themes")),
+        ("AeroCast Settings", Some("AeroCast Settings")),
+        ("Emoji & Symbols", Some("Emoji & Symbols")),
+        ("Node.js", Some("Node.js")),
+        ("", None),
+    ] {
+        assert_eq!(
+            super::humanize_breadcrumb(input).as_deref(),
+            expected,
+            "breadcrumb formatting mismatch for {input:?}"
+        );
+    }
+    let root = between("let trail:", "if self.filter_menu_open");
+    assert!(
+        root.contains("breadcrumb_labels") && root.contains("humanize_breadcrumb"),
+        "breadcrumb trail must resolve human-readable labels and humanize any fallback IDs"
+    );
+}

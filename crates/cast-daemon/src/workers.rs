@@ -358,6 +358,7 @@ impl BrainHost {
             }
             let effects = self.state.on_session_locked();
             self.sync_search();
+            self.sync_theme_preview();
             self.apply_effects(effects);
             // Wake an idle lane. A full queue already guarantees an epoch check.
             let _ = self.workers.storage.try_send(Box::new(|| {}));
@@ -1662,5 +1663,163 @@ mod tests {
         let reopen_at2 = SimInstant(brain.now_monotonic().0 + 2_000);
         assert!(brain.state.show(None, reopen_at2, SimWallTime(0)));
         assert_eq!(brain.state.active_root_query().unwrap().1, "");
+    }
+
+    #[test]
+    fn theme_editor_previews_on_navigation_and_reverts_on_escape_or_blur() {
+        use cast_protocol::{ViewNode, appearance};
+
+        let (sender, updates) = BrainSender::channel(0);
+        let cfg = AeroCastConfig::parse_for_profile(
+            "[general]\ntheme = \"rust\"\n[scripts]\ndirectories=[]",
+            OsProfile::Macos,
+        )
+        .unwrap();
+        let backend: Arc<dyn PlatformBackend> = Arc::new(MockPlatformBackend {
+            profile: Some(OsProfile::Macos),
+            ..Default::default()
+        });
+        let (mut state, plugins) =
+            index_catalog(cfg, &backend, vec![], &HashMap::new(), CatalogLoad::Startup).unwrap();
+        state.show(None, SimInstant(0), SimWallTime(0));
+        let session_id = state.snapshot().session_id.unwrap();
+        let mailbox = UiMailbox::new(state.snapshot(), |_| {});
+        let store = Arc::new(Mutex::new(None));
+        let mut brain = BrainHost {
+            state,
+            boot_instant: Instant::now(),
+            backend,
+            workers: Workers::new(&sender, store.clone()),
+            store,
+            plugins,
+            mailbox: mailbox.clone(),
+            sender,
+        };
+        brain.apply_theme();
+
+        let rust_colors = appearance::lookup("rust").colors;
+        let dark_colors = appearance::lookup("dark").colors;
+        let forest_colors = appearance::lookup("forest").colors;
+        let gruvbox_colors = appearance::lookup("gruvbox-dark").colors;
+        assert_eq!(mailbox.theme_colors(), rust_colors);
+
+        // Open Theme Editor
+        brain.state.push_search_view(
+            PluginId::new("builtin.themes"),
+            "Choose a theme…".into(),
+            true,
+        );
+        brain.publish_snapshot();
+        updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut brain);
+
+        let snap = brain.state.snapshot();
+        assert_eq!(snap.breadcrumbs, ["core.root", "builtin.themes"]);
+        assert_eq!(snap.breadcrumb_labels, ["", "Themes"]);
+
+        let (frame_id, view_gen, selected_index) = match snap.active_view {
+            Some(ViewNode::List {
+                frame_id,
+                view_gen,
+                selected_index,
+                ..
+            }) => (frame_id, view_gen, selected_index),
+            other => panic!("expected Theme Editor List, got {other:?}"),
+        };
+        // Pre-selects current preset (Rust, index 1) without flashing away from Rust.
+        assert_eq!(selected_index, Some(1));
+        assert_eq!(mailbox.theme_colors(), rust_colors);
+
+        // Arrow down -> Forest live preview
+        brain.handle_intent(UiIntent::MoveSelection {
+            session_id,
+            frame_id,
+            view_gen,
+            delta: 1,
+        });
+        assert_eq!(mailbox.theme_colors(), forest_colors);
+
+        // PageDown (+8 from index 2 -> index 10 Gruvbox Dark) -> Gruvbox Dark live preview
+        brain.handle_intent(UiIntent::MoveSelection {
+            session_id,
+            frame_id,
+            view_gen,
+            delta: 8,
+        });
+        assert_eq!(mailbox.theme_colors(), gruvbox_colors);
+
+        // PageUp (-8 back to index 2 Forest) -> Forest live preview
+        brain.handle_intent(UiIntent::MoveSelection {
+            session_id,
+            frame_id,
+            view_gen,
+            delta: -8,
+        });
+        assert_eq!(mailbox.theme_colors(), forest_colors);
+
+        // SelectIndex (index 0 AeroCast Dark) -> Dark live preview
+        brain.handle_intent(UiIntent::SelectIndex {
+            session_id,
+            frame_id,
+            view_gen,
+            index: 0,
+        });
+        assert_eq!(mailbox.theme_colors(), dark_colors);
+
+        // Typing a custom color previews it immediately
+        brain.handle_intent(UiIntent::QueryChanged {
+            session_id,
+            frame_id,
+            query: "accent #147D75".into(),
+        });
+        updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut brain);
+        assert_eq!(mailbox.theme_colors()[6], 0x147D75);
+
+        // First Escape clears the query and restores the saved theme
+        brain.handle_intent(UiIntent::Escape { session_id });
+        assert_eq!(mailbox.theme_colors(), rust_colors);
+        updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut brain);
+        assert_eq!(mailbox.theme_colors(), rust_colors);
+
+        // Move to Forest again, then Escape exits Theme Editor and reverts to Rust
+        let (frame_id, view_gen) = match brain.state.snapshot().active_view {
+            Some(ViewNode::List {
+                frame_id, view_gen, ..
+            }) => (frame_id, view_gen),
+            other => panic!("expected Theme Editor List, got {other:?}"),
+        };
+        brain.handle_intent(UiIntent::MoveSelection {
+            session_id,
+            frame_id,
+            view_gen,
+            delta: 1,
+        });
+        assert_eq!(mailbox.theme_colors(), forest_colors);
+        brain.handle_intent(UiIntent::Escape { session_id });
+        assert_eq!(brain.state.snapshot().breadcrumbs, ["core.root"]);
+        assert_eq!(mailbox.theme_colors(), rust_colors);
+
+        // Re-open, preview Forest, then BlurHide -> also reverts to Rust
+        brain.state.push_search_view(
+            PluginId::new("builtin.themes"),
+            "Choose a theme…".into(),
+            true,
+        );
+        brain.publish_snapshot();
+        updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut brain);
+        let (frame_id, view_gen) = match brain.state.snapshot().active_view {
+            Some(ViewNode::List {
+                frame_id, view_gen, ..
+            }) => (frame_id, view_gen),
+            other => panic!("expected Theme Editor List, got {other:?}"),
+        };
+        brain.handle_intent(UiIntent::MoveSelection {
+            session_id,
+            frame_id,
+            view_gen,
+            delta: 1,
+        });
+        assert_eq!(mailbox.theme_colors(), forest_colors);
+        brain.handle_intent(UiIntent::BlurHide);
+        assert_eq!(mailbox.theme_colors(), rust_colors);
     }
 }

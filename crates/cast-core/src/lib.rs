@@ -2576,12 +2576,19 @@ impl LauncherState {
                                 }
                                 _ => {}
                             }
-                            if frame.is_extension && frame.selected_index != previous
-                                && let Some(index) = frame.selected_index
-                            {
-                                effects.push(CoreEffect::ExtensionSelectionChanged {
-                                    plugin_id: frame.owner_plugin.clone(), frame_id, view_gen, index,
-                                });
+                            if frame.selected_index != previous {
+                                if frame.owner_plugin.as_str() == "builtin.themes"
+                                    && let Some(search) = &mut frame.search
+                                {
+                                    search.preview_active = frame.selected_index.is_some();
+                                }
+                                if frame.is_extension
+                                    && let Some(index) = frame.selected_index
+                                {
+                                    effects.push(CoreEffect::ExtensionSelectionChanged {
+                                        plugin_id: frame.owner_plugin.clone(), frame_id, view_gen, index,
+                                    });
+                                }
                             }
                         }
                     }
@@ -2615,9 +2622,15 @@ impl LauncherState {
                                 | FrameKind::Grid { sections, .. } => section_item_count(sections),
                                 _ => 0,
                             };
-                            if index < len && frame.selected_index != Some(index) {
+                            if index < len {
+                                let changed = frame.selected_index != Some(index);
                                 frame.selected_index = Some(index);
-                                if frame.is_extension {
+                                if frame.owner_plugin.as_str() == "builtin.themes"
+                                    && let Some(search) = &mut frame.search
+                                {
+                                    search.preview_active = true;
+                                }
+                                if changed && frame.is_extension {
                                     effects.push(CoreEffect::ExtensionSelectionChanged {
                                         plugin_id: frame.owner_plugin.clone(), frame_id, view_gen, index,
                                     });
@@ -3637,6 +3650,7 @@ impl LauncherState {
                 session_id: None,
                 active_view: None,
                 breadcrumbs: Vec::new(),
+                breadcrumb_labels: Vec::new(),
                 action_panel: None,
                 confirmation: None,
                 toast: self.toast.clone(),
@@ -3843,6 +3857,19 @@ impl LauncherState {
                     session_id: Some(*session_id),
                     active_view: active,
                     breadcrumbs: stack.iter().map(|f| f.owner_plugin.0.clone()).collect(),
+                    breadcrumb_labels: stack
+                        .iter()
+                        .map(|f| {
+                            if f.owner_plugin.as_str() == "core.root" {
+                                String::new()
+                            } else {
+                                self.plugins
+                                    .get(&f.owner_plugin)
+                                    .map(|p| p.manifest.name.clone())
+                                    .unwrap_or_default()
+                            }
+                        })
+                        .collect(),
                     action_panel: action_panel.as_ref().map(|ap| ActionPanelModel {
                         recorder: ap.recorder.clone(),
                         revision: ap.revision,

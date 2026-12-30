@@ -140,7 +140,10 @@ impl BrainHost {
                 let sender = self.sender.clone();
                 let job = move || {
                     // Coalesce rapid edits before launching a native process.
-                    if !matches!(owner.as_str(), "builtin.settings" | "builtin.shortcuts") {
+                    if !matches!(
+                        owner.as_str(),
+                        "builtin.settings" | "builtin.shortcuts" | "builtin.themes"
+                    ) {
                         std::thread::sleep(std::time::Duration::from_millis(60));
                     }
                     if cancelled() {

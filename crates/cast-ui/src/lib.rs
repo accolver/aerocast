@@ -2222,6 +2222,69 @@ fn render_editable_text(
     row
 }
 
+fn is_dot_reference(raw: &str) -> bool {
+    let s = raw.trim();
+    if !s.contains('.') || s.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let mut parts = s.split('.');
+    let first = parts.next().unwrap_or("");
+    if first.is_empty() || !parts.any(|p| !p.is_empty()) {
+        return false;
+    }
+    if matches!(
+        first.to_ascii_lowercase().as_str(),
+        "builtin" | "core" | "ext" | "plugin" | "com" | "org" | "io" | "dev" | "net" | "app"
+    ) {
+        return true;
+    }
+    s.bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_'))
+        && s.rsplit('.')
+            .next()
+            .is_some_and(|last| last.bytes().any(|b| b.is_ascii_alphabetic()))
+}
+
+pub(crate) fn humanize_breadcrumb(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !is_dot_reference(trimmed) {
+        return Some(trimmed.to_owned());
+    }
+    let segment = trimmed
+        .rsplit('.')
+        .find(|part| !part.is_empty())
+        .unwrap_or(trimmed);
+    let words: Vec<String> = segment
+        .split(['-', '_'])
+        .filter(|w| !w.is_empty())
+        .map(|w| match w.to_ascii_lowercase().as_str() {
+            "ai" => "AI".to_owned(),
+            "api" => "API".to_owned(),
+            "cli" => "CLI".to_owned(),
+            "id" => "ID".to_owned(),
+            "ssh" => "SSH".to_owned(),
+            "ui" => "UI".to_owned(),
+            "url" => "URL".to_owned(),
+            _ => {
+                let mut chars = w.chars();
+                match chars.next() {
+                    Some(first) => {
+                        let mut out = String::with_capacity(w.len());
+                        out.extend(first.to_uppercase());
+                        out.push_str(chars.as_str());
+                        out
+                    }
+                    None => String::new(),
+                }
+            }
+        })
+        .collect();
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
 fn mod_key_label() -> &'static str {
     if cfg!(target_os = "macos") {
         "⌘"
@@ -4076,17 +4139,23 @@ impl Render for LauncherView {
             )
         );
 
-        let trail: Vec<&str> = self
+        let trail: Vec<String> = self
             .snapshot
             .breadcrumbs
             .iter()
-            .map(String::as_str)
-            .filter(|b| {
-                *b != "core.root" && !matches!(*b, "builtin.calendar" | "builtin.clipboard")
+            .enumerate()
+            .filter(|(_, b)| {
+                *b != "core.root" && !matches!(b.as_str(), "builtin.calendar" | "builtin.clipboard")
             })
-            .map(|b| match b {
-                "builtin.connections" => "Connections",
-                other => other,
+            .filter_map(|(idx, b)| {
+                let raw = self
+                    .snapshot
+                    .breadcrumb_labels
+                    .get(idx)
+                    .map(String::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(b.as_str());
+                humanize_breadcrumb(raw)
             })
             .collect();
         let mut root = div()

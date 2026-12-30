@@ -10,6 +10,7 @@ pub(super) struct Search {
     error: Option<String>,
     payloads: Vec<BTreeMap<String, String>>,
     restore_setting: Option<String>,
+    pub(super) preview_active: bool,
 }
 
 impl Search {
@@ -47,6 +48,7 @@ impl Search {
 
     pub fn purge(&mut self) {
         self.restore_setting = None;
+        self.preview_active = false;
         for value in self.payloads.iter_mut().flat_map(|p| p.values_mut()) {
             value.zeroize();
         }
@@ -193,6 +195,7 @@ impl LauncherState {
                 error: None,
                 payloads: vec![],
                 restore_setting: None,
+                preview_active: false,
             }),
         });
         self.next_view_gen += 1;
@@ -315,6 +318,7 @@ impl LauncherState {
         f.view_gen = ViewGen(self.next_view_gen);
         self.next_view_gen += 1;
         search.purge();
+        search.preview_active = false;
         search.loading = error.is_none() && (search.search_on_empty || !query.trim().is_empty());
         search.error = error;
         rendered_items.clear();
@@ -342,7 +346,11 @@ impl LauncherState {
             return false;
         }
         search.loading = false;
-        let FrameKind::RootSearch { rendered_items, .. } = &mut f.kind else {
+        let FrameKind::RootSearch {
+            query,
+            rendered_items,
+        } = &mut f.kind
+        else {
             return false;
         };
         match results {
@@ -381,6 +389,16 @@ impl LauncherState {
                 }
             }
         }
+        let empty_query = query.trim().is_empty();
+        let current_theme = (f.owner_plugin.as_str() == "builtin.themes" && empty_query).then(|| {
+            rendered_items
+                .iter()
+                .zip(&search.payloads)
+                .position(|(item, payload)| {
+                    payload.get("field").map(String::as_str) == Some("preset")
+                        && item.subtitle.as_deref() == Some("Current")
+                })
+        });
         f.selected_index = search
             .restore_setting
             .take()
@@ -392,10 +410,30 @@ impl LauncherState {
                         == Some(&key)
                 })
             })
+            .or_else(|| current_theme.flatten())
             .or_else(|| (!rendered_items.is_empty()).then_some(0));
+        if f.owner_plugin.as_str() == "builtin.themes" {
+            search.preview_active = !empty_query && f.selected_index.is_some();
+        }
         f.view_gen = ViewGen(self.next_view_gen);
         self.next_view_gen += 1;
         true
+    }
+
+    pub fn active_theme_preview(&self) -> Option<(&str, &str)> {
+        let OverlayState::Visible { stack, .. } = &self.overlay else {
+            return None;
+        };
+        let frame = stack.last()?;
+        if frame.owner_plugin.as_str() != "builtin.themes" {
+            return None;
+        }
+        let search = frame.search.as_ref()?;
+        if !search.preview_active {
+            return None;
+        }
+        let payload = search.payloads.get(frame.selected_index?)?;
+        Some((payload.get("field")?.as_str(), payload.get("value")?.as_str()))
     }
 
     pub(super) fn search_action(&self, id: &ItemId, action: &ActionId) -> Option<CoreEffect> {

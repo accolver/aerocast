@@ -228,6 +228,19 @@ impl UiMailbox {
         }
     }
 
+    pub fn theme_colors(&self) -> [u32; 7] {
+        let t = &self.latest.lock().expect("mailbox lock").theme;
+        [
+            t.bg,
+            t.text,
+            t.muted,
+            t.border,
+            t.panel,
+            t.selection,
+            t.accent,
+        ]
+    }
+
     pub(super) fn window_theme(&self, mode: gpui::WindowAppearance) -> Theme {
         let state = self.latest.lock().expect("mailbox lock");
         match mode {

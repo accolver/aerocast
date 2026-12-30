@@ -126,6 +126,70 @@ fn os_prefs_has(doc: &DocumentMut, family: &str, key: &str) -> bool {
         .is_some()
 }
 
+pub fn preview_theme(
+    base_theme: &str,
+    base_prefs: Option<&BTreeMap<String, String>>,
+    field: &str,
+    input: &str,
+) -> (String, BTreeMap<String, String>) {
+    let mut theme = base_theme.to_owned();
+    let mut prefs = base_prefs.cloned().unwrap_or_default();
+    if validate(field, input).is_err() {
+        return (theme, prefs);
+    }
+    if field == "preset" || COLORS.contains(&field) {
+        prefs.insert("follow-system".into(), "off".into());
+    }
+    if field == "glass"
+        && input == "on"
+        && prefs
+            .get("opacity")
+            .and_then(|s| appearance::opacity(s))
+            == Some(100)
+    {
+        prefs.insert("opacity".into(), "70".into());
+    }
+    if matches!(field, "preset" | "reset") {
+        theme = if field == "reset" {
+            "dark".into()
+        } else {
+            input.to_owned()
+        };
+        let keys: &[&str] = if field == "reset" {
+            &[
+                "accent",
+                "background",
+                "text",
+                "muted",
+                "selection",
+                "panel",
+                "border",
+                "density",
+                "font",
+                "size",
+                "opacity",
+                "glass",
+                "follow-system",
+                "light-theme",
+                "dark-theme",
+                "window-mode",
+                "compact-favorites",
+                "interface-size",
+            ]
+        } else {
+            &COLORS
+        };
+        for key in keys {
+            prefs.remove(*key);
+        }
+    } else if field == "font" && input.eq_ignore_ascii_case("system") {
+        prefs.remove("font");
+    } else {
+        prefs.insert(field.to_owned(), input.to_owned());
+    }
+    (theme, prefs)
+}
+
 pub(super) fn apply(
     doc: &mut DocumentMut,
     family: &str,
@@ -576,5 +640,50 @@ accent = "#112233" # keep accent
             saved["plugins"][ID]["preferences"]["opacity"].as_str(),
             Some("60")
         );
+    }
+
+    #[test]
+    fn preview_theme_matches_apply_rules() {
+        let base_prefs = BTreeMap::from([
+            ("follow-system".into(), "on".into()),
+            ("accent".into(), "#112233".into()),
+            ("font".into(), "Inter".into()),
+            ("opacity".into(), "100".into()),
+            ("other".into(), "keep".into()),
+        ]);
+
+        // Preset switches off follow-system, clears color overrides, keeps font/opacity.
+        let (theme, prefs) = preview_theme("rust", Some(&base_prefs), "preset", "forest");
+        assert_eq!(theme, "forest");
+        assert_eq!(prefs.get("follow-system").map(String::as_str), Some("off"));
+        assert!(!prefs.contains_key("accent"));
+        assert_eq!(prefs.get("font").map(String::as_str), Some("Inter"));
+        assert_eq!(prefs.get("opacity").map(String::as_str), Some("100"));
+
+        // Custom color switches off follow-system and updates only that color.
+        let (theme, prefs) = preview_theme("rust", Some(&base_prefs), "accent", "#147D75");
+        assert_eq!(theme, "rust");
+        assert_eq!(prefs.get("follow-system").map(String::as_str), Some("off"));
+        assert_eq!(prefs.get("accent").map(String::as_str), Some("#147D75"));
+
+        // Glass on adjusts 100% opacity to 70% so blur previews accurately.
+        let (_, prefs) = preview_theme("rust", Some(&base_prefs), "glass", "on");
+        assert_eq!(prefs.get("glass").map(String::as_str), Some("on"));
+        assert_eq!(prefs.get("opacity").map(String::as_str), Some("70"));
+
+        // Font system clears custom font.
+        let (_, prefs) = preview_theme("rust", Some(&base_prefs), "font", "system");
+        assert!(!prefs.contains_key("font"));
+
+        // Reset restores dark and drops appearance preferences while keeping unrelated keys.
+        let (theme, prefs) = preview_theme("rust", Some(&base_prefs), "reset", "all");
+        assert_eq!(theme, "dark");
+        assert_eq!(prefs.len(), 1);
+        assert_eq!(prefs.get("other").map(String::as_str), Some("keep"));
+
+        // Invalid field/value leaves base theme untouched.
+        let (theme, prefs) = preview_theme("rust", Some(&base_prefs), "accent", "not-a-hex");
+        assert_eq!(theme, "rust");
+        assert_eq!(prefs, base_prefs);
     }
 }

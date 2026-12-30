@@ -66,22 +66,35 @@ fn error(code: &str, message: &str) -> IpcResponse {
 }
 
 impl BrainHost {
+    fn sync_theme_preview(&self) {
+        let config = self.state.config();
+        let themes_active = self
+            .state
+            .plugins()
+            .is_active(&PluginId::new("builtin.themes"));
+        let base_prefs = config
+            .plugin_overrides
+            .get("builtin.themes")
+            .filter(|_| themes_active)
+            .map(|p| &p.preferences);
+        if themes_active
+            && let Some((field, value)) = self.state.active_theme_preview()
+        {
+            let (theme, prefs) =
+                cast_plugins_builtin::preview_theme(&config.general.theme, base_prefs, field, value);
+            self.mailbox.set_theme(&theme, Some(&prefs));
+        } else {
+            self.mailbox.set_theme(&config.general.theme, base_prefs);
+        }
+    }
+
     fn apply_theme(&self) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         desktop::apply(self);
         let config = self.state.config();
-        let prefs = config
-            .plugin_overrides
-            .get("builtin.themes")
-            .filter(|_| {
-                self.state
-                    .plugins()
-                    .is_active(&PluginId::new("builtin.themes"))
-            })
-            .map(|p| &p.preferences);
         self.mailbox
             .set_navigation(config.general.navigation_mode, config.general.page_navigation);
-        self.mailbox.set_theme(&config.general.theme, prefs);
+        self.sync_theme_preview();
         self.mailbox.set_keyboard_preferences(&config.general);
     }
 
@@ -100,6 +113,7 @@ impl BrainHost {
     fn publish_snapshot(&mut self) {
         self.sync_extension_frames();
         self.sync_search();
+        self.sync_theme_preview();
         self.workers.sync_ticket(self.state.active_action_ticket());
         self.sync_clipboard_image();
         let mut snapshot = self.state.snapshot();

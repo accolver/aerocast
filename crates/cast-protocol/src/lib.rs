@@ -115,6 +115,8 @@ pub struct UiSnapshot {
     pub session_id: Option<SessionId>,
     pub active_view: Option<ViewNode>,
     pub breadcrumbs: Vec<String>,
+    #[serde(default)]
+    pub breadcrumb_labels: Vec<String>,
     pub action_panel: Option<ActionPanelModel>,
     pub confirmation: Option<ConfirmationDialogModel>,
     pub toast: Option<ToastModel>,
@@ -129,6 +131,7 @@ impl UiSnapshot {
             session_id: None,
             active_view: None,
             breadcrumbs: Vec::new(),
+            breadcrumb_labels: Vec::new(),
             action_panel: None,
             confirmation: None,
             toast: None,

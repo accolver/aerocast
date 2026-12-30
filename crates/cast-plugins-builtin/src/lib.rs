@@ -92,6 +92,7 @@ mod shortcuts;
 mod store;
 pub mod sync;
 mod themes;
+pub use themes::preview_theme;
 mod todoist;
 pub use todoist::quick_add_form as todoist_quick_add_form;
 mod translate;

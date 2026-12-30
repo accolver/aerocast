@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### December 30, 2026
+
+- Top-left navigation breadcrumbs now always display human-readable names (such as "Themes") instead of internal dot-separated plugin IDs, and navigating through options in the Theme Editor live-previews each option while pressing Escape cancels and restores your previous theme.
+
 ### December 29, 2026
 
 - All notifications and confirmations (such as "System command completed") now use the same top-right toast component as Settings and automatically disappear after 3 seconds.
