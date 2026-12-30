@@ -346,6 +346,9 @@ pub struct LauncherState {
     next_view_gen: u64,
     next_query_gen: u64,
     edit_ack: u64,
+    /// Only the freshly opened search, or its last transferred edit, may
+    /// accept the next queued key from the still-painted root.
+    root_typeahead: Option<QueryTicket>,
     next_confirm_gen: u64,
     last_wall_now: SimWallTime,
 }
@@ -424,6 +427,7 @@ impl LauncherState {
             next_view_gen: 1,
             next_query_gen: 1,
             edit_ack: 0,
+            root_typeahead: None,
             next_confirm_gen: 1,
             last_wall_now: SimWallTime(0),
         }
@@ -1881,19 +1885,30 @@ impl LauncherState {
                 }
                 // Acknowledge even a rejected replacement so the next snapshot
                 // can retire optimistic input rather than pinning stale text.
+                let consecutive = self.edit_ack.checked_add(1) == Some(serial);
                 self.edit_ack = serial;
+                let transfer = self.root_typeahead.take();
                 let Some(frame) = stack.last() else { return effects };
                 if frame_id != frame.frame_id {
                     // Preserve type-ahead across opening a search command, but
                     // never transfer a selection/replacement to another frame.
-                    if typed && panel_revision.is_none() && frame.search.is_some() && action_panel.is_none()
-                        && stack.first().is_some_and(|f| f.frame_id == frame_id
-                            && matches!(&f.kind, FrameKind::RootSearch { query, .. } if *query == expected))
-                        && let Some(insert) = query.strip_prefix(&expected)
+                    if typed && consecutive && panel_revision.is_none() && action_panel.is_none()
+                        && let [parent, child] = stack.as_slice()
+                        && parent.frame_id == frame_id
+                        && let FrameKind::RootSearch { query: prefix, .. } = &parent.kind
+                        && let Some((ticket, _, current)) = self.active_search()
+                        && transfer == Some(ticket)
+                        && expected.strip_prefix(prefix) == Some(current)
+                        && query.strip_prefix(&expected).is_some_and(|s| !s.is_empty())
                     {
-                        return self.handle_intent(UiIntent::EditQuery {
-                            session_id, frame_id, panel: false, insert: Some(insert.into()),
+                        let next = &query[prefix.len()..];
+                        let effects = self.handle_intent(UiIntent::QueryChanged {
+                            session_id, frame_id: child.frame_id, query: next.into(),
                         }, now, wall_now);
+                        self.root_typeahead = self.active_search()
+                            .filter(|(_, _, applied)| *applied == next)
+                            .map(|(ticket, ..)| ticket);
+                        return effects;
                     }
                     return effects;
                 }
@@ -2735,6 +2750,7 @@ impl LauncherState {
                         {
                             return effects;
                         }
+                        self.root_typeahead = None;
                         if action_panel.is_some() {
                             *action_panel = None;
                         } else if !actions.is_empty() {

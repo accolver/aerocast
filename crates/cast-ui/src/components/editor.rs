@@ -28,6 +28,8 @@ fn units(s: &str, r: Range<usize>) -> Range<usize> {
 #[derive(Default)]
 struct Buffer {
     text: String,
+    revision: u64,
+    preferred_x: Option<Pixels>,
     head: usize,
     anchor: usize,
     marked: Option<Range<usize>>,
@@ -82,6 +84,7 @@ impl Buffer {
     }
 
     fn jump(&mut self, pos: usize, extend: bool) {
+        self.preferred_x = None;
         self.head = pos;
         if !extend {
             self.anchor = pos;
@@ -115,6 +118,8 @@ impl Buffer {
             .or_else(|| self.marked.clone())
             .unwrap_or_else(|| self.selection());
         let start = target.start;
+        self.revision = self.revision.wrapping_add(1);
+        self.preferred_x = None;
         if text.is_empty()
             && self.marked.as_ref() == Some(&target)
             && let Some((anchor, head, original)) = self.before_mark.take()
@@ -607,19 +612,16 @@ impl LauncherView {
             }
             "left" | "right" => b.step(key == "right", word, m.shift),
             "up" | "down" if b.multiline => {
-                let r = line_range(&b.text, b.head);
-                let dest = if key == "up" {
-                    r.start.saturating_sub(1)
-                } else {
-                    (r.end + 1).min(b.text.len())
-                };
-                let next = line_range(&b.text, dest);
-                let col = b.text[r.start..b.head].graphemes(true).count();
-                let pos = b.text[next.clone()]
-                    .grapheme_indices(true)
-                    .nth(col)
-                    .map_or(next.end, |(i, _)| next.start + i);
-                b.jump(pos, m.shift);
+                let layout = e
+                    .layout
+                    .as_deref()
+                    .filter(|l| l.revision == b.revision && !b.text.is_empty());
+                b.vertical(
+                    key == "down",
+                    m.shift,
+                    layout.map_or(&[], |l| l.spans.as_slice()),
+                    layout,
+                );
             }
             "backspace" | "delete" => {
                 let forward = key == "delete";
@@ -637,6 +639,74 @@ impl LauncherView {
         cx.stop_propagation();
         self.edited(false, window, cx);
         true
+    }
+}
+
+impl Buffer {
+    fn vertical(
+        &mut self,
+        down: bool,
+        extend: bool,
+        spans: &[Range<usize>],
+        layout: Option<&Layout>,
+    ) {
+        let row = spans
+            .partition_point(|r| r.start <= self.head)
+            .saturating_sub(1);
+        let (r, next, soft_end) = if spans.is_empty() {
+            // Between a mutation and its paint, old byte ranges are invalid.
+            let r = line_range(&self.text, self.head);
+            let dest = if down {
+                (r.end + 1).min(self.text.len())
+            } else {
+                r.start.saturating_sub(1)
+            };
+            (r, line_range(&self.text, dest), false)
+        } else {
+            let target = if down { row + 1 } else { row.wrapping_sub(1) };
+            let Some(next) = spans.get(target) else {
+                return;
+            };
+            (
+                spans[row].clone(),
+                next.clone(),
+                spans.get(target + 1).is_some_and(|r| r.start == next.end),
+            )
+        };
+        // A mouse-down can reuse the last paint just as a form refreshes.
+        // Do not slice the new text at obsolete UTF-8 boundaries.
+        let (Some(prefix), Some(destination)) = (
+            self.text.get(r.start..self.head),
+            self.text.get(next.clone()),
+        ) else {
+            return;
+        };
+        let mut preferred_x = self.preferred_x;
+        let pos = if let Some(layout) = layout
+            && let Some(from) = layout.visual_row(&r)
+            && let Some(to) = layout.visual_row(&next)
+        {
+            let x = *preferred_x.get_or_insert_with(|| from.x(self.head) - from.origin.x);
+            let offset = to.line.closest_index_for_x(x);
+            self.boundary_after((next.start + offset).min(next.end))
+        } else {
+            let col = prefix.graphemes(true).count();
+            destination
+                .grapheme_indices(true)
+                .nth(col)
+                .map_or(next.end, |(i, _)| next.start + i)
+        };
+        // A soft boundary belongs to the following row, unlike a newline.
+        let pos = if soft_end && pos == next.end {
+            destination
+                .grapheme_indices(true)
+                .next_back()
+                .map_or(next.start, |(i, _)| next.start + i)
+        } else {
+            pos
+        };
+        self.jump(pos, extend);
+        self.preferred_x = preferred_x;
     }
 }
 
@@ -696,6 +766,7 @@ impl EntityInputHandler for LauncherView {
         }
         let b = &mut self.editor.buffer;
         let r = b.native_range(range);
+        b.preferred_x = None;
         b.anchor = r.start;
         b.head = r.end;
         self.reset_cursor();
@@ -797,6 +868,9 @@ impl EntityInputHandler for LauncherView {
 
 struct Layout {
     bounds: Bounds<Pixels>,
+    revision: u64,
+    spans: Vec<Range<usize>>,
+    adjacent: Vec<Row>,
     rows: Vec<Row>,
 }
 
@@ -828,6 +902,13 @@ impl Row {
 }
 
 impl Layout {
+    fn visual_row(&self, span: &Range<usize>) -> Option<&Row> {
+        self.rows
+            .iter()
+            .chain(&self.adjacent)
+            .find(|r| &r.range == span)
+    }
+
     fn hit(&self, p: Point<Pixels>, text: &str) -> usize {
         let Some(row) = self
             .rows
@@ -1040,6 +1121,7 @@ impl LauncherView {
         };
         let index = field.map(|(i, _)| i);
         let head = if active { b.head } else { 0 };
+        let revision = b.revision;
         let selected = b.selection();
         let marked = b.marked.clone();
         let cursor = active && self.cursor_visible && !self.editor.results;
@@ -1088,7 +1170,17 @@ impl LauncherView {
                 let first = (current + 1).saturating_sub(rows);
                 let mut scroll = px(0.);
                 let mut visible = Vec::new();
-                for (i, span) in spans.into_iter().enumerate().skip(first).take(rows) {
+                // Measure a neighbor on either side so crossing the viewport
+                // edge uses the same glyph positions as movement within it.
+                let mut adjacent = Vec::new();
+                let begin = first.saturating_sub(1);
+                for (i, span) in spans
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .take(first + rows + 1)
+                    .skip(begin)
+                {
                     let line = shape(&display[span.clone()]);
                     let range = if empty {
                         0..0
@@ -1104,7 +1196,7 @@ impl LauncherView {
                         height: px(line_height),
                         origin: point(
                             bounds.left(),
-                            bounds.top() + px(line_height * (i - first) as f32),
+                            bounds.top() + px(line_height * (i as f32 - first as f32)),
                         ),
                     };
                     if i == current && active {
@@ -1112,10 +1204,17 @@ impl LauncherView {
                             scroll_x(width, row.x(head) - bounds.left(), row.line.width, previous);
                         row.origin.x -= scroll;
                     }
-                    visible.push(row);
+                    if i < first || i >= first + rows {
+                        adjacent.push(row);
+                    } else {
+                        visible.push(row);
+                    }
                 }
                 let layout = std::rc::Rc::new(Layout {
                     bounds,
+                    revision,
+                    spans,
+                    adjacent,
                     rows: visible,
                 });
                 *cached.borrow_mut() = Some(layout.clone());
@@ -1381,6 +1480,25 @@ mod tests {
             spans.into_iter().map(|r| &text[r]).collect::<String>(),
             text
         );
+    }
+
+    #[test]
+    fn arrows_move_between_measured_note_rows_and_extend_selection() {
+        let mut b = Buffer::default();
+        b.multiline = true;
+        b.replace("one two\n文abcde");
+        let rows = ranges(&b.text, false, px(4.), |s| {
+            px(s.graphemes(true).count() as f32)
+        });
+        b.jump(2, false);
+        b.vertical(true, false, &rows, None);
+        assert_eq!(b.head, 6);
+        b.vertical(true, true, &rows, None);
+        assert_eq!(&b.text[b.selection()], "o\n文a");
+        b.vertical(false, true, &rows, None);
+        assert_eq!(b.selection(), 6..6);
+        b.vertical(false, false, &rows, None);
+        assert_eq!(b.head, 2);
     }
 
     #[test]

@@ -444,6 +444,29 @@ fn hotkey_keeps_live_todoist_form_and_resumes_only_its_own_draft() {
 }
 
 #[test]
+fn native_editor_root_typeahead_continues_only_the_transferred_chain() {
+    for prefix in ["", "files"] {
+        let mut s = launcher();
+        let (root, _) = s.active_root_query().unwrap();
+        s.handle_intent(UiIntent::QueryChanged {
+            session_id: root.session, frame_id: root.frame, query: prefix.into(),
+        }, NOW, WALL);
+        s.push_search_view(PluginId::new("builtin.scripts"), "Search".into(), true);
+        let edit = |serial, before: &str, after: &str, panel_revision| UiIntent::ReplaceQuery {
+            session_id: root.session, frame_id: root.frame, panel_revision, serial,
+            expected: format!("{prefix}{before}"), query: format!("{prefix}{after}"), typed: true,
+        };
+        s.handle_intent(edit(1, "", "x", None), NOW, WALL);
+        s.handle_intent(edit(2, "x", "xy", None), NOW, WALL);
+        assert_eq!(s.active_search().unwrap().2, "xy");
+        s.handle_intent(edit(3, "xy", "xyz", Some(42)), NOW, WALL);
+        s.handle_intent(edit(4, "xy", "xyz", None), NOW, WALL);
+        s.handle_intent(edit(5, "", "x", None), NOW, WALL);
+        assert_eq!(s.active_search().unwrap().2, "xy");
+    }
+}
+
+#[test]
 fn native_editor_only_transfers_typing_from_the_matching_root_query() {
     for (revision, expected, result) in [(Some(9), "", ""), (None, "stale", ""), (None, "", "x")] {
         let mut state = launcher();

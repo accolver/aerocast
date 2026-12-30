@@ -232,6 +232,7 @@ impl LauncherState {
         });
         self.next_view_gen += 1;
         self.next_frame_id += 1;
+        self.root_typeahead = self.active_search().map(|(ticket, ..)| ticket);
     }
 
     pub fn active_search(&self) -> Option<(QueryTicket, &PluginId, &str)> {
