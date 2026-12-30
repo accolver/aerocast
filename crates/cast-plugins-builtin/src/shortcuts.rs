@@ -160,6 +160,7 @@ impl BuiltinPlugin for Editor {
         };
         let needle = words.collect::<Vec<_>>().join(" ").to_lowercase();
         let mut matches = Vec::new();
+        let mut repairs_first = false;
         for (key, target) in &self.targets {
             if cancelled() {
                 return Ok(vec![]);
@@ -209,6 +210,9 @@ impl BuiltinPlugin for Editor {
             }) {
                 continue;
             }
+            // Promote the whole section so an exact ID survives truncation
+            // without splitting repairs around the available commands.
+            repairs_first |= title.is_empty() && !needle.is_empty() && id == needle;
             matches.push((
                 (
                     id != needle && name != needle,
@@ -225,7 +229,7 @@ impl BuiltinPlugin for Editor {
         matches.sort_unstable_by_key(|&(rank, alias, hotkey, _)| {
             let missing = rank.3.is_empty();
             let unassigned = needle.is_empty() && alias.is_none() && hotkey.is_none();
-            (missing, unassigned, rank)
+            (missing != repairs_first, unassigned, rank)
         });
         Ok(matches
             .into_iter()
@@ -305,6 +309,10 @@ impl BuiltinPlugin for Editor {
                     result
                         .payload
                         .insert("group".into(), "Repair unavailable bindings".into());
+                } else if repairs_first {
+                    result
+                        .payload
+                        .insert("group".into(), "Available commands".into());
                 }
                 result.payload.insert("key".into(), key.clone());
                 result.payload.insert("value".into(), value.clone());
@@ -429,6 +437,39 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn shortcut_manager_exact_missing_id_beats_active_prefix_before_limit() {
+        let profile = cast_platform::OsProfile::Macos;
+        let mut config = AeroCastConfig::default_for_profile(profile);
+        config.aliases = BTreeMap::from([
+            ("demo:foo".into(), "old".into()),
+            ("demo:food".into(), "other".into()),
+        ]);
+        config.hotkeys.clear();
+        let mut editor = Editor {
+            config,
+            profile,
+            family: profile.family(),
+            targets: BTreeMap::new(),
+        };
+        let mut active = row("foobar", "Foobar".into(), String::new(), "run", "Run");
+        active.stable_key = StableCommandKey::new("demo", "foobar");
+        editor.set_shortcut_targets(&mut [&active].into_iter());
+        let find = |query, limit| editor.search(query, limit, &|| false).unwrap();
+        assert_eq!(find("", 1)[0].payload["key"], "demo:foobar");
+        let exact = find("demo:foo", 1);
+        assert_eq!(exact[0].payload["key"], "demo:foo");
+        assert_eq!(exact[0].actions[0].id.0, "copy");
+        assert_eq!(exact[0].payload["group"], "Repair unavailable bindings");
+        let rows = find("DEMO:FOO", 3);
+        assert_eq!(rows[0].payload, exact[0].payload);
+        assert_eq!(rows[1].payload["group"], rows[0].payload["group"]);
+        assert_eq!(rows[1].payload["key"], "demo:food");
+        assert_eq!(rows[2].payload["key"], "demo:foobar");
+        assert_eq!(rows[2].payload["group"], "Available commands");
+        assert_eq!(rows[2].actions[0].id.0, "record");
+    }
+
     #[test]
     fn shortcut_manager_prioritizes_assigned_then_active_then_repairs() {
         let profile = cast_platform::OsProfile::Macos;
