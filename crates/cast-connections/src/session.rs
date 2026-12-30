@@ -768,7 +768,16 @@ impl Session {
                 if !g.matches(&provider(a.spec().provider)?, a.spec()) || g.selected.is_empty() {
                     return Err(Error::Denied);
                 }
-                let mut rows = vec![row("Manage Connections", &g.label, "Back", Manage)];
+                let mut rows = vec![
+                    row("Manage Connections", &g.label, "Back", Manage),
+                    row(
+                        "Change selection",
+                        &format!("{} selected · choose what {} shows", g.selected.len(), a.spec().title),
+                        "Edit",
+                        Configure(id.clone()),
+                    )
+                    .with_icon("sliders"),
+                ];
                 let fresh = !force_refresh
                     && self.cache.get(&id).is_some_and(|c| {
                         c.revision == g.revision && c.when.elapsed() < Duration::from_secs(60)
@@ -814,7 +823,8 @@ impl Session {
                         &format!("{} · Updated {}s ago", g.label, c.when.elapsed().as_secs()),
                         "Refresh",
                         Refresh(id),
-                    ));
+                    )
+                    .with_icon("refresh-cw"));
                     rows.extend(
                         c.rows
                             .iter()

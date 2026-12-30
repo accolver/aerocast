@@ -70,16 +70,20 @@ fn schedule(start: EventTime, end: EventTime) -> Result<Schedule> {
                     end.yesterday().map_err(|_| Error::Invalid)?,
                 ));
             }
+            if start == end {
+                return Ok(Schedule::AllDay(start, start));
+            }
         }
         (None, None, Some(a), Some(b)) => {
             let start: Timestamp = a.parse().map_err(|_| Error::Invalid)?;
             let end: Timestamp = b.parse().map_err(|_| Error::Invalid)?;
-            if start < end {
+            if start <= end {
                 return Ok(Schedule::Timed(start, end));
             }
         }
         _ => {}
     }
+    tracing::warn!(connector = "google.calendar", reason = "invalid_event_schedule");
     Err(Error::Invalid)
 }
 
@@ -96,7 +100,10 @@ fn list<T: serde::de::DeserializeOwned>(
     }
     let data = client.get(operation, &params)?;
     client.check()?;
-    let page: List<T> = serde_json::from_value(data).map_err(|_| Error::Invalid)?;
+    let page: List<T> = serde_json::from_value(data).map_err(|_| {
+        tracing::warn!(connector = "google.calendar", operation, reason = "page_deserialize_failed");
+        Error::Invalid
+    })?;
     if let Some(token) = page.next_page_token.as_deref()
         && (token.is_empty()
             || token.len() > 8192
@@ -226,11 +233,20 @@ impl Connector for GoogleCalendar {
             match event.status.as_str() {
                 "cancelled" => continue,
                 "confirmed" | "tentative" => {}
-                _ => return Err(Error::Invalid),
+                _ => {
+                    tracing::warn!(connector = "google.calendar", reason = "unexpected_event_status");
+                    return Err(Error::Invalid);
+                }
             }
             let schedule = schedule(
-                event.start.ok_or(Error::Invalid)?,
-                event.end.ok_or(Error::Invalid)?,
+                event.start.ok_or_else(|| {
+                    tracing::warn!(connector = "google.calendar", reason = "missing_event_start");
+                    Error::Invalid
+                })?,
+                event.end.ok_or_else(|| {
+                    tracing::warn!(connector = "google.calendar", reason = "missing_event_end");
+                    Error::Invalid
+                })?,
             )?;
             if let Schedule::Timed(start, end) = &schedule
                 && (*end <= min || *start >= max)

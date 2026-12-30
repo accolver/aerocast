@@ -73,7 +73,10 @@ impl Transport for Direct {
                 return Err(Error::Limited);
             }
             500..=599 => return Err(Error::Offline),
-            _ => return Err(Error::Invalid),
+            status => {
+                tracing::warn!(status, auth, reason = "unexpected_http_status");
+                return Err(Error::Invalid);
+            }
         }
         let success = response.status().is_success();
         let max = if auth { 65536 } else { 2_097_152 };
@@ -83,12 +86,16 @@ impl Transport for Direct {
             .read_to_end(&mut bytes)
             .map_err(|_| Error::Offline)?;
         if bytes.len() > max as usize {
+            tracing::warn!(auth, reason = "response_too_large");
             return Err(Error::Invalid);
         }
         if success && bytes.is_empty() {
             return Ok(Value::Null);
         }
-        let data: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+        let data: Value = serde_json::from_slice(&bytes).map_err(|_| {
+            tracing::warn!(auth, reason = "response_not_json");
+            Error::Invalid
+        })?;
         if !success || data.get("error").is_some() {
             return Err(if data["error"] == "invalid_grant" {
                 Error::Reconnect
