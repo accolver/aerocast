@@ -1114,7 +1114,6 @@ fn build_launcher_view(
             cursor_visible: true,
             result_status: accessibility::Results::default(),
             editor: Default::default(),
-            search_requested: false,
         }
     })
 }
@@ -1153,7 +1152,6 @@ struct LauncherView {
     cursor_visible: bool,
     result_status: accessibility::Results,
     editor: editor::Editor,
-    search_requested: bool,
 }
 
 impl LauncherView {
@@ -1244,7 +1242,6 @@ impl LauncherView {
             self.action_panel_scroll_accum = 0.0;
         }
         clear_private_text(&mut self.snapshot);
-        self.search_requested = false;
         self.snapshot = next_snap;
         self.sync_editor();
         self.sync_confetti(confetti_seq, confetti_epoch);
@@ -1285,6 +1282,7 @@ impl LauncherView {
             self.snapshot.session_id,
             apply_list_scroll_index(*selected_index, len, steps),
         ) {
+            self.editor.navigate_results();
             self.mailbox.emit(UiIntent::SelectIndex {
                 session_id,
                 frame_id: *frame_id,
@@ -1314,6 +1312,7 @@ impl LauncherView {
         if delta != 0
             && let Some(session_id) = self.snapshot.session_id
         {
+            self.editor.navigate_results();
             self.mailbox
                 .emit(UiIntent::ActionPanelMove { session_id, delta });
         }
@@ -1379,7 +1378,6 @@ impl Focusable for LauncherView {
 
 impl LauncherView {
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, _cx: &mut Context<Self>) {
-        self.search_requested = false;
         self.prepare_dispatch(_window, _cx);
         self.reset_cursor();
         let Some(session_id) = self.snapshot.session_id else {
@@ -1448,6 +1446,11 @@ impl LauncherView {
         }
         if self.editor_key(event, key, _window, _cx) {
             return;
+        }
+        // Only unconsumed navigation changes the accessibility focus. Native
+        // caret movement, typing, IME updates and query echoes stay in search.
+        if matches!(key, "up" | "down" | "pageup" | "pagedown") {
+            self.editor.navigate_results();
         }
         if self.snapshot.action_panel.is_none() && self.menu_key(event, key, _cx) {
             return;
@@ -1832,6 +1835,7 @@ impl LauncherView {
         {
             let cols = (*columns).clamp(2, 8) as i32;
             if let Some(delta) = adaptive_grid::movement(key, cols) {
+                self.editor.navigate_results();
                 self.mailbox.emit(UiIntent::MoveSelection {
                     session_id,
                     frame_id: *frame_id,
@@ -2484,7 +2488,7 @@ impl Render for LauncherView {
                             .items_center()
                             .justify_between()
                             .gap(px(12.0))
-                            .child(self.search_field("Search", query, self.editor.selection(query), selected_index.is_none())
+                            .child(self.search_field("Search", query, selected_index.is_none())
                                 .aria_placeholder(search_placeholder.clone())
                                 .flex_1().min_w_0().text_lg().child(search_display))
                             .when_some(filter_pill, |d, pill| d.child(pill)),
@@ -2814,7 +2818,7 @@ impl Render for LauncherView {
                             .items_center()
                             .justify_between()
                             .gap(px(12.0))
-                            .child(self.search_field("Search", query, self.editor.selection(query), selected_index.is_none())
+                            .child(self.search_field("Search", query, selected_index.is_none())
                                 .aria_placeholder(search_placeholder.clone())
                                 .flex_1().min_w_0().text_lg().child(search_display))
                             .when_some(filter_pill, |d, pill| d.child(pill)),
@@ -4363,8 +4367,7 @@ fn render_action_panel(
 ) -> gpui::Stateful<gpui::Div> {
     let mailbox = view.mailbox.clone();
     let foreground = view.snapshot.confirmation.is_none();
-    let search_requested = view.search_requested;
-    let selection = view.editor.selection(&ap.filter_query);
+    let editor = &view.editor;
     if let Some(recorder) = &ap.recorder {
         return shortcut_recorder::render(recorder, ap.revision, session_id, theme, mailbox)
             .id("shortcut-dialog")
@@ -4449,7 +4452,7 @@ fn render_action_panel(
                 .id(SharedString::from(format!("action-{}", act.id.0)))
                 .clickable(gpui::Role::MenuItem, &act.title)
                 .aria_selected(selected)
-                .at_focus(foreground && selected && !search_requested)
+                .at_focus(foreground && selected && !editor.search_requested)
                 .when(selected, |d| d.child(focus::mark(theme, surface)))
                 .px(px(9.0))
                 .py(px(6.0))
@@ -4502,9 +4505,10 @@ fn render_action_panel(
         ));
     }
     let assign = shortcut_recorder::assign(ap, session_id, theme, mailbox.clone());
+    let query = editor.search_text(&ap.filter_query);
     col.child(search.id("action-search")
-        .search(action_labels::placeholder(themes), &ap.filter_query, selection,
-            foreground && (ap.selected_index.is_none() || search_requested), move |query, _| {
+        .search(action_labels::placeholder(themes), query, editor.selection(query),
+            foreground && (ap.selected_index.is_none() || editor.search_requested), move |query, _| {
             mailbox.emit(UiIntent::ActionPanelQueryChanged { session_id, query });
         }))
         .when_some(assign, |col, button| col.child(button))

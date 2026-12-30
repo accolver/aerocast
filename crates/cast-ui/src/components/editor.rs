@@ -293,6 +293,7 @@ pub(crate) struct Editor {
     layout: Option<std::rc::Rc<Layout>>,
     dragging: bool,
     pub(crate) results: bool,
+    pub(crate) search_requested: bool,
     scroll: Pixels,
     focused_field: Option<(FrameId, usize)>,
     suspended: Option<Suspended>,
@@ -307,6 +308,58 @@ struct Suspended {
 }
 
 impl Editor {
+    pub(crate) fn request_search(&mut self) {
+        self.results = false;
+        self.search_requested = true;
+    }
+
+    pub(crate) fn navigate_results(&mut self) {
+        self.search_requested = false;
+    }
+
+    pub(crate) fn search_text<'a>(&'a self, fallback: &'a str) -> &'a str {
+        match self.target.as_ref().map(|t| &t.field) {
+            Some(Field::Search | Field::Menu | Field::Panel(_)) => &self.buffer.text,
+            _ => fallback,
+        }
+    }
+
+    // The synthetic run has one entry per Unicode scalar. AccessKit offsets
+    // are neither UTF-8 bytes nor the UTF-16 units of EntityInputHandler.
+    pub(crate) fn select_search(
+        &mut self,
+        text: &str,
+        run: gpui::accesskit::NodeId,
+        selection: gpui::accesskit::TextSelection,
+    ) -> bool {
+        if !matches!(
+            self.target.as_ref().map(|t| &t.field),
+            Some(Field::Search | Field::Menu | Field::Panel(_))
+        ) || text != self.buffer.text
+            || selection.anchor.node != run
+            || selection.focus.node != run
+        {
+            return false;
+        }
+        let offset = |i| {
+            text.char_indices()
+                .map(|(byte, _)| byte)
+                .chain(std::iter::once(text.len()))
+                .nth(i)
+        };
+        let (Some(anchor), Some(head)) = (
+            offset(selection.anchor.character_index),
+            offset(selection.focus.character_index),
+        ) else {
+            return false;
+        };
+        self.buffer.anchor = anchor;
+        self.buffer.head = head;
+        self.buffer.normalize();
+        self.request_search();
+        true
+    }
+
     pub(crate) fn selection(&self, query: &str) -> (usize, usize) {
         if self.buffer.text.as_str() == query {
             (self.buffer.anchor, self.buffer.head)
@@ -354,7 +407,8 @@ impl Editor {
             };
             return;
         };
-        if Some(&target) == self.target.as_ref() {
+        let same_target = Some(&target) == self.target.as_ref();
+        if same_target {
             // Keep the high-water mark even after a matching echo. A delayed
             // provider snapshot can arrive after the acknowledged edit.
             if self.last_query_edit > ack {
@@ -396,6 +450,7 @@ impl Editor {
         );
         *self = Self {
             target: Some(target),
+            search_requested: same_target && self.search_requested,
             serial: self.serial,
             last_query_edit: ack,
             ..Self::default()
@@ -471,7 +526,7 @@ impl LauncherView {
 
     // Reject callbacks from a previous surface, including a composition
     // delivered between a focus change and the next native paint.
-    fn current_input(&self) -> bool {
+    pub(crate) fn current_input(&self) -> bool {
         let state = self.mailbox.latest.lock().expect("mailbox lock");
         !state.purged
             && self.editor.target.is_some()
@@ -1344,6 +1399,98 @@ impl LauncherView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accessibility_selection_edits_the_requested_unicode_range() {
+        use gpui::accesskit::{NodeId, TextPosition, TextSelection};
+        let run = NodeId(42);
+        let pos = |character_index| TextPosition {
+            node: run,
+            character_index,
+        };
+        let text = "é🦀文z";
+        let mut editor = Editor::default();
+        editor.sync(
+            Some((
+                Target {
+                    session: cast_protocol::SessionId(1),
+                    frame: FrameId(2),
+                    epoch: 1,
+                    field: Field::Search,
+                },
+                text,
+            )),
+            0,
+        );
+        let range = TextSelection {
+            anchor: pos(3),
+            focus: pos(1),
+        };
+        assert!(editor.select_search(text, run, range));
+        assert_eq!(editor.selection(text), (9, 2));
+        assert!(!editor.select_search("stale", run, range));
+        assert!(!editor.select_search(text, NodeId(99), range));
+        assert!(!editor.select_search(
+            text,
+            run,
+            TextSelection {
+                anchor: pos(5),
+                focus: pos(0)
+            }
+        ));
+        editor.buffer.replace("x");
+        assert_eq!(editor.buffer.text, "éxz");
+        assert!(editor.select_search(
+            "éxz",
+            run,
+            TextSelection {
+                anchor: pos(3),
+                focus: pos(3)
+            }
+        ));
+        editor.buffer.replace("!");
+        assert_eq!(editor.buffer.text, "éxz!");
+    }
+
+    #[test]
+    fn accessibility_search_focus_survives_typing_and_echo_until_navigation_or_target_change() {
+        let root = Target {
+            session: cast_protocol::SessionId(1),
+            frame: FrameId(2),
+            epoch: 1,
+            field: Field::Search,
+        };
+        for field in [Field::Search, Field::Menu, Field::Panel(4)] {
+            let target = Target {
+                field,
+                ..root.clone()
+            };
+            let mut e = Editor::default();
+            e.sync(Some((target.clone(), "a")), 0);
+            e.results = true;
+            e.request_search();
+            assert!(!e.results);
+            e.buffer.replace("b");
+            e.sync(Some((target.clone(), "ab")), 1);
+            assert!(e.search_requested);
+            e.sync(Some((target.clone(), "ab")), 1);
+            assert!(e.search_requested);
+            e.navigate_results();
+            assert!(!e.search_requested);
+            e.request_search();
+            e.sync(
+                Some((
+                    Target {
+                        frame: FrameId(3),
+                        ..target
+                    },
+                    "ab",
+                )),
+                1,
+            );
+            assert!(!e.search_requested);
+        }
+    }
 
     #[test]
     fn committed_joiner_and_native_replacement_respect_graphemes() {

@@ -68,6 +68,9 @@ pub(crate) trait Accessible: StatefulInteractiveElement + Sized {
         replace: impl Fn(String, &mut App) + 'static,
     ) -> Self {
         let text = SharedString::from(query.to_owned());
+        let run_id = std::rc::Rc::new(std::cell::Cell::new(None));
+        let painted_id = run_id.clone();
+        let painted_text = text.clone();
         self.role(Role::SearchInput)
             .aria_label(name.to_owned())
             .aria_value(text.clone())
@@ -75,14 +78,36 @@ pub(crate) trait Accessible: StatefulInteractiveElement + Sized {
             .a11y_synthetic_children(move |tree| {
                 let id = tree.synthetic_node_id("query");
                 let run = search_run(tree.parent_node(), id, &text, selection);
-                tree.push_child(id, run);
+                if tree.push_child(id, run) {
+                    painted_id.set(Some(id));
+                }
             })
             .on_a11y_action(Action::Focus, |_, window, cx| {
                 if let Some(view) = window.root::<LauncherView>().flatten() {
                     view.update(cx, |view, cx| {
+                        if !view.current_input() {
+                            return;
+                        }
                         view.focus_handle.focus(window, cx);
-                        view.search_requested = true;
+                        view.editor.request_search();
                         cx.notify();
+                    });
+                }
+            })
+            .on_a11y_action(Action::SetTextSelection, move |data, window, cx| {
+                if let Some(ActionData::SetTextSelection(range)) = data
+                    && let Some(id) = run_id.get()
+                    && let Some(view) = window.root::<LauncherView>().flatten()
+                {
+                    view.update(cx, |view, cx| {
+                        if view.current_input()
+                            && view.editor.select_search(&painted_text, id, *range)
+                        {
+                            view.focus_handle.focus(window, cx);
+                            view.reset_cursor();
+                            window.notify_text_selection_changed(&view.focus_handle);
+                            cx.notify();
+                        }
                     });
                 }
             })
@@ -193,22 +218,42 @@ pub(crate) fn result(
         .option(
             &item.title,
             selected,
-            foreground && !view.search_requested,
+            foreground && !view.editor.search_requested,
             action.map(|a| a.title.as_str()),
             item.subtitle.as_deref(),
         )
         .when(foreground, |d| {
-            d.on_a11y_action(Action::Click, move |_, _, _| click(true))
-                .on_a11y_action(Action::Focus, {
-                    let focus = dispatch.clone();
-                    move |_, _, _| focus(false)
-                })
+            d.on_a11y_action(Action::Click, move |_, window, cx| {
+                focus_result(window, cx);
+                click(true)
+            })
+            .on_a11y_action(Action::Focus, {
+                let focus = dispatch.clone();
+                move |_, window, cx| {
+                    focus_result(window, cx);
+                    focus(false)
+                }
+            })
         })
-        .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |view, ev: &gpui::MouseDownEvent, _, cx| {
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(move |view, ev: &gpui::MouseDownEvent, _, cx| {
+                view.editor.results = true;
+                view.editor.navigate_results();
+                cx.notify();
+                dispatch(ev.click_count >= 2)
+            }),
+        )
+}
+
+fn focus_result(window: &Window, cx: &mut App) {
+    if let Some(view) = window.root::<LauncherView>().flatten() {
+        view.update(cx, |view, cx| {
             view.editor.results = true;
+            view.editor.navigate_results();
             cx.notify();
-            dispatch(ev.click_count >= 2)
-        }))
+        });
+    }
 }
 
 fn configure_live(node: &mut Node) {
@@ -232,7 +277,6 @@ impl LauncherView {
         &self,
         name: &str,
         query: &str,
-        selection: (usize, usize),
         empty: bool,
     ) -> gpui::Stateful<gpui::Div> {
         let mb = self.mailbox.clone();
@@ -242,11 +286,12 @@ impl LauncherView {
         if !foreground {
             return field;
         }
+        let query = self.editor.search_text(query);
         field.search(
             name,
             query,
-            selection,
-            empty || self.search_requested,
+            self.editor.selection(query),
+            empty || self.editor.search_requested,
             move |query, _| {
                 if let Some((session_id, frame_id)) = target {
                     mb.emit(UiIntent::QueryChanged {
@@ -332,6 +377,7 @@ mod tests {
         assert_eq!(node.value(), Some("色"));
         assert!(node.supports_action(Action::SetValue));
         assert!(node.supports_action(Action::Focus));
+        assert!(node.supports_action(Action::SetTextSelection));
     }
 
     #[test]

@@ -61,7 +61,7 @@ fn groups(sections: &[ListSection]) -> impl Iterator<Item = (usize, &ListSection
 }
 
 impl LauncherView {
-    pub(super) fn settings_key(&self, event: &KeyDownEvent, resolved: &str) -> bool {
+    pub(super) fn settings_key(&mut self, event: &KeyDownEvent, resolved: &str) -> bool {
         let (
             Some(session_id),
             Some(ViewNode::List {
@@ -79,6 +79,7 @@ impl LauncherView {
         let key = &event.keystroke;
         match resolved {
             "tab" | "left" | "right" => {
+                self.editor.navigate_results();
                 let starts: Vec<_> = groups(sections).map(|(first, _)| first).collect();
                 let next = starts.partition_point(|first| first <= i);
                 let step = if resolved == "left" || (resolved == "tab" && key.modifiers.shift) {
@@ -169,7 +170,7 @@ impl LauncherView {
                         "Clear"
                     }),
             )
-            .child(self.search_field("Search settings", query, self.editor.selection(query), selected_index.is_none())
+            .child(self.search_field("Search settings", query, selected_index.is_none())
                 .flex_1().overflow_hidden().whitespace_nowrap().child(
                 self.input_line(cx, None,
                     query,
@@ -246,14 +247,15 @@ impl LauncherView {
                     .py(px(8.))
                     .mb(px(3.))
                     .text_color(rgb(fg))
-                    .on_click(move |_, _, _| {
+                    .on_click(cx.listener(move |view, _, _, _| {
+                        view.editor.navigate_results();
                         mb.emit(UiIntent::SelectIndex {
                             session_id,
                             frame_id,
                             view_gen,
                             index: first,
                         })
-                    })
+                    }))
                     .child(super::vector_icons::render_sidebar_icon(icon, 16., fg))
                     .child(div().flex_1().truncate().text_sm().child(title.to_owned()))
                     .when(!query.is_empty(), |d| {
@@ -282,10 +284,10 @@ impl LauncherView {
             let rows = gpui::uniform_list(
                 "settings-rows",
                 count,
-                cx.processor(move |view, range: std::ops::Range<usize>, _, _| {
+                cx.processor(move |view, range: std::ops::Range<usize>, _, cx| {
                     range
                         .filter_map(|row| {
-                            view.setting_row(first + row, &theme)
+                            view.setting_row(first + row, &theme, cx)
                                 .map(IntoElement::into_any_element)
                         })
                         .collect::<Vec<_>>()
@@ -351,7 +353,7 @@ impl LauncherView {
             )
     }
 
-    fn setting_row(&self, index: usize, t: &Theme) -> Option<impl IntoElement + use<>> {
+    fn setting_row(&self, index: usize, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let session_id = self.snapshot.session_id?;
         let ViewNode::List {
             frame_id,
@@ -450,7 +452,7 @@ impl LauncherView {
         Some(motion::hover(
             div()
                 .id(SharedString::from(format!("setting-{}", item.id.0)))
-                .setting(&item.title, current, selected && self.results_foreground() && !self.search_requested)
+                .setting(&item.title, current, selected && self.results_foreground() && !self.editor.search_requested)
                 .when_some(item.subtitle.clone(), |d, hint| d.aria_description(hint))
                 .when(selected, |d| d.child(focus::mark(t, bg)))
                 .w_full()
@@ -465,7 +467,8 @@ impl LauncherView {
                 .when(!last, |d| d.border_b_1())
                 .border_color(rgb(t.border))
                 .text_color(rgb(readable(t.text, bg)))
-                .on_click(move |_, _, _| {
+                .on_click(cx.listener(move |view, _, _, _| {
+                    view.editor.navigate_results();
                     mb.emit(UiIntent::SelectIndex {
                         session_id,
                         frame_id,
@@ -473,7 +476,7 @@ impl LauncherView {
                         index,
                     });
                     mb.emit(action.clone());
-                })
+                }))
                 .child(
                     div()
                         .flex_1()
