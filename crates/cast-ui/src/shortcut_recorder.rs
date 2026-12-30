@@ -78,11 +78,13 @@ pub(super) fn assign(
     session_id: SessionId,
     theme: &theme::Theme,
     mailbox: UiMailbox,
-) -> Option<gpui::Div> {
+) -> Option<gpui::Stateful<gpui::Div>> {
     let intent = start(panel, session_id)?;
     let hover = rgb(theme.selection);
     Some(
         div()
+            .id("assign-shortcut")
+            .clickable(gpui::Role::MenuItem, "Assign Shortcut")
             .flex()
             .justify_between()
             .px(px(9.))
@@ -114,6 +116,8 @@ pub(super) fn render(
         let mb = mailbox.clone();
         let bg = if primary { theme.accent } else { theme.bg };
         div()
+            .id(label)
+            .clickable(gpui::Role::Button, label)
             .rounded(px(6.))
             .px(px(12.))
             .py(px(6.))
@@ -208,6 +212,8 @@ pub(super) fn render(
                 )
                 .child(
                     div()
+                        .id("shortcut-help")
+                        .when_some(draft.error.clone(), |d, error| d.live(gpui::Role::Alert, error))
                         .text_color(if draft.error.is_some() {
                             rgb(theme::readable(theme.error, theme.panel))
                         } else {

@@ -305,6 +305,8 @@ impl LauncherView {
             layer = layer.child(motion::hover(
                 pill_surface(t)
                     .id("launcher-menu-button")
+                    .clickable(gpui::Role::Button, "AeroCast menu")
+                    .aria_expanded(false)
                     .absolute()
                     .left(px(9.))
                     .bottom(px(crate::footer::INSET))
@@ -356,6 +358,7 @@ impl LauncherView {
             let mb = self.mailbox.clone();
             pill = pill.child(hover_button(
                 button("form-submit")
+                    .clickable(gpui::Role::Button, submit_label)
                     .child(submit_label.clone())
                     .child(keycap(modifier, t))
                     .child(keycap("↵", t))
@@ -375,6 +378,7 @@ impl LauncherView {
                         let on_accent = rgb(theme::readable(0xffffff, t.accent));
                         pill = pill.child(
                             button("checklist-save")
+                                .clickable(gpui::Role::Button, "Save")
                                 .bg(rgb(t.accent))
                                 .text_color(on_accent)
                                 .child("Save")
@@ -400,6 +404,7 @@ impl LauncherView {
                 primary_opens_panel = matches!(intent, UiIntent::ToggleSelectionActionPanel { .. });
                 let mb = self.mailbox.clone();
                 let btn = button("primary-action")
+                    .clickable(gpui::Role::Button, &title)
                     .when(destructive, |d| {
                         d.text_color(rgb(theme::readable(t.error, t.panel)))
                     })
@@ -411,6 +416,8 @@ impl LauncherView {
             if !primary_opens_panel {
                 pill = pill.child(hover_button(
                     button("actions-button")
+                        .clickable(gpui::Role::Button, "Actions")
+                        .aria_expanded(panel_open)
                         .text_color(rgb(theme::readable(t.muted, t.panel)))
                         .child(if self.snapshot.action_panel.as_ref().is_some_and(|p| p.theme_picker.is_some()) {
                             "Themes"
@@ -440,7 +447,20 @@ impl LauncherView {
         }
         layer = layer.child(pill);
         if let Some(menu) = &self.app_menu {
+            let foreground = !panel_open && self.snapshot.confirmation.is_none();
+            let entity = cx.weak_entity();
+            let dismiss = entity.clone();
             let mut pop = surface(t)
+                .id("launcher-menu")
+                .role(gpui::Role::Menu)
+                .aria_label("AeroCast menu")
+                .aria_expanded(true)
+                .on_a11y_action(gpui::AccessibleAction::Collapse, move |_, _, cx| {
+                    let _ = dismiss.update(cx, |view, cx| {
+                        view.app_menu = None;
+                        cx.notify();
+                    });
+                })
                 .absolute()
                 .left(px(9.))
                 .bottom(px(crate::footer::INSET))
@@ -468,6 +488,9 @@ impl LauncherView {
                     div()
                         .id(entry.label())
                         .when(i == menu.index, |d| d.child(focus::mark(t, t.selection)))
+                        .clickable(gpui::Role::MenuItem, entry.label())
+                        .aria_selected(i == menu.index)
+                        .at_focus(foreground && i == menu.index)
                         .flex()
                         .items_center()
                         .gap(px(8.))
@@ -493,7 +516,15 @@ impl LauncherView {
                 pop = pop.child(div().p(px(9.)).child("No matching actions"));
             }
             layer = layer.child(motion::menu_open(
-                pop.child(search_line(&menu.query, action_labels::placeholder(false), t)),
+                pop.child(search_line(&menu.query, action_labels::placeholder(false), t).id("menu-search")
+                    .search("Search menu", &menu.query, foreground && menu.selected().is_none(), move |query, cx| {
+                        let _ = entity.update(cx, |view, cx| {
+                            if let Some(menu) = &mut view.app_menu {
+                                menu.search(query);
+                                cx.notify();
+                            }
+                        });
+                    })),
                 "launcher-menu-entrance",
             ));
         }

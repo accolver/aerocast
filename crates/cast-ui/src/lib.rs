@@ -10,6 +10,9 @@
 //!   and falls back seamlessly to borderless `xdg_toplevel` (`WindowKind::Normal` + client decorations)
 //!   on compositors without `zwlr_layer_shell_v1` (Bazzite GNOME Mutter) or on X11.
 
+#[path = "components/accessibility.rs"]
+mod accessibility;
+use accessibility::Accessible;
 use cast_protocol::{
     ActionPanelModel, BrainToUi, ConfirmFocus, ConfirmationDialogModel, FormFieldKind, FrameId,
     IconSpec, ListItem, QueryDeleteUnit, UiIntent, UiSnapshot, ViewNode,
@@ -1115,6 +1118,7 @@ fn build_launcher_view(
             last_confetti_seq: confetti_seq,
             cursor_epoch: Instant::now(),
             cursor_visible: true,
+            result_status: accessibility::Results::default(),
         }
     })
 }
@@ -1151,6 +1155,7 @@ struct LauncherView {
     last_confetti_seq: u64,
     cursor_epoch: Instant,
     cursor_visible: bool,
+    result_status: accessibility::Results,
 }
 
 impl LauncherView {
@@ -2335,7 +2340,9 @@ impl Render for LauncherView {
         let menu_closed = self.app_menu.is_none();
 
         if !self.snapshot.visible {
+            self.result_status = Default::default();
             return div()
+                .id("hidden-launcher")
                 .size_full()
                 .bg(bg)
                 .text_color(text_muted)
@@ -2387,7 +2394,9 @@ impl Render for LauncherView {
 
                 let mut list_col = div()
                     .id("list-scroll")
-                    .flex_1().flex().flex_col().gap(px(2.0))
+                    .role(gpui::Role::ListBox)
+                    .aria_label("Results")
+                        .flex_1().flex().flex_col().gap(px(2.0))
                     .when(layout.rows != 0 || !theme.compact_home(&self.snapshot), |d| d.p(px(8.0)))
                     .on_scroll(cx.listener(Self::on_list_scroll));
                 if layout.rows == 0 {
@@ -2488,16 +2497,9 @@ impl Render for LauncherView {
                                             badge,
                                         ),
                                     };
-                                    let mb_click = view.mailbox.clone();
-                                    let click_item_id = item.id.clone();
-                                    let click_action_id =
-                                        item.actions.first().map(|a| a.id.clone());
-                                    let click_frame = *frame_id;
-                                    let click_vgen = *view_gen;
-
                                     rows.push(container.child(
-                                        div()
-                                            .id(SharedString::from(format!("row-{abs_idx}")))
+                                        accessibility::result(item, abs_idx, selected, view, *frame_id, *view_gen)
+                                            .when_some(check_state, |d, on| d.aria_toggled(on.into()))
                                             .px(px(12.0))
                                             .py(px(theme.padding))
                                             .rounded(px(8.0))
@@ -2507,27 +2509,6 @@ impl Render for LauncherView {
                                             .flex()
                                             .items_center()
                                             .justify_between()
-                                            .on_mouse_down(gpui::MouseButton::Left, move |ev, _win, _cx| {
-                                                if let Some(sid) = session_id {
-                                                    mb_click.emit(UiIntent::SelectIndex {
-                                                        session_id: sid,
-                                                        frame_id: click_frame,
-                                                        view_gen: click_vgen,
-                                                        index: abs_idx,
-                                                    });
-                                                    if ev.click_count >= 2 {
-                                                        if let Some(aid) = &click_action_id {
-                                                            mb_click.emit(UiIntent::ActivateSelection {
-                                                                session_id: sid,
-                                                                frame_id: click_frame,
-                                                                view_gen: click_vgen,
-                                                                target_item_id: click_item_id.clone(),
-                                                                action_id: aid.clone(),
-                                                            });
-                                                        }
-                                                    }
-                                                }
-                                            })
                                             .child(
                                                 div()
                                                     .flex()
@@ -2581,6 +2562,8 @@ impl Render for LauncherView {
                         .unwrap_or_else(|| "All Types".into());
                     div()
                         .id("list-filter-pill")
+                        .clickable(gpui::Role::Button, &format!("Filter: {active_label}"))
+                        .aria_expanded(self.filter_menu_open)
                         .px(px(10.0))
                         .py(px(4.0))
                         .rounded(px(6.0))
@@ -2616,7 +2599,9 @@ impl Render for LauncherView {
                             .items_center()
                             .justify_between()
                             .gap(px(12.0))
-                            .child(div().flex_1().min_w_0().text_lg().child(search_display))
+                            .child(self.search_field("Search", query, selected_index.is_none())
+                                .aria_placeholder(search_placeholder.clone())
+                                .flex_1().min_w_0().text_lg().child(search_display))
                             .when_some(filter_pill, |d, pill| d.child(pill)),
                     )
                     .when_some(checklist.as_ref(), |d, c| {
@@ -2707,6 +2692,8 @@ impl Render for LauncherView {
                         .unwrap_or_else(|| "All".into());
                     div()
                         .id("grid-filter-pill")
+                        .clickable(gpui::Role::Button, &format!("Filter: {active_label}"))
+                        .aria_expanded(self.filter_menu_open)
                         .px(px(10.0))
                         .py(px(4.0))
                         .rounded(px(6.0))
@@ -2730,6 +2717,8 @@ impl Render for LauncherView {
 
                 let mut grid_body = div()
                     .id("grid-scroll")
+                    .role(gpui::Role::ListBox)
+                    .aria_label("Results")
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
@@ -2868,16 +2857,8 @@ impl Render for LauncherView {
                                         geometry.icon,
                                     );
 
-                                    let mb_click = view.mailbox.clone();
-                                    let click_item_id = item.id.clone();
-                                    let click_action_id =
-                                        item.actions.first().map(|a| a.id.clone());
-                                    let click_frame = *frame_id;
-                                    let click_vgen = *view_gen;
-
                                     row_div = row_div.child(
-                                        div()
-                                            .id(SharedString::from(format!("grid-tile-{idx}")))
+                                        accessibility::result(item, idx, selected, view, *frame_id, *view_gen)
                                             .flex_1()
                                             .min_w_0()
                                             .h(px(geometry.tile))
@@ -2894,33 +2875,6 @@ impl Render for LauncherView {
                                             .justify_center()
                                             .gap(px(geometry.gap))
                                             .cursor_pointer()
-                                            .on_mouse_down(
-                                                gpui::MouseButton::Left,
-                                                move |ev, _win, _cx| {
-                                                    if let Some(sid) = session_id {
-                                                        mb_click.emit(UiIntent::SelectIndex {
-                                                            session_id: sid,
-                                                            frame_id: click_frame,
-                                                            view_gen: click_vgen,
-                                                            index: idx,
-                                                        });
-                                                        if ev.click_count >= 2 {
-                                                            if let Some(aid) = &click_action_id {
-                                                                mb_click.emit(
-                                                                    UiIntent::ActivateSelection {
-                                                                        session_id: sid,
-                                                                        frame_id: click_frame,
-                                                                        view_gen: click_vgen,
-                                                                        target_item_id:
-                                                                            click_item_id.clone(),
-                                                                        action_id: aid.clone(),
-                                                                    },
-                                                                );
-                                                            }
-                                                        }
-                                                    }
-                                                },
-                                            )
                                             .child(visual)
                                             .child(metrics.label(labels.title, tile_text))
                                             .when(!item.accessories.is_empty(), |d| {
@@ -2976,7 +2930,9 @@ impl Render for LauncherView {
                             .items_center()
                             .justify_between()
                             .gap(px(12.0))
-                            .child(div().flex_1().min_w_0().text_lg().child(search_display))
+                            .child(self.search_field("Search", query, selected_index.is_none())
+                                .aria_placeholder(search_placeholder.clone())
+                                .flex_1().min_w_0().text_lg().child(search_display))
                             .when_some(filter_pill, |d, pill| d.child(pill)),
                     )
                     .child(grid_body)
@@ -3167,6 +3123,7 @@ impl Render for LauncherView {
                     .when(!calendar, |header| header.child(
                         div()
                             .id("form-submit-btn")
+                            .clickable(gpui::Role::Button, submit_label)
                             .px(px(12.0))
                             .py(px(5.0))
                             .rounded(px(6.0))
@@ -3219,6 +3176,12 @@ impl Render for LauncherView {
                 for (idx, f) in fields.iter().enumerate() {
                     let is_focused = idx == *focused_index;
                     let err = validation_errors.get(&f.id).cloned();
+                    let field = |role| {
+                        div().id(SharedString::from(format!("form-field-{}", f.id)))
+                            .clickable(role, &f.label)
+                            .at_focus(is_focused && self.results_foreground() && self.form_menu.is_none())
+                            .when_some(err.clone(), |d, error| d.aria_description(error))
+                    };
                     let field_border = if is_focused {
                         rgb(theme.focus_on(theme.panel))
                     } else if err.is_some() {
@@ -3252,8 +3215,8 @@ impl Render for LauncherView {
                             } else {
                                 f.placeholder.clone()
                             };
-                            div()
-                                .id(SharedString::from(format!("form-field-{idx}")))
+                            field(gpui::Role::CheckBox)
+                                .aria_toggled(checked.into())
                                 .px(px(10.0))
                                 .py(px(7.0))
                                 .rounded(px(6.0))
@@ -3311,8 +3274,8 @@ impl Render for LauncherView {
                                 .map_or(f.placeholder.as_str(), |(_, label)| label.as_str());
                             let end = duration.then(|| form_pickers::event_end(
                                 value("date"), value("time"), &f.value)).flatten();
-                            let button = div()
-                                .id(SharedString::from(format!("form-field-{idx}")))
+                            let button = field(gpui::Role::Button)
+                                .aria_value(selected.to_owned()).aria_expanded(open)
                                 .flex().items_center().gap(px(9.)).h(px(36.)).px(px(12.))
                                 .rounded(px(12.)).bg(rgb(theme.panel))
                                 .when(is_focused, |d| d.border_2())
@@ -3336,12 +3299,15 @@ impl Render for LauncherView {
                             let mut wrapper = div().flex().flex_col().gap(px(4.)).child(button);
                             if open {
                                 let mut menu = div().id("event-options").max_h(px(180.)).overflow_y_scroll()
+                                    .role(gpui::Role::ListBox).aria_label(f.label.clone())
                                     .p(px(4.)).rounded(px(12.)).bg(rgb(theme.panel)).border_1().border_color(border);
                                 for (i, (key, label)) in options.iter().enumerate() {
                                     let field_id = f.id.clone();
                                     let chosen = key.clone();
                                     let checked = key == &f.value;
                                     menu = menu.child(div().id(("event-option", i)).px(px(9.)).py(px(6.))
+                                        .clickable(gpui::Role::ListBoxOption, label)
+                                        .aria_selected(checked).at_focus(checked && self.results_foreground())
                                         .rounded(px(8.)).cursor_pointer().text_sm().text_color(panel_text)
                                         .hover(|d| d.bg(rgb(theme.bg)))
                                         .child(format!("{}  {label}", if checked { "✓" } else { "　" }))
@@ -3362,6 +3328,9 @@ impl Render for LauncherView {
                         FormFieldKind::Dropdown { options } => {
                             let mut row = div()
                                 .id(SharedString::from(format!("form-field-{idx}")))
+                                .role(gpui::Role::ListBox)
+                                .aria_label(f.label.clone())
+                                .at_focus(is_focused && self.results_foreground())
                                 .p(px(6.0))
                                 .rounded(px(6.0))
                                 .bg(rgb(theme.panel))
@@ -3395,6 +3364,8 @@ impl Render for LauncherView {
                                             .id(SharedString::from(format!(
                                                 "form-dd-{idx}-{opt_i}"
                                             )))
+                                            .clickable(gpui::Role::ListBoxOption, opt_label)
+                                            .aria_selected(selected)
                                             .px(px(8.0))
                                             .py(px(4.0))
                                             .cursor_pointer()
@@ -3432,6 +3403,9 @@ impl Render for LauncherView {
                                 .collect();
                             let mut row = div()
                                 .id(SharedString::from(format!("form-field-{idx}")))
+                                .role(gpui::Role::Group)
+                                .aria_label(f.label.clone())
+                                .at_focus(is_focused && self.results_foreground())
                                 .p(px(6.0))
                                 .rounded(px(6.0))
                                 .bg(rgb(theme.panel))
@@ -3460,6 +3434,8 @@ impl Render for LauncherView {
                                 row = row.child(
                                     focus::choice(&theme, selected, false, 999.)
                                         .id(SharedString::from(format!("form-tag-{idx}-{opt_i}")))
+                                        .clickable(gpui::Role::CheckBox, opt_label)
+                                        .aria_toggled(selected.into())
                                         .px(px(8.0))
                                         .py(px(4.0))
                                         .cursor_pointer()
@@ -3488,8 +3464,8 @@ impl Render for LauncherView {
                         }
                         FormFieldKind::TextArea => {
                             let mb_focus = self.mailbox.clone();
-                            div()
-                                .id(SharedString::from(format!("form-field-{idx}")))
+                            field(gpui::Role::MultilineTextInput)
+                                .aria_value(f.value.clone())
                                 .min_h(px(if calendar { 60. } else { 72. }))
                                 .px(px(10.0))
                                 .py(px(8.0))
@@ -3554,6 +3530,7 @@ impl Render for LauncherView {
                                         .id(SharedString::from(format!(
                                             "form-date-{idx}-{id_suffix}"
                                         )))
+                                        .clickable(gpui::Role::Button, label)
                                         .px(px(7.0))
                                         .py(px(3.0))
                                         .rounded(px(5.0))
@@ -3593,6 +3570,8 @@ impl Render for LauncherView {
                             };
                             let cal_btn = div()
                                 .id(SharedString::from(format!("form-date-{idx}-cal")))
+                                .clickable(gpui::Role::Button, "Calendar")
+                                .aria_expanded(open_cal.is_some())
                                 .px(px(if calendar { 2. } else { 7. }))
                                 .py(px(3.0))
                                 .rounded(px(5.0))
@@ -3643,8 +3622,8 @@ impl Render for LauncherView {
                                     "Calendar ▾"
                                 });
 
-                            let main_row = div()
-                                .id(SharedString::from(format!("form-field-{idx}")))
+                            let main_row = field(gpui::Role::DateInput)
+                                .aria_value(f.value.clone())
                                 .px(px(10.0))
                                 .py(px(6.0))
                                 .rounded(px(if calendar { 12. } else { 6. }))
@@ -3712,6 +3691,8 @@ impl Render for LauncherView {
                                 let mut cal_panel = div()
                                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .id(SharedString::from(format!("form-cal-panel-{idx}")))
+                                    .role(gpui::Role::Dialog)
+                                    .aria_label(month_header.clone())
                                     .p(px(10.0))
                                     .rounded(px(8.0))
                                     .bg(rgb(theme.panel))
@@ -3730,6 +3711,7 @@ impl Render for LauncherView {
                                                     .id(SharedString::from(format!(
                                                         "form-cal-prev-{idx}"
                                                     )))
+                                                    .clickable(gpui::Role::Button, "Previous month")
                                                     .px(px(8.0))
                                                     .py(px(2.0))
                                                     .rounded(px(5.0))
@@ -3763,6 +3745,7 @@ impl Render for LauncherView {
                                                     .id(SharedString::from(format!(
                                                         "form-cal-next-{idx}"
                                                     )))
+                                                    .clickable(gpui::Role::Button, "Next month")
                                                     .px(px(8.0))
                                                     .py(px(2.0))
                                                     .rounded(px(5.0))
@@ -3814,6 +3797,8 @@ impl Render for LauncherView {
                                                     .id(SharedString::from(format!(
                                                         "form-cal-d-{idx}-{week_i}-{col_i}"
                                                     )))
+                                                    .clickable(gpui::Role::Button, &day_str)
+                                                    .aria_selected(is_sel)
                                                     .flex_1()
                                                     .py(px(4.0))
                                                     .flex()
@@ -3897,6 +3882,8 @@ impl Render for LauncherView {
                                         .id(SharedString::from(format!(
                                             "form-time-{idx}-{id_suffix}"
                                         )))
+                                        .clickable(gpui::Role::Button, label)
+                                        .aria_toggled(active.into())
                                         .px(px(7.0))
                                         .py(px(3.0))
                                         .rounded(px(5.0))
@@ -3931,8 +3918,8 @@ impl Render for LauncherView {
                                         .child(SharedString::from(label.to_owned()))
                                 };
 
-                            let main_row = div()
-                                .id(SharedString::from(format!("form-field-{idx}")))
+                            let main_row = field(gpui::Role::TimeInput)
+                                .aria_value(f.value.clone())
                                 .px(px(10.0))
                                 .py(px(6.0))
                                 .rounded(px(if calendar { 12. } else { 6. }))
@@ -4013,8 +4000,8 @@ impl Render for LauncherView {
                         FormFieldKind::Password => {
                             let mb_focus = self.mailbox.clone();
                             let masked = "•".repeat(f.value.chars().count());
-                            div()
-                                .id(SharedString::from(format!("form-field-{idx}")))
+                            field(gpui::Role::PasswordInput)
+                                .aria_value(masked.clone())
                                 .px(px(10.0))
                                 .py(px(6.0))
                                 .rounded(px(6.0))
@@ -4047,8 +4034,8 @@ impl Render for LauncherView {
                         }
                         FormFieldKind::Text => {
                             let mb_focus = self.mailbox.clone();
-                            div()
-                                .id(SharedString::from(format!("form-field-{idx}")))
+                            field(gpui::Role::TextInput)
+                                .aria_value(f.value.clone())
                                 .px(px(10.0))
                                 .py(px(6.0))
                                 .rounded(px(if calendar { 12. } else { 6. }))
@@ -4106,6 +4093,8 @@ impl Render for LauncherView {
                             .when_some(err, |d, e| {
                                 d.child(
                                     div()
+                                        .id(SharedString::from(format!("error-{}", f.id)))
+                                        .live(gpui::Role::Alert, format!("{}: {e}", f.label))
                                         .text_xs()
                                     .text_color(rgb(theme.error))
                                     .when(calendar, |d| d.ml(px(108.)))
@@ -4164,6 +4153,9 @@ impl Render for LauncherView {
             })
             .collect();
         let mut root = footer::root(&self.snapshot)
+            .id("launcher")
+            .role(gpui::Role::Group)
+            .aria_label("AeroCast")
             .when_some(theme.family.clone(), |d, family| d.font_family(family))
             .text_base()
             .track_focus(&self.focus_handle)
@@ -4214,6 +4206,11 @@ impl Render for LauncherView {
             .child(content)
             .child(footer);
 
+        if _window.is_a11y_active() {
+            let view = self.snapshot.active_view.as_ref().filter(|_| self.results_foreground());
+            root = root.child(self.result_status.status(view));
+        }
+
         if self.filter_menu_open
             && self.snapshot.action_panel.is_none()
             && self.snapshot.confirmation.is_none()
@@ -4234,6 +4231,8 @@ impl Render for LauncherView {
                 let fid = *frame_id;
                 let mut menu = div()
                     .id("list-filter-menu")
+                    .role(gpui::Role::Menu)
+                    .aria_label("Filter")
                     .absolute()
                     .top(px(50.0))
                     .right(px(14.0))
@@ -4253,6 +4252,9 @@ impl Render for LauncherView {
                     menu = menu.child(
                         div()
                             .id(SharedString::from(format!("filter-opt-{i}")))
+                            .clickable(gpui::Role::MenuItemRadio, &label)
+                            .aria_toggled(is_sel.into())
+                            .at_focus(is_sel && self.app_menu.is_none())
                             .px(px(10.0))
                             .py(px(6.0))
                             .rounded(px(6.0))
@@ -4285,7 +4287,7 @@ impl Render for LauncherView {
 
         if let (Some(ap), Some(session)) = (&self.snapshot.action_panel, self.snapshot.session_id) {
             root = root.child(motion::menu_open(
-                render_action_panel(ap, &theme, self.mailbox.clone(), session)
+                render_action_panel(ap, &theme, self.mailbox.clone(), session, self.snapshot.confirmation.is_none())
                     .on_scroll(cx.listener(Self::on_action_panel_scroll)),
                 ("actions-entrance", ap.revision),
             ));
@@ -4417,6 +4419,15 @@ fn render_toast(toast: &cast_protocol::ToastModel, theme: &theme::Theme) -> gpui
     };
     let anim_id = SharedString::from(format!("toast:{}", toast.id));
     let card = div()
+        .id("toast-announcement")
+        .live(
+            if matches!(toast.style, ToastStyle::Failure | ToastStyle::Warning) {
+                gpui::Role::Alert
+            } else {
+                gpui::Role::Status
+            },
+            toast.message.as_ref().map_or_else(|| toast.title.clone(), |m| format!("{}: {m}", toast.title)),
+        )
         .absolute()
         .top(px(12.0))
         .right(px(14.0))
@@ -4464,9 +4475,15 @@ fn render_action_panel(
     theme: &theme::Theme,
     mailbox: UiMailbox,
     session_id: cast_protocol::SessionId,
-) -> gpui::Div {
+    foreground: bool,
+) -> gpui::Stateful<gpui::Div> {
     if let Some(recorder) = &ap.recorder {
-        return shortcut_recorder::render(recorder, ap.revision, session_id, theme, mailbox);
+        return shortcut_recorder::render(recorder, ap.revision, session_id, theme, mailbox)
+            .id("shortcut-dialog")
+            .role(gpui::Role::Dialog)
+            .aria_label(recorder.title.clone())
+            .at_focus(foreground)
+            .a11y_synthetic_children(|tree| tree.parent_node().set_modal());
     }
     let themes = ap.theme_picker.is_some();
     let width = if ap.target_item_id.is_none() {
@@ -4476,7 +4493,17 @@ fn render_action_panel(
     } else {
         330.
     };
+    let dismiss = mailbox.clone();
     let mut col = div()
+        .id("actions-menu")
+        .role(gpui::Role::Menu)
+        .aria_label("Actions")
+        .aria_expanded(true)
+        .on_a11y_action(gpui::AccessibleAction::Collapse, move |_, _, _| {
+            if foreground {
+                dismiss.emit(UiIntent::Escape { session_id });
+            }
+        })
         .absolute()
         .occlude()
         .bottom(px(footer::HEIGHT))
@@ -4531,7 +4558,10 @@ fn render_action_panel(
         };
         col = col.child(motion::hover(
             div()
-                .id(("action-row", i))
+                .id(SharedString::from(format!("action-{}", act.id.0)))
+                .clickable(gpui::Role::MenuItem, &act.title)
+                .aria_selected(selected)
+                .at_focus(foreground && selected)
                 .when(selected, |d| d.child(focus::mark(theme, surface)))
                 .px(px(9.0))
                 .py(px(6.0))
@@ -4584,8 +4614,12 @@ fn render_action_panel(
             hover,
         ));
     }
-    col.child(floating::search_line(&ap.filter_query, action_labels::placeholder(themes), theme))
-        .when_some(shortcut_recorder::assign(ap, session_id, theme, mailbox), |col, button| col.child(button))
+    let assign = shortcut_recorder::assign(ap, session_id, theme, mailbox.clone());
+    col.child(floating::search_line(&ap.filter_query, action_labels::placeholder(themes), theme).id("action-search")
+        .search(action_labels::placeholder(themes), &ap.filter_query, foreground && ap.selected_index.is_none(), move |query, _| {
+            mailbox.emit(UiIntent::ActionPanelQueryChanged { session_id, query });
+        }))
+        .when_some(assign, |col, button| col.child(button))
 }
 
 fn render_confirmation_dialog(
@@ -4593,7 +4627,7 @@ fn render_confirmation_dialog(
     theme: &theme::Theme,
     mailbox: UiMailbox,
     session_id: cast_protocol::SessionId,
-) -> gpui::Div {
+) -> gpui::Stateful<gpui::Div> {
     let confirm_gen = c.confirm_gen;
     let is_cancel_focused = c.focus == ConfirmFocus::Cancel;
     let accept_bg = match (c.destructive, is_cancel_focused) {
@@ -4605,6 +4639,11 @@ fn render_confirmation_dialog(
     let mb_cancel = mailbox.clone();
     let mb_confirm = mailbox;
     div()
+        .id("confirmation")
+        .role(gpui::Role::AlertDialog)
+        .aria_label(c.title.clone())
+        .aria_description(c.message.clone())
+        .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
         .occlude()
         .absolute()
         .inset_0()
@@ -4645,6 +4684,8 @@ fn render_confirmation_dialog(
                             div()
                                 .id("confirm-cancel-btn")
                                 .when(is_cancel_focused, |d| d.child(focus::mark(theme, theme.accent)))
+                                .clickable(gpui::Role::Button, "Cancel")
+                                .at_focus(is_cancel_focused)
                                 .px(px(12.0))
                                 .py(px(6.0))
                                 .rounded(px(6.0))
@@ -4674,6 +4715,8 @@ fn render_confirmation_dialog(
                                 .when(!is_cancel_focused, |d| {
                                     d.child(focus::mark(theme, accept_bg))
                                 })
+                                .clickable(gpui::Role::Button, &c.confirm_label)
+                                .at_focus(!is_cancel_focused)
                                 .px(px(12.0))
                                 .py(px(6.0))
                                 .rounded(px(6.0))

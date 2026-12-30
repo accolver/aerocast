@@ -153,6 +153,8 @@ impl LauncherView {
             .child(
                 div()
                     .id("settings-back")
+                    .role(gpui::Role::Button)
+                    .aria_label(if query.is_empty() { "Back" } else { "Clear search" })
                     .cursor_pointer()
                     .rounded(px(6.))
                     .bg(t.translucent_panel())
@@ -166,7 +168,8 @@ impl LauncherView {
                         "Clear"
                     }),
             )
-            .child(div().flex_1().overflow_hidden().whitespace_nowrap().child(
+            .child(self.search_field("Search settings", query, selected_index.is_none())
+                .flex_1().overflow_hidden().whitespace_nowrap().child(
                 render_editable_text(
                     query,
                     "Search settings…",
@@ -180,6 +183,8 @@ impl LauncherView {
             ));
         let mut sidebar = div()
             .id("settings-nav")
+            .role(gpui::Role::ListBox)
+            .aria_label("Settings sections")
             .w(px(218.))
             .flex_shrink_0()
             .bg(t.translucent_panel())
@@ -231,6 +236,7 @@ impl LauncherView {
                 div()
                     .id(("settings-group", first))
                     .when(active, |d| d.child(focus::mark(t, bg)))
+                    .option(title, active, false, None)
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -443,7 +449,9 @@ impl LauncherView {
         let hover = t.translucent_selection();
         Some(motion::hover(
             div()
-                .id(("setting", index))
+                .id(SharedString::from(format!("setting-{}", item.id.0)))
+                .setting(&item.title, current, selected && self.results_foreground())
+                .when_some(item.subtitle.clone(), |d, hint| d.aria_description(hint))
                 .when(selected, |d| d.child(focus::mark(t, bg)))
                 .w_full()
                 .h(px((t.size * 3.8).max(58.)))
