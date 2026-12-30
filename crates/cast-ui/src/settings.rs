@@ -18,8 +18,13 @@ pub(super) fn primary(
         _ if alternatives.iter().any(|a| {
             !matches!(a.id.0.as_str(), "reset-setting" | "launcher:reset")
         }) => {
+            let label = match first.id.0.as_str() {
+                // Reordering fallbacks and managing exclusions are command menus.
+                "launcher:remove" | "open" => "Actions",
+                _ => "Choose Value",
+            };
             return Some((
-                "Choose Value",
+                label,
                 false,
                 UiIntent::ToggleSelectionActionPanel {
                     session_id,
@@ -430,6 +435,9 @@ impl LauncherView {
                 } else {
                     format!("{value}  →  {}", title.trim_start_matches("Set to "))
                 }),
+            None if matches!(action, UiIntent::ToggleSelectionActionPanel { .. }) => {
+                div().text_sm().child(format!("{title}   ▾"))
+            }
             None => div().child("↗"),
         };
         let hover = t.translucent_selection();

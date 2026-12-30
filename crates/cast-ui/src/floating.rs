@@ -395,7 +395,9 @@ impl LauncherView {
                     }
                 }
             }
+            let mut primary_opens_panel = false;
             if !panel_open && let Some((title, destructive, intent)) = primary(&self.snapshot) {
+                primary_opens_panel = matches!(intent, UiIntent::ToggleSelectionActionPanel { .. });
                 let mb = self.mailbox.clone();
                 let btn = button("primary-action")
                     .when(destructive, |d| {
@@ -406,33 +408,35 @@ impl LauncherView {
                     .on_mouse_down(MouseButton::Left, move |_, _, _| mb.emit(intent.clone()));
                 pill = pill.child(hover_button(btn, "primary-action"));
             }
-            pill = pill.child(hover_button(
-                button("actions-button")
-                    .text_color(rgb(theme::readable(t.muted, t.panel)))
-                    .child(if self.snapshot.action_panel.as_ref().is_some_and(|p| p.theme_picker.is_some()) {
-                        "Themes"
-                    } else {
-                        "Actions"
-                    })
-                    .child(keycap(modifier, t))
-                    .when(
-                        !cfg!(target_os = "macos") && navigation::vim(self.mailbox.navigation_mode()),
-                        |d| d.child(keycap("Shift", t)),
-                    )
-                    .child(keycap("K", t))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |view, _, _, cx| {
-                            view.app_menu = None;
-                            view.mailbox.emit(UiIntent::ToggleActionPanel {
-                                session_id,
-                                frame_id,
-                            });
-                            cx.notify();
-                        }),
-                    ),
-                "actions-button",
-            ));
+            if !primary_opens_panel {
+                pill = pill.child(hover_button(
+                    button("actions-button")
+                        .text_color(rgb(theme::readable(t.muted, t.panel)))
+                        .child(if self.snapshot.action_panel.as_ref().is_some_and(|p| p.theme_picker.is_some()) {
+                            "Themes"
+                        } else {
+                            "Actions"
+                        })
+                        .child(keycap(modifier, t))
+                        .when(
+                            !cfg!(target_os = "macos") && navigation::vim(self.mailbox.navigation_mode()),
+                            |d| d.child(keycap("Shift", t)),
+                        )
+                        .child(keycap("K", t))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, _, _, cx| {
+                                view.app_menu = None;
+                                view.mailbox.emit(UiIntent::ToggleActionPanel {
+                                    session_id,
+                                    frame_id,
+                                });
+                                cx.notify();
+                            }),
+                        ),
+                    "actions-button",
+                ));
+            }
         }
         layer = layer.child(pill);
         if let Some(menu) = &self.app_menu {
@@ -541,8 +545,25 @@ fn list_snapshot() -> UiSnapshot {
 }
 
 #[test]
+fn settings_primary_fallback_commands_open_actions() {
+    for alternative in ["launcher:down", "launcher:up"] {
+        assert_settings_primary("launcher:remove", "Remove Fallback", alternative, "Actions");
+    }
+}
+
+#[test]
+fn settings_primary_custom_exclusions_open_actions() {
+    assert_settings_primary("open", "Open Configuration File", "remove:app.id", "Actions");
+    assert_settings_primary(
+        "open",
+        "Open Configuration File",
+        "reset-setting",
+        "Open Configuration File",
+    );
+}
+
+#[test]
 fn settings_primary_distinguishes_direct_actions_from_value_choices() {
-    use cast_protocol::{ActionId, ItemId, SessionId, ViewGen};
     for (id, title, alternative, expected) in [
         ("set:true", "Turn On", "reset-setting", "Turn On"),
         ("set:false", "Turn Off", "reset-setting", "Turn Off"),
@@ -551,35 +572,41 @@ fn settings_primary_distinguishes_direct_actions_from_value_choices() {
         ("toggle-plugin", "Disable", "configure", "Disable"),
         ("set:25", "Set to 25", "set:50", "Choose Value"),
     ] {
-        let mut s = list_snapshot();
-        let Some(ViewNode::List { settings, sections, .. }) = &mut s.active_view else {
-            unreachable!()
-        };
-        *settings = true;
-        let actions = &mut sections[0].items[1].actions;
-        actions[0].id = ActionId(id.into());
-        actions[0].title = title.into();
-        let mut other = actions[0].clone();
-        other.id = ActionId(alternative.into());
-        actions.push(other);
-        let intent = if expected == "Choose Value" {
-            UiIntent::ToggleSelectionActionPanel {
-                session_id: SessionId(7),
-                frame_id: FrameId(4),
-                view_gen: ViewGen(8),
-                target_item_id: ItemId("Second".into()),
-            }
-        } else {
-            UiIntent::ActivateSelection {
-                session_id: SessionId(7),
-                frame_id: FrameId(4),
-                view_gen: ViewGen(8),
-                target_item_id: ItemId("Second".into()),
-                action_id: ActionId(id.into()),
-            }
-        };
-        assert_eq!(primary(&s), Some((expected.into(), false, intent)), "{id}");
+        assert_settings_primary(id, title, alternative, expected);
     }
+}
+
+#[cfg(test)]
+fn assert_settings_primary(id: &str, title: &str, alternative: &str, expected: &str) {
+    use cast_protocol::{ActionId, ItemId, SessionId, ViewGen};
+    let mut s = list_snapshot();
+    let Some(ViewNode::List { settings, sections, .. }) = &mut s.active_view else {
+        unreachable!()
+    };
+    *settings = true;
+    let actions = &mut sections[0].items[1].actions;
+    actions[0].id = ActionId(id.into());
+    actions[0].title = title.into();
+    let mut other = actions[0].clone();
+    other.id = ActionId(alternative.into());
+    actions.push(other);
+    let intent = if matches!(expected, "Choose Value" | "Actions") {
+        UiIntent::ToggleSelectionActionPanel {
+            session_id: SessionId(7),
+            frame_id: FrameId(4),
+            view_gen: ViewGen(8),
+            target_item_id: ItemId("Second".into()),
+        }
+    } else {
+        UiIntent::ActivateSelection {
+            session_id: SessionId(7),
+            frame_id: FrameId(4),
+            view_gen: ViewGen(8),
+            target_item_id: ItemId("Second".into()),
+            action_id: ActionId(id.into()),
+        }
+    };
+    assert_eq!(primary(&s), Some((expected.into(), false, intent)), "{id}");
 }
 
 #[test]
