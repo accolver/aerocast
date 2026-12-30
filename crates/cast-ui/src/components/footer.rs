@@ -1,5 +1,6 @@
 use cast_protocol::UiSnapshot;
-use gpui::{Div, div, prelude::*, px};
+use gpui::{Div, Pixels, ScrollHandle, div, prelude::*, px};
+use std::{cell::Cell, rc::Rc};
 
 pub(super) const CONTROL: f32 = 36.;
 pub(super) const INSET: f32 = 7.;
@@ -26,11 +27,86 @@ pub(super) fn compact_height(snapshot: &UiSnapshot, size: f32, rows: usize, row_
     search + results + footer + 2. // window borders
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct FieldLayout {
+    top: Pixels,
+    bottom: Pixels,
+    height: Pixels,
+}
+
+impl FieldLayout {
+    fn reveal_end(self, previous: Option<Self>, offset: Pixels) -> Option<Pixels> {
+        if previous == Some(self) || self.height <= px(0.) {
+            return None;
+        }
+        // For a field taller than the viewport, prefer the editing end.
+        let bottom = self.height - self.bottom;
+        let target = offset.max(-self.top).min(bottom);
+        (target != offset).then_some(target)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FieldFollower(Rc<Cell<Option<FieldLayout>>>);
+
+impl FieldFollower {
+    pub fn reset(&self) {
+        self.0.set(None);
+    }
+
+    // Measure actual wraps instead of retaining field values or estimating
+    // a line count. Handle bounds exclude the wheel offset, so blinks and
+    // manual scrolling alone never trigger a correction.
+    pub fn watch(&self, handle: &ScrollHandle, index: usize, multiline: bool) -> Div {
+        let previous = self.0.clone();
+        let handle = handle.clone();
+        div().on_children_prepainted(move |_, window, _| {
+            let Some(field) = handle.bounds_for_item(index) else {
+                return;
+            };
+            let viewport = handle.bounds();
+            let layout = FieldLayout {
+                top: field.top() - viewport.top(),
+                bottom: field.bottom() - viewport.top(),
+                height: viewport.size.height,
+            };
+            let last = previous.replace(Some(layout));
+            // Keep GPUI's top alignment for oversized pickers.
+            if !multiline && field.size.height > layout.height {
+                return;
+            }
+            let mut offset = handle.offset();
+            if let Some(y) = layout.reveal_end(last, offset.y) {
+                offset.y = y;
+                handle.set_offset(offset);
+                window.request_animation_frame();
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::theme::Theme;
     use cast_protocol::{FrameId, ListSection, SessionId, ViewGen, ViewNode};
+
+    #[test]
+    fn footer_follows_wrapped_field_end_without_recapturing_manual_scroll() {
+        let notes = FieldLayout { top: px(300.), bottom: px(400.), height: px(300.) };
+        let wrapped = FieldLayout { bottom: px(420.), ..notes };
+        assert_eq!(wrapped.reveal_end(Some(notes), px(-100.)), Some(px(-120.)));
+        assert_eq!(wrapped.reveal_end(Some(notes), px(-120.)), None);
+        assert_eq!(wrapped.reveal_end(Some(wrapped), px(-80.)), None);
+    }
+
+    #[test]
+    fn footer_follows_oversized_notes_and_viewport_shrinks() {
+        let notes = FieldLayout { top: px(50.), bottom: px(500.), height: px(300.) };
+        assert_eq!(notes.reveal_end(None, px(-50.)), Some(px(-200.)));
+        let smaller = FieldLayout { height: px(240.), ..notes };
+        assert_eq!(smaller.reveal_end(Some(notes), px(-200.)), Some(px(-260.)));
+    }
 
     fn launcher() -> UiSnapshot {
         let mut snapshot = UiSnapshot::hidden(1);

@@ -1099,6 +1099,7 @@ fn build_launcher_view(
             scroll: results::Scroll::default(),
             viewport: None,
             form_scroll: gpui::ScrollHandle::new(),
+            field_follower: footer::FieldFollower::default(),
             form_focus: None,
             settings_nav: gpui::ScrollHandle::new(),
             settings_group: None,
@@ -1134,6 +1135,7 @@ struct LauncherView {
     scroll: results::Scroll,
     viewport: Option<gpui::Size<Pixels>>,
     form_scroll: gpui::ScrollHandle,
+    field_follower: footer::FieldFollower,
     form_focus: Option<(usize, Option<usize>, bool, usize)>,
     settings_nav: gpui::ScrollHandle,
     settings_group: Option<usize>,
@@ -3225,10 +3227,14 @@ impl Render for LauncherView {
                     validation_errors.len(),
                 );
                 if self.form_focus != Some(focus) && *focused_index < fields.len() {
+                    self.field_follower.reset();
                     self.form_scroll.scroll_to_item(*focused_index);
                     self.form_focus = Some(focus);
                 }
-                let mut fields_col = div()
+                let multiline = fields.get(*focused_index)
+                    .is_some_and(|field| matches!(field.kind, FormFieldKind::TextArea));
+                let mut fields_col = self.field_follower
+                    .watch(&self.form_scroll, *focused_index, multiline)
                     .id("form-fields-scroll")
                     .track_scroll(&self.form_scroll)
                     .flex_1()
