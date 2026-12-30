@@ -6,7 +6,7 @@ use cast_protocol::AppMenuEntry as Entry;
 
 #[derive(Default)]
 pub(super) struct Menu {
-    query: String,
+    pub(super) query: String,
     index: usize,
 }
 
@@ -21,7 +21,7 @@ impl Menu {
     fn selected(&self) -> Option<Entry> {
         self.entries().nth(self.index)
     }
-    fn search(&mut self, query: String) {
+    pub(super) fn search(&mut self, query: String) {
         self.query = query;
         self.index = 0;
     }
@@ -57,23 +57,17 @@ fn pill_surface(t: &Theme) -> Div {
         .text_color(rgb(theme::readable(t.text, t.panel)))
 }
 
-pub(super) fn search_line(query: &str, placeholder: &str, t: &Theme) -> Div {
-    div()
-        .border_t_1()
-        .border_color(rgb(t.border))
-        .mt(px(4.))
-        .p(px(9.))
-        .truncate()
-        .child(render_editable_text(
-            query,
-            placeholder,
-            true,
-            true,
-            rgb(theme::readable(t.text, t.panel)),
-            rgb(theme::readable(t.muted, t.panel)),
-            focus::stroke(t, t.panel),
-            16.,
-        ))
+impl LauncherView {
+    pub(super) fn panel_search(&self, query: &str, placeholder: &str, t: &Theme, cx: &mut Context<Self>) -> Div {
+        div()
+            .border_t_1()
+            .border_color(rgb(t.border))
+            .mt(px(4.))
+            .p(px(9.))
+            .child(self.input_line(cx, None, query, placeholder, true,
+                rgb(theme::readable(t.text, t.panel)), rgb(theme::readable(t.muted, t.panel)),
+                t.focus_on(t.panel), 15.))
+    }
 }
 
 fn keycap(key: &'static str, t: &Theme) -> Div {
@@ -238,17 +232,6 @@ impl LauncherView {
             "enter" => {
                 if let Some(entry) = menu.selected() {
                     self.choose_entry(entry, cx)
-                }
-            }
-            "backspace" => {
-                menu.query.pop();
-                menu.index = 0;
-            }
-            _ if !modified => {
-                if let Some(ch) = &k.key_char {
-                    if menu.query.len() < 128 {
-                        menu.search(format!("{}{ch}", menu.query));
-                    }
                 }
             }
             _ => {}
@@ -516,7 +499,7 @@ impl LauncherView {
                 pop = pop.child(div().p(px(9.)).child("No matching actions"));
             }
             layer = layer.child(motion::menu_open(
-                pop.child(search_line(&menu.query, action_labels::placeholder(false), t).id("menu-search")
+                pop.child(self.panel_search(&menu.query, action_labels::placeholder(false), t, cx).id("menu-search")
                     .search("Search menu", &menu.query, foreground && menu.selected().is_none(), move |query, cx| {
                         let _ = entity.update(cx, |view, cx| {
                             if let Some(menu) = &mut view.app_menu {

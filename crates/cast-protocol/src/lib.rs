@@ -111,6 +111,9 @@ impl StableCommandKey {
 /// Complete declarative snapshot sent from Brain (`cast-daemon`) to UI (`cast-ui`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiSnapshot {
+    /// Last native query edit processed (including rejected edits).
+    #[serde(default)]
+    pub edit_ack: u64,
     pub lock_epoch: u64,
     pub visible: bool,
     pub session_id: Option<SessionId>,
@@ -127,6 +130,7 @@ pub struct UiSnapshot {
 impl UiSnapshot {
     pub fn hidden(lock_epoch: u64) -> Self {
         Self {
+            edit_ack: 0,
             lock_epoch,
             visible: false,
             session_id: None,
@@ -412,6 +416,15 @@ pub enum QueryDeleteUnit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum UiIntent {
+    ReplaceQuery {
+        session_id: SessionId,
+        frame_id: FrameId,
+        panel_revision: Option<u64>,
+        serial: u64,
+        expected: String,
+        query: String,
+        typed: bool,
+    },
     EditShortcut {
         session_id: SessionId,
         revision: u64,

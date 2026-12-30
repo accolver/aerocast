@@ -444,6 +444,43 @@ fn hotkey_keeps_live_todoist_form_and_resumes_only_its_own_draft() {
 }
 
 #[test]
+fn native_editor_scopes_panel_edits_to_the_opening_revision() {
+    let mut state = launcher();
+    state.push_detail(PluginId::new("builtin.scripts"), "Result".into(), "content".into(), vec![]);
+    let snap = state.snapshot();
+    let session_id = snap.session_id.unwrap();
+    let Some(ViewNode::Detail { frame_id, .. }) = snap.active_view else { panic!() };
+    let toggle = UiIntent::ToggleActionPanel { session_id, frame_id };
+    state.handle_intent(toggle.clone(), NOW, WALL);
+    let revision = state.snapshot().action_panel.unwrap().revision;
+    let edit = |serial| UiIntent::ReplaceQuery {
+        session_id, frame_id, serial, panel_revision: Some(revision),
+        expected: String::new(), query: "copy".into(), typed: false,
+    };
+    state.handle_intent(edit(1), NOW, WALL);
+    assert_eq!(state.snapshot().action_panel.unwrap().filter_query, "copy");
+    state.handle_intent(toggle.clone(), NOW, WALL);
+    state.handle_intent(toggle, NOW, WALL);
+    state.handle_intent(edit(2), NOW, WALL);
+    assert!(state.snapshot().action_panel.unwrap().filter_query.is_empty());
+}
+
+#[test]
+fn native_editor_rejects_stale_replacements_and_acknowledges_them() {
+    let mut state = launcher();
+    let (ticket, _) = state.active_root_query().unwrap();
+    let edit = |serial, expected: &str, query: &str| UiIntent::ReplaceQuery {
+        session_id: ticket.session, frame_id: ticket.frame, serial,
+        panel_revision: None, expected: expected.into(), query: query.into(), typed: true,
+    };
+    for intent in [edit(1, "", "ab"), edit(2, "ab", "axb"), edit(3, "ab", "stale")] {
+        state.handle_intent(intent, NOW, WALL);
+    }
+    assert_eq!(state.active_root_query().unwrap().1, "axb");
+    assert_eq!(state.snapshot().edit_ack, 3);
+}
+
+#[test]
 fn queued_key_edits_compose_without_intervening_snapshots() {
     let mut state = launcher();
     let (ticket, _) = state.active_root_query().unwrap();

@@ -258,16 +258,6 @@ pub fn step_time(val: &str, delta_mins: i32) -> String {
     format_time_12h_canonical((wrapped / 60) as u8, (wrapped % 60) as u8)
 }
 
-/// Delete one word backwards from a form text buffer (trailing non-alnum then alnum chars).
-pub fn pop_word(s: &mut String) {
-    while s.chars().last().is_some_and(|c| !c.is_alphanumeric()) {
-        s.pop();
-    }
-    while s.chars().last().is_some_and(char::is_alphanumeric) {
-        s.pop();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,15 +355,6 @@ mod tests {
         assert_eq!(set_meridiem("2:15 PM", false), "2:15 AM");
         assert_eq!(set_meridiem("all-day", true), "12:00 PM");
         assert_eq!(set_meridiem("all-day", false), "9:00 AM");
-    }
-
-    #[test]
-    fn pop_word_removes_trailing_punctuation_then_word() {
-        let mut s = "hello world   ".to_owned();
-        pop_word(&mut s);
-        assert_eq!(s, "hello ");
-        pop_word(&mut s);
-        assert_eq!(s, "");
     }
 
     #[test]

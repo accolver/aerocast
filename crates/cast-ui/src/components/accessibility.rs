@@ -113,6 +113,7 @@ pub(super) fn result(
     view: &LauncherView,
     frame_id: FrameId,
     view_gen: cast_protocol::ViewGen,
+    cx: &mut Context<LauncherView>,
 ) -> gpui::Stateful<gpui::Div> {
     let foreground = view.results_foreground();
     let action = item.actions.first();
@@ -144,9 +145,11 @@ pub(super) fn result(
                     move |_, _, _| focus(false)
                 })
         })
-        .on_mouse_down(gpui::MouseButton::Left, move |ev, _, _| {
+        .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |view, ev: &gpui::MouseDownEvent, _, cx| {
+            view.editor.results = true;
+            cx.notify();
             dispatch(ev.click_count >= 2)
-        })
+        }))
 }
 
 fn configure_live(node: &mut Node) {

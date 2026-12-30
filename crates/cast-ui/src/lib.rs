@@ -15,7 +15,7 @@ mod accessibility;
 use accessibility::Accessible;
 use cast_protocol::{
     ActionPanelModel, BrainToUi, ConfirmFocus, ConfirmationDialogModel, FormFieldKind, FrameId,
-    IconSpec, ListItem, QueryDeleteUnit, UiIntent, UiSnapshot, ViewNode,
+    IconSpec, ListItem, UiIntent, UiSnapshot, ViewNode,
 };
 use gpui::{
     div, img, point, prelude::*, px, rgb, rgba, size, App, Application, AsyncApp, Bounds,
@@ -28,6 +28,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 mod clipboard_preview;
+#[path = "components/editor.rs"]
+mod editor;
 mod brand_icons;
 mod calculator;
 mod shortcut_recorder;
@@ -1119,6 +1121,7 @@ fn build_launcher_view(
             cursor_epoch: Instant::now(),
             cursor_visible: true,
             result_status: accessibility::Results::default(),
+            editor: Default::default(),
         }
     })
 }
@@ -1156,6 +1159,7 @@ struct LauncherView {
     cursor_epoch: Instant,
     cursor_visible: bool,
     result_status: accessibility::Results,
+    editor: editor::Editor,
 }
 
 impl LauncherView {
@@ -1247,6 +1251,7 @@ impl LauncherView {
         }
         clear_private_text(&mut self.snapshot);
         self.snapshot = next_snap;
+        self.sync_editor();
         self.sync_confetti(confetti_seq, confetti_epoch);
         self.reset_cursor();
     }
@@ -1429,34 +1434,28 @@ impl LauncherView {
         {
             return;
         }
+        if self.app_menu.is_none() && self.snapshot.action_panel.is_none()
+            && key == "v" && (if cfg!(target_os="macos") { mods.platform } else { mods.control })
+            && let Some(ViewNode::List { settings: true, query, frame_id, .. }) = &self.snapshot.active_view
+            && let Some((field, _)) = query.split_once(' ')
+            && cast_protocol::appearance::COLORS.contains(&field)
+            && let Some(text) = _cx.read_from_clipboard().and_then(|item| item.text())
+        {
+            let hex = text.trim().strip_prefix('#').unwrap_or(text.trim());
+            if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                self.mailbox.emit(UiIntent::QueryChanged {
+                    session_id, frame_id: *frame_id, query: format!("{field} #{hex}"),
+                });
+                return;
+            }
+        }
+        if self.editor_key(event, key, _window, _cx) {
+            return;
+        }
         if self.snapshot.action_panel.is_none() && self.menu_key(event, key, _cx) {
             return;
         }
         // 2. ActionPanel modal takes exclusive keyboard ownership (I6)
-        let active_frame = self.active_frame_id();
-        let mb_edit = self.mailbox.clone();
-        let edit = |panel, insert| {
-            if let Some(frame_id) = active_frame {
-                mb_edit.emit(UiIntent::EditQuery {
-                    session_id,
-                    frame_id,
-                    panel,
-                    insert,
-                });
-            }
-        };
-        let mb_del = self.mailbox.clone();
-        let delete_query = |panel, unit| {
-            if let Some(frame_id) = active_frame {
-                mb_del.emit(UiIntent::DeleteQuery {
-                    session_id,
-                    frame_id,
-                    panel,
-                    unit,
-                });
-            }
-        };
-        let word_delete_mod = mods.alt || (!cfg!(target_os = "macos") && mods.control);
         if let Some(ap) = &self.snapshot.action_panel {
             match key {
                 "escape" => self.mailbox.emit(UiIntent::Escape { session_id }),
@@ -1487,13 +1486,6 @@ impl LauncherView {
                         self.mailbox.emit(intent);
                     }
                 }
-                "backspace" | "delete" if mods.platform => {
-                    delete_query(true, QueryDeleteUnit::Line)
-                }
-                "backspace" | "delete" if word_delete_mod => {
-                    delete_query(true, QueryDeleteUnit::Word)
-                }
-                "backspace" => edit(true, None),
                 "actions" => {
                     if let Some(frame_id) = self.active_frame_id() {
                         self.mailbox.emit(UiIntent::ToggleActionPanel {
@@ -1502,15 +1494,7 @@ impl LauncherView {
                         });
                     }
                 }
-                _ => {
-                    if !mod_pressed && !mods.alt {
-                        if let Some(ch) = &event.keystroke.key_char {
-                            if !ch.chars().any(|c| c.is_control()) {
-                                edit(true, Some(ch.to_string()));
-                            }
-                        }
-                    }
-                }
+                _ => {}
             }
             return;
         }
@@ -1768,64 +1752,7 @@ impl LauncherView {
                             },
                             FormFieldKind::Text
                             | FormFieldKind::Password
-                            | FormFieldKind::TextArea => match key {
-                                "enter"
-                                    if matches!(field.kind, FormFieldKind::TextArea)
-                                        && !mod_pressed =>
-                                {
-                                    let mut next = field.value.clone();
-                                    next.push('\n');
-                                    self.mailbox.emit(UiIntent::FormEditField {
-                                        session_id,
-                                        frame_id: *frame_id,
-                                        field_id: field.id.clone(),
-                                        value: next,
-                                    });
-                                }
-                                "backspace" | "delete" if mods.platform => {
-                                    self.mailbox.emit(UiIntent::FormEditField {
-                                        session_id,
-                                        frame_id: *frame_id,
-                                        field_id: field.id.clone(),
-                                        value: String::new(),
-                                    });
-                                }
-                                "backspace" | "delete" if word_delete_mod => {
-                                    let mut next = field.value.clone();
-                                    form_pickers::pop_word(&mut next);
-                                    self.mailbox.emit(UiIntent::FormEditField {
-                                        session_id,
-                                        frame_id: *frame_id,
-                                        field_id: field.id.clone(),
-                                        value: next,
-                                    });
-                                }
-                                "backspace" => {
-                                    let mut next = field.value.clone();
-                                    next.pop();
-                                    self.mailbox.emit(UiIntent::FormEditField {
-                                        session_id,
-                                        frame_id: *frame_id,
-                                        field_id: field.id.clone(),
-                                        value: next,
-                                    });
-                                }
-                                _ if !mod_pressed && !mods.alt => {
-                                    if let Some(ch) = &event.keystroke.key_char {
-                                        if !ch.chars().any(|c| c.is_control()) {
-                                            let mut next = field.value.clone();
-                                            next.push_str(ch);
-                                            self.mailbox.emit(UiIntent::FormEditField {
-                                                session_id,
-                                                frame_id: *frame_id,
-                                                field_id: field.id.clone(),
-                                                value: next,
-                                            });
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            },
+                            | FormFieldKind::TextArea => {}
                         }
                     }
                 }
@@ -1940,13 +1867,6 @@ impl LauncherView {
                         }
                     }
                 }
-                "backspace" | "delete" if mods.platform => {
-                    delete_query(false, QueryDeleteUnit::Line)
-                }
-                "backspace" | "delete" if word_delete_mod => {
-                    delete_query(false, QueryDeleteUnit::Word)
-                }
-                "backspace" => edit(false, None),
                 _ => {
                     if let Some(idx) = quick_select_index(
                         key,
@@ -1973,33 +1893,12 @@ impl LauncherView {
                                 });
                             }
                         }
-                    } else if !mod_pressed && !mods.alt {
-                        if let Some(ch) = &event.keystroke.key_char {
-                            if !ch.chars().any(|c| c.is_control()) {
-                                edit(false, Some(ch.to_string()));
-                            }
-                        }
                     }
                 }
             }
             return;
         }
 
-        if key == "v" && mod_pressed
-            && let Some(ViewNode::List { settings: true, query, frame_id, .. }) = &self.snapshot.active_view
-            && let Some((field, _)) = query.split_once(' ')
-            && cast_protocol::appearance::COLORS.contains(&field)
-        {
-            if let Some(text) = _cx.read_from_clipboard().and_then(|item| item.text()) {
-                let hex = text.trim().strip_prefix('#').unwrap_or(text.trim());
-                if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    self.mailbox.emit(UiIntent::QueryChanged {
-                        session_id, frame_id: *frame_id, query: format!("{field} #{hex}"),
-                    });
-                }
-            }
-            return;
-        }
         if self.settings_key(event, key) {
             return;
         }
@@ -2080,13 +1979,6 @@ impl LauncherView {
                         });
                     }
                 }
-                "backspace" | "delete" if mods.platform => {
-                    delete_query(false, QueryDeleteUnit::Line)
-                }
-                "backspace" | "delete" if word_delete_mod => {
-                    delete_query(false, QueryDeleteUnit::Word)
-                }
-                "backspace" => edit(false, None),
                 _ => {
                     if let Some(idx) = quick_select_index(
                         key,
@@ -2111,12 +2003,6 @@ impl LauncherView {
                                     target_item_id: item.id.clone(),
                                     action_id: action.id.clone(),
                                 });
-                            }
-                        }
-                    } else if !mod_pressed && !mods.alt {
-                        if let Some(ch) = &event.keystroke.key_char {
-                            if !ch.chars().any(|c| c.is_control()) {
-                                edit(false, Some(ch.to_string()));
                             }
                         }
                     }
@@ -2278,6 +2164,7 @@ fn mod_key_label() -> &'static str {
 
 impl Render for LauncherView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_editor();
         motion::sync_preference(cx);
         let theme = self.mailbox.window_theme(_window.appearance());
         if self.snapshot.visible {
@@ -2383,14 +2270,13 @@ impl Render for LauncherView {
                 let search_focused = menu_closed
                     && self.snapshot.action_panel.is_none()
                     && self.snapshot.confirmation.is_none();
-                let search_display = render_editable_text(
+                let search_display = self.input_line(cx, None,
                     query,
                     search_placeholder,
                     search_focused,
-                    self.cursor_visible,
                     text_primary,
                     text_muted,
-                    focus::stroke(&theme, theme.bg),
+                    theme.focus_on(theme.bg),
                     18.0,
                 );
 
@@ -2398,7 +2284,7 @@ impl Render for LauncherView {
                     .id("list-scroll")
                     .role(gpui::Role::ListBox)
                     .aria_label("Results")
-                        .flex_1().flex().flex_col().gap(px(2.0))
+                    .flex_1().flex().flex_col().gap(px(2.0))
                     .when(layout.rows != 0 || !theme.compact_home(&self.snapshot), |d| d.p(px(8.0)))
                     .on_scroll(cx.listener(Self::on_list_scroll));
                 if layout.rows == 0 {
@@ -2500,7 +2386,7 @@ impl Render for LauncherView {
                                         ),
                                     };
                                     rows.push(container.child(
-                                        accessibility::result(item, abs_idx, selected, view, *frame_id, *view_gen)
+                                    accessibility::result(item, abs_idx, selected, view, *frame_id, *view_gen, cx)
                                             .when_some(check_state, |d, on| d.aria_toggled(on.into()))
                                             .px(px(12.0))
                                             .py(px(theme.padding))
@@ -2675,14 +2561,13 @@ impl Render for LauncherView {
                 let search_focused = menu_closed
                     && self.snapshot.action_panel.is_none()
                     && self.snapshot.confirmation.is_none();
-                let search_display = render_editable_text(
+                let search_display = self.input_line(cx, None,
                     query,
                     search_placeholder,
                     search_focused,
-                    self.cursor_visible,
                     text_primary,
                     text_muted,
-                    focus::stroke(&theme, theme.bg),
+                    theme.focus_on(theme.bg),
                     18.0,
                 );
                 let filter_pill = filter.as_ref().map(|f| {
@@ -2808,7 +2693,7 @@ impl Render for LauncherView {
                     let rows = gpui::uniform_list(
                         "grid-results",
                         layout.rows,
-                        cx.processor(move |view, range: std::ops::Range<usize>, _window, _| {
+                        cx.processor(move |view, range: std::ops::Range<usize>, _window, cx| {
                             let Some(ViewNode::Grid {
                                 sections,
                                 frame_id,
@@ -2860,7 +2745,7 @@ impl Render for LauncherView {
                                     );
 
                                     row_div = row_div.child(
-                                        accessibility::result(item, idx, selected, view, *frame_id, *view_gen)
+                                            accessibility::result(item, idx, selected, view, *frame_id, *view_gen, cx)
                                             .flex_1()
                                             .min_w_0()
                                             .h(px(geometry.tile))
@@ -3487,14 +3372,13 @@ impl Render for LauncherView {
                                         });
                                     }
                                 })
-                                .child(render_editable_text(
+                                .child(self.input_line(cx, Some((idx, f)),
                                     &f.value,
                                     &f.placeholder,
-                                    is_focused,
-                                    self.cursor_visible,
+                                    is_focused && menu_closed && self.snapshot.action_panel.is_none(),
                                     panel_text,
                                     panel_muted,
-                                    focus::stroke(&theme, theme.panel),
+                                    theme.focus_on(theme.panel),
                                     15.0,
                                 ))
                                 .into_any_element()
@@ -4022,14 +3906,13 @@ impl Render for LauncherView {
                                         });
                                     }
                                 })
-                                .child(render_editable_text(
-                                    &masked,
+                                .child(self.input_line(cx, Some((idx, f)),
+                                    &f.value,
                                     &f.placeholder,
-                                    is_focused,
-                                    self.cursor_visible,
+                                    is_focused && menu_closed && self.snapshot.action_panel.is_none(),
                                     panel_text,
                                     panel_muted,
-                                    focus::stroke(&theme, theme.panel),
+                                    theme.focus_on(theme.panel),
                                     15.0,
                                 ))
                                 .into_any_element()
@@ -4041,7 +3924,7 @@ impl Render for LauncherView {
                                 .px(px(10.0))
                                 .py(px(6.0))
                                 .rounded(px(if calendar { 12. } else { 6. }))
-                                .when(calendar, |d| d.h(px(36.)))
+                                .when(calendar, |d| d.min_h(px(36.)))
                                 .bg(rgb(theme.panel))
                                 .when(is_focused, |d| d.border_2())
                                 .when(!is_focused, |d| d.border_1())
@@ -4057,14 +3940,13 @@ impl Render for LauncherView {
                                         });
                                     }
                                 })
-                                .child(render_editable_text(
+                                .child(self.input_line(cx, Some((idx, f)),
                                     &f.value,
                                     &f.placeholder,
-                                    is_focused,
-                                    self.cursor_visible,
+                                    is_focused && menu_closed && self.snapshot.action_panel.is_none(),
                                     panel_text,
                                     panel_muted,
-                                    focus::stroke(&theme, theme.panel),
+                                    theme.focus_on(theme.panel),
                                     15.0,
                                 ))
                                 .into_any_element()
@@ -4288,8 +4170,9 @@ impl Render for LauncherView {
         }
 
         if let (Some(ap), Some(session)) = (&self.snapshot.action_panel, self.snapshot.session_id) {
+            let search = self.panel_search(&ap.filter_query, action_labels::placeholder(ap.theme_picker.is_some()), &theme, cx);
             root = root.child(motion::menu_open(
-                render_action_panel(ap, &theme, self.mailbox.clone(), session, self.snapshot.confirmation.is_none())
+                render_action_panel(ap, &theme, self.mailbox.clone(), session, search, self.snapshot.confirmation.is_none())
                     .on_scroll(cx.listener(Self::on_action_panel_scroll)),
                 ("actions-entrance", ap.revision),
             ));
@@ -4477,6 +4360,7 @@ fn render_action_panel(
     theme: &theme::Theme,
     mailbox: UiMailbox,
     session_id: cast_protocol::SessionId,
+    search: gpui::Div,
     foreground: bool,
 ) -> gpui::Stateful<gpui::Div> {
     if let Some(recorder) = &ap.recorder {
@@ -4617,7 +4501,7 @@ fn render_action_panel(
         ));
     }
     let assign = shortcut_recorder::assign(ap, session_id, theme, mailbox.clone());
-    col.child(floating::search_line(&ap.filter_query, action_labels::placeholder(themes), theme).id("action-search")
+    col.child(search.id("action-search")
         .search(action_labels::placeholder(themes), &ap.filter_query, foreground && ap.selected_index.is_none(), move |query, _| {
             mailbox.emit(UiIntent::ActionPanelQueryChanged { session_id, query });
         }))

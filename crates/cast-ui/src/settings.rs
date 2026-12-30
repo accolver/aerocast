@@ -170,14 +170,13 @@ impl LauncherView {
             )
             .child(self.search_field("Search settings", query, selected_index.is_none())
                 .flex_1().overflow_hidden().whitespace_nowrap().child(
-                render_editable_text(
+                self.input_line(cx, None,
                     query,
                     "Search settings…",
                     focused,
-                    self.cursor_visible,
                     rgb(t.text),
                     rgb(t.muted),
-                    focus::stroke(t, t.bg),
+                    t.focus_on(t.bg),
                     18.,
                 ),
             ));

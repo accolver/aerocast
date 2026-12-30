@@ -194,9 +194,14 @@ impl BrainHost {
         let previous = self.state.active_root_query().map(|(t, _)| t);
         // Only a single typed character in root search can trigger expansion. Programmatic
         // queries (including deep links) must never read or replace the clipboard.
-        let expand = matches!(&intent, UiIntent::EditQuery {
-            panel: false, insert: Some(text), ..
-        } if text.chars().count() == 1 && (text == " " || self.state.config().snippets.expand_trigger == "immediate"));
+        let typed = match &intent {
+            UiIntent::EditQuery { panel: false, insert: Some(text), .. } => Some(text.as_str()),
+            UiIntent::ReplaceQuery { panel_revision: None, typed: true, expected, query, .. } =>
+                query.strip_prefix(expected),
+            _ => None,
+        };
+        let expand = typed.is_some_and(|text| text.chars().count() == 1
+            && (text == " " || self.state.config().snippets.expand_trigger == "immediate"));
         let effects = self.state.handle_intent(intent, now, wall);
         if self.state.active_root_query().map(|(t, _)| t) != previous {
             if expand

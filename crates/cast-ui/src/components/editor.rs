@@ -1,0 +1,1080 @@
+//! Single source of selection, preedit and geometry for native launcher inputs.
+//! Byte offsets internally; UTF-16 only at the platform boundary.
+use super::*;
+use gpui::{EntityInputHandler, Point, ShapedLine, UTF16Selection};
+use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
+use zeroize::Zeroizing;
+
+fn byte(s: &str, units: usize) -> usize {
+    let mut n = 0;
+    for (i, c) in s.char_indices() {
+        n += c.len_utf16();
+        if n > units {
+            return i;
+        }
+    }
+    s.len()
+}
+
+fn bytes(s: &str, r: Range<usize>) -> Range<usize> {
+    byte(s, r.start)..byte(s, r.end.max(r.start))
+}
+
+fn units(s: &str, r: Range<usize>) -> Range<usize> {
+    s[..r.start].encode_utf16().count()..s[..r.end].encode_utf16().count()
+}
+
+#[derive(Default)]
+struct Buffer {
+    text: String,
+    head: usize,
+    anchor: usize,
+    marked: Option<Range<usize>>,
+    before_mark: Option<(usize, usize, Zeroizing<String>)>,
+    multiline: bool,
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        self.text.zeroize();
+    }
+}
+
+impl Buffer {
+    fn selection(&self) -> Range<usize> {
+        self.head.min(self.anchor)..self.head.max(self.anchor)
+    }
+
+    fn jump(&mut self, pos: usize, extend: bool) {
+        self.head = pos;
+        if !extend {
+            self.anchor = pos;
+        }
+    }
+
+    fn replace(&mut self, text: &str) {
+        self.insert(None, text, false, None);
+    }
+
+    fn insert(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        mark: bool,
+        selected: Option<Range<usize>>,
+    ) {
+        // Some input methods send an empty preedit after a commit. It is
+        // not a request to delete the next selection.
+        if mark && text.is_empty() && self.marked.is_none() {
+            return;
+        }
+        let target = range
+            .map(|r| bytes(&self.text, r))
+            .or_else(|| self.marked.clone())
+            .unwrap_or_else(|| self.selection());
+        let start = target.start;
+        if text.is_empty()
+            && self.marked.as_ref() == Some(&target)
+            && let Some((anchor, head, original)) = self.before_mark.take()
+        {
+            self.text.replace_range(target, &original);
+            self.anchor = anchor;
+            self.head = head;
+            self.marked = None;
+            return;
+        }
+        if mark && self.marked.as_ref() != Some(&target) {
+            self.before_mark = Some((
+                self.anchor,
+                self.head,
+                Zeroizing::new(self.text[target.clone()].to_owned()),
+            ));
+        } else if !mark {
+            self.before_mark = None;
+        }
+        let mut clean = Zeroizing::new(String::new());
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\r' if chars.peek() == Some(&'\n') => continue,
+                '\n' | '\r' | '\u{2028}' | '\u{2029}' => {
+                    clean.push(if self.multiline { '\n' } else { ' ' })
+                }
+                '\t' => clean.push(' '),
+                c if !c.is_control() => clean.push(c),
+                _ => {}
+            }
+        }
+        self.text.replace_range(target, &clean);
+        let end = start + clean.len();
+        self.marked = (mark && start != end).then_some(start..end);
+        self.jump(end, false);
+        if mark && let Some(r) = selected {
+            let r = bytes(&clean, r);
+            self.anchor = start + r.start;
+            self.head = start + r.end;
+        }
+    }
+
+    fn step(&mut self, forward: bool, word: bool, extend: bool) {
+        let r = self.selection();
+        let pos = if !extend && !r.is_empty() {
+            if forward { r.end } else { r.start }
+        } else if forward && word {
+            self.text
+                .unicode_word_indices()
+                .map(|(i, w)| i + w.len())
+                .find(|i| *i > self.head)
+                .unwrap_or(self.text.len())
+        } else if word {
+            self.text
+                .unicode_word_indices()
+                .rev()
+                .find(|(i, _)| *i < self.head)
+                .map_or(0, |(i, _)| i)
+        } else if forward {
+            self.text
+                .grapheme_indices(true)
+                .find(|(i, _)| *i > self.head)
+                .map_or(self.text.len(), |(i, _)| i)
+        } else {
+            self.text
+                .grapheme_indices(true)
+                .rev()
+                .find(|(i, _)| *i < self.head)
+                .map_or(0, |(i, _)| i)
+        };
+        self.jump(pos, extend);
+    }
+
+    fn delete(&mut self, forward: bool, word: bool) {
+        if self.selection().is_empty() {
+            self.step(forward, word, true);
+        }
+        self.replace("");
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Field {
+    Search,
+    Panel(u64),
+    Menu,
+    Form {
+        id: String,
+        password: bool,
+        multiline: bool,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Target {
+    session: cast_protocol::SessionId,
+    frame: FrameId,
+    epoch: u64,
+    field: Field,
+}
+
+fn target<'a>(s: &'a UiSnapshot, menu: Option<&'a floating::Menu>) -> Option<(Target, &'a str)> {
+    if !s.visible || s.confirmation.is_some() {
+        return None;
+    }
+    let view = s.active_view.as_ref()?;
+    if script_editor::footer(view).is_some() {
+        return None;
+    }
+    let frame = match view {
+        ViewNode::List { frame_id, .. }
+        | ViewNode::Grid { frame_id, .. }
+        | ViewNode::Form { frame_id, .. }
+        | ViewNode::Detail { frame_id, .. } => *frame_id,
+    };
+    let (field, text) = if let Some(ap) = &s.action_panel {
+        if ap.recorder.is_some() {
+            return None;
+        }
+        (Field::Panel(ap.revision), &ap.filter_query)
+    } else if let Some(menu) = menu {
+        (Field::Menu, &menu.query)
+    } else {
+        match view {
+            ViewNode::List { query, .. } | ViewNode::Grid { query, .. } => (Field::Search, query),
+            ViewNode::Form {
+                fields,
+                focused_index,
+                ..
+            } => {
+                let f = fields.get(*focused_index)?;
+                if !matches!(
+                    f.kind,
+                    FormFieldKind::Text | FormFieldKind::Password | FormFieldKind::TextArea
+                ) {
+                    return None;
+                }
+                (
+                    Field::Form {
+                        id: f.id.clone(),
+                        password: matches!(f.kind, FormFieldKind::Password),
+                        multiline: matches!(f.kind, FormFieldKind::TextArea),
+                    },
+                    &f.value,
+                )
+            }
+            _ => return None,
+        }
+    };
+    Some((
+        Target {
+            session: s.session_id?,
+            frame,
+            epoch: s.lock_epoch,
+            field,
+        },
+        text,
+    ))
+}
+
+#[derive(Default)]
+pub(super) struct Editor {
+    target: Option<Target>,
+    buffer: Buffer,
+    committed: Zeroizing<String>,
+    serial: u64,
+    last_query_edit: u64,
+    layout: Option<std::rc::Rc<Layout>>,
+    dragging: bool,
+    pub(super) results: bool,
+    scroll: Pixels,
+    focused_field: Option<(FrameId, usize)>,
+}
+
+impl Editor {
+    fn sync(&mut self, input: Option<(Target, &str)>, ack: u64) {
+        self.serial = self.serial.max(ack);
+        let Some((target, text)) = input else {
+            *self = Self {
+                serial: self.serial,
+                ..Self::default()
+            };
+            return;
+        };
+        if Some(&target) == self.target.as_ref() {
+            // Keep the high-water mark even after a matching echo. A delayed
+            // provider snapshot can arrive after the acknowledged edit.
+            if self.last_query_edit > ack {
+                return;
+            }
+            if *self.committed == text {
+                return;
+            }
+        }
+        let multiline = matches!(
+            target.field,
+            Field::Form {
+                multiline: true,
+                ..
+            }
+        );
+        *self = Self {
+            target: Some(target),
+            serial: self.serial,
+            last_query_edit: ack,
+            ..Self::default()
+        };
+        self.committed.push_str(text);
+        self.buffer.multiline = multiline;
+        self.buffer.text.push_str(text);
+        self.buffer.jump(text.len(), false);
+    }
+
+    fn password(&self) -> bool {
+        matches!(
+            self.target.as_ref().map(|t| &t.field),
+            Some(Field::Form { password: true, .. })
+        )
+    }
+}
+
+impl LauncherView {
+    pub(super) fn sync_editor(&mut self) {
+        self.mailbox.sync_form_input(&mut self.snapshot);
+        self.editor.sync(
+            target(&self.snapshot, self.app_menu.as_ref()),
+            self.snapshot.edit_ack,
+        );
+        if let Some(ViewNode::Form {
+            frame_id,
+            focused_index,
+            ..
+        }) = &self.snapshot.active_view
+            && self.editor.focused_field != Some((*frame_id, *focused_index))
+        {
+            self.form_scroll.scroll_to_item(*focused_index);
+            self.editor.focused_field = Some((*frame_id, *focused_index));
+        }
+    }
+
+    // Reject callbacks from a previous surface, including a composition
+    // delivered between a focus change and the next native paint.
+    fn current_input(&self) -> bool {
+        let state = self.mailbox.latest.lock().expect("mailbox lock");
+        !state.purged
+            && self.editor.target.is_some()
+            && target(&state.snapshot, self.app_menu.as_ref()).map(|(t, _)| t) == self.editor.target
+    }
+
+    fn edited(&mut self, typed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_cursor();
+        let editor = &mut self.editor;
+        editor.results = false;
+        if let Some((_, index)) = editor.focused_field {
+            self.form_scroll.scroll_to_item(index);
+        }
+        cx.notify();
+        let Some(Target {
+            session: session_id,
+            frame: frame_id,
+            field,
+            ..
+        }) = editor.target.clone()
+        else {
+            return;
+        };
+        let text = &editor.buffer.text;
+        if editor.buffer.marked.is_none() && *editor.committed == *text {
+            window.notify_text_selection_changed(&self.focus_handle);
+            return;
+        }
+        // Wayland may ask for the candidate rect synchronously, before
+        // repaint. Keep the last painted viewport; Row::x clamps stale indices.
+        window.notify_text_input_changed(&self.focus_handle);
+        if editor.buffer.marked.is_some() {
+            return;
+        }
+        let expected = std::mem::replace(&mut editor.committed, Zeroizing::new(text.clone()));
+        match field {
+            Field::Menu => {
+                if let Some(m) = &mut self.app_menu {
+                    m.search(text.clone());
+                }
+            }
+            Field::Form { id, .. } => self.mailbox.emit(UiIntent::FormEditField {
+                session_id,
+                frame_id,
+                field_id: id,
+                value: text.clone(),
+            }),
+            Field::Search | Field::Panel(_) => {
+                editor.serial += 1;
+                editor.last_query_edit = editor.serial;
+                self.mailbox.emit(UiIntent::ReplaceQuery {
+                    session_id,
+                    frame_id,
+                    serial: editor.serial,
+                    expected: expected.to_string(),
+                    panel_revision: if let Field::Panel(r) = field {
+                        Some(r)
+                    } else {
+                        None
+                    },
+                    query: text.clone(),
+                    typed,
+                });
+            }
+        }
+    }
+
+    pub(super) fn editor_key(
+        &mut self,
+        event: &KeyDownEvent,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.sync_editor();
+        if !self.current_input() {
+            return false;
+        }
+        let m = event.keystroke.modifiers;
+        let mac = cfg!(target_os = "macos");
+        let primary = if mac { m.platform } else { m.control };
+        let word = (m.alt || (!mac && m.control)) && event.keystroke.key.as_str() == key;
+        let line = mac && m.platform;
+        let grid = self.snapshot.action_panel.is_none()
+            && self.app_menu.is_none()
+            && matches!(self.snapshot.active_view, Some(ViewNode::Grid { .. }));
+        let e = &mut self.editor;
+        let b = &mut e.buffer;
+        if b.marked.is_some() {
+            // The input method owns navigation and candidate acceptance.
+            return true;
+        }
+        if grid && matches!(key, "down" | "up" | "pageup" | "pagedown") {
+            e.results = true;
+            cx.notify();
+            return false;
+        }
+        if matches!(key, "left" | "right")
+            && !m.shift
+            && !word
+            && !line
+            && ((grid && (e.results || b.text.is_empty()))
+                || (b.text.is_empty()
+                    && self.app_menu.is_none()
+                    && self.snapshot.action_panel.is_none()
+                    && matches!(
+                        self.snapshot.active_view,
+                        Some(ViewNode::List { settings: true, .. })
+                    )))
+        {
+            return false;
+        }
+        let shortcut = primary && !m.alt && !m.shift;
+        match key {
+            "a" if shortcut => {
+                b.anchor = 0;
+                b.head = b.text.len();
+            }
+            "c" | "x" if shortcut => {
+                if e.password() || e.buffer.selection().is_empty() {
+                    return true;
+                }
+                cx.write_to_clipboard(ClipboardItem::new_string(
+                    e.buffer.text[e.buffer.selection()].to_owned(),
+                ));
+                if key == "x" {
+                    e.buffer.replace("");
+                }
+            }
+            "v" if shortcut => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    b.replace(&text);
+                }
+            }
+            "home" | "end" | "left" | "right" if line || matches!(key, "home" | "end") => {
+                let end = matches!(key, "end" | "right");
+                let range = line_range(&b.text, b.head);
+                b.jump(if end { range.end } else { range.start }, m.shift);
+            }
+            "left" | "right" => b.step(key == "right", word, m.shift),
+            "up" | "down" if b.multiline => {
+                let r = line_range(&b.text, b.head);
+                let dest = if key == "up" {
+                    r.start.saturating_sub(1)
+                } else {
+                    (r.end + 1).min(b.text.len())
+                };
+                let next = line_range(&b.text, dest);
+                let col = b.text[r.start..b.head].graphemes(true).count();
+                let pos = b.text[next.clone()]
+                    .grapheme_indices(true)
+                    .nth(col)
+                    .map_or(next.end, |(i, _)| next.start + i);
+                b.jump(pos, m.shift);
+            }
+            "backspace" | "delete" => {
+                let forward = key == "delete";
+                if line && b.selection().is_empty() {
+                    let r = line_range(&b.text, b.head);
+                    b.jump(if forward { r.end } else { r.start }, true);
+                    b.replace("");
+                } else {
+                    b.delete(forward, word);
+                }
+            }
+            "enter" if b.multiline && !m.platform && !m.control => b.replace("\n"),
+            _ => return false,
+        }
+        cx.stop_propagation();
+        self.edited(false, window, cx);
+        true
+    }
+}
+
+fn line_range(text: &str, pos: usize) -> Range<usize> {
+    text[..pos].rfind('\n').map_or(0, |i| i + 1)
+        ..text[pos..].find('\n').map_or(text.len(), |i| pos + i)
+}
+
+impl EntityInputHandler for LauncherView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        if !self.current_input() || self.editor.password() {
+            return None;
+        }
+        let s = &self.editor.buffer.text;
+        let r = bytes(s, range);
+        *adjusted = Some(units(s, r.clone()));
+        Some(s[r].to_owned())
+    }
+    fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        self.current_input()
+            .then(|| self.editor.buffer.text.encode_utf16().count())
+    }
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let b = &self.editor.buffer;
+        self.current_input().then(|| UTF16Selection {
+            range: units(&b.text, b.selection()),
+            reversed: b.head < b.anchor,
+        })
+    }
+    fn set_selected_text_range(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.current_input() {
+            return;
+        }
+        let b = &mut self.editor.buffer;
+        let r = bytes(&b.text, range);
+        b.anchor = r.start;
+        b.head = r.end;
+        self.reset_cursor();
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        if !self.current_input() {
+            return None;
+        }
+        let b = &self.editor.buffer;
+        b.marked.clone().map(|r| units(&b.text, r))
+    }
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current_input() && self.editor.buffer.marked.take().is_some() {
+            self.editor.buffer.before_mark = None;
+            self.edited(false, window, cx);
+        }
+    }
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.current_input() {
+            return;
+        }
+        let typed = range.is_none() && self.editor.buffer.marked.is_none();
+        self.editor.buffer.insert(range, text, false, None);
+        self.edited(typed, window, cx);
+    }
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selected: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.current_input() {
+            return;
+        }
+        self.editor.buffer.insert(range, text, true, selected);
+        self.edited(false, window, cx);
+    }
+    fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current_input()
+            && let Some(text) = item.text()
+        {
+            self.editor.buffer.replace(&text);
+            self.edited(false, window, cx);
+        }
+    }
+    fn bounds_for_range(
+        &mut self,
+        range: Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        if !self.current_input() {
+            return None;
+        }
+        let layout = self.editor.layout.as_ref()?;
+        let r = bytes(&self.editor.buffer.text, range);
+        let row = layout
+            .rows
+            .iter()
+            .rev()
+            .find(|row| row.range.start <= r.start)?;
+        Some(row.bounds(r, layout.bounds))
+    }
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        if !self.current_input() {
+            return None;
+        }
+        let s = &self.editor.buffer.text;
+        let index = self.editor.layout.as_ref()?.hit(point, s);
+        Some(s[..index].encode_utf16().count())
+    }
+}
+
+struct Layout {
+    bounds: Bounds<Pixels>,
+    rows: Vec<Row>,
+}
+
+struct Row {
+    range: Range<usize>,
+    line: ShapedLine,
+    origin: Point<Pixels>,
+    height: Pixels,
+    // Byte offsets in the original string, one per password bullet.
+    mask: Option<Vec<usize>>,
+}
+
+impl Row {
+    fn x(&self, i: usize) -> Pixels {
+        let i = i.clamp(self.range.start, self.range.end);
+        let offset = self.mask.as_ref().map_or(i - self.range.start, |stops| {
+            stops.partition_point(|pos| *pos < i) * '•'.len_utf8()
+        });
+        self.origin.x + self.line.x_for_index(offset)
+    }
+    fn bounds(&self, r: Range<usize>, viewport: Bounds<Pixels>) -> Bounds<Pixels> {
+        let x = self.x(r.start).max(viewport.left()).min(viewport.right());
+        let end = self.x(r.end).min(viewport.right());
+        Bounds::new(
+            point(x, self.origin.y),
+            size((end - x).max(px(1.)), self.height),
+        )
+    }
+}
+
+impl Layout {
+    fn hit(&self, p: Point<Pixels>, text: &str) -> usize {
+        let Some(row) = self
+            .rows
+            .iter()
+            .rev()
+            .find(|row| p.y >= row.origin.y)
+            .or(self.rows.first())
+        else {
+            return 0;
+        };
+        let offset = row.line.closest_index_for_x(p.x - row.origin.x);
+        let i = if let Some(stops) = &row.mask {
+            stops
+                .get(offset / '•'.len_utf8())
+                .copied()
+                .unwrap_or(row.range.end)
+        } else {
+            (row.range.start + offset).min(row.range.end)
+        };
+        text.grapheme_indices(true)
+            .find(|(j, _)| *j >= i)
+            .map_or(text.len(), |(j, _)| j)
+    }
+}
+
+fn scroll_x(width: Pixels, caret: Pixels, content: Pixels, previous: Pixels) -> Pixels {
+    let visible = (width - px(3.)).max(px(0.));
+    previous
+        .min(caret)
+        .min((content - visible).max(px(0.)))
+        .max(caret - visible)
+}
+
+/// Email addresses wrap as whole comma-delimited tokens. A single oversized
+/// token still scrolls horizontally, just like a long URL.
+fn ranges(
+    text: &str,
+    addresses: bool,
+    width: Pixels,
+    measure: impl Fn(&str) -> Pixels,
+) -> Vec<Range<usize>> {
+    let mut rows = Vec::new();
+    let mut start = 0;
+    for line in text.split('\n') {
+        let end = start + line.len();
+        if addresses {
+            let mut next = start;
+            for token in line.split_inclusive(',') {
+                if next > start && measure(&text[start..next + token.len()]) > width {
+                    rows.push(start..next);
+                    start = next;
+                }
+                next += token.len();
+            }
+        }
+        rows.push(start..end);
+        start = end + 1;
+    }
+    rows
+}
+
+impl LauncherView {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn input_line(
+        &self,
+        cx: &mut Context<Self>,
+        field: Option<(usize, &cast_protocol::FormField)>,
+        value: &str,
+        placeholder: &str,
+        focused: bool,
+        fg: gpui::Rgba,
+        muted: gpui::Rgba,
+        accent: u32,
+        height: f32,
+    ) -> gpui::Div {
+        let password = field.is_some_and(|(_, f)| matches!(f.kind, FormFieldKind::Password));
+        let addresses = field.is_some_and(|(_, f)| f.id == "attendees");
+        let multiline = field.is_some_and(|(_, f)| matches!(f.kind, FormFieldKind::TextArea));
+        let active = focused
+            && self.editor.target.is_some()
+            && (field.is_none()
+                || matches!(
+                    self.editor.target.as_ref().map(|t| &t.field),
+                    Some(Field::Form { .. })
+                ));
+        let b = &self.editor.buffer;
+        let s = if active { b.text.as_str() } else { value };
+        let length = s.len();
+        let mask = password.then(|| s.grapheme_indices(true).map(|(i, _)| i).collect::<Vec<_>>());
+        let empty = s.is_empty();
+        let display = if empty {
+            placeholder.to_owned()
+        } else if let Some(stops) = &mask {
+            "•".repeat(stops.len())
+        } else {
+            s.to_owned()
+        };
+        let index = field.map(|(i, _)| i);
+        let head = if active { b.head } else { 0 };
+        let selected = b.selection();
+        let marked = b.marked.clone();
+        let cursor = active && self.cursor_visible && !self.editor.results;
+        let previous = self.editor.scroll;
+        let view = cx.entity();
+        let layout = std::rc::Rc::new(std::cell::RefCell::new(None::<std::rc::Rc<Layout>>));
+        let cached = layout.clone();
+        let line_height = height + 4.;
+        let rows = if multiline || (addresses && s.contains(',')) {
+            2
+        } else {
+            1
+        };
+        let canvas = gpui::canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                let style = window.text_style();
+                let font_size = style.font_size.to_pixels(window.rem_size());
+                let shape = |text: &str| {
+                    let run = gpui::TextRun {
+                        len: text.len(),
+                        font: style.font(),
+                        color: if empty { muted } else { fg }.into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    window
+                        .text_system()
+                        .shape_line(text.to_owned().into(), font_size, &[run], None)
+                };
+                let width = bounds.size.width;
+                let spans = ranges(&display, addresses, width, |t| shape(t).width);
+                let current = spans.partition_point(|r| r.start <= head).saturating_sub(1);
+                let first = (current + 1).saturating_sub(rows);
+                let mut scroll = px(0.);
+                let mut visible = Vec::new();
+                for (i, span) in spans.into_iter().enumerate().skip(first).take(rows) {
+                    let line = shape(&display[span.clone()]);
+                    let range = if empty {
+                        0..0
+                    } else if mask.is_some() {
+                        0..length
+                    } else {
+                        span
+                    };
+                    let mut row = Row {
+                        line,
+                        range,
+                        mask: mask.clone(),
+                        height: px(line_height),
+                        origin: point(
+                            bounds.left(),
+                            bounds.top() + px(line_height * (i - first) as f32),
+                        ),
+                    };
+                    if i == current && active {
+                        scroll =
+                            scroll_x(width, row.x(head) - bounds.left(), row.line.width, previous);
+                        row.origin.x -= scroll;
+                    }
+                    visible.push(row);
+                }
+                let layout = std::rc::Rc::new(Layout {
+                    bounds,
+                    rows: visible,
+                });
+                *cached.borrow_mut() = Some(layout.clone());
+                if active {
+                    let handle = view.read(cx).focus_handle.clone();
+                    window.handle_input(
+                        &handle,
+                        gpui::ElementInputHandler::new(bounds, view.clone()),
+                        cx,
+                    );
+                    view.update(cx, |v, _| {
+                        v.editor.layout = Some(layout.clone());
+                        v.editor.scroll = scroll;
+                    });
+                }
+                window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                    for (i, row) in layout.rows.iter().enumerate() {
+                        let overlaps =
+                            |r: &Range<usize>| r.start < row.range.end && r.end > row.range.start;
+                        if active && !selected.is_empty() && overlaps(&selected) {
+                            window.paint_quad(gpui::fill(
+                                row.bounds(selected.clone(), bounds),
+                                rgba((accent << 8) | 0x55),
+                            ));
+                        }
+                        let _ = row.line.paint(
+                            row.origin,
+                            row.height,
+                            gpui::TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                        if active
+                            && let Some(r) = &marked
+                            && overlaps(r)
+                        {
+                            let mut rect = row.bounds(r.clone(), bounds);
+                            rect.origin.y += rect.size.height - px(2.);
+                            rect.size.height = px(1.);
+                            window.paint_quad(gpui::fill(rect, rgb(accent)));
+                        }
+                        if cursor && i + first == current {
+                            window.paint_quad(gpui::fill(
+                                Bounds::new(
+                                    point(row.x(head), row.origin.y + px(2.)),
+                                    size(px(1.5), px(height)),
+                                ),
+                                rgb(accent),
+                            ));
+                        }
+                    }
+                });
+            },
+        )
+        .w_full()
+        .h(px(line_height * rows as f32));
+        div()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .cursor_text()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |v, ev: &gpui::MouseDownEvent, w, cx| {
+                    if let Some(index) = index
+                        && let (Some(session_id), Some(frame_id)) =
+                            (v.snapshot.session_id, v.active_frame_id())
+                    {
+                        v.mailbox.emit(UiIntent::FormFocusField {
+                            session_id,
+                            frame_id,
+                            index,
+                        });
+                        cx.stop_propagation();
+                    }
+                    v.sync_editor();
+                    if !v.current_input() {
+                        return;
+                    }
+                    let e = &mut v.editor;
+                    let b = &mut e.buffer;
+                    if let Some(layout) = layout.borrow().as_ref() {
+                        let pos = layout.hit(ev.position, &b.text);
+                        b.jump(pos, ev.modifiers.shift);
+                        if ev.click_count >= 3 {
+                            b.anchor = 0;
+                            b.head = b.text.len();
+                        } else if ev.click_count == 2
+                            && let Some((i, word)) = b
+                                .text
+                                .unicode_word_indices()
+                                .find(|(i, s)| *i <= pos && pos <= *i + s.len())
+                        {
+                            b.anchor = i;
+                            b.head = i + word.len();
+                        }
+                        e.layout = Some(layout.clone());
+                        e.dragging = true;
+                        e.results = false;
+                        v.reset_cursor();
+                        w.notify_text_selection_changed(&v.focus_handle);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|v, ev: &gpui::MouseMoveEvent, w, cx| {
+                if v.editor.dragging
+                    && ev.dragging()
+                    && let Some(layout) = &v.editor.layout
+                {
+                    let b = &mut v.editor.buffer;
+                    b.jump(layout.hit(ev.position, &b.text), true);
+                    w.notify_text_selection_changed(&v.focus_handle);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|v, _, _, _| v.editor.dragging = false),
+            )
+            .on_mouse_up_out(
+                gpui::MouseButton::Left,
+                cx.listener(|v, _, _, _| v.editor.dragging = false),
+            )
+            .child(canvas)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn correction_and_reverse_selection_before_echo() {
+        let mut b = Buffer::default();
+        b.replace("ab");
+        b.step(false, false, false);
+        b.replace("x");
+        assert_eq!(b.text, "axb");
+        b.step(false, false, true);
+        b.step(false, false, true);
+        b.replace("文");
+        assert_eq!(b.text, "文b");
+    }
+
+    #[test]
+    fn forward_and_backward_delete_whole_graphemes() {
+        let mut b = Buffer::default();
+        b.replace("e\u{301}👩🏽‍💻!");
+        b.step(false, false, false);
+        b.delete(false, false);
+        assert_eq!(b.text, "e\u{301}!");
+        b.delete(true, false);
+        assert_eq!(b.text, "e\u{301}");
+    }
+
+    #[test]
+    fn word_motion_and_paste_preserve_suffix() {
+        let mut b = Buffer::default();
+        b.replace("one two");
+        b.step(false, true, false);
+        b.replace("a\nb ");
+        assert_eq!(b.text, "one a b two");
+    }
+
+    #[test]
+    fn word_delete_removes_trailing_punctuation_then_word() {
+        let mut b = Buffer::default();
+        b.replace("hello world   ");
+        b.delete(false, true);
+        assert_eq!(b.text, "hello ");
+        b.delete(false, true);
+        assert_eq!(b.text, "");
+    }
+
+    #[test]
+    fn cancelled_composition_restores_selected_text_and_direction() {
+        let mut b = Buffer::default();
+        b.replace("a😀b");
+        b.jump(5, false);
+        b.jump(1, true);
+        b.insert(None, "か", true, None);
+        b.insert(None, "かな", true, None);
+        b.insert(Some(1..3), "", false, None);
+        assert_eq!(b.text, "a😀b");
+        assert_eq!((b.anchor, b.head), (5, 1));
+    }
+
+    #[test]
+    fn ime_replaces_marked_utf16_range_and_commits_once() {
+        let mut b = Buffer::default();
+        b.replace("😀ab");
+        b.insert(Some(2..3), "に", true, Some(0..1));
+        assert_eq!(b.text, "😀にb");
+        assert_eq!(units(&b.text, b.selection()), 2..3);
+        b.insert(None, "日本", true, Some(2..2));
+        assert_eq!(b.text, "😀日本b");
+        b.replace("日");
+        assert_eq!(b.text, "😀日b");
+        assert_eq!(b.marked, None);
+        assert_eq!(bytes(&b.text, 1..usize::MAX), 0..b.text.len());
+    }
+
+    #[test]
+    fn coalesced_snapshots_do_not_clobber_input_or_pin_rejected_text() {
+        let mut e = Editor::default();
+        let t = Target {
+            session: cast_protocol::SessionId(1),
+            frame: FrameId(2),
+            epoch: 1,
+            field: Field::Search,
+        };
+        e.sync(Some((t.clone(), "ab")), 0);
+        e.buffer.step(false, false, false);
+        e.buffer.replace("x");
+        e.last_query_edit = 2;
+        e.committed = Zeroizing::new("axb".into());
+        e.sync(Some((t.clone(), "a")), 1);
+        assert_eq!(e.buffer.text, "axb");
+        e.sync(Some((t.clone(), "axb")), 2);
+        assert_eq!(e.buffer.head, 2);
+        e.sync(Some((t.clone(), "stale")), 1);
+        assert_eq!(e.buffer.text, "axb");
+        e.last_query_edit = 3;
+        e.sync(Some((t.clone(), "authoritative")), 3);
+        assert_eq!(e.buffer.text, "authoritative");
+        e.buffer.insert(None, "か", true, None);
+        e.sync(Some((Target { epoch: 2, ..t }, "")), 3);
+        assert!(e.buffer.marked.is_none() && e.buffer.text.is_empty());
+    }
+
+    #[test]
+    fn bounded_long_url_and_addresses_follow_caret() {
+        for pos in [0., 10., 198., 5000.] {
+            let x = px(pos) - scroll_x(px(200.), px(pos), px(5000.), px(0.));
+            assert!(x >= px(0.) && x <= px(197.));
+        }
+        assert_eq!(
+            scroll_x(px(200.), px(4900.), px(5000.), px(4803.)),
+            px(4803.)
+        );
+        assert_eq!(scroll_x(px(200.), px(0.), px(5000.), px(4803.)), px(0.));
+        let text = "a@example.com, other@example.com";
+        let rows = ranges(text, true, px(20.), |s| px(s.len() as f32));
+        assert_eq!(rows, [0..14, 14..text.len()]);
+        assert_eq!(
+            ranges("abc\n\n文", false, px(50.), |_| px(0.)),
+            [0..3, 4..4, 5..8]
+        );
+    }
+}

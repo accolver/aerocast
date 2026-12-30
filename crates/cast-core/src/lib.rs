@@ -343,6 +343,7 @@ pub struct LauncherState {
     next_frame_id: u64,
     next_view_gen: u64,
     next_query_gen: u64,
+    edit_ack: u64,
     next_confirm_gen: u64,
     last_wall_now: SimWallTime,
 }
@@ -420,6 +421,7 @@ impl LauncherState {
             next_frame_id: 1,
             next_view_gen: 1,
             next_query_gen: 1,
+            edit_ack: 0,
             next_confirm_gen: 1,
             last_wall_now: SimWallTime(0),
         }
@@ -1866,6 +1868,44 @@ impl LauncherState {
                     now,
                     wall_now,
                 );
+            }
+            UiIntent::ReplaceQuery { session_id, frame_id, panel_revision, serial, expected, query, typed } => {
+                let OverlayState::Visible {
+                    session_id: active, stack, action_panel, confirmation: None, ..
+                } = &self.overlay else { return effects };
+                if session_id != *active || serial <= self.edit_ack {
+                    return effects;
+                }
+                // Acknowledge even a rejected replacement so the next snapshot
+                // can retire optimistic input rather than pinning stale text.
+                self.edit_ack = serial;
+                let Some(frame) = stack.last() else { return effects };
+                if frame_id != frame.frame_id {
+                    // Preserve type-ahead across opening a search command, but
+                    // never transfer a selection/replacement to another frame.
+                    if typed && frame.search.is_some() && action_panel.is_none()
+                        && stack.first().is_some_and(|f| f.frame_id == frame_id)
+                        && let Some(insert) = query.strip_prefix(&expected)
+                    {
+                        return self.handle_intent(UiIntent::EditQuery {
+                            session_id, frame_id, panel: false, insert: Some(insert.into()),
+                        }, now, wall_now);
+                    }
+                    return effects;
+                }
+                let change = match (action_panel, panel_revision) {
+                    (Some(ap), Some(revision)) if ap.revision == revision && ap.filter_query == expected =>
+                        UiIntent::ActionPanelQueryChanged { session_id, query },
+                    (None, None) => {
+                        let (FrameKind::RootSearch { query: current, .. }
+                            | FrameKind::List { query: current, .. }
+                            | FrameKind::Grid { query: current, .. }) = &frame.kind else { return effects };
+                        if *current != expected { return effects; }
+                        UiIntent::QueryChanged { session_id, frame_id, query }
+                    }
+                    _ => return effects,
+                };
+                return self.handle_intent(change, now, wall_now);
             }
             UiIntent::EditQuery { session_id, frame_id, panel, insert } => {
                 let OverlayState::Visible {
@@ -3668,6 +3708,7 @@ impl LauncherState {
     pub fn snapshot(&self) -> UiSnapshot {
         match &self.overlay {
             OverlayState::Hidden { .. } => UiSnapshot {
+                edit_ack: self.edit_ack,
                 lock_epoch: self.lock_epoch,
                 visible: false,
                 session_id: None,
@@ -3875,6 +3916,7 @@ impl LauncherState {
                 });
 
                 UiSnapshot {
+                    edit_ack: self.edit_ack,
                     lock_epoch: self.lock_epoch,
                     visible: true,
                     session_id: Some(*session_id),
