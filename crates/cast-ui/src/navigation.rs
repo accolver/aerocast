@@ -81,8 +81,16 @@ pub(super) fn resolve_for_platform(
     }
 }
 
-pub(super) fn panel_rows(size: f32) -> usize {
-    if size > 17. { 6 } else { 8 }
+pub(super) fn panel_rows(size: f32, height: f32) -> usize {
+    // Allow two section headings, filter, shortcut assignment and outer insets.
+    let available = height - crate::footer::HEIGHT - 92. - 2.8 * size;
+    (available / (14. + 1.4 * size)).floor().clamp(1., 8.) as usize
+}
+
+#[test]
+fn compact_picker_keeps_section_title_above_its_rows() {
+    // Native small profile: 34 px options, two section titles, filter and assignment.
+    assert!(panel_rows(14.4, 423.) * 34 + 40 + 92 + 50 <= 423);
 }
 
 // Single-step list movement wraps in core. Pages stop at the first/last

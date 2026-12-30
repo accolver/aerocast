@@ -10,8 +10,8 @@
 //!   and falls back seamlessly to borderless `xdg_toplevel` (`WindowKind::Normal` + client decorations)
 //!   on compositors without `zwlr_layer_shell_v1` (Bazzite GNOME Mutter) or on X11.
 
-#[path = "components/accessibility.rs"]
-mod accessibility;
+mod components;
+use components::{accessibility, adaptive_grid, editor, focus, footer};
 use accessibility::Accessible;
 use cast_protocol::{
     ActionPanelModel, BrainToUi, ConfirmFocus, ConfirmationDialogModel, FormFieldKind, FrameId,
@@ -28,24 +28,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 mod clipboard_preview;
-#[path = "components/editor.rs"]
-mod editor;
 mod brand_icons;
 mod calculator;
 mod shortcut_recorder;
 mod action_labels;
 mod form_pickers;
-#[path = "components/adaptive_grid.rs"]
-mod adaptive_grid;
 mod results;
 mod settings;
 mod desktop_widgets;
 pub use desktop_widgets::{DesktopAction, DesktopPanel};
 mod floating;
-#[path = "components/focus.rs"]
-mod focus;
-#[path = "components/footer.rs"]
-mod footer;
 mod icons;
 mod vector_icons;
 #[cfg(target_os = "macos")]
@@ -1480,7 +1472,7 @@ impl LauncherView {
                             key,
                             ap.selected_index,
                             ap.actions.len(),
-                            navigation::panel_rows(size),
+                            navigation::panel_rows(size, _window.viewport_size().height.into()),
                         ),
                     });
                 }
@@ -4178,7 +4170,7 @@ impl Render for LauncherView {
         if let (Some(ap), Some(session)) = (&self.snapshot.action_panel, self.snapshot.session_id) {
             let search = self.panel_search(&ap.filter_query, action_labels::placeholder(ap.theme_picker.is_some()), &theme, cx);
             root = root.child(motion::menu_open(
-                render_action_panel(ap, &theme, self.mailbox.clone(), session, search, self.snapshot.confirmation.is_none(), self.search_requested, self.editor.selection(&ap.filter_query))
+                render_action_panel(self, ap, &theme, session, search, viewport.height.into())
                     .on_scroll(cx.listener(Self::on_action_panel_scroll)),
                 "actions-entrance",
             ));
@@ -4362,15 +4354,17 @@ fn render_accessories(item: &ListItem, muted: gpui::Rgba, theme: &theme::Theme) 
 }
 
 fn render_action_panel(
+    view: &LauncherView,
     ap: &ActionPanelModel,
     theme: &theme::Theme,
-    mailbox: UiMailbox,
     session_id: cast_protocol::SessionId,
     search: gpui::Div,
-    foreground: bool,
-    search_requested: bool,
-    selection: (usize, usize),
+    height: f32,
 ) -> gpui::Stateful<gpui::Div> {
+    let mailbox = view.mailbox.clone();
+    let foreground = view.snapshot.confirmation.is_none();
+    let search_requested = view.search_requested;
+    let selection = view.editor.selection(&ap.filter_query);
     if let Some(recorder) = &ap.recorder {
         return shortcut_recorder::render(recorder, ap.revision, session_id, theme, mailbox)
             .id("shortcut-dialog")
@@ -4422,8 +4416,8 @@ fn render_action_panel(
     }
 
     // Keep selection visible even for large, filtered system pickers.
-    let start = ap.selected_index.unwrap_or(0).saturating_sub(4);
-    let visible = navigation::panel_rows(theme.size);
+    let visible = navigation::panel_rows(theme.size, height);
+    let start = ap.selected_index.unwrap_or(0).saturating_sub(visible / 2);
     for (i, act) in ap.actions.iter().enumerate().skip(start).take(visible) {
         if let Some(section) = &act.section
             && (i == start || ap.actions[i - 1].section != act.section)

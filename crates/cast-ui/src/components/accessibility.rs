@@ -1,12 +1,12 @@
 //! Semantics for the launcher's single-focus composite. GPUI allows only one
 //! active descendant per frame; popovers take precedence over the underlying list.
-use super::*;
+use crate::*;
 use gpui::{
     AccessibleAction as Action, Role, Toggled,
     accesskit::{ActionData, Live, Node, NodeId, TextPosition, TextSelection},
 };
 
-pub(super) trait Accessible: StatefulInteractiveElement + Sized {
+pub(crate) trait Accessible: StatefulInteractiveElement + Sized {
     fn at_focus(self, active: bool) -> Self {
         if active {
             self.aria_active_descendant()
@@ -164,7 +164,7 @@ fn result_dispatch(
     }
 }
 
-pub(super) fn result(
+pub(crate) fn result(
     item: &ListItem,
     index: usize,
     selected: bool,
@@ -221,14 +221,14 @@ fn configure_live(node: &mut Node) {
 }
 
 impl LauncherView {
-    pub(super) fn results_foreground(&self) -> bool {
+    pub(crate) fn results_foreground(&self) -> bool {
         self.app_menu.is_none()
             && !self.filter_menu_open
             && self.snapshot.action_panel.is_none()
             && self.snapshot.confirmation.is_none()
     }
 
-    pub(super) fn search_field(
+    pub(crate) fn search_field(
         &self,
         name: &str,
         query: &str,
@@ -264,7 +264,7 @@ impl LauncherView {
 const QUIET: Duration = Duration::from_millis(350);
 
 #[derive(Default)]
-pub(super) struct Results {
+pub(crate) struct Results {
     pending: Option<((u64, usize), Instant)>,
 }
 
@@ -281,7 +281,7 @@ impl Results {
         })
     }
 
-    pub(super) fn status(&mut self, view: Option<&ViewNode>) -> impl IntoElement + use<> {
+    pub(crate) fn status(&mut self, view: Option<&ViewNode>) -> impl IntoElement + use<> {
         let next = match view {
             Some(
                 ViewNode::List {

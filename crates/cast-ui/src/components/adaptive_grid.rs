@@ -1,8 +1,8 @@
-use super::vector_icons::{GRID_METRICS, IconMetrics, LIST_METRICS};
+use crate::vector_icons::{GRID_METRICS, IconMetrics, LIST_METRICS};
 use cast_protocol::{IconSpec, ListItem, ListSection};
 use gpui::{Div, Rgba, SharedString, div, prelude::*, px};
 
-pub(super) struct Labels<'a> {
+pub(crate) struct Labels<'a> {
     pub title: &'a str,
     pub subtitle: Option<&'a str>,
     pub detail: Option<&'a str>,
@@ -34,10 +34,10 @@ impl<'a> Labels<'a> {
     }
 }
 
-pub(super) const PADDING: f32 = 8.;
+pub(crate) const PADDING: f32 = 8.;
 const GAP: f32 = 4.;
 
-pub(super) fn movement(key: &str, cols: i32) -> Option<i32> {
+pub(crate) fn movement(key: &str, cols: i32) -> Option<i32> {
     Some(match key {
         "right" => 1,
         "left" => -1,
@@ -49,12 +49,12 @@ pub(super) fn movement(key: &str, cols: i32) -> Option<i32> {
     })
 }
 
-pub(super) fn selected_detail(sections: &[ListSection], index: Option<usize>) -> Option<String> {
-    let labels = Labels::new(super::results::item_at(sections, index?)?);
+pub(crate) fn selected_detail(sections: &[ListSection], index: Option<usize>) -> Option<String> {
+    let labels = Labels::new(crate::results::item_at(sections, index?)?);
     Some(format!("{} · {}", labels.subtitle?, labels.detail?))
 }
 
-pub(super) struct Row {
+pub(crate) struct Row {
     pub height: f32,
     pub heading: f32,
     pub tile: f32,
@@ -64,7 +64,7 @@ pub(super) struct Row {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Metrics {
+pub(crate) struct Metrics {
     pub font: f32,
     pub line: f32,
     pub tile: f32,

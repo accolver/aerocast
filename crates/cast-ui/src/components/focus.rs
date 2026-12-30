@@ -1,9 +1,9 @@
-use super::theme::{Theme, readable};
+use crate::theme::{Theme, readable};
 use gpui::{Div, div, prelude::*, px, rgb};
 
 /// The opaque 1 px surround keeps the 2 px stroke legible over glass,
 /// wallpaper and animated hover fills without making the whole row opaque.
-pub(super) fn stroke(theme: &Theme, surface: u32) -> Div {
+pub(crate) fn stroke(theme: &Theme, surface: u32) -> Div {
     div()
         .w(px(4.))
         .flex_shrink_0()
@@ -12,7 +12,7 @@ pub(super) fn stroke(theme: &Theme, surface: u32) -> Div {
         .bg(rgb(theme.focus_on(surface)))
 }
 
-pub(super) fn mark(theme: &Theme, surface: u32) -> Div {
+pub(crate) fn mark(theme: &Theme, surface: u32) -> Div {
     stroke(theme, surface)
         .absolute()
         .left(px(3.))
@@ -37,7 +37,7 @@ fn choice_style(theme: &Theme, selected: bool, today: bool) -> Choice {
 }
 
 /// Inset the outline so toggling a chip cannot reflow the surrounding choices.
-pub(super) fn choice(theme: &Theme, selected: bool, today: bool, radius: f32) -> Div {
+pub(crate) fn choice(theme: &Theme, selected: bool, today: bool, radius: f32) -> Div {
     let style = choice_style(theme, selected, today);
     div()
         .rounded(px(radius))

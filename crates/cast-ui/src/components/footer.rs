@@ -2,9 +2,9 @@ use cast_protocol::UiSnapshot;
 use gpui::{Div, Pixels, ScrollHandle, div, prelude::*, px};
 use std::{cell::Cell, rc::Rc};
 
-pub(super) const CONTROL: f32 = 36.;
-pub(super) const INSET: f32 = 7.;
-pub(super) const HEIGHT: f32 = CONTROL + 2. * INSET;
+pub(crate) const CONTROL: f32 = 36.;
+pub(crate) const INSET: f32 = 7.;
+pub(crate) const HEIGHT: f32 = CONTROL + 2. * INSET;
 
 fn visible(snapshot: &UiSnapshot) -> bool {
     snapshot.session_id.is_some() && snapshot.active_view.is_some()
@@ -12,11 +12,11 @@ fn visible(snapshot: &UiSnapshot) -> bool {
 
 // Reserve space in normal flow. The absolute controls and modal dismissal
 // layer still use the full window; scroll handles see only the content box.
-pub(super) fn root(snapshot: &UiSnapshot) -> Div {
+pub(crate) fn root(snapshot: &UiSnapshot) -> Div {
     div().when(visible(snapshot), |d| d.pb(px(HEIGHT)))
 }
 
-pub(super) fn compact_height(snapshot: &UiSnapshot, size: f32, rows: usize, row_height: f32) -> f32 {
+pub(crate) fn compact_height(snapshot: &UiSnapshot, size: f32, rows: usize, row_height: f32) -> f32 {
     let search = 2. * size + 2. * 14. + 1.;
     let results = if rows == 0 {
         0.
@@ -47,7 +47,7 @@ impl FieldLayout {
 }
 
 #[derive(Default)]
-pub(super) struct FieldFollower(Rc<Cell<Option<FieldLayout>>>);
+pub(crate) struct FieldFollower(Rc<Cell<Option<FieldLayout>>>);
 
 impl FieldFollower {
     pub fn reset(&self) {

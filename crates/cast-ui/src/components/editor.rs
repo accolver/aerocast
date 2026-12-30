@@ -1,6 +1,6 @@
 //! Single source of selection, preedit and geometry for native launcher inputs.
 //! Byte offsets internally; UTF-16 only at the platform boundary.
-use super::*;
+use crate::*;
 use gpui::{EntityInputHandler, Point, ShapedLine, UTF16Selection};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
@@ -279,7 +279,7 @@ fn target<'a>(s: &'a UiSnapshot, menu: Option<&'a floating::Menu>) -> Option<(Ta
 }
 
 #[derive(Default)]
-pub(super) struct Editor {
+pub(crate) struct Editor {
     target: Option<Target>,
     buffer: Buffer,
     committed: Zeroizing<String>,
@@ -287,7 +287,7 @@ pub(super) struct Editor {
     last_query_edit: u64,
     layout: Option<std::rc::Rc<Layout>>,
     dragging: bool,
-    pub(super) results: bool,
+    pub(crate) results: bool,
     scroll: Pixels,
     focused_field: Option<(FrameId, usize)>,
     suspended: Option<Suspended>,
@@ -422,7 +422,7 @@ impl Editor {
 impl LauncherView {
     /// Register once on the launcher, including while focus is on a picker.
     /// The next Tab can move into an input before GPUI repaints the field.
-    pub(super) fn input_surface(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(crate) fn input_surface(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let view = cx.entity();
         gpui::canvas(
             |_, _, _| (),
@@ -436,7 +436,7 @@ impl LauncherView {
         .size_full()
     }
 
-    pub(super) fn prepare_dispatch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn prepare_dispatch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((snapshot, seq, epoch)) =
             self.editor
                 .prepare_input(&self.mailbox, &self.snapshot, self.app_menu.as_ref())
@@ -446,7 +446,7 @@ impl LauncherView {
         }
     }
 
-    pub(super) fn sync_editor(&mut self) {
+    pub(crate) fn sync_editor(&mut self) {
         self.mailbox.sync_form_input(&mut self.snapshot);
         self.editor.sync(
             target(&self.snapshot, self.app_menu.as_ref()),
@@ -534,7 +534,7 @@ impl LauncherView {
         }
     }
 
-    pub(super) fn editor_key(
+    pub(crate) fn editor_key(
         &mut self,
         event: &KeyDownEvent,
         key: &str,
@@ -1004,7 +1004,7 @@ impl gpui::Element for WrappedHeight {
 
 impl LauncherView {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn input_line(
+    pub(crate) fn input_line(
         &self,
         cx: &mut Context<Self>,
         field: Option<(usize, &cast_protocol::FormField)>,
