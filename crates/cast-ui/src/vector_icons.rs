@@ -31,8 +31,9 @@ const LIST_METRICS: IconMetrics = IconMetrics {
     badge_text_size: 10.0,
 };
 
+pub(super) const GRID_ICON_SIZE: f32 = 36.;
 const GRID_METRICS: IconMetrics = IconMetrics {
-    box_size: 36.0,
+    box_size: GRID_ICON_SIZE,
     glyph_size: 20.0,
     radius: 8.0,
     emoji_size: 26.0,

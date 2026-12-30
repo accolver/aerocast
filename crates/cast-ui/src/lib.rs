@@ -29,6 +29,8 @@ mod brand_icons;
 mod calculator;
 mod shortcut_recorder;
 mod form_pickers;
+#[path = "components/adaptive_grid.rs"]
+mod adaptive_grid;
 mod results;
 mod settings;
 mod desktop_widgets;
@@ -2794,7 +2796,61 @@ impl Render for LauncherView {
                             }),
                     );
                 } else if layout.rows != 0 {
-                    let tile_h = if cols <= 4 { 96.0 } else { 84.0 };
+                    use adaptive_grid::{Labels, Metrics, GAP, PADDING};
+                    let lines = sections
+                        .iter()
+                        .flat_map(|s| &s.items)
+                        .map(|item| {
+                            1 + usize::from(item.subtitle.is_some())
+                                + usize::from(!item.accessories.is_empty())
+                        })
+                        .max()
+                        .unwrap_or(1);
+                    let metrics = Metrics::new(cols, theme.size, lines);
+                    // A single section's heading belongs above the virtual list:
+                    // uniform_list would repeat its height in every row.
+                    let mut populated = sections.iter().filter(|s| !s.items.is_empty());
+                    let first = populated.next();
+                    let multiple = populated.next().is_some();
+                    let heading = first.filter(|_| !multiple).and_then(|s| s.title.clone());
+                    let detail = selected_index
+                        .and_then(|i| results::item_at(sections, i))
+                        .and_then(|item| {
+                            let labels = Labels::new(item);
+                            Some(format!("{} · {}", labels.subtitle?, labels.detail?))
+                        });
+                    if heading.is_some() || detail.is_some() {
+                        grid_body = grid_body.child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(12.))
+                                .text_size(px(metrics.font))
+                                .line_height(px(metrics.line))
+                                .when_some(heading, |d, title| {
+                                    d.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(text_muted)
+                                            .child(SharedString::from(title)),
+                                    )
+                                })
+                                .when_some(detail, |d, value| {
+                                    d.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(text_primary)
+                                            .child(SharedString::from(value)),
+                                    )
+                                }),
+                        );
+                    }
+                    let row_h = metrics.tile + 10. + if multiple && layout.titled {
+                        metrics.line + GAP - PADDING
+                    } else { 0. };
                     let theme = theme.clone();
                     let rows = gpui::uniform_list(
                         "grid-results",
@@ -2816,6 +2872,8 @@ impl Render for LauncherView {
                                     break;
                                 };
                                 let sec = &sections[row.section];
+                                let header = multiple && row.header;
+                                let tile_h = row_h - 10. - if header { metrics.line + GAP } else { 0. };
                                 let Some(chunk) = sec
                                     .items
                                     .get(row.start..(row.start + cols).min(sec.items.len()))
@@ -2825,6 +2883,7 @@ impl Render for LauncherView {
                                 let mut row_div = div().w_full().flex().gap(px(8.0));
                                 for (offset, item) in chunk.iter().enumerate() {
                                     let idx = row.absolute + offset;
+                                    let labels = Labels::new(item);
                                     let selected = *selected_index == Some(idx);
                                     let tile_bg = if selected {
                                         theme.selection
@@ -2859,7 +2918,8 @@ impl Render for LauncherView {
                                             .flex_1()
                                             .min_w_0()
                                             .h(px(tile_h))
-                                            .p(px(8.0))
+                                            .px(px(PADDING))
+                                            .py(px(if header { PADDING / 2. } else { PADDING }))
                                             .rounded(px(10.0))
                                             .bg(rgb(tile_bg))
                                             .when(selected, |d| d.border_2())
@@ -2869,7 +2929,7 @@ impl Render for LauncherView {
                                             .flex_col()
                                             .items_center()
                                             .justify_center()
-                                            .gap(px(4.0))
+                                            .gap(px(GAP))
                                             .cursor_pointer()
                                             .on_mouse_down(
                                                 gpui::MouseButton::Left,
@@ -2899,53 +2959,29 @@ impl Render for LauncherView {
                                                 },
                                             )
                                             .child(visual)
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .overflow_hidden()
-                                                    .flex()
-                                                    .justify_center()
-                                                    .child(
-                                                        div()
-                                                            .truncate()
-                                                            .text_xs()
-                                                            .text_color(tile_text)
-                                                            .child(SharedString::from(
-                                                                item.title.clone(),
-                                                            )),
-                                                    ),
-                                            )
+                                            .child(metrics.label(labels.title, tile_text))
                                             .when(!item.accessories.is_empty(), |d| {
-                                                d.child(render_accessories(
-                                                    item, tile_muted, &theme,
-                                                ))
-                                            })
-                                            .when_some(item.subtitle.clone(), |d, sub| {
                                                 d.child(
-                                                    div()
-                                                        .w_full()
-                                                        .overflow_hidden()
-                                                        .flex()
-                                                        .justify_center()
-                                                        .child(
-                                                            div()
-                                                                .truncate()
-                                                                .text_size(px(10.0))
-                                                                .text_color(tile_muted)
-                                                                .child(SharedString::from(sub)),
-                                                        ),
+                                                    render_accessories(item, tile_muted, &theme)
+                                                        .h(px(metrics.line))
+                                                        .line_height(px(metrics.line))
+                                                        .flex_shrink_0(),
                                                 )
+                                            })
+                                            .when_some(labels.subtitle, |d, sub| {
+                                                d.child(metrics.label(sub, tile_muted))
                                             }),
                                     );
                                 }
                                 for _ in chunk.len()..cols {
-                                    row_div = row_div.child(div().flex_1().min_w_0());
+                                    row_div = row_div.child(div().flex_1().min_w_0().px(px(PADDING + 1.)));
                                 }
-                                let height = tile_h + if layout.titled { 28. } else { 10. };
-                                let mut container = div().w_full().h(px(height)).flex().flex_col();
-                                if row.header {
+                                let mut container = div().w_full().h(px(row_h)).flex().flex_col();
+                                if header {
                                     container = container.child(
-                                        div().h(px(18.)).text_xs().text_color(text_muted).child(
+                                        div().h(px(metrics.line + GAP)).truncate()
+                                            .text_size(px(metrics.font)).line_height(px(metrics.line))
+                                            .text_color(text_muted).child(
                                             SharedString::from(
                                                 sec.title.clone().unwrap_or_default(),
                                             ),
@@ -2959,7 +2995,7 @@ impl Render for LauncherView {
                     )
                     .track_scroll(&self.scroll.handle)
                     .size_full();
-                    grid_body = grid_body.child(rows);
+                    grid_body = grid_body.child(div().flex_1().min_h_0().child(rows));
                 }
 
                 div()
