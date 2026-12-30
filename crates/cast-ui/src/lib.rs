@@ -34,6 +34,8 @@ mod settings;
 mod desktop_widgets;
 pub use desktop_widgets::{DesktopAction, DesktopPanel};
 mod floating;
+#[path = "components/focus.rs"]
+mod focus;
 mod icons;
 mod vector_icons;
 #[cfg(target_os = "macos")]
@@ -2177,18 +2179,6 @@ fn quick_select_index(
     }
 }
 
-fn render_caret(visible: bool, color: u32, height: f32) -> gpui::Div {
-    let mut bar = div()
-        .w(px(1.5))
-        .h(px(height))
-        .rounded(px(1.0))
-        .flex_shrink_0();
-    if visible {
-        bar = bar.bg(rgb(color));
-    }
-    bar
-}
-
 fn render_editable_text(
     text: &str,
     placeholder: &str,
@@ -2196,13 +2186,16 @@ fn render_editable_text(
     cursor_visible: bool,
     text_color: gpui::Rgba,
     muted_color: gpui::Rgba,
-    caret_color: u32,
+    caret: gpui::Div,
     caret_height: f32,
 ) -> gpui::Div {
     let mut row = div().flex().items_center().min_h(px(caret_height));
+    let caret = caret
+        .h(px(caret_height))
+        .when(!cursor_visible, |d| d.opacity(0.));
     if text.is_empty() {
         if focused {
-            row = row.child(render_caret(cursor_visible, caret_color, caret_height).mr(px(1.0)));
+            row = row.child(caret);
         }
         row = row.child(
             div()
@@ -2216,7 +2209,7 @@ fn render_editable_text(
                 .child(SharedString::from(text.to_owned())),
         );
         if focused {
-            row = row.child(render_caret(cursor_visible, caret_color, caret_height).ml(px(1.5)));
+            row = row.child(caret);
         }
     }
     row
@@ -2396,7 +2389,7 @@ impl Render for LauncherView {
                     self.cursor_visible,
                     text_primary,
                     text_muted,
-                    theme.accent,
+                    focus::stroke(&theme, theme.bg),
                     18.0,
                 );
 
@@ -2517,7 +2510,9 @@ impl Render for LauncherView {
                                             .px(px(12.0))
                                             .py(px(theme.padding))
                                             .rounded(px(8.0))
-                                            .when(selected, |d| d.bg(rgb(row_bg)))
+                                            .when(selected, |d| {
+                                                d.bg(rgb(row_bg)).child(focus::mark(&theme, row_bg))
+                                            })
                                             .flex()
                                             .items_center()
                                             .justify_between()
@@ -2708,7 +2703,7 @@ impl Render for LauncherView {
                     self.cursor_visible,
                     text_primary,
                     text_muted,
-                    theme.accent,
+                    focus::stroke(&theme, theme.bg),
                     18.0,
                 );
                 let filter_pill = filter.as_ref().map(|f| {
@@ -2817,7 +2812,7 @@ impl Render for LauncherView {
                                         theme.panel
                                     };
                                     let tile_border =
-                                        if selected { theme.accent } else { theme.border };
+                                        if selected { theme.focus_on(tile_bg) } else { theme.border };
                                     let tile_text = rgb(theme::readable(theme.text, tile_bg));
                                     let tile_muted = rgb(theme::readable(theme.muted, tile_bg));
 
@@ -2847,7 +2842,8 @@ impl Render for LauncherView {
                                             .p(px(8.0))
                                             .rounded(px(10.0))
                                             .bg(rgb(tile_bg))
-                                            .border_1()
+                                            .when(selected, |d| d.border_2())
+                                            .when(!selected, |d| d.border_1())
                                             .border_color(rgb(tile_border))
                                             .flex()
                                             .flex_col()
@@ -3189,10 +3185,10 @@ impl Render for LauncherView {
                 for (idx, f) in fields.iter().enumerate() {
                     let is_focused = idx == *focused_index;
                     let err = validation_errors.get(&f.id).cloned();
-                    let field_border = if err.is_some() {
+                    let field_border = if is_focused {
+                        rgb(theme.focus_on(theme.panel))
+                    } else if err.is_some() {
                         rgb(theme.error)
-                    } else if is_focused {
-                        rgb(theme.accent)
                     } else {
                         border
                     };
@@ -3271,7 +3267,7 @@ impl Render for LauncherView {
                         FormFieldKind::Dropdown { .. } if all_day && f.id == "duration" => {
                             div().flex().items_center().h(px(36.)).px(px(12.))
                                 .text_sm().text_color(panel_muted).child("1 day")
-                                .when(is_focused, |d| d.rounded(px(12.)).border_1().border_color(field_border))
+                                .when(is_focused, |d| d.rounded(px(12.)).bg(rgb(theme.panel)).border_2().border_color(field_border))
                                 .into_any_element()
                         }
                         FormFieldKind::Dropdown { options } if calendar => {
@@ -3284,7 +3280,10 @@ impl Render for LauncherView {
                             let button = div()
                                 .id(SharedString::from(format!("form-field-{idx}")))
                                 .flex().items_center().gap(px(9.)).h(px(36.)).px(px(12.))
-                                .rounded(px(12.)).bg(rgb(theme.panel)).border_1().border_color(field_border)
+                                .rounded(px(12.)).bg(rgb(theme.panel))
+                                .when(is_focused, |d| d.border_2())
+                                .when(!is_focused, |d| d.border_1())
+                                .border_color(field_border)
                                 .text_sm().text_color(panel_text).cursor_pointer()
                                 .when(!duration, |d| d.child(div().size(px(10.)).rounded_full()
                                     .bg(rgb(if f.value.starts_with("connected:") || f.value == "google" { 0x4285f4 } else { theme.accent }))))
@@ -3499,7 +3498,7 @@ impl Render for LauncherView {
                                     self.cursor_visible,
                                     panel_text,
                                     panel_muted,
-                                    theme.accent,
+                                    focus::stroke(&theme, theme.panel),
                                     15.0,
                                 ))
                                 .into_any_element()
@@ -3667,7 +3666,7 @@ impl Render for LauncherView {
                                             self.cursor_visible,
                                             panel_text,
                                             panel_muted,
-                                            theme.accent,
+                                            focus::stroke(&theme, theme.panel),
                                             15.0,
                                         ))
                                 })
@@ -3972,7 +3971,7 @@ impl Render for LauncherView {
                                             self.cursor_visible,
                                             panel_text,
                                             panel_muted,
-                                            theme.accent,
+                                            focus::stroke(&theme, theme.panel),
                                             15.0,
                                         ))
                                 })
@@ -4036,7 +4035,7 @@ impl Render for LauncherView {
                                     self.cursor_visible,
                                     panel_text,
                                     panel_muted,
-                                    theme.accent,
+                                    focus::stroke(&theme, theme.panel),
                                     15.0,
                                 ))
                                 .into_any_element()
@@ -4071,7 +4070,7 @@ impl Render for LauncherView {
                                     self.cursor_visible,
                                     panel_text,
                                     panel_muted,
-                                    theme.accent,
+                                    focus::stroke(&theme, theme.panel),
                                     15.0,
                                 ))
                                 .into_any_element()
@@ -4252,6 +4251,7 @@ impl Render for LauncherView {
                             .py(px(6.0))
                             .rounded(px(6.0))
                             .bg(rgb(if is_sel { theme.selection } else { theme.panel }))
+                            .when(is_sel, |d| d.child(focus::mark(&theme, theme.selection)))
                             .text_xs()
                             .text_color(if is_sel { rgb(theme::readable(theme.text, theme.selection)) } else { panel_muted })
                             .cursor_pointer()
@@ -4513,6 +4513,7 @@ fn render_action_panel(
         col = col.child(motion::hover(
             div()
                 .id(("action-row", i))
+                .when(selected, |d| d.child(focus::mark(theme, surface)))
                 .px(px(9.0))
                 .py(px(6.0))
                 .rounded(px(9.0))
@@ -4571,6 +4572,12 @@ fn render_confirmation_dialog(
 ) -> gpui::Div {
     let confirm_gen = c.confirm_gen;
     let is_cancel_focused = c.focus == ConfirmFocus::Cancel;
+    let accept_bg = match (c.destructive, is_cancel_focused) {
+        (true, true) => 0x3f1d24,
+        (true, false) => 0xdc2626,
+        (false, true) => theme.bg,
+        (false, false) => theme.accent,
+    };
     let mb_cancel = mailbox.clone();
     let mb_confirm = mailbox;
     div()
@@ -4613,6 +4620,7 @@ fn render_confirmation_dialog(
                         .child(
                             div()
                                 .id("confirm-cancel-btn")
+                                .when(is_cancel_focused, |d| d.child(focus::mark(theme, theme.accent)))
                                 .px(px(12.0))
                                 .py(px(6.0))
                                 .rounded(px(6.0))
@@ -4639,21 +4647,14 @@ fn render_confirmation_dialog(
                         .child(
                             div()
                                 .id("confirm-accept-btn")
+                                .when(!is_cancel_focused, |d| {
+                                    d.child(focus::mark(theme, accept_bg))
+                                })
                                 .px(px(12.0))
                                 .py(px(6.0))
                                 .rounded(px(6.0))
                                 .cursor_pointer()
-                                .bg(if !c.destructive {
-                                    rgb(if is_cancel_focused {
-                                        theme.bg
-                                    } else {
-                                        theme.accent
-                                    })
-                                } else if c.focus == ConfirmFocus::Confirm {
-                                    rgb(0xdc2626)
-                                } else {
-                                    rgb(0x3f1d24)
-                                })
+                                .bg(rgb(accept_bg))
                                 .text_color(rgb(if c.destructive {
                                     0xf8fafc
                                 } else if is_cancel_focused {

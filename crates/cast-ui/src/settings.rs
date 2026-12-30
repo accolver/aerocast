@@ -129,7 +129,7 @@ impl LauncherView {
                     self.cursor_visible,
                     rgb(t.text),
                     rgb(t.muted),
-                    readable(t.accent, t.bg),
+                    focus::stroke(t, t.bg),
                     18.,
                 ),
             ));
@@ -186,6 +186,7 @@ impl LauncherView {
             sidebar = sidebar.child(motion::hover(
                 div()
                     .id(("settings-group", first))
+                    .when(active, |d| d.child(focus::mark(t, bg)))
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -442,6 +443,7 @@ impl LauncherView {
         Some(motion::hover(
             div()
                 .id(("setting", index))
+                .when(selected, |d| d.child(focus::mark(t, bg)))
                 .w_full()
                 .h(px((t.size * 3.8).max(58.)))
                 .flex()

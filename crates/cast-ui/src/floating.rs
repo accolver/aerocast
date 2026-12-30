@@ -64,15 +64,16 @@ pub(super) fn search_line(query: &str, t: &Theme) -> Div {
         .mt(px(4.))
         .p(px(9.))
         .truncate()
-        .text_color(rgb(theme::readable(
-            if query.is_empty() { t.muted } else { t.text },
-            t.panel,
-        )))
-        .child(if query.is_empty() {
-            "│Search for actions…".to_owned()
-        } else {
-            format!("{query}│")
-        })
+        .child(render_editable_text(
+            query,
+            "Search for actions…",
+            true,
+            true,
+            rgb(theme::readable(t.text, t.panel)),
+            rgb(theme::readable(t.muted, t.panel)),
+            focus::stroke(t, t.panel),
+            16.,
+        ))
 }
 
 fn keycap(key: &'static str, t: &Theme) -> Div {
@@ -456,6 +457,7 @@ impl LauncherView {
                 pop = pop.child(motion::hover(
                     div()
                         .id(entry.label())
+                        .when(i == menu.index, |d| d.child(focus::mark(t, t.selection)))
                         .flex()
                         .items_center()
                         .gap(px(8.))

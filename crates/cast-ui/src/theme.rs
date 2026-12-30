@@ -58,6 +58,21 @@ pub(super) fn icon_fg(bg: u32) -> u32 {
 }
 
 impl Theme {
+    /// Overrides can put light and dark surfaces in the same window. Keep
+    /// the accent where possible, tinting only the indicator on each surface.
+    pub fn focus_on(&self, surface: u32) -> u32 {
+        let b = luminance(surface) + 0.05;
+        let target = if b * b > 1.05 * 0.05 { 0 } else { 0xffffff };
+        for alpha in (0..255).step_by(32) {
+            let ink = blend(target, self.accent, alpha);
+            let a = luminance(ink) + 0.05;
+            if a.max(b) >= 3. * a.min(b) {
+                return ink;
+            }
+        }
+        target
+    }
+
     pub fn resolve(name: &str, prefs: Option<&BTreeMap<String, String>>) -> Self {
         // background, foreground, secondary, divider, raised, selected, accent
         let [bg, text, muted, border, panel, selection, accent] = appearance::lookup(name).colors;
@@ -256,6 +271,46 @@ impl UiMailbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_focus(t: &Theme) {
+        for surface in [
+            t.bg,
+            t.panel,
+            t.selection,
+            t.effective_panel(),
+            t.effective_selection(),
+        ] {
+            let focus = t.focus_on(surface);
+            let a = luminance(focus) + 0.05;
+            let b = luminance(surface) + 0.05;
+            assert!(a.max(b) / a.min(b) >= 3., "#{focus:06x} on #{surface:06x}");
+        }
+    }
+
+    #[test]
+    fn focus_contrast_presets() {
+        for preset in appearance::PRESETS {
+            let mut t = Theme::resolve(preset.id, None);
+            check_focus(&t);
+            t.opacity = 70;
+            check_focus(&t);
+            assert_eq!(t.accent, preset.colors[6]);
+        }
+    }
+
+    #[test]
+    fn focus_contrast_mixed_overrides() {
+        let prefs = BTreeMap::from([
+            ("background".into(), "#ffffff".into()),
+            ("panel".into(), "#000000".into()),
+            ("selection".into(), "#777777".into()),
+            ("accent".into(), "#777777".into()),
+            ("glass".into(), "on".into()),
+        ]);
+        let t = Theme::resolve("dark", Some(&prefs));
+        check_focus(&t);
+        assert_eq!(t.accent, 0x777777);
+    }
 
     #[test]
     fn native_appearance_selects_pair_and_preserves_fixed_overrides() {
