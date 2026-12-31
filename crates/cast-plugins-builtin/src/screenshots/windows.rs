@@ -230,7 +230,7 @@ pub(super) fn execute(
         let text = ocr_png_bytes(backend, &png, cancelled)?;
         return Ok(PluginActionOutcome::CopyToClipboard {
             text,
-            concealed: true,
+            concealed: false,
             hide_overlay: false,
             hud: Some("Recognized text sent to clipboard".into()),
         });

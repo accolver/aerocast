@@ -424,6 +424,18 @@ impl BrainHost {
                 .show_toast(ToastStyle::Failure, "Clipboard unavailable", None);
             return;
         }
+        // Explicit Copy actions (like "Copy App Name" or "Copy App Path") are
+        // tagged with `io.aerocast.self-echo` on macOS so the pasteboard watcher
+        // ignores them; record them directly into Clipboard History before
+        // arming the echo guard so they appear once with source "AeroCast".
+        if !concealed && origin.is_none() {
+            self.capture_history(cast_platform::ClipboardCapture {
+                text: text.clone(),
+                source_app_id: Some("AeroCast".into()),
+                sensitivity: cast_platform::ClipboardSensitivity::Normal,
+                echo_nonce: None,
+            });
+        }
         self.state
             .arm_paste_echo(nonce, &text, self.now_monotonic());
         let backend = self.backend.clone();

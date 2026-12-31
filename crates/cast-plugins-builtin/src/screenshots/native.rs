@@ -168,14 +168,14 @@ pub(super) fn ocr_png_bytes(
     Ok(text)
 }
 
-fn clipboard(profile: OsProfile, mut text: String) -> Result<PluginActionOutcome> {
+fn clipboard(_profile: OsProfile, mut text: String) -> Result<PluginActionOutcome> {
     if text.trim().is_empty() || text.contains('\0') {
         return Err("No readable text found");
     }
     text.truncate(text.trim_end().len());
     Ok(PluginActionOutcome::CopyToClipboard {
         text,
-        concealed: profile == OsProfile::Macos,
+        concealed: false,
         hide_overlay: false,
         hud: Some("Recognized text sent to clipboard".into()),
     })
@@ -437,7 +437,7 @@ mod tests {
         assert!(clipboard(OsProfile::Macos, " \n".into()).is_err());
         assert!(
             matches!(clipboard(OsProfile::Macos, "a\nb\n".into()).unwrap(),
-            PluginActionOutcome::CopyToClipboard { text, concealed: true, hide_overlay: false, .. } if text == "a\nb")
+            PluginActionOutcome::CopyToClipboard { text, concealed: false, hide_overlay: false, .. } if text == "a\nb")
         );
     }
 

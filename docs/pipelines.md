@@ -23,8 +23,8 @@ An error stops the pipeline before copying.
 Both screenshot recipes above copy the final translation. Press **Enter** to
 hide the launcher, then select a region. The [Screenshots](screenshots.md)
 provider recognizes text locally and removes its temporary image. Only the
-translation goes to the clipboard. macOS and Windows request concealment; Linux uses the
-ordinary system clipboard. This recipe does not read or require clipboard history.
+translation goes to the ordinary system clipboard. This recipe does not read
+or require clipboard history. If history is enabled, it can record the final translation.
 
 Enable `builtin.screenshots` and `builtin.translate`, grant screen access and
 install the [platform capture and OCR tools](screenshots.md#platform-setup).

@@ -66,4 +66,4 @@ Search does not capture pixels. Only explicit activation starts a capture. A loc
 
 On macOS and Linux, the plugin stages images in a private directory (mode `0700`) and saves PNGs with mode `0600`. OCR stages its PNG in the system temporary directory and removes it on completion, cancellation or error. On Windows, saved files inherit the destination folder’s permissions; OCR passes PNG bytes directly to the recognizer without saving an image or replacing the clipboard with pixels. A crash can leave a `.aerocast-*` staging file or directory behind.
 
-OCR does not save a picture in Pictures. Text goes to the system clipboard, where other apps and clipboard managers may read it. macOS and Windows request clipboard concealment; Linux uses the ordinary clipboard. Avoid selecting secrets.
+OCR does not save a picture in Pictures. Recognized text goes to the ordinary system clipboard, where other apps and clipboard managers may read it. If you enabled AeroCast Clipboard History, it also records the copied text.
