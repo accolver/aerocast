@@ -181,8 +181,15 @@ pub(super) fn editor(spec: &str, path: &Path) -> Result<Child, String> {
     Ok(child)
 }
 
-pub(super) fn process_choices(mut rows: Vec<Process>) -> Choices {
-    rows.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(a.id.pid.cmp(&b.id.pid)));
+pub(super) fn process_choices(mut rows: Vec<Process>, profile: OsProfile) -> Choices {
+    let windows = profile == OsProfile::Windows;
+    let labels = if windows {
+        rows.sort_by_cached_key(|p| (p.name.to_lowercase(), p.id.pid));
+        [("Quit", Signal::Term), ("Force Quit", Signal::Kill)]
+    } else {
+        rows.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(a.id.pid.cmp(&b.id.pid)));
+        [("SIGTERM", Signal::Term), ("SIGKILL", Signal::Kill)]
+    };
     rows.into_iter()
         .flat_map(|row| {
             let name: String = row
@@ -194,16 +201,18 @@ pub(super) fn process_choices(mut rows: Vec<Process>) -> Choices {
                 .filter(|c| !c.is_control())
                 .take(48)
                 .collect();
-            [("SIGTERM", Signal::Term), ("SIGKILL", Signal::Kill)].map(|(label, sig)| {
-                (
+            labels.map(|(label, sig)| {
+                let title = if windows {
+                    format!("{label} · {name} · PID {}", row.id.pid)
+                } else {
                     format!(
                         "{label} · PID {} · {:.1}% CPU · {} MiB · {name}",
                         row.id.pid,
                         row.cpu,
                         row.rss_kib / 1024
-                    ),
-                    SystemAction::Signal(row.id.clone(), sig),
-                )
+                    )
+                };
+                (title, SystemAction::Signal(row.id.clone(), sig))
             })
         })
         .collect()
@@ -261,6 +270,7 @@ fn execute(
         )),
         Command::Processes => Ok(Completion::Choices(process_choices(
             system()?.processes(cancelled)?,
+            backend.profile(),
         ))),
         Command::Volume => Ok(Completion::Choices(
             (0..=100)
@@ -364,7 +374,9 @@ impl BrainHost {
                 let Some(system) = backend.system() else {
                     break;
                 };
-                let result = system.processes(&cancelled).map(process_choices);
+                let result = system
+                    .processes(&cancelled)
+                    .map(|rows| process_choices(rows, backend.profile()));
                 if cancelled() {
                     break;
                 }

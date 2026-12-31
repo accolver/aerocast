@@ -35,12 +35,12 @@ platforms; missing helpers or denied permissions are reported when you run the c
 
 ### Audio & Processes
 
-- **Switch Audio Input** / **Switch Audio Output** — opens searchable device lists to set the default microphone or speakers/headphones.
+- **Switch Audio Input** / **Switch Audio Output** — choose a default microphone or speakers/headphones from a searchable list on Linux and macOS. On Windows, these commands open **Sound** settings.
 - **Volume Control** — sets default output volume (`0–100%`).
 - **Set Volume to N%** (`volume-N`) — direct presets at 0, 10, 20, 25, 30, 40, 50, 60, 70, 75, 80, 90 and 100 percent.
-- **Toggle Mute** (`toggle-mute`) switches output mute independently of volume. **Toggle Microphone Mute** (`toggle-microphone`, Linux) switches the default input.
+- **Toggle Mute** (`toggle-mute`) switches output mute independently of volume. **Toggle Microphone Mute** (`toggle-microphone`, Linux and Windows) switches the default input.
 - **Play Media**, **Pause Media**, **Play/Pause Media**, **Next Track** and **Previous Track** (`media-play`, `media-pause`, `media-play-pause`, `media-next`, `media-previous`) control the current player.
-- **Process Killer** — lists `SIGTERM` and `SIGKILL` separately per process, refreshed every 2 s while preserving selected process identity across CPU reordering. Both signals require confirmation. PID 0, PID 1, and AeroCast itself are excluded.
+- **Process Killer** (`processes`) — search by name or PID. Choose **Quit** or **Force Quit** on Windows, or `SIGTERM` or `SIGKILL` on Linux and macOS. Each choice requires confirmation. The list refreshes every 2 seconds and closes if the selected process disappears or its PID is reused.
 
 ### AeroCast Management & Settings
 
@@ -63,8 +63,14 @@ platforms; missing helpers or denied permissions are reported when you run the c
 - **Power:** Battery Status, Lock Screen, Sleep, Sleep Display, Log Out,
   Restart Computer and Shut Down depend on hardware and local policy.
 - **Sound:** Adjust output volume, mute the default output or microphone and
-  control media playback. Use the Sound settings pane to switch devices.
-  Use Task Manager to end processes.
+  control media playback. Windows handles default device selection in **Sound** settings.
+- **Process Killer:** Only non-elevated apps with visible windows on your current
+  desktop are eligible. AeroCast rechecks the user, session, process start time
+  and windows after confirmation. **Quit** asks the app to close its windows on
+  this desktop. It may prompt to save, decline or keep running in the background.
+  **Force Quit** ends the selected process, which can discard unsaved work in
+  all its windows. It never runs automatically. Use Task Manager for apps
+  AeroCast cannot verify or control.
 
 ### Linux
 

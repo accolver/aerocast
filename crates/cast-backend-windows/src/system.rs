@@ -1,4 +1,6 @@
 //! Implement the same closed, typed system actions used by the other backends.
+mod processes;
+
 use super::{WindowsBackend, desktop::with_com};
 use cast_platform::system::{
     Direction, Process, SystemAction, SystemActionsBackend, check_cancelled,
@@ -143,12 +145,13 @@ fn send(msg: u32, code: u32) -> Result<(), String> {
 }
 
 impl SystemActionsBackend for WindowsBackend {
-    fn devices(&self, _: Direction, _: &dyn Fn() -> bool) -> Result<Vec<String>, String> {
+    fn devices(&self, _: Direction, cancelled: &dyn Fn() -> bool) -> Result<Vec<String>, String> {
+        check_cancelled(cancelled)?;
         Err("Choose the default device in Windows Sound settings".into())
     }
 
-    fn processes(&self, _: &dyn Fn() -> bool) -> Result<Vec<Process>, String> {
-        Err("Manage Windows processes in Task Manager".into())
+    fn processes(&self, cancelled: &dyn Fn() -> bool) -> Result<Vec<Process>, String> {
+        processes::list(self, cancelled)
     }
 
     fn battery_status(&self, cancelled: &dyn Fn() -> bool) -> Result<String, String> {
@@ -213,6 +216,7 @@ impl SystemActionsBackend for WindowsBackend {
                     .ok_or_else(|| format!("Cannot empty Recycle Bin ({hr:#x})"))
             }),
             Volume(_) | ToggleMute | ToggleMicrophone => audio(action),
+            Signal(id, signal) => processes::quit(self, id, *signal, cancelled),
             // Documented WM_APPCOMMAND IDs (winuser.h); Play and Pause are
             // distinct commands, not aliases for the toggle key.
             MediaPlay => send(WM_APPCOMMAND, 46),

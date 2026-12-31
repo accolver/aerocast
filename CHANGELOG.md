@@ -7,6 +7,9 @@
 - On Windows, launch packaged apps, set global shortcuts, search files and windows, restore layouts, and use tray and startup settings.
 - Windows now supports opt-in encrypted clipboard history, verified paste, screenshots, OCR, a screen color picker, media widgets and confirmed Script Commands.
 - On Windows, compress files to ZIP, send local files to the Recycle Bin, and open Git projects in PowerShell.
+- Windows folder completion now keeps your choice of slash when you browse by path.
+- Fixed Windows connection failures when sending Todoist and Quick AI requests.
+- On Windows, use Process Killer to quit or force quit a verified app on your desktop.
 - Search matches accented letters regardless of case and stays responsive while inline answers load.
 - Change the macOS launcher shortcut without restarting. If a replacement is taken, check the active shortcut in Settings.
 - Review and approve each extension version before running it. Linux Node extensions can run in isolation; trusted unsandboxed execution requires separate approval.

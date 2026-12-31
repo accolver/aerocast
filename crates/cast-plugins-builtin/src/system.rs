@@ -241,7 +241,7 @@ pub(super) const COMMANDS: &[(&str, &str, &str, Command)] = &[
     (
         "processes",
         "Process Killer",
-        "Search PID or name; SIGTERM or SIGKILL",
+        "Search by name or PID to quit or force quit",
         Processes,
     ),
     (
@@ -302,7 +302,10 @@ pub(super) fn unavailable(
         Perform(LogOut | ShowDesktop | RestoreWindows | ToggleMicrophone) => None,
         // Confetti is handled by the overlay, without a native system backend.
         Perform(Confetti) => None,
-        Perform(_) | Devices(_) | Processes | Command::Volume if profile == Windows => {
+        Devices(_) if profile == Windows => {
+            Some("Choose the default device in Windows Sound settings")
+        }
+        Perform(_) | Command::Volume if profile == Windows => {
             Some("Unavailable: requires Linux or macOS")
         }
         _ => None,
@@ -402,20 +405,33 @@ fn related_actions(
 
 pub(super) fn actions(id: &str, title: &str, profile: cast_platform::OsProfile) -> Vec<ActionNode> {
     let pane = id.starts_with("settings-");
+    // Windows exposes a Sound settings page, not a public default-endpoint
+    // setter. Route Enter through the same closed settings action as the panel.
+    let sound_settings = profile == cast_platform::OsProfile::Windows
+        && matches!(id, "audio-input" | "audio-output");
+    let primary_id = if sound_settings {
+        "settings-sound"
+    } else if pane {
+        "open"
+    } else {
+        "run"
+    };
     let label = match id {
         "doctor" => "Show Diagnostics",
         "plugins" => "View Installed Plugins",
         "battery-status" => "Show Battery Status",
         "eject-disks" => "Choose Disk to Eject",
+        "processes" if profile == cast_platform::OsProfile::Windows => "Choose App to Quit",
         "processes" => "Choose Process to Terminate",
         "volume" => "Choose Output Volume",
+        _ if sound_settings => "Open Sound Settings",
         "audio-input" => "Choose Input Device",
         "audio-output" => "Choose Output Device",
         "confetti" => "Launch Confetti",
         _ => title,
     };
     let primary = ActionNode {
-        id: ActionId(if pane { "open" } else { "run" }.into()),
+        id: ActionId(primary_id.into()),
         title: if pane {
             format!("Open {title} Settings")
         } else {
@@ -426,7 +442,7 @@ pub(super) fn actions(id: &str, title: &str, profile: cast_platform::OsProfile) 
         section: None,
     };
     std::iter::once(primary)
-        .chain(related_actions(id, profile))
+        .chain(related_actions(id, profile).filter(|node| node.id.0 != primary_id))
         .collect()
 }
 
@@ -772,7 +788,7 @@ mod tests {
             ("log-out", OsProfile::Windows, false),
             ("lock", OsProfile::Windows, false),
             ("audio-output", OsProfile::Windows, true),
-            ("processes", OsProfile::Windows, true),
+            ("processes", OsProfile::Windows, false),
             ("quit-all-apps", OsProfile::Windows, true),
             ("show-desktop", OsProfile::LinuxWaylandGnome, true),
             ("show-desktop", OsProfile::LinuxX11, false),

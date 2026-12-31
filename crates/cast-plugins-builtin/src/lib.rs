@@ -44,6 +44,15 @@ fn curl_command() -> Command {
     cmd
 }
 
+fn clear_transport_environment(cmd: &mut Command) {
+    cmd.env_clear();
+    // Winsock needs SystemRoot to load its providers, even for loopback.
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        cmd.env("SystemRoot", root);
+    }
+}
+
 #[test]
 fn audit_curl_ignores_proxy_and_path() {
     let cmd = curl_command();

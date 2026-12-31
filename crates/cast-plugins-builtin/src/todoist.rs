@@ -335,7 +335,8 @@ fn request(
         "Cannot reach Todoist. Check your connection."
     };
     let mut cmd = curl_command();
-    cmd.env_clear().args([
+    clear_transport_environment(&mut cmd);
+    cmd.args([
         "--silent",
         "--globoff",
         "--max-time",
