@@ -105,9 +105,9 @@ available, the launcher hides the command. Widget data stays out of root search.
   date. Filtering by text or `@label` is local. Enter opens the task in Todoist.
   Use **My Tasks** to complete or reschedule it.
 - **Now Playing** is off by default. It needs **System → Play/Pause Media** and
-  `playerctl` on Linux or `nowplaying-cli` on macOS. The player must publish
-  track metadata. Enter toggles playback on the active player. Windows does
-  not support this preview.
+  `playerctl` on Linux or `nowplaying-cli` on macOS. Windows reads the active
+  system media session directly. The player must publish track metadata.
+  Enter toggles playback on the active player.
 
 Turn on **Settings → Widgets → Show Desktop Widgets** to keep an independent
 panel visible when the launcher closes. Drag the AeroCast heading to move it.

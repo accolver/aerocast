@@ -4,6 +4,7 @@
 //!
 //! Platform overlay lifecycle:
 //! - macOS: keeps a `WindowKind::PopUp` overlay alive and toggles via `cx.activate(true)` / `cx.hide()`.
+//! - Windows: keeps a popup alive and explicitly shows/hides its HWND, even on hidden startup.
 //! - Linux (Wayland & X11): uses `QuitMode::Explicit` with an `App`-level mailbox watcher so hiding
 //!   cleanly closes the Wayland/X11 surface (`window.remove_window()`) and showing re-opens it.
 //!   Tries `WindowKind::LayerShell` first (Bazzite KDE Plasma 6 / KWin, Sway, Hyprland, Niri, COSMIC)
@@ -42,6 +43,8 @@ mod desktop_widgets;
 pub use desktop_widgets::{DesktopAction, DesktopPanel};
 mod floating;
 mod icons;
+mod keyboard;
+use keyboard::quick_select_index;
 mod vector_icons;
 #[cfg(target_os = "macos")]
 mod macos_blur;
@@ -85,6 +88,8 @@ fn overlay_bounds(cx: &App, target: gpui::Size<Pixels>) -> Bounds<Pixels> {
 mod script_editor;
 #[cfg(target_os = "macos")]
 mod mac_display;
+#[cfg(windows)]
+mod windows_display;
 
 /// Runtime presentation options for the GPUI overlay shell.
 #[derive(Debug, Clone, Copy)]
@@ -748,7 +753,7 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                 cfg!(all(target_os = "linux", feature = "linux-wayland"));
             #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
             let mut open_win: Option<WindowHandle<LauncherView>> =
-                if initial_snap.visible || cfg!(target_os = "macos") {
+                if initial_snap.visible || cfg!(any(target_os = "macos", windows)) {
                     open_overlay_window(
                         cx,
                         &mb_poll,
@@ -830,12 +835,11 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                         if let Some(handle) = open_win {
                             let updated = cx.update(|cx| {
                                 handle.update(cx, |view, window, cx| {
-                                    view.apply_snapshot(next_snap.clone(), window, confetti_seq, confetti_epoch);
+                                    view.receive_snapshot(next_snap.clone(), window, confetti_seq, confetti_epoch, cx);
                                     if !was_visible {
                                         window.activate_window();
                                         view.focus_handle.focus(window, cx);
                                     }
-                                    cx.notify();
                                 })
                             });
                             if updated.is_err() {
@@ -875,8 +879,11 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                     if let Some(handle) = open_win {
                         cx.update(|cx| {
                             let _ = handle.update(cx, |view, window, cx| {
-                                view.apply_snapshot(next_snap, window, confetti_seq, confetti_epoch);
-                                cx.notify();
+                                view.receive_snapshot(next_snap, window, confetti_seq, confetti_epoch, cx);
+                                #[cfg(windows)]
+                                if was_visible != now_visible {
+                                    windows_display::set_visible(window, now_visible);
+                                }
                                 if now_visible && !was_visible {
                                     #[cfg(target_os = "macos")]
                                     {
@@ -898,7 +905,8 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                                     mac_display::hide_launcher(window);
                                 }
                             });
-                            if !now_visible && was_visible && !(cfg!(target_os = "macos") && widgets.is_some()) {
+                            #[cfg(target_os = "macos")]
+                            if !now_visible && was_visible && widgets.is_none() {
                                 cx.hide();
                             }
                         });
@@ -988,8 +996,8 @@ async fn open_overlay_window(
             window_background,
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
-            focus: !cfg!(target_os = "macos") || snapshot.visible,
-            show: !cfg!(target_os = "macos") || snapshot.visible,
+            focus: snapshot.visible,
+            show: snapshot.visible,
             kind,
             is_movable: true,
             is_resizable: false,
@@ -1026,7 +1034,9 @@ fn build_launcher_view(
     let mb_close = mailbox.clone();
     window.on_window_should_close(cx, move |_window, _cx| {
         mb_close.emit(UiIntent::BlurHide);
-        true
+        // Alt+F4 dismisses the resident popup, rather than destroying the only
+        // handle that can receive the next hotkey or CLI activation.
+        !cfg!(windows)
     });
 
     cx.new(|cx| {
@@ -1122,6 +1132,7 @@ fn build_launcher_view(
             cursor_visible: true,
             result_status: accessibility::Results::default(),
             editor: Default::default(),
+            query_frame_pending: false,
         }
     })
 }
@@ -1163,12 +1174,36 @@ struct LauncherView {
     cursor_visible: bool,
     result_status: accessibility::Results,
     editor: editor::Editor,
+    query_frame_pending: bool,
 }
 
 impl LauncherView {
     #[cfg(target_os = "macos")]
     fn update_input_source(&mut self, active: bool) {
         self.input_source.update(active && self.mailbox.auto_switch_input_source());
+    }
+
+    fn receive_snapshot(
+        &mut self,
+        next: UiSnapshot,
+        window: &mut Window,
+        confetti_seq: u64,
+        confetti_epoch: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let prepare = !self.query_frame_pending
+            && next.edit_ack > self.snapshot.edit_ack
+            && self.editor.acknowledges_search(&next);
+        self.apply_snapshot(next, window, confetti_seq, confetti_epoch);
+        cx.notify();
+        if prepare {
+            // Prepare the search scene as soon as local results arrive, once
+            // per display frame. Defer until the view borrow has ended. GPUI
+            // presents on its normal clock and coalesces subsequent updates.
+            self.query_frame_pending = true;
+            cx.on_next_frame(window, |view, _, _| view.query_frame_pending = false);
+            window.defer(cx, |window, cx| window.draw(cx).clear(cx));
+        }
     }
 
     fn apply_snapshot(
@@ -1391,660 +1426,6 @@ impl LauncherView {
 impl Focusable for LauncherView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
-    }
-}
-
-impl LauncherView {
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, _cx: &mut Context<Self>) {
-        self.prepare_dispatch(_window, _cx);
-        self.reset_cursor();
-        let Some(session_id) = self.snapshot.session_id else {
-            return;
-        };
-
-        let key = navigation::resolve(self.mailbox.navigation_mode(), &event.keystroke);
-        let mods = &event.keystroke.modifiers;
-        let mod_pressed = mods.platform || mods.control;
-        let enter = action_labels::local_enter(&event.keystroke, cfg!(target_os = "macos"));
-
-        // 1. ConfirmationDialog modal takes exclusive keyboard ownership (I6)
-        if let Some(confirm) = &self.snapshot.confirmation {
-            match key {
-                "escape" => self.mailbox.emit(UiIntent::ConfirmationCancel {
-                    session_id,
-                    confirm_gen: confirm.confirm_gen,
-                }),
-                "tab" | "left" | "right" => self.mailbox.emit(UiIntent::ConfirmationToggleFocus {
-                    session_id,
-                    confirm_gen: confirm.confirm_gen,
-                }),
-                "enter" if enter == Some(LocalEnter::Plain) => match confirm.focus {
-                    ConfirmFocus::Cancel => self.mailbox.emit(UiIntent::ConfirmationCancel {
-                        session_id,
-                        confirm_gen: confirm.confirm_gen,
-                    }),
-                    ConfirmFocus::Confirm => self.mailbox.emit(UiIntent::ConfirmationConfirm {
-                        session_id,
-                        confirm_gen: confirm.confirm_gen,
-                    }),
-                },
-                _ => {}
-            }
-            return;
-        }
-
-        if let Some(panel) = &self.snapshot.action_panel
-            && shortcut_recorder::consume(panel, session_id, event, &self.mailbox)
-        {
-            return;
-        }
-        if let (Some(send), Some(view)) = (&self.mailbox.script_edit, &self.snapshot.active_view) {
-            if script_editor::consume(send, session_id, view, &event.keystroke) {
-                return;
-            }
-        }
-        if matches!(key, "pageup" | "pagedown")
-            && !self.mailbox.latest.lock().expect("mailbox lock").page_navigation
-        {
-            return;
-        }
-        if self.app_menu.is_none() && self.snapshot.action_panel.is_none()
-            && key == "v" && (if cfg!(target_os="macos") { mods.platform } else { mods.control })
-            && let Some(ViewNode::List { settings: true, query, frame_id, .. }) = &self.snapshot.active_view
-            && let Some((field, _)) = query.split_once(' ')
-            && cast_protocol::appearance::COLORS.contains(&field)
-            && let Some(text) = _cx.read_from_clipboard().and_then(|item| item.text())
-        {
-            let hex = text.trim().strip_prefix('#').unwrap_or(text.trim());
-            if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                self.mailbox.emit(UiIntent::QueryChanged {
-                    session_id, frame_id: *frame_id, query: format!("{field} #{hex}"),
-                });
-                return;
-            }
-        }
-        if self.editor_key(event, key, _window, _cx) {
-            return;
-        }
-        // Only unconsumed navigation changes the accessibility focus. Native
-        // caret movement, typing, IME updates and query echoes stay in search.
-        if matches!(key, "up" | "down" | "pageup" | "pagedown") {
-            self.editor.navigate_results();
-        }
-        if self.snapshot.action_panel.is_none() && self.menu_key(event, key, _cx) {
-            return;
-        }
-        // 2. ActionPanel modal takes exclusive keyboard ownership (I6)
-        if let Some(ap) = &self.snapshot.action_panel {
-            match key {
-                "escape" => self.mailbox.emit(UiIntent::Escape { session_id }),
-                "up" => self.mailbox.emit(UiIntent::ActionPanelMove {
-                    session_id,
-                    delta: -1,
-                }),
-                "down" => self.mailbox.emit(UiIntent::ActionPanelMove {
-                    session_id,
-                    delta: 1,
-                }),
-                "pageup" | "pagedown" => {
-                    let size = self.mailbox.latest.lock().expect("mailbox lock").theme.size;
-                    self.mailbox.emit(UiIntent::ActionPanelMove {
-                        session_id,
-                        delta: navigation::page_delta(
-                            key,
-                            ap.selected_index,
-                            ap.actions.len(),
-                            navigation::panel_rows(size, _window.viewport_size().height.into()),
-                        ),
-                    });
-                }
-                "enter" => {
-                    if let Some(intent) = action_labels::enter(
-                        ap, session_id, &event.keystroke, cfg!(target_os = "macos"),
-                    ) {
-                        self.mailbox.emit(intent);
-                    }
-                }
-                "actions" => {
-                    if let Some(frame_id) = self.active_frame_id() {
-                        self.mailbox.emit(UiIntent::ToggleActionPanel {
-                            session_id,
-                            frame_id,
-                        });
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
-
-        // 3. Active View navigation
-        if self.form_menu.take().is_some() {
-            _cx.notify();
-            if key == "escape" { return; }
-        }
-        if key == "escape" {
-            if self.filter_menu_open {
-                self.filter_menu_open = false;
-                _cx.notify();
-                return;
-            }
-            if self.open_calendar.is_some() {
-                self.open_calendar = None;
-                _cx.notify();
-                return;
-            }
-            self.mailbox.emit(UiIntent::Escape { session_id });
-            return;
-        }
-
-        // 3b. Native Form view takes keyboard ownership before List/Grid shortcuts
-        if key == "tab" && self.open_calendar.take().is_some() {
-            _cx.notify();
-        }
-        self.mailbox.sync_form_input(&mut self.snapshot);
-        if let Some(ViewNode::Form {
-            frame_id,
-            fields,
-            focused_index,
-            ..
-        }) = &self.snapshot.active_view
-        {
-            match key {
-                "tab" if mods.shift => self.mailbox.emit(UiIntent::FormMoveFocus {
-                    session_id,
-                    frame_id: *frame_id,
-                    delta: -1,
-                }),
-                "tab" => self.mailbox.emit(UiIntent::FormMoveFocus {
-                    session_id,
-                    frame_id: *frame_id,
-                    delta: 1,
-                }),
-                "enter" if enter == Some(LocalEnter::Mod) => self.mailbox.emit(UiIntent::FormSubmit {
-                    session_id,
-                    frame_id: *frame_id,
-                }),
-                _ => {
-                    if let Some(field) = fields.get(*focused_index) {
-                            let is_space =
-                                key == "space" || event.keystroke.key_char.as_deref() == Some(" ");
-                            let calendar = self.snapshot.breadcrumbs.last().is_some_and(|id| id == "builtin.calendar");
-                            match &field.kind {
-                                FormFieldKind::Dropdown { .. } if calendar && field.id == "duration"
-                                    && fields.iter().any(|f| f.id == "time" && form_pickers::is_all_day(&f.value)) => {}
-                                FormFieldKind::TimePicker if calendar && is_space => {
-                                    self.mailbox.emit(UiIntent::FormEditField {
-                                        session_id,
-                                        frame_id: *frame_id,
-                                        field_id: field.id.clone(),
-                                        value: if form_pickers::is_all_day(&field.value) {
-                                            "9:00 AM".into()
-                                        } else {
-                                            form_pickers::ALL_DAY_VALUE.into()
-                                        },
-                                    });
-                                }
-                            FormFieldKind::Checkbox
-                            | FormFieldKind::Dropdown { .. }
-                            | FormFieldKind::TagPicker { .. } => {
-                                if is_space
-                                    || (matches!(field.kind, FormFieldKind::Dropdown { .. })
-                                        && matches!(key, "right" | "down"))
-                                {
-                                    self.mailbox.emit(UiIntent::FormToggleField {
-                                        session_id,
-                                        frame_id: *frame_id,
-                                        field_id: field.id.clone(),
-                                    });
-                                }
-                            }
-                            FormFieldKind::DatePicker => match key {
-                                "up" => {
-                                    let delta = if mods.shift { 7 } else { 1 };
-                                    self.mailbox.emit(UiIntent::FormEditField {
-                                        session_id,
-                                        frame_id: *frame_id,
-                                        field_id: field.id.clone(),
-                                        value: form_pickers::step_date(&field.value, delta),
-                                    });
-                                }
-                                "down" => {
-                                    let delta = if mods.shift { -7 } else { -1 };
-                                    self.mailbox.emit(UiIntent::FormEditField {
-                                        session_id,
-                                        frame_id: *frame_id,
-                                        field_id: field.id.clone(),
-                                        value: form_pickers::step_date(&field.value, delta),
-                                    });
-                                }
-                                "right" => {
-                                    self.mailbox.emit(UiIntent::FormEditField {
-                                        session_id,
-                                        frame_id: *frame_id,
-                                        field_id: field.id.clone(),
-                                        value: form_pickers::step_date(&field.value, 1),
-                                    });
-                                }
-                                "left" => {
-                                    self.mailbox.emit(UiIntent::FormEditField {
-                                        session_id,
-                                        frame_id: *frame_id,
-                                        field_id: field.id.clone(),
-                                        value: form_pickers::step_date(&field.value, -1),
-                                    });
-                                }
-                                _ if is_space => {
-                                    let is_same = self.open_calendar.as_ref().is_some_and(
-                                        |(f, id, _, _)| *f == *frame_id && id == &field.id,
-                                    );
-                                    if is_same {
-                                        self.open_calendar = None;
-                                    } else {
-                                        let d = form_pickers::parse_date_prefix(&field.value)
-                                            .unwrap_or_else(form_pickers::local_today);
-                                        self.open_calendar =
-                                            Some((*frame_id, field.id.clone(), d.year(), d.month()));
-                                    }
-                                    _cx.notify();
-                                }
-                                "backspace" | "delete" if mods.platform => {
-                                    self.mailbox.emit(UiIntent::FormEditField {
-                                        session_id,
-                                        frame_id: *frame_id,
-                                        field_id: field.id.clone(),
-                                        value: String::new(),
-                                    });
-                                }
-                                "backspace" => {
-                                    let mut next = field.value.clone();
-                                    next.pop();
-                                    self.mailbox.emit(UiIntent::FormEditField {
-                                        session_id,
-                                        frame_id: *frame_id,
-                                        field_id: field.id.clone(),
-                                        value: next,
-                                    });
-                                }
-                                _ if !mod_pressed && !mods.alt => {
-                                    if let Some(ch) = &event.keystroke.key_char
-                                        && !ch.is_empty()
-                                        && ch.chars().all(|c| c.is_ascii_digit() || c == '-')
-                                        && field.value.len() + ch.len() <= 10
-                                    {
-                                        let mut next = field.value.clone();
-                                        next.push_str(ch);
-                                        self.mailbox.emit(UiIntent::FormEditField {
-                                            session_id,
-                                            frame_id: *frame_id,
-                                            field_id: field.id.clone(),
-                                            value: next,
-                                        });
-                                    }
-                                }
-                                _ => {}
-                            },
-                            FormFieldKind::TimePicker => match key {
-                                "up" | "right" => {
-                                    let delta = if mods.shift { 60 } else { 15 };
-                                    self.mailbox.emit(UiIntent::FormEditField {
-                                        session_id,
-                                        frame_id: *frame_id,
-                                        field_id: field.id.clone(),
-                                        value: form_pickers::step_time(&field.value, delta),
-                                    });
-                                }
-                                "down" | "left" => {
-                                    let delta = if mods.shift { -60 } else { -15 };
-                                    self.mailbox.emit(UiIntent::FormEditField {
-                                        session_id,
-                                        frame_id: *frame_id,
-                                        field_id: field.id.clone(),
-                                        value: form_pickers::step_time(&field.value, delta),
-                                    });
-                                }
-                                "a" | "A" if !mod_pressed && !mods.alt => {
-                                    self.mailbox.emit(UiIntent::FormEditField {
-                                        session_id,
-                                        frame_id: *frame_id,
-                                        field_id: field.id.clone(),
-                                        value: form_pickers::set_meridiem(&field.value, false),
-                                    });
-                                }
-                                "p" | "P" if !mod_pressed && !mods.alt => {
-                                    self.mailbox.emit(UiIntent::FormEditField {
-                                        session_id,
-                                        frame_id: *frame_id,
-                                        field_id: field.id.clone(),
-                                        value: form_pickers::set_meridiem(&field.value, true),
-                                    });
-                                }
-                                "backspace" | "delete" if mods.platform => {
-                                    self.mailbox.emit(UiIntent::FormEditField {
-                                        session_id,
-                                        frame_id: *frame_id,
-                                        field_id: field.id.clone(),
-                                        value: String::new(),
-                                    });
-                                }
-                                "backspace" => {
-                                    let next = if form_pickers::is_all_day(&field.value) {
-                                        String::new()
-                                    } else {
-                                        let (mut clock, _) =
-                                            form_pickers::split_time_display(&field.value);
-                                        clock.pop();
-                                        form_pickers::apply_time_edit(&field.value, &clock)
-                                    };
-                                    self.mailbox.emit(UiIntent::FormEditField {
-                                        session_id,
-                                        frame_id: *frame_id,
-                                        field_id: field.id.clone(),
-                                        value: next,
-                                    });
-                                }
-                                _ if !mod_pressed && !mods.alt => {
-                                    if let Some(ch) = &event.keystroke.key_char
-                                        && !ch.is_empty()
-                                        && ch.chars().all(|c| c.is_ascii_digit() || c == ':')
-                                    {
-                                        let (mut clock, _) =
-                                            if form_pickers::is_all_day(&field.value) {
-                                                (String::new(), None)
-                                            } else {
-                                                form_pickers::split_time_display(&field.value)
-                                            };
-                                        if clock.len() + ch.len() <= 5 {
-                                            clock.push_str(ch);
-                                            let next =
-                                                form_pickers::apply_time_edit(&field.value, &clock);
-                                            self.mailbox.emit(UiIntent::FormEditField {
-                                                session_id,
-                                                frame_id: *frame_id,
-                                                field_id: field.id.clone(),
-                                                value: next,
-                                            });
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            },
-                            FormFieldKind::Text
-                            | FormFieldKind::Password
-                            | FormFieldKind::TextArea => {}
-                        }
-                    }
-                }
-            }
-            return;
-        }
-
-        let cycle_filter_mod = (cfg!(target_os = "macos")
-            && mods.platform
-            && !mods.control
-            && !mods.alt)
-            || (!cfg!(target_os = "macos") && mods.alt && !mods.control && !mods.platform);
-        if key == "p" && cycle_filter_mod {
-            if let Some(
-                ViewNode::List {
-                    frame_id,
-                    filter: Some(_),
-                    ..
-                }
-                | ViewNode::Grid {
-                    frame_id,
-                    filter: Some(_),
-                    ..
-                },
-            ) = &self.snapshot.active_view
-            {
-                self.filter_menu_open = false;
-                self.mailbox.emit(UiIntent::CycleListFilter {
-                    session_id,
-                    frame_id: *frame_id,
-                });
-                _cx.notify();
-                return;
-            }
-        }
-        if self.filter_menu_open {
-            self.filter_menu_open = false;
-            _cx.notify();
-        }
-
-        if key == "actions" {
-            if let Some(frame_id) = self.active_frame_id() {
-                self.mailbox.emit(UiIntent::ToggleActionPanel {
-                    session_id,
-                    frame_id,
-                });
-            }
-            return;
-        }
-
-        if let Some(ViewNode::Detail {
-            frame_id, actions, ..
-        }) = &self.snapshot.active_view
-        {
-            if key == "enter" {
-                let Some((_, action)) = enter.and_then(|key| key.resolve(actions)) else {
-                    return;
-                };
-                self.mailbox.emit(UiIntent::Activate {
-                    session_id,
-                    frame_id: *frame_id,
-                    target_item_id: cast_protocol::ItemId("detail".into()),
-                    action_id: action.id.clone(),
-                });
-                return;
-            }
-        }
-
-        if let Some(ViewNode::Grid {
-            frame_id,
-            view_gen,
-            columns,
-            sections,
-            selected_index,
-            ..
-        }) = &self.snapshot.active_view
-        {
-            let cols = (*columns).clamp(2, 8) as i32;
-            if let Some(delta) = adaptive_grid::movement(key, cols) {
-                self.editor.navigate_results();
-                self.mailbox.emit(UiIntent::MoveSelection {
-                    session_id,
-                    frame_id: *frame_id,
-                    view_gen: *view_gen,
-                    delta,
-                });
-                return;
-            }
-            match key {
-                "enter" => {
-                    if let Some(item) = selected_index.and_then(|i| results::item_at(sections, i)) {
-                        if let Some((_, action)) = enter.and_then(|key| key.resolve(&item.actions)) {
-                            self.mailbox.emit(UiIntent::ActivateSelection {
-                                session_id,
-                                frame_id: *frame_id,
-                                view_gen: *view_gen,
-                                target_item_id: item.id.clone(),
-                                action_id: action.id.clone(),
-                            });
-                        }
-                    }
-                }
-                _ => {
-                    if let Some(idx) = quick_select_index(
-                        key,
-                        mods.platform,
-                        mods.control,
-                        mods.alt,
-                        mods.shift,
-                        cfg!(target_os = "macos"),
-                    ) {
-                        if let Some(item) = results::item_at(sections, idx) {
-                            if let Some(action) = item.actions.first() {
-                                self.mailbox.emit(UiIntent::SelectIndex {
-                                    session_id,
-                                    frame_id: *frame_id,
-                                    view_gen: *view_gen,
-                                    index: idx,
-                                });
-                                self.mailbox.emit(UiIntent::ActivateSelection {
-                                    session_id,
-                                    frame_id: *frame_id,
-                                    view_gen: *view_gen,
-                                    target_item_id: item.id.clone(),
-                                    action_id: action.id.clone(),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            return;
-        }
-
-        if self.settings_key(event, key) {
-            return;
-        }
-        if let Some(ViewNode::List {
-            frame_id,
-            view_gen,
-            sections,
-            selected_index,
-            ..
-        }) = &self.snapshot.active_view
-        {
-            match key {
-                "down" => self.mailbox.emit(UiIntent::MoveSelection {
-                    session_id,
-                    frame_id: *frame_id,
-                    view_gen: *view_gen,
-                    delta: 1,
-                }),
-                "up" => self.mailbox.emit(UiIntent::MoveSelection {
-                    session_id,
-                    frame_id: *frame_id,
-                    view_gen: *view_gen,
-                    delta: -1,
-                }),
-                "pageup" | "pagedown" => self.mailbox.emit(UiIntent::MoveSelection {
-                    session_id,
-                    frame_id: *frame_id,
-                    view_gen: *view_gen,
-                    delta: navigation::page_delta(
-                        key,
-                        *selected_index,
-                        sections.iter().map(|s| s.items.len()).sum(),
-                        8,
-                    ),
-                }),
-                "enter" => {
-                    if let Some(item) = selected_index.and_then(|i| results::item_at(sections, i)) {
-                        if let Some((_, action)) = enter.and_then(|key| key.resolve(&item.actions)) {
-                            self.mailbox.emit(UiIntent::ActivateSelection {
-                                session_id,
-                                frame_id: *frame_id,
-                                view_gen: *view_gen,
-                                target_item_id: item.id.clone(),
-                                action_id: action.id.clone(),
-                            });
-                        }
-                    } else if enter == Some(LocalEnter::Plain)
-                        && sections.iter().all(|s| s.items.is_empty())
-                    {
-                        self.mailbox.emit(UiIntent::SubmitCurrentPath {
-                            session_id,
-                            frame_id: *frame_id,
-                            view_gen: *view_gen,
-                        });
-                    }
-                }
-                "tab" => {
-                    if let Some(item) = selected_index.and_then(|i| results::item_at(sections, i)) {
-                        self.mailbox.emit(UiIntent::AutocompleteSelection {
-                            session_id,
-                            frame_id: *frame_id,
-                            view_gen: *view_gen,
-                            target_item_id: item.id.clone(),
-                        });
-                    }
-                }
-                _ => {
-                    if let Some(idx) = quick_select_index(
-                        key,
-                        mods.platform,
-                        mods.control,
-                        mods.alt,
-                        mods.shift,
-                        cfg!(target_os = "macos"),
-                    ) {
-                        if let Some(item) = results::item_at(sections, idx) {
-                            if let Some(action) = item.actions.first() {
-                                self.mailbox.emit(UiIntent::SelectIndex {
-                                    session_id,
-                                    frame_id: *frame_id,
-                                    view_gen: *view_gen,
-                                    index: idx,
-                                });
-                                self.mailbox.emit(UiIntent::ActivateSelection {
-                                    session_id,
-                                    frame_id: *frame_id,
-                                    view_gen: *view_gen,
-                                    target_item_id: item.id.clone(),
-                                    action_id: action.id.clone(),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn active_frame_id(&self) -> Option<cast_protocol::FrameId> {
-        match &self.snapshot.active_view {
-            Some(ViewNode::List { frame_id, .. })
-            | Some(ViewNode::Grid { frame_id, .. })
-            | Some(ViewNode::Detail { frame_id, .. })
-            | Some(ViewNode::Form { frame_id, .. }) => Some(*frame_id),
-            None => None,
-        }
-    }
-}
-
-fn quick_select_index(
-    key: &str,
-    platform: bool,
-    control: bool,
-    alt: bool,
-    shift: bool,
-    is_macos: bool,
-) -> Option<usize> {
-    if alt || shift {
-        return None;
-    }
-    let allowed_mod = if is_macos {
-        platform && !control
-    } else {
-        platform || control
-    };
-    if !allowed_mod {
-        return None;
-    }
-    match key {
-        "1" => Some(0),
-        "2" => Some(1),
-        "3" => Some(2),
-        "4" => Some(3),
-        "5" => Some(4),
-        "6" => Some(5),
-        "7" => Some(6),
-        "8" => Some(7),
-        "9" => Some(8),
-        _ => None,
     }
 }
 
@@ -2839,9 +2220,11 @@ impl Render for LauncherView {
             }) => {
                 let fid = *frame_id;
                 let mb_back = self.mailbox.clone();
+                let settings_detail = settings::detail(&self.snapshot);
                 let header_cta = actions
                     .first()
-                    .filter(|a| a.id.0 != "copy")
+                    // Settings already exposes Back in the header and Enter in the footer.
+                    .filter(|a| !settings_detail && a.id.0 != "copy")
                     .map(|primary_action| {
                         let mb_act = self.mailbox.clone();
                         let act_id = primary_action.id.clone();
@@ -2935,6 +2318,9 @@ impl Render for LauncherView {
                     .overflow_y_scroll()
                     .px(px(16.0))
                     .py(px(14.0))
+                    .when(settings_detail, |d| {
+                        d.track_scroll(&self.form_scroll).pb(px(56.))
+                    })
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
@@ -4036,6 +3422,9 @@ impl Render for LauncherView {
                 *b != "core.root" && !matches!(b.as_str(), "builtin.calendar" | "builtin.clipboard")
             })
             .filter_map(|(idx, b)| {
+                if b == "builtin.settings" && idx > 0 && self.snapshot.breadcrumbs[idx - 1] == *b {
+                    return None;
+                }
                 let raw = self
                     .snapshot
                     .breadcrumb_labels
@@ -4271,6 +3660,23 @@ impl Render for LauncherView {
             }
         }
 
+        if let Some(start) = self.editor.take_query_start(self.snapshot.edit_ack) {
+            // Last child: the result list has reached paint, before GPU presentation.
+            root = root.child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |_, _, _, _| {
+                        tracing::trace!(
+                            target: "aerocast_latency",
+                            "search edit to paint: {} us",
+                            start.elapsed().as_micros()
+                        );
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
         root
     }
 }
@@ -4508,7 +3914,7 @@ fn render_action_panel(
                             )).child("Current")
                         })
                         .when_some(act.shortcut.as_deref().filter(|sc| *sc != "Enter" || selected), |d, sc| {
-                            d.child(action_labels::shortcut(sc, cfg!(target_os = "macos")))
+                            d.child(action_labels::shortcut(sc, cast_platform::OsProfile::current_default()))
                         })
                         .when(themes && selected, |d| d.child("Apply ↵")),
                 ),

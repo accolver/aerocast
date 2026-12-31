@@ -451,7 +451,7 @@ impl BrainHost {
     // Public IPC must not be able to read history into the system clipboard,
     // including through command-action bindings or chord aliases.
     pub(crate) fn private_history_command(&self, input: &str) -> bool {
-        let Ok(key) = crate::hotkeys::resolve(self.state.config(), input) else {
+        let Ok(key) = self.state.resolve_command(input) else {
             return false;
         };
         matches!(

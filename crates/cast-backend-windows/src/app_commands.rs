@@ -174,7 +174,7 @@ mod tests {
         fs::create_dir_all(config.parent().unwrap()).unwrap();
         fs::write(&config, "{}").unwrap();
         let editor = launcher(&app, EditorSettings, None, |_| Some(root.into())).unwrap();
-        assert_eq!(editor.arg, config.as_os_str());
+        assert_eq!(Path::new(&editor.arg), config);
         assert!(
             prepare(
                 &root.join("Microsoft VS Code/Code.exe"),

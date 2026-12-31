@@ -3,14 +3,20 @@
 //! `~/.config/aerocast/plugins/<id>` and load via `cast-ext-host`.
 use super::*;
 use std::path::{Component, Path};
+use std::sync::Mutex;
+#[cfg(unix)]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 mod files;
 #[cfg(all(test, unix))]
 mod tests;
+#[cfg(any(windows, test))]
+mod windows;
+#[cfg(windows)]
+pub(super) use windows::check_managed_script;
 
 const ID: &str = "builtin.store";
 const TITLE: &str = "Extension Store";
@@ -37,6 +43,9 @@ pub(super) fn plugin(
 
 fn plugin_with_database(config: &AeroCastConfig, database: PathBuf) -> Box<dyn BuiltinPlugin> {
     let prefs = config.plugin_overrides.get(ID).map(|p| &p.preferences);
+    #[cfg(not(unix))]
+    let _ = database;
+    #[cfg(unix)]
     let extensions_root = config
         .extensions
         .directories
@@ -44,25 +53,36 @@ fn plugin_with_database(config: &AeroCastConfig, database: PathBuf) -> Box<dyn B
         .map(|s| expand_tilde(s))
         .or_else(|| dirs::config_dir().map(|dir| dir.join("aerocast/plugins")));
     Box::new(Store {
+        #[cfg(unix)]
         database,
-        root: config.scripts.directories.first().map(|s| expand_tilde(s)),
+        root: config
+            .scripts
+            .directories
+            .first()
+            .map(|s| scripts::expand_path(s)),
+        #[cfg(unix)]
         extensions_root,
         enabled: config.is_plugin_enabled(scripts::ID),
         catalog: prefs.and_then(|p| p.get("catalog")).cloned(),
         pin: prefs.and_then(|p| p.get("blake3")).cloned(),
+        #[cfg(unix)]
         remote: OnceLock::new(),
         review: Mutex::default(),
         session_gen: AtomicU64::new(0),
     })
 }
 
+#[cfg_attr(test, derive(Default))]
 struct Store {
+    #[cfg(unix)]
     database: PathBuf,
     root: Option<PathBuf>,
+    #[cfg(unix)]
     extensions_root: Option<PathBuf>,
     enabled: bool,
     catalog: Option<String>,
     pin: Option<String>,
+    #[cfg(unix)]
     remote: OnceLock<Vec<u8>>,
     review: Mutex<Option<(Instant, Payload)>>,
     session_gen: AtomicU64,
@@ -84,7 +104,6 @@ impl PackageKind {
         }
     }
 
-    #[cfg(unix)]
     fn from_str(raw: &str) -> Option<Self> {
         match raw {
             "script" => Some(Self::Script),
@@ -192,7 +211,6 @@ pub(super) fn extension_digest(files: &BTreeMap<String, String>) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-#[cfg(unix)]
 fn format_capabilities(caps: &CapabilitySet) -> String {
     if caps.is_empty() {
         return "None (default-deny)".into();
@@ -256,7 +274,6 @@ fn review_text(text: &str) -> String {
     out
 }
 
-#[cfg(unix)]
 fn review_code(source: &str) -> String {
     // Use a longer fence than any run in the untrusted source.
     let longest = source
@@ -269,6 +286,13 @@ fn review_code(source: &str) -> String {
 }
 
 impl Package {
+    fn manageable(&self) -> bool {
+        #[cfg(windows)]
+        return windows::python_source(self);
+        #[cfg(not(windows))]
+        true
+    }
+
     fn extension_manifest(&self) -> Result<PluginManifest, String> {
         let manifest = if let Some(toml_src) = self.files.get("plugin.toml") {
             PluginManifest::from_toml_str(toml_src)
@@ -399,7 +423,6 @@ impl Package {
         )
     }
 
-    #[cfg(unix)]
     fn selection_digest(&self) -> String {
         match self.kind {
             PackageKind::Script => digest(self.stamped().as_bytes()),
@@ -418,6 +441,29 @@ impl Package {
 
 fn digest(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
+}
+
+fn parse_installed(id: &str, bytes: Vec<u8>) -> Result<Package, String> {
+    let conflict = "Modified or unmanaged script";
+    let text = String::from_utf8(bytes).map_err(|_| conflict)?;
+    let (source, stamp) = text.rsplit_once("\n# AeroCast Store ").ok_or(conflict)?;
+    let mut fields = stamp.split_whitespace();
+    if fields.next() != Some(id) {
+        return Err(conflict.into());
+    }
+    let package = Package {
+        id: id.into(),
+        version: fields.next().and_then(|s| s.parse().ok()).ok_or(conflict)?,
+        blake3: fields.next().ok_or(conflict)?.into(),
+        kind: PackageKind::Script,
+        source: format!("{source}\n"),
+        files: BTreeMap::new(),
+    };
+    package.title()?;
+    if !package.manageable() || package.stamped() != text {
+        return Err(conflict.into());
+    }
+    Ok(package)
 }
 
 fn row(
@@ -447,7 +493,7 @@ fn row(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Store {
     fn packages(&self, cancelled: &dyn Fn() -> bool) -> Result<BTreeMap<String, Package>, String> {
         let bytes = self.load(cancelled)?;
@@ -473,24 +519,53 @@ impl Store {
         is_remote: bool,
     ) -> Result<(String, Vec<(String, String)>), String> {
         let origin = if is_remote {
-            self.catalog.as_deref().unwrap_or("Bundled examples")
+            self.catalog.as_deref().unwrap_or("Bundled catalog")
         } else if selected.kind == PackageKind::Extension {
             "Installed extension"
         } else {
             "Installed script"
         };
         let origin = review_text(origin);
+        let next = if instructions.is_empty() {
+            "Review only. Windows can manage Python Script Commands only.".to_owned()
+        } else {
+            format!(
+                "Esc, then replace the search with: {}",
+                instructions.join("  or  ")
+            )
+        };
         match selected.kind {
             PackageKind::Script => {
-                let source = review_code(&selected.stamped());
+                let source = if instructions.is_empty() {
+                    review_code(&selected.source)
+                } else {
+                    review_code(&selected.stamped())
+                };
                 let markdown = format!(
                     "Runs with your account privileges when launched. Review all code first.\n\
-                     Esc, then replace the search with: {}\n\
+                     {next}\n\
                      Source: {origin}\nBLAKE3 (before stamp): {}\n\n{source}",
-                    instructions.join("  or  "),
                     selected.blake3
                 );
-                Ok((markdown, vec![]))
+                let interpreter = if cfg!(windows) && selected.manageable() {
+                    "python.exe -I -B -X utf8"
+                } else {
+                    selected
+                        .source
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .trim_start_matches("#!")
+                };
+                Ok((
+                    markdown,
+                    vec![
+                        ("Package".into(), selected.id.clone()),
+                        ("Version".into(), selected.version.to_string()),
+                        ("Interpreter".into(), interpreter.into()),
+                        ("BLAKE3".into(), selected.blake3.clone()),
+                    ],
+                ))
             }
             PackageKind::Extension => {
                 let manifest = selected.validate_extension()?;
@@ -529,7 +604,7 @@ impl Store {
                 let markdown = format!(
                     "Review the manifest, capabilities, and all files first.\n\n\
                      Removal and fresh installation clear stored permissions, local data, and OAuth tokens. Updates preserve them.\n\n\
-                     Esc, then replace the search with: {}\n\n\
+                     {next}\n\n\
                      Source: {origin}\nBLAKE3: {}\n\n\
                      ## Manifest\n\
                      - Plugin ID: `{}`\n\
@@ -540,7 +615,6 @@ impl Store {
                      ## Commands\n{commands_summary}\n\n\
                      ## Requested Capabilities\n{caps_summary}\n\n\
                      ## Files ({})\n{file_list}\n{sources}",
-                    instructions.join("  or  "),
                     selected.blake3,
                     manifest.id.as_str(),
                     review_text(&manifest.name),
@@ -618,6 +692,21 @@ impl Store {
             return Err(stale.into());
         }
         let change = change(old.as_ref(), new.as_ref());
+        #[cfg(windows)]
+        if action == "copy-source" {
+            let reviewed = self.review.lock().map_err(|_| stale)?.take();
+            if !selected.manageable()
+                || !reviewed
+                    .is_some_and(|(at, p)| at.elapsed() < Duration::from_secs(300) && &p == payload)
+                || aborted()
+            {
+                return Err(stale.into());
+            }
+            return Ok(settings::copy_text(
+                &selected.source,
+                "Copied reviewed Python source",
+            ));
+        }
         if action == "package-info" {
             let markdown = match selected.kind {
                 PackageKind::Script => "This script runs with your account privileges. Review the full source before installing.".into(),
@@ -660,8 +749,23 @@ impl Store {
             if aborted() {
                 return Err(stale.into());
             }
-            *review = Some((Instant::now(), payload.clone()));
+            *review = selected
+                .manageable()
+                .then(|| (Instant::now(), payload.clone()));
             drop(review);
+            #[cfg(windows)]
+            if selected.manageable() {
+                return Ok(PluginActionOutcome::PushDetailWithActions {
+                    title,
+                    markdown,
+                    metadata,
+                    actions: vec![settings::action(
+                        "copy-source",
+                        "Copy Reviewed Python Source",
+                    )],
+                    payload: payload.clone(),
+                });
+            }
             return Ok(PluginActionOutcome::PushDetail {
                 title,
                 markdown,
@@ -680,8 +784,10 @@ impl Store {
     }
 }
 
-#[cfg(unix)]
 fn change(old: Option<&Package>, new: Option<&Package>) -> Option<&'static str> {
+    if !new?.manageable() {
+        return None;
+    }
     match (old, new) {
         (None, Some(_)) => Some("install"),
         (Some(a), Some(b)) if b.version > a.version => Some("update"),
@@ -689,7 +795,6 @@ fn change(old: Option<&Package>, new: Option<&Package>) -> Option<&'static str> 
     }
 }
 
-#[cfg(unix)]
 fn selection(old: Option<&Package>, new: Option<&Package>) -> Payload {
     let mut payload = Payload::new();
     for (key, package) in [("old", old), ("new", new)] {
@@ -713,7 +818,7 @@ impl BuiltinPlugin for Store {
     }
 
     fn manifest(&self) -> PluginManifest {
-        builtin_manifest(
+        let mut manifest = builtin_manifest(
             ID,
             TITLE,
             "Review and manage Script Commands and Extensions",
@@ -728,7 +833,9 @@ impl BuiltinPlugin for Store {
                 arguments: vec![],
                 preferences: vec![],
             }],
-        )
+        );
+        manifest.capabilities.clipboard_write = true;
+        manifest
     }
 
     fn root_items(&self) -> Vec<CatalogEntry> {
@@ -758,7 +865,7 @@ impl BuiltinPlugin for Store {
             .then_some("Search extensions or type installed…")
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn search(
         &self,
         query: &str,
@@ -768,6 +875,7 @@ impl BuiltinPlugin for Store {
         if cancelled() || limit == 0 {
             return Ok(vec![]);
         }
+        #[cfg(unix)]
         if self.directory().is_err() && self.extensions_directory().is_err() {
             return Err("Configure an absolute scripts or extensions directory".into());
         }
@@ -831,22 +939,21 @@ impl BuiltinPlugin for Store {
             }
             let old = match self.installed_for_kind(&id, kind) {
                 Ok(old) => old,
-                Err(_) => {
+                Err(_error) => {
                     if id.contains(filter) {
-                        rows.push(row(
-                            id,
-                            "Modified or unmanaged file; resolve manually".into(),
-                            "blocked",
-                            "Unavailable",
-                            Payload::new(),
-                        ));
+                        #[cfg(unix)]
+                        let reason = "Modified or unmanaged file; resolve manually".into();
+                        #[cfg(windows)]
+                        let reason = format!("Store unavailable: {_error}");
+                        rows.push(row(id, reason, "blocked", "Unavailable", Payload::new()));
                     }
                     continue;
                 }
             };
-            let new = candidate
-                .as_ref()
-                .filter(|p| old.as_ref().is_none_or(|o| p.version > o.version));
+            let new = candidate.as_ref().filter(|p| {
+                old.as_ref()
+                    .is_none_or(|o| p.manageable() && p.version > o.version)
+            });
             let Some(p) = new.or(old.as_ref()) else {
                 continue;
             };
@@ -855,6 +962,7 @@ impl BuiltinPlugin for Store {
                 continue;
             }
             let status = match (&old, new) {
+                (None, Some(p)) if !p.manageable() => format!("Review only v{}", p.version),
                 (Some(a), Some(b)) => format!("Update v{} → v{}", a.version, b.version),
                 (Some(a), None) => format!("Installed v{}", a.version),
                 _ => format!("Install v{}", p.version),
@@ -906,7 +1014,11 @@ impl BuiltinPlugin for Store {
         if action == "guide" {
             return PluginActionOutcome::PushDetail {
                 title: TITLE.into(),
-                markdown: "Search for a package or type `installed` to browse local packages offline. Select **Review Source** and inspect the code and permissions. Return to search and type the exact install, update or remove command shown in the review.".into(),
+                markdown: if cfg!(windows) {
+                    "Review bundled or local packages offline. For supported Python scripts, inspect the source and enter the exact install, update or remove command shown. Type `installed` to manage scripts offline. Use a private NTFS scripts directory under your Windows user profile. Other packages are review only."
+                } else {
+                    "Search for a package or type `installed` to browse local packages offline. Select **Review Source** and inspect the code and permissions. Return to search and type the exact install, update or remove command shown in the review."
+                }.into(),
                 metadata: vec![("Catalog setting".into(), "plugins.\"builtin.store\".preferences.catalog".into())],
             };
         }
@@ -915,11 +1027,11 @@ impl BuiltinPlugin for Store {
                 placeholder: placeholder.into(),
             };
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         return self
             .act(action, payload, cancelled)
             .unwrap_or_else(PluginActionOutcome::Error);
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         PluginActionOutcome::Error("Store installations require Unix".into())
     }
 }

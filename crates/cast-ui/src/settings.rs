@@ -3,6 +3,11 @@ use cast_protocol::{ListSection, SessionId, ViewGen};
 use gpui::Div;
 use theme::{Theme, readable};
 
+pub(super) fn detail(snapshot: &UiSnapshot) -> bool {
+    matches!(snapshot.active_view, Some(ViewNode::Detail { .. }))
+        && snapshot.breadcrumbs.last().is_some_and(|id| id == "builtin.settings")
+}
+
 pub(super) fn primary(
     item: &ListItem,
     session_id: SessionId,
@@ -61,7 +66,24 @@ fn groups(sections: &[ListSection]) -> impl Iterator<Item = (usize, &ListSection
 }
 
 impl LauncherView {
-    pub(super) fn settings_key(&mut self, event: &KeyDownEvent, resolved: &str) -> bool {
+    pub(super) fn settings_key(&mut self, event: &KeyDownEvent, resolved: &str, cx: &mut Context<Self>) -> bool {
+        if detail(&self.snapshot) {
+            // The single-body scroll handle resets on every frame transition.
+            let scroll = &self.form_scroll;
+            let page = (scroll.bounds().size.height - px(64.)).max(px(40.));
+            let mut offset = scroll.offset();
+            offset.y += match resolved {
+                "up" => px(40.),
+                "down" => -px(40.),
+                "pageup" => page,
+                "pagedown" => -page,
+                _ => return false,
+            };
+            offset.y = offset.y.clamp(-scroll.max_offset().y, px(0.));
+            scroll.set_offset(offset);
+            cx.notify();
+            return true;
+        }
         let (
             Some(session_id),
             Some(ViewNode::List {

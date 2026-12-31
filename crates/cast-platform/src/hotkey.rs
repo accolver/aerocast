@@ -1,7 +1,52 @@
-//! Shared by config validation, desktop shortcut dispatch and Carbon.
-//! Supports standard chords (`mod-shift-v`), Hyperkey (`hyper-k` -> `mod-ctrl-alt-shift-k`),
-//! Meh (`meh-k` -> `ctrl-alt-shift-k`), and double-tap modifier triggers (`double-shift`,
-//! `double-mod`, `double-alt`, `double-ctrl`).
+//! Shared by config validation and desktop shortcut dispatch.
+//! Normalize standard chords, Hyper (`mod-ctrl-alt-shift`) and Meh (`ctrl-alt-shift`).
+//! Recognize modifier-only double taps so validation can explain why they are unsupported.
+
+/// A desktop that can acquire and release individual chords. Calls run on
+/// the thread owning the native handles. Command identities never cross here.
+pub trait Registrar {
+    fn register(&mut self, chord: &str) -> Result<(), String>;
+    fn unregister(&mut self, chord: &str) -> Result<(), String>;
+}
+
+/// Registered chords use the system modifier, unlike local Ctrl shortcuts.
+pub fn display(value: &str, profile: crate::OsProfile) -> String {
+    use crate::OsProfile;
+    if value.starts_with("Hyper+") {
+        return value.into();
+    }
+    let Ok(chord) = canonical(value) else {
+        return value.into();
+    };
+    let mac = profile == OsProfile::Macos;
+    let mut label = String::new();
+    for part in chord.split('-') {
+        if !mac && !label.is_empty() && !label.ends_with(' ') {
+            label.push('+');
+        }
+        label.push_str(match (part, mac) {
+            ("double", _) => "Double ",
+            ("mod", true) => "⌘",
+            ("mod", false) if profile == OsProfile::Windows => "Win",
+            ("mod", false) => "Super",
+            ("ctrl", true) => "⌃",
+            ("ctrl", false) => "Ctrl",
+            ("alt", true) => "⌥",
+            ("alt", false) => "Alt",
+            ("shift", true) => "⇧",
+            ("shift", false) => "Shift",
+            ("enter", true) => "↵",
+            ("enter", false) => "Enter",
+            ("tab", _) => "Tab",
+            ("space", _) => "Space",
+            _ => {
+                label.push_str(&part.to_ascii_uppercase());
+                continue;
+            }
+        });
+    }
+    label
+}
 
 pub fn is_double_tap(canonical_spec: &str) -> bool {
     matches!(
@@ -24,7 +69,7 @@ pub fn canonical(spec: &str) -> Result<String, String> {
             "shift" => "shift",
             _ => {
                 return Err(format!(
-                    "Unsupported double-tap modifier in '{spec}'; use double-shift, double-mod, double-alt or double-ctrl"
+                    "Unsupported double-tap modifier in '{spec}'; use a chord such as ctrl-space"
                 ));
             }
         };
@@ -84,7 +129,7 @@ pub fn canonical(spec: &str) -> Result<String, String> {
     }
     if !modifiers.contains(&true) || key.is_none() {
         return Err(format!(
-            "Expected modifier and key, e.g. mod-shift-v, hyper-k or double-shift, got '{spec}'"
+            "Expected modifier and key, e.g. mod-shift-v or hyper-k, got '{spec}'"
         ));
     }
     Ok(["mod", "ctrl", "alt", "shift"]
@@ -103,7 +148,10 @@ mod tests {
     #[test]
     fn canonicalizes_hyper_meh_and_double_tap_triggers() {
         assert_eq!(canonical("hyper-k").unwrap(), "mod-ctrl-alt-shift-k");
-        assert_eq!(canonical("Hyper+Space").unwrap(), "mod-ctrl-alt-shift-space");
+        assert_eq!(
+            canonical("Hyper+Space").unwrap(),
+            "mod-ctrl-alt-shift-space"
+        );
         assert_eq!(canonical("meh-t").unwrap(), "ctrl-alt-shift-t");
         assert_eq!(canonical("double-shift").unwrap(), "double-shift");
         assert_eq!(canonical("Double+Command").unwrap(), "double-mod");

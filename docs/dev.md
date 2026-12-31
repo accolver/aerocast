@@ -2,6 +2,10 @@
 
 Type an operation and its input into AeroCast search. Press Enter on the inline answer to copy it. All conversions run locally.
 
+On Windows, run **Pick Color from Screen** and click a pixel to copy its
+`#RRGGBB` value. Right-click or press Escape to cancel. The crosshair
+automatically closes after 30 seconds, on focus loss or when you lock the PC.
+
 | Search | Result |
 | --- | --- |
 | `format json {"items":[1,2]}` | Two-space indentation, preserving key order and number spelling |

@@ -2,7 +2,7 @@
 
 Enter pastes to the application active before opening AeroCast. If the target
 cannot be verified or automatic paste is unavailable, the item is copied instead.
-Use Cmd+Enter (Ctrl+Enter on Linux) to copy only. The `default-action = "copy"`
+Use Cmd+Enter (Ctrl+Enter on Linux and Windows) to copy only. The `default-action = "copy"`
 preference swaps those shortcuts. The source is the best available app at capture
 time, which can differ from the writer for background copies.
 
@@ -96,6 +96,17 @@ and visible in the preview pane.
 `aerocast doctor` reports the active watcher, unknown-source policy, and storage mode
 without exposing item contents or app names.
 
+- **Windows**:
+  - The native listener accepts Unicode text, file lists and supported PNG/DIB
+    images. AeroCast checks clipboard owner and foreground application, skips
+    private formats and honors `CanIncludeInClipboardHistory`. Use executable
+    names such as `example.exe` in `excluded-apps`. The storage key is held
+    in Windows Credential Manager with local-machine persistence.
+  - **Paste**: AeroCast checks the original window, process and start time,
+    then sends `Ctrl+V` only if the recipient and clipboard still match.
+    If Windows denies focus or input, use `Ctrl+V` yourself.
+  - **Image OCR**: see [Windows OCR setup](screenshots.md#windows) for the
+    local Tesseract installation.
 - **macOS**:
   - Captures via `NSPasteboard` change count, sensitivity marker checks, and Apple Keychain (`io.aerocast.master.v1` / `store`). Because macOS does not authenticate the clipboard writer, set `allow-unknown-source = true` (the default) to enable capture; the frontmost app name is stored best-effort and denylisted foreground apps or focus transitions veto capture. Writes attach `io.aerocast.self-echo`.
   - **Synthetic paste**: verifies the origin app PID and process start time, then dispatches `Cmd+V` via static AppleScript (`osascript`, requires **Accessibility** permission). If focus changed or permission is missing, falls back cleanly to copy-only (`Copied — press Cmd+V / Ctrl+V`).

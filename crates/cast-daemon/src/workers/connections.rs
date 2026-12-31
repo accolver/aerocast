@@ -523,8 +523,13 @@ fn hidden_connection_error_surfaces_once_on_reopen_and_clears_on_lock() {
     let owner = PluginId::new(ID);
     let epoch = brain.state.lock_epoch();
 
+    // This test supplies its own completions. Take each job off the queue
+    // without starting a real connection or racing the bounded worker.
+    let (queue, jobs) = std::sync::mpsc::sync_channel(2);
+    brain.workers.connections.queue = Some(queue);
     // Exercise the real hidden-completion handler: Denied is captured, Cancelled is ignored.
     brain.connection_action(StableCommandKey::new(ID, "manage"), "connections");
+    drop(jobs.try_recv().unwrap());
     assert!(brain.workers.connections.active.is_some());
     let seq = brain.workers.connections.generation.load(Ordering::Acquire);
     brain.state.hide(true, brain.now_monotonic());
@@ -534,6 +539,7 @@ fn hidden_connection_error_surfaces_once_on_reopen_and_clears_on_lock() {
     brain.state.show(None, SimInstant(2_000), SimWallTime(2));
     assert!(brain.state.is_visible());
     brain.connection_action(StableCommandKey::new(ID, "manage"), "connections");
+    drop(jobs.try_recv().unwrap());
     assert!(brain.workers.connections.active.is_some());
     let seq = brain.workers.connections.generation.load(Ordering::Acquire);
     brain.state.hide(true, SimInstant(3_000));
@@ -559,6 +565,7 @@ fn hidden_connection_error_surfaces_once_on_reopen_and_clears_on_lock() {
 
     // A second Manage Connections open dispatches normally instead of re-showing the error.
     brain.connection_action(StableCommandKey::new(ID, "manage"), "connections");
+    drop(jobs.try_recv().unwrap());
     let Some(ViewNode::List { sections, .. }) = brain.state.snapshot().active_view else {
         panic!("expected waiting private list view");
     };
@@ -584,6 +591,7 @@ fn hidden_connection_error_surfaces_once_on_reopen_and_clears_on_lock() {
         Error::Offline,
     ));
     brain.connection_action(StableCommandKey::new(ID, "manage"), "connections");
+    drop(jobs.try_recv().unwrap());
     assert!(brain.workers.connections.pending_error.is_none());
     let Some(ViewNode::List { sections, .. }) = brain.state.snapshot().active_view else {
         panic!("expected waiting private list view");

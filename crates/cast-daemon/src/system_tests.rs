@@ -232,7 +232,7 @@ fn editor_treats_paths_and_quoted_arguments_as_data() {
 #[test]
 fn process_menu_displays_metrics_and_keeps_identity_for_both_signals() {
     let rows = parse_ps("42 12.4 2048 Sat Dec 26 21:03:00 2026 demo\n");
-    let options = process_choices(rows);
+    let options = process_choices(rows, cast_platform::OsProfile::LinuxX11);
     assert_eq!(options.len(), 2);
     for ((title, action), want) in options.into_iter().zip([Signal::Term, Signal::Kill]) {
         for field in ["42", "demo", "12.4%", "2 MiB"] {
@@ -241,6 +241,21 @@ fn process_menu_displays_metrics_and_keeps_identity_for_both_signals() {
         assert!(matches!(action,SystemAction::Signal(p,s) if p.pid==42 && s==want));
     }
 }
+
+#[test]
+fn windows_quit_choices_identify_the_app_and_keep_the_creation_time() {
+    let rows = parse_ps("42 0.0 0 Sat Dec 26 21:03:00 2026 demo.exe\n");
+    let id = rows[0].id.clone();
+    let options = process_choices(rows, cast_platform::OsProfile::Windows);
+    assert_eq!(
+        options,
+        [
+            ("Quit · demo.exe · PID 42".into(), SystemAction::Signal(id.clone(), Signal::Term)),
+            ("Force Quit · demo.exe · PID 42".into(), SystemAction::Signal(id, Signal::Kill)),
+        ]
+    );
+}
+
 #[test]
 fn exported_doctor_data_is_private_create_only_and_verbatim() {
     use std::os::unix::fs::PermissionsExt;

@@ -5,11 +5,13 @@
 //! Provides:
 //! - Safe, bounded, zero-execution extension discovery (`discovery`)
 //! - RFC 7636 OAuth 2.0 PKCE + pure-Rust RFC 6234 SHA-256 + loopback callback listener (`oauth`)
-//! - Opt-in trusted local Node/Bun/Stdio workers (no OS sandbox), with Unix process groups,
-//!   sanitized environment, bounded JSON-RPC framing, and default-deny `CapabilitySet` guard (`host`)
+//! - Content-pinned workers: Linux Bubblewrap for Node, or explicit full-user trust.
+//!   Broker capability checks apply in both modes; they do not confine native APIs.
 
+pub mod approval;
 pub mod discovery;
 pub mod host;
+mod isolation;
 pub mod oauth;
 
 pub use discovery::{

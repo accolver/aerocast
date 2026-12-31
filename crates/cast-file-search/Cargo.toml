@@ -8,6 +8,10 @@ license.workspace = true
 cast-platform.workspace = true
 tokio.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Storage_Search", "Win32_Storage_FileSystem"] }
+windows-future = "0.3"
+
 [dev-dependencies]
 tempfile.workspace = true
 

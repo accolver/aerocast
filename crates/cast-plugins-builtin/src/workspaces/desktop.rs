@@ -1,6 +1,7 @@
 use super::*;
 
-const UNAVAILABLE: &str = "Desktop control requires AeroGrid (aerospace CLI) or X11 with wmctrl";
+const UNAVAILABLE: &str =
+    "Desktop control requires Windows, AeroGrid (aerospace CLI) or X11 with wmctrl";
 
 #[cfg(not(unix))]
 pub(super) struct Unsupported;
@@ -16,6 +17,7 @@ impl Runner for Unsupported {
 pub(super) enum Desktop {
     AeroGrid(String),
     X11(u32),
+    Windows,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -27,16 +29,25 @@ pub(super) struct Window {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
 enum Layout {
     Grid(String),
     Rect([i32; 4]),
+    Windows {
+        rect: [i32; 4],
+        minimized: bool,
+        maximized: bool,
+        // Only a fresh enumeration can authorize manipulating the HWND.
+        #[cfg(windows)]
+        #[serde(skip)]
+        pid: u32,
+    },
 }
 
 impl Window {
     pub(super) fn application(&self) -> &str {
         match self.layout {
-            Layout::Grid(_) => &self.app,
+            Layout::Grid(_) | Layout::Windows { .. } => &self.app,
             Layout::Rect(_) => {
                 let app = self.app.as_str();
                 if app.len() % 2 == 1 {
@@ -70,12 +81,13 @@ impl Desktop {
             }
             match (self, &w.layout) {
                 (Self::AeroGrid(_), Layout::Grid(mode)) if grid_mode(mode) => (),
-                (Self::X11(_), Layout::Rect([x, y, width, height]))
-                    if (1..=u32::MAX as u64).contains(&w.id)
-                        && (-65536..=65536).contains(x)
-                        && (-65536..=65536).contains(y)
-                        && (1..=65536).contains(width)
-                        && (1..=65536).contains(height) => {}
+                (Self::X11(_), Layout::Rect(rect))
+                    if (1..=u32::MAX as u64).contains(&w.id) && valid_rect(*rect) => {}
+                (Self::Windows, Layout::Windows { rect, .. })
+                    if w.id != 0
+                        && w.app.len() == 64
+                        && w.app.bytes().all(|c| c.is_ascii_hexdigit())
+                        && valid_rect(*rect) => {}
                 _ => return Err(INVALID.into()),
             }
         }
@@ -162,7 +174,7 @@ fn split_at_known_host<'a>(
     None
 }
 
-fn valid_x11_rect([x, y, width, height]: [i32; 4]) -> bool {
+fn valid_rect([x, y, width, height]: [i32; 4]) -> bool {
     (-65536..=65536).contains(&x)
         && (-65536..=65536).contains(&y)
         && (1..=65536).contains(&width)
@@ -176,7 +188,7 @@ fn x11_window(
     local_host: Option<&str>,
 ) -> Option<Window> {
     let (id, line_desktop, rect, rest) = split_x11_geometry(line)?;
-    if id == 0 || line_desktop != desktop || !valid_x11_rect(rect) || rest.is_empty() {
+    if id == 0 || line_desktop != desktop || !valid_rect(rect) || rest.is_empty() {
         return None;
     }
     let app = if rest == "N/A"
@@ -261,21 +273,30 @@ impl Workspaces {
         if self.grid.enabled == "off" || self.backend.profile() == OsProfile::Windows {
             return Err(UNAVAILABLE.into());
         }
+        let client = self
+            .client
+            .as_deref()
+            .and_then(|path| path.to_str())
+            .ok_or("Install the AeroGrid aerospace client")?;
         if let Some(socket) = &self.grid.socket_path {
             let socket = expand_tilde(socket);
             if !socket.is_absolute() {
                 return Err("Expected an absolute AeroGrid socket path".into());
             }
             let env = format!("AEROSPACE_SOCKET={}", socket.display());
-            let mut argv = vec![env.as_str(), "aerospace"];
+            let mut argv = vec![env.as_str(), client];
             argv.extend_from_slice(args);
             runner.run("/usr/bin/env", &argv)
         } else {
-            runner.run("aerospace", args)
+            runner.run(client, args)
         }
     }
 
     fn focused(&self, runner: &dyn Runner) -> Result<Desktop, String> {
+        #[cfg(windows)]
+        if self.backend.profile() == OsProfile::Windows {
+            return Ok(Desktop::Windows);
+        }
         let json = self.grid_cmd(
             runner,
             &[
@@ -309,7 +330,11 @@ impl Workspaces {
             .collect())
     }
 
-    pub(super) fn capture(&self, runner: &dyn Runner) -> Result<(Desktop, Vec<Window>), String> {
+    pub(super) fn capture(
+        &self,
+        runner: &dyn Runner,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(Desktop, Vec<Window>), String> {
         let desktop = match self.focused(runner) {
             Ok(d) => d,
             Err(_)
@@ -326,7 +351,7 @@ impl Workspaces {
             Err(e) if self.grid.enabled == "always" => return Err(e),
             Err(_) => return Err(UNAVAILABLE.into()),
         };
-        let mut windows = self.windows(runner, &desktop)?;
+        let mut windows = self.windows(runner, &desktop, cancelled)?;
         windows.truncate(32);
         Ok((desktop, windows))
     }
@@ -335,6 +360,7 @@ impl Workspaces {
         &self,
         runner: &dyn Runner,
         desktop: &Desktop,
+        _cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<Window>, String> {
         let mut windows: Vec<Window> = match desktop {
             Desktop::AeroGrid(name) => {
@@ -364,6 +390,28 @@ impl Workspaces {
                 x11_windows(&output, *index, local_hostname().as_deref())
             }
             Desktop::X11(_) => return Err(UNAVAILABLE.into()),
+            #[cfg(windows)]
+            Desktop::Windows if self.backend.profile() == OsProfile::Windows => {
+                cast_backend_windows::desktop::list(false, _cancelled)?
+                    .into_iter()
+                    .filter_map(|w| {
+                        let placement = w.placement?;
+                        valid_rect(placement.rect).then(|| Window {
+                            id: w.id,
+                            app: image_id(
+                                w.package.as_deref().unwrap_or(&w.image.to_string_lossy()),
+                            ),
+                            layout: Layout::Windows {
+                                rect: placement.rect,
+                                minimized: placement.minimized,
+                                maximized: placement.maximized,
+                                pid: w.pid,
+                            },
+                        })
+                    })
+                    .collect()
+            }
+            Desktop::Windows => return Err("This layout requires Windows".into()),
         };
         windows.retain(|w| {
             !w.app.is_empty()
@@ -386,6 +434,7 @@ impl Workspaces {
                 }
                 runner.run("wmctrl", &["-s", &index.to_string()])?;
             }
+            Desktop::Windows => return Err("Switch virtual desktops in Windows Task View".into()),
         }
         Ok(())
     }
@@ -416,10 +465,76 @@ impl Workspaces {
                     ],
                 )?;
             }
+            #[cfg(windows)]
+            (
+                Layout::Windows {
+                    rect,
+                    minimized,
+                    maximized,
+                    ..
+                },
+                Layout::Windows { pid, .. },
+            ) => cast_backend_windows::desktop::place(
+                current.id,
+                *pid,
+                cast_backend_windows::desktop::Placement {
+                    rect: *rect,
+                    minimized: *minimized,
+                    maximized: *maximized,
+                },
+            )?,
             _ => return Err(INVALID.into()),
         }
         Ok(())
     }
+}
+
+#[cfg(windows)]
+fn image_id(identity: &str) -> String {
+    // Never save process paths or use data from a snapshot as a command.
+    blake3::hash(identity.to_lowercase().as_bytes()).to_string()
+}
+
+#[cfg(windows)]
+pub(super) fn shortcut_id(app: &InstalledApp) -> Option<String> {
+    if app.path.as_os_str().is_empty() && app.app_id.starts_with("uwp/") {
+        return Some(image_id(&app.app_id));
+    }
+    cast_backend_windows::desktop::shortcut_image(&app.path)
+        .map(|path| image_id(&path.to_string_lossy()))
+}
+
+// EnumWindows is in z-order, but `matches` reserves surviving HWNDs before
+// replacements. Recover capture order when choosing which window to activate.
+pub(super) fn focus_target<'a>(
+    saved: &[Window],
+    pairs: &[(&Window, &'a Window)],
+) -> Option<&'a Window> {
+    saved.iter().find_map(|window| {
+        if !matches!(
+            window.layout,
+            Layout::Windows {
+                minimized: false,
+                ..
+            }
+        ) {
+            return None;
+        }
+        pairs
+            .iter()
+            .find(|(w, _)| std::ptr::eq(*w, window))
+            .map(|(_, live)| *live)
+    })
+}
+
+pub(super) fn focus(window: &Window) -> Result<(), String> {
+    #[cfg(windows)]
+    if let Layout::Windows { pid, .. } = window.layout {
+        return cast_backend_windows::desktop::focus(window.id, pid);
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+    Err("This layout requires Windows".into())
 }
 
 // Reserve surviving IDs before assigning replacement windows from the same app.

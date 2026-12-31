@@ -1,4 +1,5 @@
 //! Run with `cargo test --release -p cast-core --test query_latency -- --ignored --nocapture`.
+//! Set `CAST_QUERY_P99_US` to enforce a budget on a dedicated CI runner.
 use cast_config::AeroCastConfig;
 use cast_core::LauncherState;
 use cast_platform::{BackendCapabilities, OsProfile, SimInstant, SimWallTime};
@@ -9,6 +10,11 @@ use std::time::Instant;
 #[test]
 #[ignore = "manual release-mode latency measurement"]
 fn query_latency() {
+    measure("ASCII", &["a", "app", "app9", "app99", "missing", ""]);
+    measure("mixed", &["é", "Édi", "édtr", "éd99", "missing", ""]);
+}
+
+fn measure(workload: &str, queries: &[&str]) {
     let mut s = LauncherState::new(
         AeroCastConfig::default_for_profile(OsProfile::Macos),
         BackendCapabilities::all(),
@@ -29,7 +35,11 @@ fn query_latency() {
         .map(|n| CatalogEntry {
             stable_key: StableCommandKey::new(pid.as_str(), &n.to_string()),
             plugin_id: pid.clone(),
-            title: format!("Application {n}"),
+            title: if workload == "mixed" && n % 10 == 0 {
+                format!("Éditeur {n}")
+            } else {
+                format!("Application {n}")
+            },
             subtitle: None,
             keywords: vec!["program".into(), "launcher".into()],
             icon: IconSpec::Emoji("A".into()),
@@ -46,11 +56,7 @@ fn query_latency() {
         panic!()
     };
     let mut samples = Vec::new();
-    for query in ["a", "app", "app9", "app99", "missing", ""]
-        .into_iter()
-        .cycle()
-        .take(600)
-    {
+    for &query in queries.iter().cycle().take(600) {
         let start = Instant::now();
         s.handle_intent(
             UiIntent::QueryChanged {
@@ -65,8 +71,13 @@ fn query_latency() {
         samples.push(start.elapsed());
     }
     samples.sort_unstable();
+    let p99 = samples[samples.len() * 99 / 100 - 1];
     eprintln!(
-        "10k catalog query + snapshot: median {:?}, p99 {:?}",
-        samples[300], samples[593]
+        "10k {workload} catalog query + snapshot: median {:?}, p95 {:?}, p99 {p99:?}",
+        samples[samples.len() / 2], samples[samples.len() * 95 / 100 - 1]
     );
+    if let Ok(budget) = std::env::var("CAST_QUERY_P99_US") {
+        let limit = std::time::Duration::from_micros(budget.parse().unwrap());
+        assert!(p99 <= limit, "{workload} p99 {p99:?} exceeds {limit:?}");
+    }
 }

@@ -6,7 +6,10 @@ use std::sync::Arc;
 #[test]
 fn system_catalog_is_complete_and_dangerous_commands_fail_closed() {
     let provider = default_builtin_plugins(
-        Arc::new(MockPlatformBackend::default()),
+        Arc::new(MockPlatformBackend {
+            profile: Some(OsProfile::Macos),
+            ..Default::default()
+        }),
         AeroCastConfig::default_for_profile(OsProfile::Macos),
     )
     .into_iter()
@@ -42,6 +45,66 @@ fn system_catalog_is_complete_and_dangerous_commands_fail_closed() {
             matches!(id, "sleep" | "empty-trash" | "restart"),
             "{id}"
         );
+    }
+}
+
+#[test]
+fn windows_offers_confirmed_app_choices_and_hands_device_selection_to_sound_settings() {
+    use cast_plugin_api::PluginActionOutcome;
+    use cast_plugins_builtin::system::{Command, command};
+
+    let provider = default_builtin_plugins(
+        Arc::new(MockPlatformBackend {
+            profile: Some(OsProfile::Windows),
+            ..Default::default()
+        }),
+        AeroCastConfig::default_for_profile(OsProfile::Windows),
+    )
+    .into_iter()
+    .find(|p| p.manifest().id.as_str() == "builtin.system")
+    .unwrap();
+    let entries = provider.root_items();
+    let row = |id: &str| {
+        entries
+            .iter()
+            .find(|e| e.stable_key.command_id() == Some(id))
+            .unwrap()
+    };
+    let chooser = row("processes");
+    let subtitle = chooser.subtitle.as_deref().unwrap();
+    assert!(subtitle.contains("force quit") && !subtitle.contains("SIG"));
+    assert_eq!(chooser.actions.len(), 1);
+    assert_eq!(chooser.actions[0].title, "Choose App to Quit");
+    assert_eq!(chooser.actions[0].id.0, "run");
+    assert!(!chooser.actions[0].destructive);
+    assert_eq!(command("processes"), Some(Command::Processes));
+    for id in ["audio-input", "audio-output"] {
+        let entry = row(id);
+        assert!(
+            entry
+                .subtitle
+                .as_deref()
+                .unwrap()
+                .contains("Sound settings")
+        );
+        let action = &entry.actions[0];
+        assert_eq!(action.title, "Open Sound Settings");
+        assert_eq!(action.shortcut.as_deref(), Some("Enter"));
+        assert!(entry.actions[1..].iter().all(|a| a.id != action.id));
+        let execute = |cancel| {
+            provider.execute_cancellable(
+                &entry.stable_key,
+                &action.id.0,
+                &entry.payload,
+                None,
+                &|| cancel,
+            )
+        };
+        assert!(
+            matches!(execute(false), PluginActionOutcome::OpenTarget { target, .. }
+            if target == "ms-settings:sound")
+        );
+        assert!(matches!(execute(true), PluginActionOutcome::Error(_)));
     }
 }
 

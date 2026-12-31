@@ -290,6 +290,7 @@ pub(crate) struct Editor {
     committed: Zeroizing<String>,
     serial: u64,
     last_query_edit: u64,
+    query_started: Option<Instant>,
     layout: Option<std::rc::Rc<Layout>>,
     dragging: bool,
     pub(crate) results: bool,
@@ -308,6 +309,24 @@ struct Suspended {
 }
 
 impl Editor {
+    pub(crate) fn acknowledges_search(&self, snapshot: &UiSnapshot) -> bool {
+        snapshot.edit_ack == self.last_query_edit
+            && target(snapshot, None).is_some_and(|(t, text)| {
+                t.field == Field::Search
+                    && Some(&t) == self.target.as_ref()
+                    && text == *self.committed
+            })
+    }
+
+    // Skip optimistic editor redraws: only measure a frame containing the
+    // latest acknowledged search. A newer edit replaces an unpainted one.
+    pub(crate) fn take_query_start(&mut self, ack: u64) -> Option<Instant> {
+        if ack != self.last_query_edit {
+            return None;
+        }
+        self.query_started.take()
+    }
+
     pub(crate) fn request_search(&mut self) {
         self.results = false;
         self.search_requested = true;
@@ -577,6 +596,9 @@ impl LauncherView {
             Field::Search | Field::Panel(_) => {
                 editor.serial += 1;
                 editor.last_query_edit = editor.serial;
+                editor.query_started = (matches!(field, Field::Search)
+                    && tracing::enabled!(target: "aerocast_latency", tracing::Level::TRACE))
+                .then(Instant::now);
                 self.mailbox.emit(UiIntent::ReplaceQuery {
                     session_id,
                     frame_id,
@@ -1612,9 +1634,22 @@ mod tests {
         ));
         e.buffer.replace("x");
         assert_eq!(e.buffer.text, "abx");
+        e.last_query_edit = 1;
+        e.committed.push('x');
+        e.query_started = Some(Instant::now());
+        assert!(!e.acknowledges_search(&painted));
+        assert!(e.take_query_start(painted.edit_ack).is_none());
+        painted.edit_ack = 1;
+        assert!(!e.acknowledges_search(&painted));
+        if let Some(ViewNode::List { query, .. }) = &mut painted.active_view {
+            query.push('x');
+        }
+        assert!(e.acknowledges_search(&painted));
         painted.session_id = Some(SessionId(2));
+        assert!(!e.acknowledges_search(&painted));
         assert!(e.prepare_input(&mailbox, &painted, None).is_none());
         assert!(e.target.is_none());
+        assert!(e.take_query_start(painted.edit_ack).is_none());
     }
 
     #[test]

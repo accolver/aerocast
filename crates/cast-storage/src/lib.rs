@@ -395,6 +395,26 @@ impl Store {
                 } else {
                     None
                 };
+                #[cfg(windows)]
+                let _provision_lock = if let Some(path) = self.path() {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    // Competing CLI and daemon instances must not each install a
+                    // different first key. An exclusive handle lasts through the
+                    // canary write and is released even if the process exits.
+                    let lock = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .share_mode(0)
+                        .open(path.with_extension("key-init"));
+                    let Ok(lock) = lock else {
+                        self.lock_and_zeroize(KeyStateKind::Locked);
+                        return self.key_state;
+                    };
+                    Some(lock)
+                } else {
+                    None
+                };
                 if !matches!(keychain.get_master_key(), Ok(None)) {
                     self.lock_and_zeroize(KeyStateKind::Locked);
                     return self.key_state;
@@ -1290,6 +1310,20 @@ mod tests {
     struct MemKeychain {
         key: Mutex<Result<Option<Zeroizing<[u8; 32]>>, KeychainError>>,
         fail_store: bool,
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn competing_provisioner_cannot_replace_the_first_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let mut db = Store::open(&path).unwrap();
+        let key = MemKeychain::empty();
+        let other = std::fs::File::create(path.with_extension("key-init")).unwrap();
+        assert_eq!(db.unlock_with_keychain(&key, 1), KeyStateKind::Locked);
+        assert!(key.get_master_key().unwrap().is_none());
+        drop(other);
+        assert_eq!(db.unlock_with_keychain(&key, 2), KeyStateKind::Unlocked);
     }
 
     #[test]

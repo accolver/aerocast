@@ -10,6 +10,7 @@ const OFFLINE: &str = "Connect the AeroCast browser companion and grant the sele
 
 struct Browser {
     sources: Vec<&'static str>,
+    #[cfg(unix)]
     directory: Option<PathBuf>,
     backend: Arc<dyn PlatformBackend>,
 }
@@ -22,7 +23,7 @@ pub(super) fn plugin(
     let sources = SOURCES
         .into_iter()
         .filter(|name| {
-            cfg!(any(target_os = "linux", target_os = "macos"))
+            cfg!(any(target_os = "linux", target_os = "macos", windows))
                 && settings
                     .and_then(|s| s.preferences.get(*name))
                     .is_some_and(|v| v == "true")
@@ -30,6 +31,7 @@ pub(super) fn plugin(
         .collect();
     Box::new(Browser {
         sources,
+        #[cfg(unix)]
         directory: dirs::home_dir().map(|h| h.join(".aerocast-browser")),
         backend,
     })
@@ -133,7 +135,53 @@ impl Browser {
         serde_json::from_slice(&reply).ok()
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn request(&self, request: Value, cancelled: &dyn Fn() -> bool) -> Option<Value> {
+        use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+        use std::time::Duration;
+
+        if cancelled() {
+            return None;
+        }
+        let payload = serde_json::to_vec(&request).ok()?;
+        // Plugin callbacks may already run inside Tokio. Keep the runtime on a
+        // scoped worker, polling the non-Send cancellation/lock check here.
+        std::thread::scope(|scope| {
+            let (tx, rx) = sync_channel(1);
+            let (cancel, stop) = tokio::sync::oneshot::channel::<()>();
+            std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                        .enable_io()
+                        .enable_time()
+                        .build()
+                    else {
+                        return;
+                    };
+                    let reply = runtime.block_on(async {
+                        tokio::select! {
+                            biased;
+                            _ = stop => None,
+                            reply = cast_ipc::browser::request(&payload) => reply.ok(),
+                        }
+                    });
+                    let _ = tx.send(reply);
+                })
+                .ok()?;
+            loop {
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(Some(reply)) if !cancelled() => return serde_json::from_slice(&reply).ok(),
+                    Err(RecvTimeoutError::Timeout) if !cancelled() => continue,
+                    _ => {
+                        drop(cancel);
+                        return None;
+                    }
+                }
+            }
+        })
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn request(&self, _: Value, _: &dyn Fn() -> bool) -> Option<Value> {
         None
     }
@@ -334,17 +382,20 @@ impl BuiltinPlugin for Browser {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
     use cast_platform::MockPlatformBackend;
+    #[cfg(unix)]
     use std::io::{BufRead, BufReader, Write};
+    #[cfg(unix)]
     use std::os::unix::{fs::PermissionsExt, net::UnixListener};
 
     #[test]
     fn browser_actions_use_only_known_capabilities_and_keep_urls_out_of_rows() {
         let browser = Browser {
             sources: SOURCES.to_vec(),
+            #[cfg(unix)]
             directory: None,
             backend: Arc::new(MockPlatformBackend::default()),
         };
@@ -381,6 +432,7 @@ mod tests {
         assert!(!plugin(&config, backend).search_on_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn private_bridge_filters_rows_and_routes_only_opaque_switches() {
         let dir = tempfile::tempdir().unwrap();

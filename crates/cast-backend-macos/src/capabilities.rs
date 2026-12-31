@@ -1102,6 +1102,7 @@ Now drawing from 'Battery Power'
         assert!(parse_carbon_hotkey_spec("not-a-valid-chord").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn parses_finder_selection_and_validates_paths() {
         let raw = "/Users/alice/Documents/Report.pdf\n/Users/alice/Documents/Report.pdf\nrelative/bad.txt\n/Users/alice/bad\x07file\n/Users/alice/Notes.md\n";
@@ -1159,6 +1160,7 @@ BadSingle\x1fBadSingle\x1f\x1f1\n";
         assert!(parse_macos_choose_color("100, 200").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_unsafe_trash_targets() {
         let home = Path::new("/Users/alice");

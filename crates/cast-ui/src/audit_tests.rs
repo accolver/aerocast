@@ -128,7 +128,7 @@ fn rapid_tab_and_click_focus_survive_intermediate_echoes() {
 
 #[test]
 fn list_and_grid_key_handlers_do_not_materialize_the_result_set() {
-    let keyboard = between("fn on_key_down(", "fn active_frame_id(");
+    let keyboard = include_str!("keyboard.rs");
     assert!(!keyboard.contains("Vec<&ListItem>") && !keyboard.contains(".flat_map("));
 }
 
@@ -266,7 +266,9 @@ fn idle_loop_waits_for_mailbox_work() {
 
 #[test]
 fn calendar_dismisses_on_tab_and_outside_click() {
-    let form = between("// 3b.", "let cycle_filter_mod");
+    let form = include_str!("keyboard.rs")
+        .split_once("// 3b.").unwrap().1
+        .split_once("let cycle_filter_mod").unwrap().0;
     let root = between("let mut root =", ".child(content)");
     assert!(form.contains("if key == \"tab\"") && root.contains("open_calendar"));
 }
@@ -274,7 +276,8 @@ fn calendar_dismisses_on_tab_and_outside_click() {
 #[test]
 fn linux_and_persistent_windows_share_snapshot_resets() {
     let watcher = between("let mut last_gen", "async fn open_overlay_window");
-    assert_eq!(watcher.matches("view.apply_snapshot(").count(), 2);
+    assert_eq!(watcher.matches("view.receive_snapshot(").count(), 2);
+    assert!(between("fn receive_snapshot(", "fn apply_snapshot(").contains("self.apply_snapshot("));
 }
 
 #[test]

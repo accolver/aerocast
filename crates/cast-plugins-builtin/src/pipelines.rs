@@ -78,12 +78,19 @@ pub(super) fn plugin(
     config: &AeroCastConfig,
     backend: Arc<dyn PlatformBackend>,
 ) -> Box<dyn BuiltinPlugin> {
-    let screen = (cfg!(unix)
-        && backend.profile() != cast_platform::OsProfile::Windows
-        && config.is_plugin_enabled("builtin.screenshots")
-        && config.is_plugin_enabled("builtin.translate"))
-    .then(|| ScreenTranslation {
-        screenshots: super::screenshots::plugin(config, backend.clone()),
+    let screen = (config.is_plugin_enabled("builtin.screenshots")
+        && config.is_plugin_enabled("builtin.translate")
+        && !config.search.disabled_commands.iter().any(|id| {
+            matches!(id.as_str(), "builtin.screenshots:ocr" | "builtin.translate:translate")
+        }))
+    .then(|| super::screenshots::plugin(config, backend.clone()))
+    .filter(|screenshots| {
+        screenshots.root_items().iter().any(|row| {
+            row.stable_key.as_str() == "builtin.screenshots:ocr"
+        })
+    })
+    .map(|screenshots| ScreenTranslation {
+        screenshots,
         translate: super::translate::plugin(config, backend.clone()),
     });
     let dev_enabled = config.is_plugin_enabled("builtin.dev");
@@ -336,7 +343,7 @@ impl BuiltinPlugin for Pipelines {
             manifest.capabilities.cross_plugin =
                 vec!["builtin.screenshots".into(), "builtin.translate".into()];
             let mut tools = screen.screenshots.manifest().capabilities.exec_binaries;
-            tools.retain(|tool| !matches!(tool.as_str(), "open" | "ksnip" | "swappy"));
+            tools.retain(|tool| !matches!(tool.as_str(), "open" | "ksnip" | "swappy" | "mspaint.exe"));
             tools.push("apertium".into());
             manifest.capabilities.exec_binaries = tools;
         }
@@ -613,10 +620,13 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn dismiss_only_for_valid_screen_actions_and_respect_disabled_providers() {
-        let backend = Arc::new(MockPlatformBackend::default());
+        // Match config()'s OCR-capable profile regardless of installed Windows tools.
+        let backend = Arc::new(MockPlatformBackend {
+            profile: Some(OsProfile::Macos),
+            ..Default::default()
+        });
         let mut cfg = config();
         cfg.plugin_overrides
             .get_mut(ID)
@@ -626,6 +636,9 @@ mod tests {
         let provider = plugin(&cfg, backend.clone());
         let key = StableCommandKey::new(ID, "screen");
         let empty = BTreeMap::new();
+        let mut disabled = cfg.clone();
+        disabled.search.disabled_commands.insert("builtin.screenshots:ocr".into());
+        assert!(!plugin(&disabled, backend.clone()).dismiss_before_execute(&key, "run", &empty));
         assert!(provider.dismiss_before_execute(&key, "run", &empty));
         assert!(!provider.dismiss_before_execute(&key, "search", &empty));
         assert!(provider.manifest().capabilities.network_domains.is_empty());

@@ -640,6 +640,84 @@ fn edit(state: &mut LauncherState, query: &str) {
 }
 
 #[test]
+fn unicode_root_search_uses_the_same_case_for_ranking_and_matching() {
+    let mut state = launcher();
+    let editor = entry("Éditeur");
+    let mut other = entry("Mon Éditeur");
+    other.priority = 100;
+    other.keywords = vec!["ПЕЧАТЬ".into()];
+    other.category = "Tools Überwachung".into();
+    other.subtitle = Some("Résumé".into());
+    state.config.aliases.insert(other.stable_key.0.clone(), "ÉD".into());
+    state.set_plugin_entries(
+        &editor.plugin_id, vec![other.clone(), editor.clone()], WALL,
+    ).unwrap();
+    for query in ["édi", "ÉDI", "éDtR"] {
+        edit(&mut state, query);
+        assert_eq!(first(&state).title, editor.title, "{query}");
+    }
+    for query in ["éd", "печ", "üb"] {
+        edit(&mut state, query);
+        assert_eq!(first(&state).title, other.title, "{query}");
+    }
+    state.config.search.sensitivity = "high".into();
+    edit(&mut state, "édi");
+    assert_eq!(first(&state).title, editor.title);
+    edit(&mut state, "печ");
+    assert_eq!(first(&state).title, other.title);
+    edit(&mut state, "éDtR");
+    assert!(state.ranked.is_empty());
+    state.config.search.sensitivity = "low".into();
+    edit(&mut state, "RÉSU");
+    assert_eq!(first(&state).title, other.title);
+}
+
+#[test]
+fn unicode_fuzzy_matches_preserve_boundaries_and_scalar_positions() {
+    assert_eq!(fuzzy_score("édi", "Éditeur"), fuzzy_score("edi", "Editeur"));
+    assert_eq!(fuzzy_score("éT", "ÉdiTeur"), fuzzy_score("et", "EdiTeur"));
+    // The greedy ASCII scorer matches the first s, in "Visual".
+    assert_eq!(fuzzy_score("vsc", "Visual Studio Code"), Some(59));
+    assert!(fuzzy_score("дк", "Документ").is_some());
+    assert!(fuzzy_score("ΟΣ", "Οσμή").is_some());
+    assert!(fuzzy_score("strasse", "Straße").is_some());
+    assert!(fuzzy_score("İ", "İstanbul").is_some());
+    assert!(fuzzy_score("édi", "Editor").is_none());
+}
+
+#[test]
+fn unicode_picker_matches_prefix_postings_and_terms_across_fields() {
+    let mut state = launcher();
+    let mut manifest = test_manifest("builtin.scripts");
+    manifest.commands.push(cast_plugin_api::CommandContribution {
+        id: "picker".into(),
+        title: "Picker".into(),
+        subtitle: None,
+        mode: cast_plugin_api::CommandMode::RootItemProvider,
+        keywords: vec![],
+        prefix: Some("Émo".into()),
+        interval_secs: None,
+        arguments: vec![],
+        preferences: vec![],
+    });
+    let pid = manifest.id.clone();
+    state.configure_plugins([manifest], &HashMap::new()).unwrap();
+    let mut picker = entry("picker");
+    picker.actions[0].id = ActionId("open".into());
+    let mut row = entry("Étoile");
+    row.keywords = vec!["LUMIÈRE".into()];
+    row.payload.insert("picker_exact".into(), "Ástre".into());
+    state.set_plugin_entries(&pid, vec![picker, row], WALL).unwrap();
+    state.show(None, NOW, WALL);
+    for q in ["lumière", "ástre", "éMO éto MIÈ", "Émo LUMIÈRE"] {
+        edit(&mut state, q);
+        assert_eq!(first(&state).title, "Étoile", "{q}");
+    }
+    edit(&mut state, "éto");
+    assert!(state.ranked.is_empty(), "picker children still require an exact root match");
+}
+
+#[test]
 fn command_panel_offers_direct_alias_and_shortcut_editors_for_the_selected_command() {
     for (query, alias) in [("keyword", true), ("shortcut", false)] {
         let mut state = launcher();
@@ -989,6 +1067,63 @@ fn late_results_and_forged_inline_owners_cannot_replace_rows() {
     s.show(None, NOW, WALL);
     s.set_inline_results(fresh, [(pid, Some(result))]);
     assert_eq!(first(&s).stable_key, row.stable_key);
+}
+
+#[test]
+fn inline_completion_cannot_retarget_a_panel_or_a_queued_return() {
+    let mut s = launcher();
+    let row = entry("test");
+    s.set_plugin_entries(&row.plugin_id, vec![row.clone()], WALL).unwrap();
+    edit(&mut s, "test");
+    let ticket = s.active_root_query().unwrap().0;
+    let local = first(&s);
+    let Some(ViewNode::List { view_gen, .. }) = s.snapshot().active_view else {
+        panic!("expected root list");
+    };
+    let pid = PluginId::new("builtin.calc");
+    let mut answer = InlineProviderResult {
+        plugin_id: pid.clone(),
+        item: local.clone(),
+        copy_value: "answer".into(),
+        action_values: BTreeMap::new(),
+    };
+    answer.item.stable_key = StableCommandKey::new(pid.as_str(), "inline");
+    answer.item.actions[0].id = ActionId("copy".into());
+    let toggle = || UiIntent::ToggleActionPanel {
+        session_id: ticket.session,
+        frame_id: ticket.frame,
+    };
+    s.handle_intent(toggle(), NOW, WALL);
+    let panel = s.snapshot();
+    assert!(panel.action_panel.is_some());
+    assert!(!s.set_inline_results(ticket, [(pid.clone(), Some(answer.clone()))]));
+    assert_eq!(s.snapshot(), panel);
+    s.handle_intent(toggle(), NOW, WALL);
+    assert!(s.set_inline_results(ticket, [(pid.clone(), Some(answer.clone()))]));
+    let old_answer = first(&s);
+    assert_eq!(old_answer.stable_key, answer.item.stable_key);
+    let queued_return = UiIntent::ActivateSelection {
+        session_id: ticket.session,
+        frame_id: ticket.frame,
+        view_gen,
+        target_item_id: local.id,
+        action_id: local.actions[0].id.clone(),
+    };
+    assert!(s.handle_intent(queued_return, NOW, WALL).is_empty());
+
+    edit(&mut s, "another");
+    edit(&mut s, "test");
+    assert!(!s.set_inline_results(ticket, [(pid.clone(), Some(answer.clone()))]));
+    let fresh = s.active_root_query().unwrap().0;
+    assert!(s.set_inline_results(fresh, [(pid, Some(answer))]));
+    let stale_click = UiIntent::Activate {
+        session_id: ticket.session,
+        frame_id: ticket.frame,
+        target_item_id: old_answer.id,
+        action_id: ActionId("copy".into()),
+    };
+    assert!(s.handle_intent(stale_click, NOW, WALL).is_empty());
+    assert!(s.is_visible());
 }
 
 #[test]

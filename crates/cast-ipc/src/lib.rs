@@ -30,7 +30,7 @@ pub enum IpcError {
     UnsupportedPlatform,
 }
 
-/// Resolves the local socket or per-user Windows pipe name.
+/// Resolves the local socket or per-user, per-desktop-session Windows pipe.
 pub fn default_socket_path() -> PathBuf {
     if let Ok(override_path) = std::env::var("AEROCAST_SOCKET") {
         return PathBuf::from(override_path);
@@ -55,8 +55,7 @@ pub fn default_socket_path() -> PathBuf {
     #[cfg(windows)]
     {
         // An empty path fails validation; never fall back to a shared pipe.
-        windows::user_sid()
-            .map(|sid| PathBuf::from(format!(r"\\.\pipe\aerocast-{sid}")))
+        windows::endpoint()
             .unwrap_or_default()
     }
     #[cfg(not(any(unix, windows)))]
@@ -162,7 +161,11 @@ pub fn send_request_sync(socket_path: &Path, req: &IpcRequest) -> Result<IpcResp
 #[cfg(any(windows, feature = "server", test))]
 mod pipe;
 #[cfg(windows)]
+pub use pipe::local_pipe_name;
+#[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub use windows::browser;
 #[cfg(windows)]
 pub use windows::send_request_sync;
 #[cfg(all(feature = "server", windows))]

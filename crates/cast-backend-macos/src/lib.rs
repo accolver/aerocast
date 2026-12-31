@@ -15,10 +15,6 @@ use std::process::Command;
 
 pub mod capabilities;
 #[cfg(any(target_os = "macos", test))]
-mod hotkey_policy;
-#[cfg(target_os = "macos")]
-pub use hotkey_policy::CommandHotkey;
-#[cfg(any(target_os = "macos", test))]
 pub mod input_source;
 #[cfg(target_os = "macos")]
 pub mod menu_bar;
@@ -1036,7 +1032,7 @@ mod macos_native {
 
     fn install(
         hotkey_spec: &str,
-        command: Option<CommandHotkey>,
+        chord: Option<String>,
         callback: Callback,
     ) -> Result<(), PlatformError> {
         let Some((keycode, mods)) = capabilities::parse_carbon_hotkey_spec(hotkey_spec)? else {
@@ -1095,7 +1091,7 @@ mod macos_native {
             }
         }
         BINDINGS.with(|map| {
-            map.borrow_mut().insert(hotkey_id.id, Binding { reference: hotkey_ref, command, callback });
+            map.borrow_mut().insert(hotkey_id.id, Binding { reference: hotkey_ref, chord, callback });
         });
         Ok(())
     }
@@ -1193,6 +1189,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn named_application_uses_bundle_path_and_terminates_options() {
         use std::path::Path;

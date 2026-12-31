@@ -1,10 +1,9 @@
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+mod common;
 
-fn plugins(home: &Path) -> PathBuf {
-    home.join(".config/aerocast/plugins")
-}
+use common::{plugin_command, plugins};
+use std::fs;
+use std::path::Path;
+use std::process::Output;
 
 fn package(path: &Path, id: &str, data: &str) {
     fs::create_dir_all(path.join("src")).unwrap();
@@ -15,11 +14,8 @@ fn package(path: &Path, id: &str, data: &str) {
 }
 
 fn run(home: &Path, action: &str, source: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_aerocast"))
-        .env("HOME", home)
-        .env("XDG_DATA_HOME", home.join("data"))
-        .env("AEROCAST_SOCKET", home.join("absent.sock"))
-        .args(["plugin", action])
+    plugin_command(home)
+        .arg(action)
         .arg(source)
         .output()
         .unwrap()
@@ -54,6 +50,31 @@ fn foreign_targets_survive_install_and_dev() {
             assert_eq!(fs::read_to_string(marker).unwrap(), "original");
         }
     }
+}
+
+#[test]
+fn removal_requires_one_verified_installation_and_preserves_unrelated_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let root = plugins(home);
+    let notes = root.join("notes");
+    fs::create_dir_all(&notes).unwrap();
+    fs::write(notes.join("private.txt"), "mine").unwrap();
+    package(&root.join("demo"), "ext.demo", "first");
+    package(&root.join("other"), "ext.demo", "second");
+    let remove = |id: &str| plugin_command(home).args(["remove", id]).output().unwrap();
+    for id in ["ext.", "ext.notes", "other", "ext.demo"] {
+        assert!(!remove(id).status.success(), "{id}");
+    }
+    assert!(root.join("demo/src/main.js").is_file());
+    assert!(root.join("other/src/main.js").is_file());
+    fs::rename(root.join("other"), home.join("backup")).unwrap();
+    assert!(remove("demo").status.success());
+    assert!(!root.join("demo").exists());
+    assert_eq!(
+        fs::read_to_string(notes.join("private.txt")).unwrap(),
+        "mine"
+    );
 }
 
 #[test]
@@ -119,13 +140,17 @@ fn dev_snapshot_is_discoverable_and_refreshable() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn fresh_dev_clears_stale_data_but_upgrades_preserve_it() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
     let src = home.join("src");
-    let db = cast_storage::Store::open(&home.join("data/aerocast/store.db")).unwrap();
+    let folder = if cfg!(target_os = "macos") {
+        "io.aerocast"
+    } else {
+        "aerocast"
+    };
+    let db = cast_storage::Store::open(&common::data(home).join(folder).join("store.db")).unwrap();
     for (i, action) in ["dev", "install", "dev"].into_iter().enumerate() {
         db.upsert_ext_grant("ext.demo", &[7; 32], 1).unwrap();
         db.ext_storage_set("ext.demo", "saved", "value", false, 1)

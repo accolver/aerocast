@@ -1,10 +1,25 @@
 # Search Files (`builtin.files:search`)
 
-Choose **Search Files** in the launcher, then type a name or a path fragment.
-Up/Down selects a row. Enter opens it with the OS default handler, and
-Cmd/Ctrl+Enter copies its absolute path. The action panel exposes both actions.
-Escape dismisses a panel first, clears the query next, then returns to the
-previous root query. To remove the command, set:
+Choose **Search Files** in the launcher, then type part of a name or path.
+You can also search from the main launcher with `[search]` → `include-files = true`
+(the default). Up/Down selects a row. Cmd/Ctrl+Enter copies the absolute path.
+
+- **Search Files:** Enter opens the selected file or folder with the OS default
+  handler. Escape dismisses a panel first, clears the query next, then returns
+  to the previous root query.
+- **Root Search:** Enter opens a file. On a folder, Enter or Tab completes the
+  path and lists its contents. Type to narrow the list, or press Enter again
+  without editing or moving the selection to open the completed folder in the
+  file manager. The action panel's **Open** action opens it directly. On macOS
+  and Linux, folders ending in `.app` open directly.
+- **Direct browsing:** Type `~` for your home folder, `~/Doc` to narrow its
+  entries, or an absolute path. An exact directory lists its contents even
+  without a trailing separator. A partial name matches prefixes first, then
+  substrings; folders come first within each group. Windows accepts `~\Doc`,
+  `D:\Work\rep` and `D:/Work/rep`. A drive letter and colon (`D:`) browse
+  that drive's root. Linux and macOS accept paths such as `/usr/local/`.
+
+To remove the command and its root results, set:
 
 ```toml
 [plugins."builtin.files"]
@@ -46,9 +61,18 @@ root-search-contents = "false"
 Each list accepts up to 16 semicolon-separated entries. Roots must be
 absolute or start with `~/`. Scope and ignore checks apply to displayed paths,
 including direct browsing; they are search filters, not filesystem permissions.
-Typing a dot prefix while browsing still explicitly requests hidden entries.
-Showing hidden files does not disable native ignore rules or add files to
-Spotlight's index.
+Typing a dot prefix while browsing explicitly requests dotfiles. Windows also
+checks the hidden file attribute. Showing hidden files does not disable native
+ignore rules or add files to a system index.
+
+Windows accepts drive-qualified paths and either slash style in these lists.
+Use literal TOML strings to keep backslashes, for example:
+
+```toml
+[plugins."builtin.files".preferences]
+scopes = '~\Documents;D:\Work'
+ignores = 'node_modules;*.tmp;D:\Work\Archive'
+```
 
 Default behavior:
 
@@ -62,22 +86,38 @@ Default behavior:
   containing `/`, it searches the final component and checks the returned
   full paths case-insensitively before applying the row limit. Results depend
   on indexing and access permissions. Broad queries can exceed the scan cap.
-- This checkout has no Windows platform backend. There is no Windows Search
-  implementation here.
-- Results are in native order, up to 50 rows. Blank input starts no process.
-  The worker allows 1,024 query bytes, 4,096 bytes per record, 4 MiB of stdout
-  and five seconds per process. Invalid UTF-8, nonabsolute, control, ambiguous
-  trailing whitespace and bidi-spoofed paths are omitted before counting rows.
-  Oversized edits clear the list before being copied into state. A missing executable,
-  nonzero exit before the row limit, timeout or malformed framing produces a
-  search error. Native tools receive arguments directly; search text can be
-  visible in the local process list.
+- Windows searches the user profile by default. It queries the Windows Search
+  index through WinRT for file and folder names and checks literal, case-insensitive
+  name or path matches. A quick directory scan also includes top-level matches.
+  If a scope is incompletely indexed or the index is unavailable, a cancellable
+  breadth-first scan covers up to 24,000 entries in 250 ms across fallback scopes.
+  This can miss deep or unindexed items. Narrow the scope or browse directly to
+  find them. The walk skips symlinks and junctions. UNC paths, device names,
+  alternate data streams and drive-relative paths such as `C:notes` are unsupported.
+  Opening uses the Windows shell with the selected path, without a command line.
+  **Compress to ZIP** uses the system `tar.exe` when available. **Move to
+  Recycle Bin** is restricted to local items inside the user profile on
+  fixed drives. AeroCast rejects hidden, system and reparse-point entries
+  and keeps the shell's warnings enabled.
+- Search Files shows up to 50 results. Root Search asks for up to 12 file
+  results for ordinary queries and 50 for path browsing. Matching folders can
+  appear ahead of files. The browser scans up to 500 entries, or 2,000 when
+  narrowing by name. Blank input starts no search. The query limit is 1,024
+  UTF-8 bytes and the path limit is 4,096 bytes. Nonabsolute, invalid Unicode,
+  control, ambiguous trailing whitespace and bidi-spoofed paths are omitted.
+- On Linux and macOS, the worker limits each process to 4 MiB of stdout and
+  five seconds. Tools receive arguments directly; search text can be visible
+  in the local process list. Windows uses no search subprocess. It allows
+  650 ms for indexed queries and up to two seconds for the whole request.
 
 ## Lifecycle
 
 `PushSearch` opens a provider-owned list. A dedicated thread coalesces edits
-for 60 ms with at most one pending job. The platform adapter checks cancellation
-while reading stdout and stops the child on cancellation or early return.
+with at most one pending job. On Windows, the worker cancels pending WinRT
+operations and checks for cancellation between filesystem entries. A stalled
+system call retains one of four worker slots until it returns.
+On Linux and macOS, the platform adapter checks cancellation while reading
+stdout and stops the child on cancellation or early return.
 The search thread waits up to 100 ms for cleanup; a longer wait continues on
 the process runtime so the next query can run. A process retains its slot until
 reaped. If eight searches are still outstanding, new requests fail promptly
@@ -92,7 +132,7 @@ An already dispatched OS open cannot be recalled.
 ## Manual verification on a desktop
 
 1. Create two visible files named `test note.txt` in different home subfolders.
-   On macOS allow Spotlight to index them.
+   Allow Spotlight or Windows Search to index them where applicable.
 2. Open Search Files and type `test note`. Confirm both paths, then narrow with
    a parent folder name and `/test note`. Copy and compare the selected path.
 3. Search again and press Enter. Verify the system handler opens the selected
@@ -103,37 +143,11 @@ An already dispatched OS open cannot be recalled.
    the word finds both files in Search Files and neither in Root Search.
    Reverse the toggles and confirm the reverse behavior. Limit the scope
    to one folder and verify only its file appears.
-5. Reload with the plugin disabled and verify the command disappears.
-
-## Test record
-
-The test-only commit `c60fd1b` was run from an archive of that commit in the
-worktree's ignored `target/red` directory. `cargo test --offline -j 3 -p PACKAGE
---quiet` failed for each of these packages:
-
-- `cast-file-search`: E0425/E0433, missing `fd`, `spotlight`, `run`, `linux`
-  and command type (12 compile errors).
-- `cast-plugins-builtin`: both new tests failed at `expect("files provider")`;
-  the four existing tests passed.
-- `cast-daemon`: E0609 on both accesses to the absent mock `files` field.
-
-Review regressions initially failed for 50 rejected bidi paths exhausting the
-row budget, a symlinked home returning no results, and a 1,026-byte edit entering
-state. `cargo test --offline -j 3 -p cast-file-search stalled_reap` also failed
-with `cleanup blocked the search worker: Timeout` using a deferred wait.
-The queued Open regression passed immediately: holding the action lane until
-lock or reload invalidation prevented dispatch in both cases.
-
-Linux green run (45 passed, one ignored latency benchmark), using the worktree
-target, `CARGO_PROFILE_TEST_DEBUG=0`, `RUST_FONTCONFIG_DLOPEN=1` and the local
-XKB/XCB library directory in `LIBRARY_PATH` and `LD_LIBRARY_PATH`:
-
-```sh
-cargo test --offline -j 3 --no-fail-fast -p cast-file-search -p cast-core \
-  -p cast-platform -p cast-plugin-api -p cast-plugins-builtin -p cast-daemon \
-  -p cast-backend-linux -p cast-backend-macos
-```
-
-This exercised GNU `find` on disk, command construction for `fd` and `mdfind`,
-and launcher intents, effects and workers with a mock desktop. No GPUI desktop,
-live `fd` or macOS Spotlight session was exercised.
+5. In Root Search, type a partial folder name, select the folder, and press
+   Enter twice. Confirm the first press lists its contents and the second
+   opens the folder. Repeat in Search Files and confirm a single Enter opens it.
+6. On Windows, try both slash styles, a hidden file and a mixed-case exclusion.
+   Search an unindexed test folder with a small directory tree and confirm a
+   partial name still finds the file. Change queries mid-search and check that
+   only current results appear.
+7. Reload with the plugin disabled and verify the command disappears.

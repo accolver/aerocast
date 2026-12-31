@@ -62,6 +62,7 @@ fn long_lived_child_does_not_hold_the_action_worker() {
 #[cfg(unix)]
 #[test]
 fn opener_reports_immediate_failure() {
-    assert!(launch(&mut Command::new("/bin/false")).is_err());
-    assert!(launch(&mut Command::new("/bin/true")).is_ok());
+    let result = launch(Command::new("/bin/sh").args(["-c", "exit 1"]));
+    assert!(matches!(result, Err(PlatformError::Failed(msg)) if msg.contains("exited")));
+    assert!(launch(Command::new("/bin/sh").args(["-c", "exit 0"])).is_ok());
 }

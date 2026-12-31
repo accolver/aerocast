@@ -6,6 +6,7 @@ use cast_protocol::appearance::{self, COLORS, PRESETS};
 use toml_edit::{DocumentMut, Item, Table, Value};
 mod appearance_controls;
 mod clipboard_snippets;
+mod diagnostics;
 mod integrations;
 mod launcher;
 pub(super) mod media;
@@ -14,6 +15,7 @@ const ID: &str = "builtin.settings";
 const HINT: &str = "Find a setting, or type “currency EUR” or “max results 30”";
 
 struct Settings {
+    setup: diagnostics::Setup,
     launcher: launcher::Controls,
     profile: cast_platform::OsProfile,
     family: &'static str,
@@ -53,6 +55,7 @@ pub(super) fn plugin(
     providers: &[Box<dyn BuiltinPlugin>],
 ) -> Box<dyn BuiltinPlugin> {
     Box::new(Settings {
+        setup: diagnostics::Setup::new(config, backend.profile()),
         launcher: launcher::Controls::new(config),
         appearance: Appearance::new(config),
         backups: sync::Controls::new(config, backend.clone()),
@@ -78,13 +81,11 @@ pub(super) fn plugin(
             })
             .collect(),
         options: vec![
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Setting {
                 path: "general.start-at-login",
                 title: "Open at Login",
                 kind: Kind::Toggle(config.general.start_at_login),
             },
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Setting {
                 path: "general.show-tray-icon",
                 title: if cfg!(target_os = "macos") {
@@ -988,9 +989,11 @@ impl BuiltinPlugin for Settings {
             self.options
                 .partition_point(|s| s.path.starts_with("general.")),
         );
-        let mut rows = general
-            .iter()
-            .filter_map(|option| option.row(&query))
+        let mut rows = self
+            .setup
+            .row(&query)
+            .into_iter()
+            .chain(general.iter().filter_map(|option| option.row(&query)))
             .chain(self.appearance.rows(&query))
             .chain(self.launcher.rows(&query, self.family, limit))
             .chain(other.iter().filter_map(|option| option.row(&query)))
@@ -1136,6 +1139,12 @@ impl BuiltinPlugin for Settings {
             });
         }
         match action {
+            "diagnostics" => self.setup.report(self.profile, &self.providers, payload),
+            "close-diagnostics" => PluginActionOutcome::Done {
+                hide_overlay: false,
+                hud: None,
+                toast: None,
+            },
             "toggle-desktop-widgets" | "toggle-auto-join" => config_edit::edit_config_for(self.profile, |doc| {
                 self.integrations.toggle(doc, self.family, action)
             }),

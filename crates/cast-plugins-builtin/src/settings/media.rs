@@ -140,8 +140,10 @@ pub(crate) fn pref<'a>(config: &'a AeroCastConfig, plugin: &str, key: &str) -> &
 }
 
 fn expand(raw: &str) -> Option<PathBuf> {
-    let path = if raw == "~" || raw.starts_with("~/") {
-        dirs::home_dir()?.join(raw.trim_start_matches('~').trim_start_matches('/'))
+    let path = if raw == "~" || raw.starts_with("~/") || cfg!(windows) && raw.starts_with("~\\") {
+        let home = dirs::home_dir()?;
+        let joined = home.join(raw[1..].trim_start_matches(std::path::is_separator));
+        joined.starts_with(&home).then_some(joined)?
     } else {
         PathBuf::from(raw)
     };
@@ -164,7 +166,8 @@ pub(crate) fn paths(raw: &str, ignores: bool) -> Result<Vec<PathBuf>, String> {
             if ignores
                 && !item.is_empty()
                 && !matches!(item, "*" | "." | ".." | "~")
-                && !item.contains('/')
+                && !item.contains(std::path::is_separator)
+                && !(cfg!(windows) && item.contains(':'))
                 && !item.strip_prefix('*').unwrap_or(item).contains('*')
             {
                 return Ok(PathBuf::from(item));
@@ -209,6 +212,22 @@ pub(super) struct Preferences(Vec<(&'static Field, String)>);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn file_search_settings_accept_native_drive_and_tilde_paths() {
+        assert_eq!(
+            paths(r"~\Documents;D:\Work", false).unwrap(),
+            [
+                dirs::home_dir().unwrap().join("Documents"),
+                PathBuf::from(r"D:\Work")
+            ]
+        );
+        let ignores = paths(r"~\Archive;*.bak;C:\Work\Cache", true).unwrap();
+        assert_eq!(ignores[0], dirs::home_dir().unwrap().join("Archive"));
+        assert!(paths(r"C:\Work\..\elsewhere", true).is_err());
+        assert!(paths(r"D:relative", true).is_err());
+    }
 
     #[test]
     fn gallery_and_keyword_preferences_round_trip_and_validate() {
@@ -268,25 +287,33 @@ mod tests {
 
     #[test]
     fn edits_preserve_case_and_effective_layer_and_reject_unknown_preferences() {
-        let profile = cast_platform::OsProfile::Macos;
+        let profile = cast_platform::OsProfile::current_default();
+        let family = profile.family();
         let prefs = Preferences::new(&AeroCastConfig::default_for_profile(profile), profile);
-        let mut doc = r#"[os.macos.plugins."builtin.files"]
-preferences = { scopes = "/Old", ignores = "*.tmp" }
+        let mut doc = format!(
+            r#"[os.{family}.plugins."builtin.files"]
+preferences = {{ scopes = "~/Old", ignores = "*.tmp" }}
 "#
+        )
         .parse::<DocumentMut>()
         .unwrap();
+        let scopes = if cfg!(windows) {
+            r"C:\Docs\Work Files;D:\External"
+        } else {
+            "/Docs/Work Files;/External"
+        };
         let row = prefs
-            .rows("file search scopes /Docs/Work Files;/External")
+            .rows(&format!("file search scopes {scopes}"))
             .next()
             .unwrap();
-        write(&mut doc, "macos", &row.payload, &row.actions[0].id.0).unwrap();
-        let table = &doc["os"]["macos"]["plugins"]["builtin.files"]["preferences"];
-        assert_eq!(table["scopes"].as_str(), Some("/Docs/Work Files;/External"));
+        write(&mut doc, family, &row.payload, &row.actions[0].id.0).unwrap();
+        let table = &doc["os"][family]["plugins"]["builtin.files"]["preferences"];
+        assert_eq!(table["scopes"].as_str(), Some(scopes));
         assert_eq!(table["ignores"].as_str(), Some("*.tmp"));
         assert!(prefs.rows("file search scopes ../escape").next().is_none());
         let row = prefs.rows("emoji grid columns 4").next().unwrap();
-        assert!(write(&mut doc, "macos", &row.payload, "set-media:9").is_err());
-        write(&mut doc, "macos", &row.payload, &row.actions[0].id.0).unwrap();
+        assert!(write(&mut doc, family, &row.payload, "set-media:9").is_err());
+        write(&mut doc, family, &row.payload, &row.actions[0].id.0).unwrap();
         assert_eq!(
             doc["plugins"]["builtin.emoji"]["preferences"]["grid-columns"].as_str(),
             Some("4")

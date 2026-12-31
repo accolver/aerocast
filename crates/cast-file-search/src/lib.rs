@@ -7,6 +7,11 @@ use cast_platform::{
 use std::{collections::HashSet, path::Path, process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command};
 
+#[cfg(any(windows, test))]
+mod windows_search;
+#[cfg(windows)]
+pub use windows_search::windows_with_options;
+
 type Results = Result<Vec<String>, PlatformError>;
 
 fn failed() -> PlatformError {
@@ -59,6 +64,10 @@ fn escaped(text: &str, special: &str) -> String {
 
 pub fn is_path_query(query: &str) -> bool {
     let q = query.trim();
+    #[cfg(windows)]
+    if windows_search::drive_query(q) || q.starts_with("~\\") {
+        return true;
+    }
     q == "~" || q.starts_with("~/") || q.starts_with('/')
 }
 
@@ -94,17 +103,26 @@ fn browse_with_options(
     options: &FileSearchOptions,
 ) -> Results {
     validate(query, limit, cancelled)?;
+    #[cfg(windows)]
+    let normalized = query.replace('\\', "/");
+    #[cfg(windows)]
+    let query = normalized.as_str();
     let Some(expanded) = expand_tilde(query, home) else {
         return Ok(Vec::new());
     };
-    let (dir, prefix, show_hidden) = if let Some(parent) = expanded.strip_suffix("/.") {
-        let dir_str = if parent.is_empty() { "/" } else { parent };
-        (Path::new(dir_str).to_path_buf(), ".".to_string(), true)
+    #[cfg(windows)]
+    let Some(expanded) = windows_search::browse_target(expanded) else {
+        return Ok(Vec::new());
+    };
+    let (dir, prefix, show_hidden) = if expanded.ends_with("/.") {
+        // Keep the root separator: `C:` alone means a drive-relative path.
+        let parent = &expanded[..expanded.len() - 1];
+        (Path::new(parent).to_path_buf(), ".".to_string(), true)
     } else if expanded.ends_with('/') {
         (Path::new(&expanded).to_path_buf(), String::new(), false)
     } else {
         let p = Path::new(&expanded);
-        if p.is_dir() {
+        if !(cfg!(windows) && expanded.ends_with('.')) && p.is_dir() {
             (p.to_path_buf(), String::new(), false)
         } else {
             let parent = p
@@ -121,7 +139,15 @@ fn browse_with_options(
         }
     };
 
-    if !options.allows(&dir, true) {
+    #[cfg(windows)]
+    let dir = std::path::PathBuf::from(dir.to_string_lossy().replace('/', "\\"));
+    #[cfg(windows)]
+    let folded = windows_search::fold_options(options);
+    #[cfg(windows)]
+    let allows = |path: &Path| windows_search::allows(&folded, path, true);
+    #[cfg(not(windows))]
+    let allows = |path: &Path| options.allows(path, true);
+    if !allows(&dir) {
         return Ok(Vec::new());
     }
     let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -149,6 +175,13 @@ fn browse_with_options(
         if !show_hidden && !options.show_hidden && name.starts_with('.') {
             continue;
         }
+        #[cfg(windows)]
+        if !entry
+            .metadata()
+            .is_ok_and(|meta| windows_search::visible(&meta, options.show_hidden || show_hidden))
+        {
+            continue;
+        }
         let name_lower = name.to_lowercase();
         let match_rank = if name_lower.starts_with(&prefix_lower) {
             0
@@ -161,9 +194,7 @@ fn browse_with_options(
         let Some(path_str) = path.to_str() else {
             continue;
         };
-        if !valid_file_search_path(path_str)
-            || !options.allows(&path, true)
-            || !seen.insert(path_str.to_owned())
+        if !valid_file_search_path(path_str) || !allows(&path) || !seen.insert(path_str.to_owned())
         {
             continue;
         }
@@ -461,7 +492,7 @@ pub fn macos_with_options(
     rank_name_matches(collected, name, home.as_deref(), limit, cancelled, options)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn run(cmd: Command, limit: usize, cancelled: &dyn Fn() -> bool) -> Results {
     collect(cmd, limit, cancelled, None)
 }
@@ -486,7 +517,7 @@ async fn reap(wait: impl Future<Output = ()> + Send + 'static) {
     let _ = tokio::time::timeout(Duration::from_millis(100), tokio::spawn(wait)).await;
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn collect(
     cmd: Command,
     limit: usize,

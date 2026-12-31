@@ -199,7 +199,11 @@ impl NotesDir {
 }
 
 #[cfg(not(unix))]
-struct NotesDir(PathBuf);
+struct NotesDir {
+    root: PathBuf,
+    #[cfg(windows)]
+    _pin: fs::File,
+}
 
 #[cfg(not(unix))]
 impl NotesDir {
@@ -208,14 +212,21 @@ impl NotesDir {
         if !meta.is_dir() {
             return Err(std::io::Error::other("not a directory"));
         }
-        Ok(Self(root.to_path_buf()))
+        Ok(Self {
+            root: root.to_path_buf(),
+            #[cfg(windows)]
+            _pin: super::win_files::pin_directory(root)?,
+        })
     }
 
     fn open_read(&self, name: &str) -> Option<fs::File> {
-        let path = self.0.join(name);
+        let path = self.root.join(name);
         if !path.symlink_metadata().ok()?.is_file() {
             return None;
         }
+        #[cfg(windows)]
+        let file = super::win_files::read_file(&path).ok()?;
+        #[cfg(not(windows))]
         let file = fs::OpenOptions::new().read(true).open(&path).ok()?;
         file.metadata().ok()?.is_file().then_some(file)
     }
@@ -224,11 +235,11 @@ impl NotesDir {
         fs::OpenOptions::new()
             .create_new(true)
             .write(true)
-            .open(self.0.join(name))
+            .open(self.root.join(name))
     }
 
     fn is_regular_file(&self, name: &str) -> bool {
-        self.0
+        self.root
             .join(name)
             .symlink_metadata()
             .is_ok_and(|m| m.is_file())
@@ -245,7 +256,7 @@ fn ensure_root_dir(root: &Path) -> Result<(), &'static str> {
     if let Some(parent) = root.parent() {
         fs::create_dir_all(parent).map_err(|_| "Cannot create the notes directory")?;
     }
-    let mut builder = fs::DirBuilder::new();
+    let builder = &mut fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;

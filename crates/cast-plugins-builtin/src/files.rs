@@ -8,7 +8,7 @@ const TITLE: &str = "Search Files";
 const MAX_PREVIEW_BYTES: usize = 64 * 1024;
 const MAX_COPY_ATTEMPTS: u32 = 1000;
 const EMAIL: &str = "/usr/bin/xdg-email";
-#[cfg(unix)]
+const WINDOWS_TAR: &str = r"C:\Windows\System32\tar.exe";
 const COMPRESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub(super) struct FilesPlugin {
@@ -64,11 +64,10 @@ impl FilesPlugin {
         if cancelled() || self.backend.is_session_locked() {
             return Ok(vec![]);
         }
-        let home = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .filter(|h| h.is_absolute() && h.parent().is_some());
+        let home = dirs::home_dir().filter(|h| h.is_absolute() && h.parent().is_some());
         Ok(paths
             .into_iter()
+            .take_while(|_| !cancelled())
             .filter(|p| valid(p))
             .take(limit)
             .map(|path| {
@@ -81,7 +80,7 @@ impl FilesPlugin {
                         if rel.as_os_str().is_empty() {
                             "~".into()
                         } else {
-                            format!("~/{}", rel.display())
+                            format!("~{}{}", std::path::MAIN_SEPARATOR, rel.display())
                         }
                     })
                     .unwrap_or_else(|| path.clone());
@@ -142,7 +141,11 @@ fn preview_actions() -> Vec<ActionNode> {
         action("copy-path", "Copy Path", Some("Mod+Enter"), false, None),
         action(
             "reveal",
-            "Reveal in Finder / File Manager",
+            if cfg!(windows) {
+                "Open Containing Folder in File Explorer"
+            } else {
+                "Reveal in Finder / File Manager"
+            },
             None,
             false,
             None,
@@ -262,11 +265,55 @@ fn file_actions(path: &Path, is_dir: bool, profile: OsProfile) -> Vec<ActionNode
         }
         actions.push(action("duplicate", "Duplicate", None, false, Some("File")));
     }
-    actions.extend([
-        action("compress", "Compress to ZIP", None, false, Some("File")),
-        action("trash", "Move to Trash", None, true, Some("Danger")),
-    ]);
+    if profile != OsProfile::Windows || Path::new(WINDOWS_TAR).is_file() {
+        actions.push(action(
+            "compress",
+            "Compress to ZIP",
+            None,
+            false,
+            Some("File"),
+        ));
+    }
+    if profile != OsProfile::Windows
+        || dirs::home_dir().is_some_and(|home| path != home && path.starts_with(home))
+    {
+        let title = if profile == OsProfile::Windows {
+            "Move to Recycle Bin"
+        } else {
+            "Move to Trash"
+        };
+        actions.push(action("trash", title, None, true, Some("Danger")));
+    }
     actions
+}
+
+fn allowed_action(options: &cast_platform::FileSearchOptions, path: &str) -> bool {
+    #[cfg(windows)]
+    {
+        // Match the index and directory walk even if a typed drive, scope
+        // or exclusion uses different casing from the returned path.
+        let mut folded = options.clone();
+        for root in &mut folded.scopes {
+            *root = root.to_string_lossy().to_lowercase().into();
+        }
+        for rule in &mut folded.ignores {
+            *rule = rule.to_lowercase();
+        }
+        folded.allows(Path::new(&path.to_lowercase()), true)
+    }
+    #[cfg(not(windows))]
+    options.allows(Path::new(path), true)
+}
+
+#[cfg(windows)]
+fn local_target(path: &str) -> bool {
+    use std::path::{Component, Prefix};
+    let p = Path::new(path);
+    matches!(p.components().next(), Some(Component::Prefix(d)) if matches!(d.kind(), Prefix::Disk(_)))
+        && !path[2..].contains(':')
+        && !path.split(['\\', '/']).any(|s| s.ends_with(['.', ' ']))
+        && p.symlink_metadata()
+            .is_ok_and(|m| m.is_file() || m.is_dir())
 }
 
 fn copy_file_value(path: &Path, action: &str) -> Option<String> {
@@ -469,7 +516,12 @@ fn open_nofollow_readonly(path: &Path) -> Result<std::fs::File, String> {
     Ok(std::fs::File::from(fd))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn open_nofollow_readonly(path: &Path) -> Result<std::fs::File, String> {
+    win_files::read_file(path).map_err(|e| format!("Cannot open file: {e}"))
+}
+
+#[cfg(not(any(windows, unix)))]
 fn open_nofollow_readonly(path: &Path) -> Result<std::fs::File, String> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| format!("Cannot inspect file: {e}"))?;
     if meta.file_type().is_symlink() {
@@ -725,17 +777,20 @@ fn compress_with(
         Err(e) => return PluginActionOutcome::Error(e),
     };
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         use std::process::Stdio;
         use std::time::{Duration, Instant};
 
         // Never give the archiver a path that another creator can claim.
-        let staging = match tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in(parent)
-        {
+        let mut staging = tempfile::Builder::new();
+        #[cfg(unix)]
+        staging.permissions(std::fs::Permissions::from_mode(0o700));
+        #[cfg(windows)]
+        staging.prefix("aerocast-zip-");
+        let staging = match staging.tempdir_in(parent) {
             Ok(dir) => dir,
             Err(e) => return PluginActionOutcome::Error(format!("Cannot stage ZIP: {e}")),
         };
@@ -750,7 +805,18 @@ fn compress_with(
                     .arg(&archive);
                 c
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let mut c = archiver(WINDOWS_TAR);
+                c.creation_flags(0x0800_0000)
+                    .current_dir(parent)
+                    .args(["-a", "-cf"])
+                    .arg(&archive)
+                    .arg(format!("./{name}"));
+                c
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
             {
                 let mut c = archiver("/usr/bin/zip");
                 c.current_dir(parent)
@@ -810,7 +876,7 @@ fn compress_with(
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (cancelled, is_locked, dst, zip_name, archiver);
         PluginActionOutcome::Error("Compress to ZIP is unavailable on this platform".into())
@@ -837,6 +903,87 @@ fn audit_trash_dot_components() {
     for path in ["/tmp/foo/..", "/tmp/./foo", "/tmp/foo/."] {
         assert!(!is_safe_trash_target(Path::new(path)));
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_zip_keeps_literal_names_and_existing_archives() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("-report & notes.txt");
+    std::fs::write(&source, "only the named file").unwrap();
+    let existing = dir.path().join("-report & notes.txt.zip");
+    std::fs::write(&existing, "unchanged").unwrap();
+    let result = compress_to_zip(&source, &|| false, &|| false);
+    assert!(matches!(result, PluginActionOutcome::Done { .. }));
+    assert_eq!(std::fs::read(existing).unwrap(), b"unchanged");
+    let archive = dir.path().join("-report & notes.txt 2.zip");
+    assert!(std::fs::read(&archive).unwrap().starts_with(b"PK\x03\x04"));
+    let unpack = Command::new(WINDOWS_TAR)
+        .arg("-xOf")
+        .arg(archive)
+        .output()
+        .unwrap();
+    assert!(unpack.status.success());
+    assert_eq!(unpack.stdout, b"only the named file");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_file_results_open_literal_existing_paths_within_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("Work");
+    std::fs::create_dir(&folder).unwrap();
+    let file = folder.join("Sales & costs (final).txt");
+    std::fs::write(&file, "").unwrap();
+    let backend = Arc::new(cast_platform::MockPlatformBackend {
+        profile: Some(OsProfile::Windows),
+        ..Default::default()
+    });
+    *backend.files.lock().unwrap() = vec![file.display().to_string()];
+    let mut plugin = FilesPlugin::new(
+        backend,
+        &AeroCastConfig::default_for_profile(OsProfile::Windows),
+    );
+    plugin
+        .options
+        .as_mut()
+        .unwrap()
+        .scopes
+        .push(temp.path().to_owned());
+    let row = plugin
+        .search_root("Sales", 12, &|| false)
+        .unwrap()
+        .remove(0);
+    plugin.options = Ok(cast_platform::FileSearchOptions {
+        scopes: vec![temp.path().join("WORK")],
+        ignores: vec!["*.TMP".into()],
+        ..Default::default()
+    });
+    let open = |path: &str| {
+        plugin.execute(
+            &row.stable_key,
+            "open",
+            &BTreeMap::from([("path".into(), path.into())]),
+            None,
+        )
+    };
+    let path = row.payload.get("path").unwrap();
+    assert!(
+        matches!(open(path), PluginActionOutcome::OpenTarget { target, .. } if target == *path)
+    );
+    let ignored = folder.join("ignored.tmp");
+    std::fs::write(&ignored, "").unwrap();
+    for invalid in [
+        ignored.to_str().unwrap(),
+        temp.path().to_str().unwrap(),
+        r"\\server\share\file",
+        r"\\.\NUL",
+        &format!("{path}:stream"),
+    ] {
+        assert!(matches!(open(invalid), PluginActionOutcome::Error(_)));
+    }
+    std::fs::remove_file(file).unwrap();
+    assert!(matches!(open(path), PluginActionOutcome::Error(_)));
 }
 
 fn is_safe_trash_target(path: &Path) -> bool {
@@ -891,7 +1038,7 @@ impl BuiltinPlugin for FilesPlugin {
             settings::media::specs_for(ID, self.backend.profile() == OsProfile::Macos);
         let tools: &[&str] = match self.backend.profile() {
             OsProfile::Macos => &["mdfind", "ditto", "/usr/bin/open"],
-            OsProfile::Windows => &[],
+            OsProfile::Windows => &[WINDOWS_TAR],
             _ => &["fd", "fdfind", "find", "zip", EMAIL],
         };
         manifest.capabilities.exec_binaries = tools.iter().map(|s| (*s).into()).collect();
@@ -974,15 +1121,22 @@ impl BuiltinPlugin for FilesPlugin {
         let Some(path) = payload.get("path").filter(|p| valid(p)) else {
             return PluginActionOutcome::Error("Invalid path".into());
         };
-        if matches!(
-            action,
-            "editor" | "terminal" | "email" | "open-preview" | "copy-text"
-        ) && !self
-            .options
-            .as_ref()
-            .is_ok_and(|options| options.allows(Path::new(path), true))
+        let check_scope = cfg!(windows)
+            || matches!(
+                action,
+                "editor" | "terminal" | "email" | "open-preview" | "copy-text"
+            );
+        if check_scope
+            && !self
+                .options
+                .as_ref()
+                .is_ok_and(|options| allowed_action(options, path))
         {
             return PluginActionOutcome::Error("Path outside file search settings".into());
+        }
+        #[cfg(windows)]
+        if !local_target(path) {
+            return PluginActionOutcome::Error("Choose an existing local file or folder".into());
         }
         match action {
             "open" => PluginActionOutcome::OpenTarget {
@@ -1090,7 +1244,11 @@ impl BuiltinPlugin for FilesPlugin {
                 match self.backend.trash_paths(&[target]) {
                     Ok(()) => PluginActionOutcome::Done {
                         hide_overlay: false,
-                        hud: Some("Moved to Trash".into()),
+                        hud: Some(if self.backend.profile() == OsProfile::Windows {
+                            "Moved to Recycle Bin".into()
+                        } else {
+                            "Moved to Trash".into()
+                        }),
                         toast: None,
                     },
                     Err(e) => PluginActionOutcome::Error(e.to_string()),

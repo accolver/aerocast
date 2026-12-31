@@ -28,7 +28,10 @@ Use a single executable name or absolute executable path, without flags or
 shell syntax. The editor (default `code`) receives the absolute project path
 as one argument. A configured terminal starts in the project directory with
 no arguments. Omit `terminal` for Terminal on macOS or `x-terminal-emulator`
-on Linux. Use a wrapper executable if your application needs additional flags.
+on Linux. Windows starts Windows PowerShell without a profile in the selected
+directory. Copied Git commands use PowerShell quoting. The default editor
+checks the standard user and system VS Code locations. For other editors and
+terminals, configure an `.exe` path, not a `.cmd` or `.bat` wrapper.
 
 Discovery checks for a `.git` directory or regular file, without running Git
 or reading remotes. It stops descending at a match. Add a nested repo as

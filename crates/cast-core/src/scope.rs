@@ -3,6 +3,59 @@
 use super::*;
 use cast_plugin_api::CommandMode;
 
+// Use the same spelling for indexes, terms and subsequences. Lowercase one
+// scalar at a time so a prefix doesn't depend on what follows it (Greek
+// final sigma), and keep expansions such as İ and sharp S searchable.
+pub(super) fn fold_char(c: char) -> impl Iterator<Item = char> {
+    let sharp_s = matches!(c, 'ß' | 'ẞ');
+    let c = match c {
+        'ς' => 'σ',
+        'ß' | 'ẞ' => 's',
+        _ => c,
+    };
+    c.to_lowercase().chain(sharp_s.then_some('s'))
+}
+
+pub(super) fn fold(text: &str) -> String {
+    if text.is_ascii() {
+        text.to_ascii_lowercase()
+    } else {
+        text.chars().flat_map(fold_char).collect()
+    }
+}
+
+// `query` is already folded. Avoid allocating in the per-row ASCII paths.
+pub(super) fn equals(text: &str, query: &str) -> bool {
+    text.eq_ignore_ascii_case(query)
+        || (!text.is_ascii() && text.chars().flat_map(fold_char).eq(query.chars()))
+}
+
+pub(super) fn contains(text: &str, query: &str) -> bool {
+    if text.is_ascii() {
+        query.is_empty()
+            || text
+                .as_bytes()
+                .windows(query.len())
+                .any(|part| part.eq_ignore_ascii_case(query.as_bytes()))
+    } else {
+        fold(text).contains(query)
+    }
+}
+
+pub(super) fn word_prefix(text: &str, query: &str) -> bool {
+    if text.is_ascii() {
+        text.split_ascii_whitespace().any(|word| {
+            word.as_bytes()
+                .get(..query.len())
+                .is_some_and(|part| part.eq_ignore_ascii_case(query.as_bytes()))
+        })
+    } else {
+        fold(text)
+            .split_whitespace()
+            .any(|word| word.starts_with(query))
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct SearchIndex {
     root: Vec<EntryId>,
@@ -69,7 +122,7 @@ impl LauncherState {
                         text.push(' ');
                         text.push_str(field);
                     }
-                    self.search_index.app_verbs.insert(key, text.to_lowercase());
+                    self.search_index.app_verbs.insert(key, fold(&text));
                 }
             }
         }
@@ -99,7 +152,7 @@ impl LauncherState {
                 .chain(literals(entry))
             {
                 if !term.is_empty() {
-                    let list = picker.exact.entry(term.to_ascii_lowercase()).or_default();
+                    let list = picker.exact.entry(fold(term)).or_default();
                     // All occurrences for this row are adjacent in each posting.
                     if list.last() != Some(&key) {
                         list.push(key);
@@ -121,8 +174,12 @@ impl LauncherState {
     pub(super) fn scope<'a>(&self, query: &'a str) -> Option<(&PluginId, &'a str)> {
         let (head, rest) = query.trim_start().split_once(char::is_whitespace)?;
         self.search_index.pickers.iter().find_map(|(id, picker)| {
-            head.eq_ignore_ascii_case(&picker.prefix)
-                .then_some((id, rest.trim()))
+            let matches = if head.is_ascii() && picker.prefix.is_ascii() {
+                head.eq_ignore_ascii_case(&picker.prefix)
+            } else {
+                fold(head) == fold(&picker.prefix)
+            };
+            matches.then_some((id, rest.trim()))
         })
     }
 }
@@ -180,7 +237,7 @@ fn literals(entry: &CatalogEntry) -> impl Iterator<Item = &str> {
 }
 
 pub(super) fn literal(entry: &CatalogEntry, query: &str) -> bool {
-    !query.is_empty() && literals(entry).any(|s| s.eq_ignore_ascii_case(query))
+    !query.is_empty() && literals(entry).any(|s| equals(s, query))
 }
 
 pub(super) fn score(query: &str, terms: &[&str], title: &str, entry: &CatalogEntry) -> Option<i64> {
@@ -190,13 +247,9 @@ pub(super) fn score(query: &str, terms: &[&str], title: &str, entry: &CatalogEnt
     // AND terms across fields. Exact annotations beat substrings;
     // ties use the ordinary decayed usage score.
     terms.iter().try_fold(0, |score, &term| {
-        if entry
-            .keywords
-            .iter()
-            .any(|kw| kw.eq_ignore_ascii_case(term))
-        {
+        if entry.keywords.iter().any(|kw| equals(kw, term)) {
             Some(score + 2)
-        } else if title.contains(term) || entry.keywords.iter().any(|kw| kw.contains(term)) {
+        } else if title.contains(term) || entry.keywords.iter().any(|kw| contains(kw, term)) {
             Some(score + 1)
         } else {
             None

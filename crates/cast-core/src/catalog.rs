@@ -502,7 +502,7 @@ impl LauncherState {
                 continue;
             }
             let key = entry.stable_key.clone();
-            let title = entry.title.to_ascii_lowercase();
+            let title = scope::fold(&entry.title);
             let id = self.entries.insert(entry);
             ids.push(id);
             self.titles.insert(id, title);
@@ -523,14 +523,25 @@ impl LauncherState {
         Ok(())
     }
 
+    /// A pushed view can change provider state (for example, clear `ans`)
+    /// without editing the root query. Retire its old answers on return.
+    pub fn clear_inline_results(&mut self) {
+        if !self.inline_results.is_empty() && self.active_root_query().is_some() {
+            self.inline_results.clear();
+            self.render_ranked(false);
+        }
+    }
+
     /// Merge provider results once, without scoring the catalog a second time.
     pub fn set_inline_results(
         &mut self,
         ticket: QueryTicket,
         results: impl IntoIterator<Item = (PluginId, Option<InlineProviderResult>)>,
-    ) {
-        if self.active_root_query().map(|(t, _)| t) != Some(ticket) {
-            return;
+    ) -> bool {
+        // A panel or confirmation is bound to the rows the user saw. Do
+        // not change their ordering or replace an action underneath it.
+        if self.root_results_query(ticket).is_none() {
+            return false;
         }
         let mut changed = false;
         for (id, result) in results {
@@ -557,6 +568,22 @@ impl LauncherState {
             self.render_ranked(false);
         }
         debug_assert!(self.assert_invariants().is_ok());
+        changed
+    }
+
+    fn root_results_query(&self, ticket: QueryTicket) -> Option<&str> {
+        if !matches!(
+            &self.overlay,
+            OverlayState::Visible {
+                action_panel: None,
+                confirmation: None,
+                ..
+            }
+        ) {
+            return None;
+        }
+        let (active, query) = self.active_root_query()?;
+        (active == ticket && self.scope(query).is_none()).then_some(query)
     }
 
     pub fn is_scoped_root_query(&self) -> bool {
@@ -590,22 +617,9 @@ impl LauncherState {
         rows: Vec<CatalogEntry>,
         calendar: bool,
     ) -> bool {
-        if !matches!(
-            &self.overlay,
-            OverlayState::Visible {
-                action_panel: None,
-                confirmation: None,
-                ..
-            }
-        ) {
-            return false;
-        }
-        let Some((active, query)) = self.active_root_query() else {
+        let Some(query) = self.root_results_query(ticket) else {
             return false;
         };
-        if active != ticket || self.scope(query).is_some() {
-            return false;
-        }
         let mut next = Vec::new();
         for row in rows
             .into_iter()
@@ -767,14 +781,11 @@ impl LauncherState {
 
         // 2. Indexed root catalog ranked deterministically (I3)
         let scope = self.scope(&query);
-        let q_lower = scope
-            .as_ref()
-            .map_or(query.trim(), |(_, rest)| *rest)
-            .to_ascii_lowercase();
-        let unicode_query =
-            (scope.is_none() && !q_lower.is_ascii()).then(|| query.trim().to_lowercase());
-        let search_text = unicode_query.as_deref().unwrap_or(&q_lower);
-        let terms: Vec<_> = search_text.split_whitespace().take(33).collect();
+        let trimmed = query.trim();
+        let text = scope.as_ref().map_or(trimmed, |(_, rest)| *rest);
+        let q_lower = scope::fold(text);
+        let terms: Vec<_> = q_lower.split_whitespace().take(33).collect();
+        let match_category = text.chars().nth(1).is_some();
         let mut scored = Vec::new();
         // During search, pins only break ties between comparable app verbs.
         let favorites = self.favorite_ranks("");
@@ -799,13 +810,12 @@ impl LauncherState {
             let exact_app = !q_lower.is_empty()
                 && verb.is_none()
                 && entry.plugin_id.as_str() == "builtin.apps"
-                && (self.titles[id] == search_text
-                    || (!entry.title.is_ascii() && entry.title.to_lowercase() == search_text));
+                && self.titles[id] == q_lower;
             let alias_match = self
                 .config
                 .aliases
                 .get(entry.stable_key.as_str())
-                .is_some_and(|a| !q_lower.is_empty() && a.eq_ignore_ascii_case(&q_lower));
+                .is_some_and(|a| !q_lower.is_empty() && scope::equals(a, &q_lower));
 
             let literal = picker && scope::literal(entry, &q_lower);
             let fuzzy = if alias_match {
@@ -817,7 +827,7 @@ impl LauncherState {
             } else if q_lower.is_empty() {
                 Some(0)
             } else if let Some(text) = verb {
-                scope::app_verb_score(search_text, &terms, text)
+                scope::app_verb_score(&q_lower, &terms, text)
             } else if exact_app {
                 Some(100)
             } else if self.config.search.sensitivity == "high" {
@@ -828,36 +838,25 @@ impl LauncherState {
                     entry
                         .keywords
                         .iter()
-                        .any(|k| k.to_ascii_lowercase().contains(&q_lower))
+                        .any(|k| scope::contains(k, &q_lower))
                         .then_some(95)
                 }
             } else {
-                let title_score = fuzzy_score(&q_lower, &entry.title);
+                let title_score = fuzzy_lower(&q_lower, &entry.title);
                 let kw_score = entry
                     .keywords
                     .iter()
-                    .filter_map(|k| fuzzy_score(&q_lower, k))
+                    .filter_map(|k| fuzzy_lower(&q_lower, k))
                     .max();
-                let title_or_kw = match (title_score, kw_score) {
-                    (Some(a), Some(b)) => Some(a.max(b - 5)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b - 5),
-                    (None, None) => None,
-                };
-                title_or_kw.or_else(|| {
-                    (q_lower.chars().count() >= 2)
-                        .then(|| {
-                            let cat = entry.category.to_ascii_lowercase();
-                            (cat.starts_with(&q_lower)
-                                || (self.config.search.sensitivity == "low"
-                                    && (cat.contains(&q_lower)
-                                        || entry.subtitle.as_ref().is_some_and(|s| {
-                                            s.to_ascii_lowercase().contains(&q_lower)
-                                        })))
-                                || cat.split_whitespace().any(|w| w.starts_with(&q_lower)))
-                            .then_some(-100i64)
-                        })
-                        .flatten()
+                title_score.max(kw_score.map(|score| score - 5)).or_else(|| {
+                    if !match_category {
+                        return None;
+                    }
+                    let category = scope::word_prefix(&entry.category, &q_lower);
+                    let broad = self.config.search.sensitivity == "low"
+                        && (scope::contains(&entry.category, &q_lower)
+                            || entry.subtitle.as_ref().is_some_and(|s| scope::contains(s, &q_lower)));
+                    (category || broad).then_some(-100)
                 })
             };
 
@@ -878,14 +877,14 @@ impl LauncherState {
                 alias_match,
                 literal,
                 exact_app,
-                verb.is_some() && title_lower == search_text,
+                verb.is_some() && title_lower == &q_lower,
                 prefix_match,
                 fuzzy_pts,
                 pinned_verb,
                 frecency_pts,
                 priority,
             ));
-            let (tier, rank) = if query.trim().is_empty()
+            let (tier, rank) = if trimmed.is_empty()
                 && let Some(&fav_rank) = favorites.get(&entry.stable_key)
             {
                 (0u8, fav_rank)
@@ -1093,18 +1092,53 @@ pub fn decay_frecency(record: &FrecencyRecord, wall_now: SimWallTime) -> f64 {
 }
 
 /// Deterministic subsequence fuzzy scorer with word-boundary & consecutive match bonuses (`I3`).
-pub fn fuzzy_score(query_lower: &str, candidate: &str) -> Option<i64> {
-    if query_lower.is_empty() {
+pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i64> {
+    if query.is_ascii() && !query.bytes().any(|b| b.is_ascii_uppercase()) {
+        fuzzy_lower(query, candidate)
+    } else {
+        fuzzy_lower(&scope::fold(query), candidate)
+    }
+}
+
+fn fuzzy_lower(query: &str, candidate: &str) -> Option<i64> {
+    if query.is_empty() {
         return Some(0);
     }
-    let mut query = query_lower.chars();
+    if candidate.is_ascii() {
+        // A non-ASCII query byte cannot match an ASCII candidate. Byte
+        // offsets here are character offsets, including the length penalty.
+        if query.len() > candidate.len() {
+            return None;
+        }
+        return subsequence(
+            query.bytes().map(char::from),
+            candidate
+                .bytes()
+                .map(|b| (char::from(b.to_ascii_lowercase()), char::from(b))),
+            || candidate.len(),
+        );
+    }
+    subsequence(
+        query.chars(),
+        candidate
+            .chars()
+            .flat_map(|c| scope::fold_char(c).map(move |lower| (lower, c))),
+        || candidate.chars().count(),
+    )
+}
+
+fn subsequence(
+    mut query: impl Iterator<Item = char>,
+    candidate: impl Iterator<Item = (char, char)>,
+    length: impl FnOnce() -> usize,
+) -> Option<i64> {
     let mut next = query.next();
     let mut prev = '\0';
     let mut score: i64 = 0;
     let mut prev_match: Option<usize> = None;
 
-    for (ci, ch) in candidate.chars().enumerate() {
-        if Some(ch.to_ascii_lowercase()) == next {
+    for (ci, (lower, ch)) in candidate.enumerate() {
+        if Some(lower) == next {
             score += 10;
             if ci == 0 {
                 score += 25;
@@ -1121,7 +1155,7 @@ pub fn fuzzy_score(query_lower: &str, candidate: &str) -> Option<i64> {
             prev_match = Some(ci);
             next = query.next();
             if next.is_none() {
-                return Some(score - (candidate.chars().count() as i64 / 4));
+                return Some(score - (length() as i64 / 4));
             }
         }
         prev = ch;

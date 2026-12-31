@@ -12,16 +12,32 @@ const ID: &str = "builtin.camera";
 const LINUX_BIN_DIRS: &[&str] = &["/usr/bin", "/usr/local/bin", "/run/current-system/sw/bin"];
 const LINUX_CAMERA_APPS: &[&str] = &["snapshot", "cheese", "guvcview", "kamoso"];
 const MAX_PROBE_BYTES: usize = 64 * 1024;
+const WINDOWS_CAMERA: &str = "uwp/Microsoft.WindowsCamera_8wekyb3d8bbwe!App";
 
 struct Camera {
     backend: Arc<dyn PlatformBackend>,
+    windows_camera: Option<InstalledApp>,
 }
 
 pub(super) fn plugin(
-    _config: &AeroCastConfig,
+    config: &AeroCastConfig,
     backend: Arc<dyn PlatformBackend>,
 ) -> Box<dyn BuiltinPlugin> {
-    Box::new(Camera { backend })
+    // Match only the packaged app identity, never a similarly named shortcut.
+    // This is application catalog discovery, not camera/device enumeration.
+    let windows_camera = if backend.profile() == OsProfile::Windows && config.is_plugin_enabled(ID)
+    {
+        backend.discover_apps().ok().and_then(|apps| {
+            apps.into_iter()
+                .find(|app| app.app_id == WINDOWS_CAMERA && app.path.as_os_str().is_empty())
+        })
+    } else {
+        None
+    };
+    Box::new(Camera {
+        backend,
+        windows_camera,
+    })
 }
 
 /// Deduplicate Linux `/sys/class/video4linux/video*/name` entries in first-seen order.
@@ -248,17 +264,14 @@ fn root_entry(
             section: None,
         });
     };
-    let preview = if profile == OsProfile::Windows {
-        "Show Camera Preview Instructions"
-    } else {
-        "Open Camera Preview"
-    };
-    if id == "mirror" {
-        add("run", preview);
+    if profile == OsProfile::Windows {
+        add("run", "Open Windows Camera");
+    } else if id == "mirror" {
+        add("run", "Open Camera Preview");
         add("list", "List Cameras");
     } else {
         add("run", "List Cameras");
-        add("mirror", preview);
+        add("mirror", "Open Camera Preview");
     }
     if profile == OsProfile::Macos {
         add("privacy", "Open Camera Privacy Settings");
@@ -323,47 +336,52 @@ impl BuiltinPlugin for Camera {
             OsProfile::LinuxX11
             | OsProfile::LinuxWaylandGnome
             | OsProfile::LinuxWaylandLayerShell => LINUX_CAMERA_APPS,
-            OsProfile::Windows => &[],
+            OsProfile::Windows => {
+                manifest.description = "Preview your camera in the Windows Camera app".into();
+                if self.windows_camera.is_none() {
+                    manifest.commands.clear();
+                    return manifest;
+                }
+                // Windows Camera manages device choice. Never probe devices during discovery.
+                manifest.commands.retain(|cmd| cmd.id == "mirror");
+                let camera = &mut manifest.commands[0];
+                camera.title = "Open Windows Camera".into();
+                camera.subtitle = Some("Preview your webcam in the Camera app".into());
+                &[]
+            }
         };
         manifest.capabilities.exec_binaries = tools.iter().map(|s| (*s).into()).collect();
         manifest
     }
 
     fn root_items(&self) -> Vec<CatalogEntry> {
-        vec![
-            root_entry(
-                "mirror",
-                "Check Camera",
-                "Open camera mirror preview before meetings",
-                vec![
-                    "mirror".into(),
-                    "webcam".into(),
-                    "video".into(),
-                    "meeting".into(),
-                ],
-                self.backend.profile(),
-            ),
-            root_entry(
-                "list",
-                "List Cameras",
-                "Inspect detected camera devices",
-                vec![
-                    "camera".into(),
-                    "webcam".into(),
-                    "video".into(),
-                    "devices".into(),
-                ],
-                self.backend.profile(),
-            ),
-        ]
+        self.manifest()
+            .commands
+            .into_iter()
+            .map(|cmd| {
+                root_entry(
+                    &cmd.id,
+                    &cmd.title,
+                    cmd.subtitle.as_deref().unwrap_or_default(),
+                    cmd.keywords,
+                    self.backend.profile(),
+                )
+            })
+            .collect()
     }
 
     fn dismiss_before_execute(
         &self,
         key: &StableCommandKey,
         action: &str,
-        _: &BTreeMap<String, String>,
+        payload: &BTreeMap<String, String>,
     ) -> bool {
+        if !payload.is_empty() {
+            return false;
+        }
+        if self.backend.profile() == OsProfile::Windows {
+            return self.windows_preview(key, action);
+        }
         matches!(
             (key.as_str(), action),
             ("builtin.camera:mirror", "run") | ("builtin.camera:list", "mirror")
@@ -398,6 +416,9 @@ impl BuiltinPlugin for Camera {
             return PluginActionOutcome::Error("Unknown camera action".into());
         }
         let profile = self.backend.profile();
+        if profile == OsProfile::Windows && !self.windows_preview(key, action) {
+            return PluginActionOutcome::Error("Windows Camera action unavailable".into());
+        }
         match (key.command_id(), action) {
             (Some("mirror"), "run") | (Some("list"), "mirror") => {
                 self.open_mirror(profile, cancelled)
@@ -419,6 +440,10 @@ impl BuiltinPlugin for Camera {
 }
 
 impl Camera {
+    fn windows_preview(&self, key: &StableCommandKey, action: &str) -> bool {
+        self.windows_camera.is_some() && key.as_str() == "builtin.camera:mirror" && action == "run"
+    }
+
     fn open_mirror(&self, profile: OsProfile, cancelled: &dyn Fn() -> bool) -> PluginActionOutcome {
         if self.backend.is_session_locked() || cancelled() {
             return PluginActionOutcome::Error("Camera action cancelled".into());
@@ -486,12 +511,20 @@ impl Camera {
                     }
                 }
             }
-            OsProfile::Windows => PluginActionOutcome::PushDetail {
-                title: "Camera Mirror Check".into(),
-                markdown: "Open the Windows Camera app to preview your camera before meetings."
-                    .into(),
-                metadata: vec![("Platform".into(), "Windows".into())],
-            },
+            OsProfile::Windows => {
+                match self
+                    .windows_camera
+                    .as_ref()
+                    .and_then(|app| self.backend.launch_app(app).ok())
+                {
+                    Some(()) => PluginActionOutcome::Done {
+                        hide_overlay: true,
+                        hud: None,
+                        toast: None,
+                    },
+                    None => PluginActionOutcome::Error("Could not open Windows Camera".into()),
+                }
+            }
         }
     }
 
@@ -563,7 +596,10 @@ Camera:
 
     #[test]
     fn dismiss_before_execute_only_for_mirror() {
-        let backend = Arc::new(MockPlatformBackend::default());
+        let backend = Arc::new(MockPlatformBackend {
+            profile: Some(OsProfile::LinuxX11),
+            ..Default::default()
+        });
         let cfg = AeroCastConfig::default_for_profile(backend.profile());
         let p = plugin(&cfg, backend);
         let empty = BTreeMap::new();
@@ -572,6 +608,67 @@ Camera:
         assert!(!p.dismiss_before_execute(&StableCommandKey::new(ID, "mirror"), "other", &empty));
         assert!(p.dismiss_before_execute(&StableCommandKey::new(ID, "list"), "mirror", &empty));
         assert!(!p.dismiss_before_execute(&StableCommandKey::new(ID, "mirror"), "list", &empty));
+    }
+
+    #[test]
+    fn windows_activates_only_the_installed_camera_package_on_explicit_request() {
+        let backend = Arc::new(MockPlatformBackend {
+            profile: Some(OsProfile::Windows),
+            ..Default::default()
+        });
+        let cfg = AeroCastConfig::default_for_profile(OsProfile::Windows);
+        let mut app = InstalledApp {
+            app_id: WINDOWS_CAMERA.into(),
+            name: "Camera".into(),
+            path: PathBuf::from(r"C:\Camera.lnk"),
+            keywords: vec![],
+        };
+        backend.apps.lock().unwrap().push(app.clone());
+        assert!(plugin(&cfg, backend.clone()).root_items().is_empty());
+        app.path.clear();
+        backend.apps.lock().unwrap().push(app);
+        let camera = plugin(&cfg, backend.clone());
+        let items = camera.root_items();
+        assert_eq!(items.len(), 1);
+        let key = &items[0].stable_key;
+        assert_eq!(key.command_id(), Some("mirror"));
+        assert_eq!(
+            items[0]
+                .actions
+                .iter()
+                .map(|a| a.id.0.as_str())
+                .collect::<Vec<_>>(),
+            ["run"]
+        );
+        let empty = BTreeMap::new();
+        let forged = BTreeMap::from([("uri".into(), "other:".into())]);
+        assert!(camera.dismiss_before_execute(key, "run", &empty));
+        assert!(!camera.dismiss_before_execute(key, "run", &forged));
+        assert!(!camera.dismiss_before_execute(key, "privacy", &empty));
+        let stale = StableCommandKey::new(ID, "list");
+        for outcome in [
+            camera.execute(&stale, "mirror", &empty, None),
+            camera.execute(key, "list", &empty, None),
+            camera.execute(key, "run", &forged, None),
+            camera.execute_cancellable(key, "run", &empty, None, &|| true),
+        ] {
+            assert!(matches!(outcome, PluginActionOutcome::Error(_)));
+        }
+        *backend.locked.lock().unwrap() = true;
+        assert!(matches!(
+            camera.execute(key, "run", &empty, None),
+            PluginActionOutcome::Error(_)
+        ));
+        assert!(backend.launched.lock().unwrap().is_empty());
+        *backend.locked.lock().unwrap() = false;
+        assert!(matches!(
+            camera.execute(key, "run", &empty, None),
+            PluginActionOutcome::Done {
+                hide_overlay: true,
+                ..
+            }
+        ));
+        assert_eq!(*backend.launched.lock().unwrap(), [WINDOWS_CAMERA]);
     }
 
     #[test]

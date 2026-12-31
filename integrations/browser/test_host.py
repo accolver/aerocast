@@ -9,6 +9,7 @@ import time
 import unittest
 
 
+@unittest.skipIf(os.name == "nt", "Unix socket host only")
 class FrameRecovery(unittest.TestCase):
     def check_desync(self, frame):
         with tempfile.TemporaryDirectory() as home:

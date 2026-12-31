@@ -89,6 +89,11 @@ pub(super) fn validate(cfg: &AeroCastConfig, errors: &mut Vec<String>) {
         .chain(cfg.hotkeys.iter().map(|(k, v)| (k.as_str(), v)))
     {
         match canonical(value) {
+            Ok(chord) if cast_platform::hotkey::is_double_tap(&chord) => {
+                errors.push(format!(
+                    "{key}: modifier-only double taps ('{value}') are not supported; include a non-modifier key, e.g. ctrl-space"
+                ));
+            }
             Ok(chord) => {
                 if let Some(previous) = seen.insert(chord, key) {
                     errors.push(format!("Hotkey '{value}' conflicts: {key} and {previous}"));

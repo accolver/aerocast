@@ -89,7 +89,7 @@ impl BrainHost {
         } else if !self.state.is_scoped_root_query() {
             self.state.active_root_query().and_then(|(ticket, query)| {
                 let q = query.trim();
-                let is_path = q == "~" || q.starts_with("~/") || q.starts_with('/');
+                let is_path = cast_core::is_path_query(q);
                 if !is_path && q.len() < 2 {
                     return None;
                 }

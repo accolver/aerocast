@@ -46,6 +46,7 @@ cast-plugins-builtin = { path = "crates/cast-plugins-builtin" }
 cast-storage = { path = "crates/cast-storage" }
 cast-ipc = { path = "crates/cast-ipc" }
 cast-launch = { path = "crates/cast-launch" }
+cast-file-search = { path = "crates/cast-file-search" }
 cast-backend-linux = { path = "crates/cast-backend-linux" }
 cast-backend-macos = { path = "crates/cast-backend-macos" }
 cast-backend-windows = { path = "crates/cast-backend-windows" }

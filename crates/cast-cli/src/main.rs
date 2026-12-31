@@ -22,6 +22,7 @@ const MAX_PLUGIN_COPY_DEPTH: usize = 32;
 
 mod install;
 mod password;
+mod review;
 
 fn main() {
     let cli = Cli::parse();
@@ -83,6 +84,26 @@ fn run(cli: Cli) -> ExitCode {
             PluginCliAction::Verify { path } => {
                 return verify_plugin_manifest(&path);
             }
+            PluginCliAction::Review { id, path } => {
+                return review::run(&id, path.as_deref(), None);
+            }
+            PluginCliAction::Approve {
+                id,
+                path,
+                digest,
+                unsandboxed,
+            } => {
+                return review::run(&id, path.as_deref(), Some((&digest, unsandboxed)));
+            }
+            PluginCliAction::Unapprove { id } => {
+                if let Err(e) = review::revoke(&id) {
+                    eprintln!("{e}");
+                    return ExitCode::Error;
+                }
+                println!("Execution approval removed for {id}.");
+                notify_reload_config();
+                return ExitCode::Ok;
+            }
             PluginCliAction::Install { path } => {
                 return install::run(&path, false);
             }
@@ -97,8 +118,8 @@ fn run(cli: Cli) -> ExitCode {
                 IpcRequest::PluginGrant { plugin_id: id }
             }
             PluginCliAction::Revoke { id } => {
-                if let Err(e) = validate_plugin_id(&id) {
-                    eprintln!("invalid plugin id: {e}");
+                if let Err(e) = review::revoke(&id) {
+                    eprintln!("{e}");
                     return ExitCode::Error;
                 }
                 IpcRequest::PluginRevoke { plugin_id: id }
@@ -191,8 +212,30 @@ fn notify_reload_config() {
 }
 
 fn plugins_dir() -> Result<PathBuf, String> {
-    let home = dirs::home_dir().ok_or_else(|| "cannot determine home directory".to_string())?;
-    Ok(home.join(".config/aerocast/plugins"))
+    #[cfg(windows)]
+    let config = app_data("APPDATA").or_else(dirs::config_dir);
+    #[cfg(not(windows))]
+    let config = dirs::home_dir().map(|home| home.join(".config"));
+    config
+        .map(|dir| dir.join("aerocast").join("plugins"))
+        .ok_or_else(|| "cannot locate plugin directory".into())
+}
+
+// Windows' known-folder APIs ignore a process-local profile (e.g. a CLI
+// running with its own APPDATA and LOCALAPPDATA). Never use relative roots.
+#[cfg(windows)]
+fn app_data(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+fn plugin_data_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(dir) = app_data("LOCALAPPDATA") {
+        return Some(dir);
+    }
+    dirs::data_local_dir()
 }
 
 fn config_path(cli_override: Option<&str>) -> Result<PathBuf, String> {
@@ -304,7 +347,7 @@ fn copy_dir_no_symlinks(
         let meta = fs::symlink_metadata(&src_path)
             .map_err(|e| format!("stat {}: {e}", src_path.display()))?;
         let ft = meta.file_type();
-        if ft.is_symlink() {
+        if is_link(&meta) {
             return Err(format!(
                 "refusing to copy symlink inside plugin package: {}",
                 src_path.display()
@@ -333,16 +376,30 @@ fn copy_dir_no_symlinks(
     Ok(())
 }
 
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Also reject junctions and other reparse points.
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.is_symlink()
+    }
+}
+
 fn plugin_database_path() -> Result<PathBuf, String> {
     #[cfg(target_os = "macos")]
     let path =
         dirs::home_dir().map(|dir| dir.join("Library/Application Support/io.aerocast/store.db"));
     #[cfg(not(target_os = "macos"))]
-    let path = dirs::data_local_dir().map(|dir| dir.join("aerocast/store.db"));
+    let path = plugin_data_dir().map(|dir| dir.join("aerocast").join("store.db"));
     path.ok_or_else(|| "cannot locate plugin database".into())
 }
 
 fn forget_plugin(id: &str) -> Result<(), String> {
+    review::revoke(id)?;
     let path = plugin_database_path()?;
     if path.try_exists().map_err(|e| e.to_string())? {
         cast_storage::Store::open(&path)
@@ -361,76 +418,13 @@ fn remove_plugin(id: &str) -> ExitCode {
         eprintln!("cannot remove built-in plugin '{id}'");
         return ExitCode::Error;
     }
-    let root = match plugins_dir() {
-        Ok(d) => d,
+    let (target_path, canonical_id) = match install::remove(id) {
+        Ok(removed) => removed,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::Error;
         }
     };
-
-    let stripped = id.strip_prefix("ext.").unwrap_or(id);
-    let mut target: Option<(PathBuf, String)> = None;
-    for candidate_name in [stripped, id] {
-        let p = root.join(candidate_name);
-        if fs::symlink_metadata(&p).is_ok() {
-            let canonical_id = parse_external_manifest_in_dir(&p)
-                .map(|m| m.id.0)
-                .unwrap_or_else(|_| {
-                    if id.starts_with("ext.") {
-                        id.to_string()
-                    } else {
-                        format!("ext.{id}")
-                    }
-                });
-            target = Some((p, canonical_id));
-            break;
-        }
-    }
-
-    if target.is_none() {
-        if let Ok(entries) = fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if let Ok(m) = parse_external_manifest_in_dir(&p) {
-                    if m.id.as_str() == id || m.id.as_str().strip_prefix("ext.") == Some(stripped) {
-                        target = Some((p, m.id.0));
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    let Some((target_path, canonical_id)) = target else {
-        eprintln!("plugin '{id}' not found in {}", root.display());
-        return ExitCode::Error;
-    };
-
-    let meta = match fs::symlink_metadata(&target_path) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("failed to inspect {}: {e}", target_path.display());
-            return ExitCode::Error;
-        }
-    };
-    if canonical_id.strip_prefix("ext.").unwrap_or(&canonical_id) != stripped {
-        eprintln!("plugin directory does not match requested ID");
-        return ExitCode::Error;
-    }
-    if let Err(e) = forget_plugin(&canonical_id) {
-        eprintln!("failed to clear plugin credentials: {e}");
-        return ExitCode::Error;
-    }
-    let remove_res = if meta.file_type().is_symlink() || meta.file_type().is_file() {
-        fs::remove_file(&target_path)
-    } else {
-        fs::remove_dir_all(&target_path)
-    };
-    if let Err(e) = remove_res {
-        eprintln!("failed to remove {}: {e}", target_path.display());
-        return ExitCode::Error;
-    }
 
     println!(
         "Removed plugin '{canonical_id}' from {}",

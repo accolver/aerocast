@@ -35,6 +35,10 @@ objc2-foundation.workspace = true
 objc2-quick-look-ui = { version = "0.3.2", default-features = false, features = ["QLPreviewItem", "QLPreviewView", "objc2-app-kit"] }
 raw-window-handle = "0.6"
 
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+
 [dev-dependencies]
 cast-plugins-builtin.workspace = true
 

@@ -8,6 +8,11 @@ license.workspace = true
 default = []
 server = ["dep:tokio"]
 
+[[bin]]
+name = "aerocast-browser-host"
+path = "../../integrations/browser/windows.rs"
+required-features = ["server"]
+
 [dependencies]
 cast-protocol.workspace = true
 serde.workspace = true
@@ -21,7 +26,10 @@ tokio = { workspace = true, optional = true }
 tokio.workspace = true
 windows-sys = { version = "0.61", features = [
     "Win32_Security_Authorization",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(unix)'.dependencies]

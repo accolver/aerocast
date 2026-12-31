@@ -12,6 +12,7 @@
 use crate::workers::BrainSender;
 use crate::{BrainHost, Database};
 use cast_config::AeroCastConfig;
+use cast_ext_host::approval::ApprovalStore;
 use cast_ext_host::{
     AppInfo, ConfirmAlertRequest, DiscoveredExtension, ExtensionEvent, ExtensionHost,
     ExtensionHostConfig, HostBridge, LaunchCommandRequest, discover_extensions,
@@ -143,9 +144,20 @@ impl BrainHost {
             "extension-info" => {
                 let mut metadata = vec![
                     ("Extension".into(), manifest.name.clone()),
+                    ("Plugin ID".into(), id.as_str().to_owned()),
                     ("Version".into(), manifest.version.clone()),
                     ("Command".into(), key.as_str().into()),
+                    (
+                        "Review execution".into(),
+                        "aerocast plugin review <id>".into(),
+                    ),
                 ];
+                if let Some(ext) = self.workers.extensions.get(id) {
+                    metadata.push((
+                        "Installed directory".into(),
+                        ext.root_dir.display().to_string(),
+                    ));
+                }
                 for pref in preferences {
                     let label = if pref.kind == cast_plugin_api::PreferenceKind::Password {
                         "Password preference"
@@ -201,7 +213,7 @@ fn badge_initials(name: &str) -> String {
     if out.is_empty() { "EX".into() } else { out }
 }
 
-fn expand_tilde(raw: &str) -> PathBuf {
+pub(super) fn expand_tilde(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/")
         && let Some(home) = dirs::home_dir()
     {
@@ -219,7 +231,8 @@ fn wall_epoch_secs() -> i64 {
 
 fn runtime_cache_dir() -> PathBuf {
     dirs::cache_dir()
-        .unwrap_or_else(std::env::temp_dir)
+        .or_else(dirs::data_local_dir)
+        .unwrap_or_default()
         .join("aerocast/ext-runtime")
 }
 
@@ -255,7 +268,7 @@ impl Default for BridgePolicy {
     }
 }
 
-/// Daemon-side `HostBridge` connecting sandboxed out-of-process extensions to OS primitives,
+/// Daemon-side `HostBridge` connecting out-of-process extensions to OS primitives,
 /// encrypted SQLite extension storage, and Brain command dispatch.
 pub(crate) struct DaemonHostBridge {
     backend: Arc<dyn PlatformBackend>,
@@ -660,6 +673,7 @@ pub(crate) struct ExtensionManager {
     policy: Arc<Mutex<BridgePolicy>>,
     discovered: HashMap<PluginId, DiscoveredExtension>,
     supervisor: Option<RunningSupervisor>,
+    approvals: Option<ApprovalStore>,
     authorization: Arc<()>,
     awaiting_view: Option<(PluginId, SessionId)>,
     pending_command: HashMap<PluginId, SessionId>,
@@ -679,6 +693,7 @@ impl ExtensionManager {
             policy: Arc::new(Mutex::new(BridgePolicy::default())),
             discovered: HashMap::new(),
             supervisor: None,
+            approvals: dirs::data_local_dir().map(ApprovalStore::in_data_dir),
             authorization: Arc::new(()),
             awaiting_view: None,
             pending_command: HashMap::new(),
@@ -807,18 +822,27 @@ impl ExtensionManager {
             .get(plugin_id.as_str())
             .map(|p| p.preferences.clone())
             .unwrap_or_default();
-        // Keychain prompts must not block Brain or the supervisor's termination queue.
+        let approvals = self
+            .approvals
+            .clone()
+            .ok_or("Execution approvals unavailable")?;
+        // Package checks and keychain prompts must not block Brain or the supervisor's termination queue.
         actions
             .try_send(Box::new(move || {
                 if authorization.upgrade().is_none() || bridge.check_unlocked() != Ok(epoch) {
                     return;
                 }
-                let result = bridge.resolve_preferences(
-                    &ext.manifest,
-                    &command_id,
-                    overrides,
-                    &granted_capabilities,
-                );
+                let result = approvals
+                    .verify_execution(&ext)
+                    .map_err(|e| format!("{e}. Run `aerocast plugin review <id>`."))
+                    .and_then(|()| {
+                        bridge.resolve_preferences(
+                            &ext.manifest,
+                            &command_id,
+                            overrides,
+                            &granted_capabilities,
+                        )
+                    });
                 if authorization.upgrade().is_none() || bridge.check_unlocked() != Ok(epoch) {
                     return;
                 }
@@ -1068,8 +1092,11 @@ impl ExtensionManager {
         host_cfg.memory_limit_mb = config.extensions.memory_limit_mb;
         host_cfg.command_timeout = Duration::from_secs(config.extensions.timeout_secs);
         host_cfg.inline_timeout = Duration::from_millis(config.plugins_runtime.inline_timeout_ms);
-        host_cfg.allow_unsandboxed_local =
-            std::env::var("AEROCAST_ALLOW_UNSANDBOXED_EXTENSIONS").as_deref() == Ok("1");
+        if std::env::var_os("AEROCAST_ALLOW_UNSANDBOXED_EXTENSIONS").is_some() {
+            tracing::warn!(
+                "AEROCAST_ALLOW_UNSANDBOXED_EXTENSIONS is ignored; use `aerocast plugin review <id>` for per-package approval"
+            );
+        }
         host_cfg
     }
 
@@ -1084,7 +1111,8 @@ impl ExtensionManager {
             return sup.cmd_tx.clone();
         }
 
-        let host_cfg = Self::host_config(config);
+        let mut host_cfg = Self::host_config(config);
+        host_cfg.approvals = self.approvals.clone();
 
         let bridge = Arc::new(DaemonHostBridge::new(
             backend.clone(),
@@ -1152,7 +1180,12 @@ impl ExtensionManager {
                                     {
                                         let msg = err.to_string();
                                         let _ = sender.tx.try_send(Box::new(move |brain| {
-                                            if !brain.state.is_locked() {
+                                            if !brain.state.is_locked()
+                                                && authorization.upgrade().is_some()
+                                                && brain.sender.epoch() == epoch
+                                                && brain.workers.extensions.pending_command.get(&pid) == Some(&session_id)
+                                            {
+                                                brain.workers.extensions.clear_frames_for(&pid);
                                                 brain.state.show_toast(
                                                     ToastStyle::Failure,
                                                     format!("Failed to launch {}", pid.as_str()),
@@ -1763,9 +1796,9 @@ mode = "view"
         for selector in ["Document Viewer", "org.example.viewer", "document viewer"] {
             bridge.open_target(url, Some(selector)).unwrap();
         }
-        bridge
-            .open_target("/tmp/a --flag", Some("Document Viewer"))
-            .unwrap();
+        let file = std::env::temp_dir().join("a --flag");
+        let path = file.to_str().unwrap();
+        bridge.open_target(path, Some("Document Viewer")).unwrap();
         for selector in [
             "",
             "--args",
@@ -1799,7 +1832,7 @@ mode = "view"
         assert!(backend.opened.lock().unwrap().is_empty());
         assert_eq!(
             *backend.opened_with.lock().unwrap(),
-            [url, url, url, "/tmp/a --flag"]
+            [url, url, url, path]
                 .map(|target| { (target.to_string(), "org.example.viewer".to_string()) })
         );
     }
@@ -1900,6 +1933,8 @@ mode = "view"
 
     #[test]
     fn password_preference_activity_is_deferred_and_revocation_cancels_it() {
+        use cast_ext_host::approval::{ExecutionMode, PackageReview};
+
         let tmp = TempDir::new().unwrap();
         write_sample_extension(tmp.path(), "ext.demo", "Demo", false);
         let path = tmp.path().join("demo/plugin.toml");
@@ -1912,6 +1947,12 @@ mode = "view"
         let (sender, _updates) = BrainSender::channel(0);
         let backend: Arc<dyn PlatformBackend> = Arc::new(MockPlatformBackend::default());
         let mut manager = ExtensionManager::new(sender.clone(), store.clone());
+        let approvals = ApprovalStore::in_data_dir(tmp.path().into());
+        let package = PackageReview::read(&tmp.path().join("demo"), "ext.demo").unwrap();
+        approvals
+            .approve(&package, package.digest(), ExecutionMode::Unsandboxed)
+            .unwrap();
+        manager.approvals = Some(approvals);
         manager.set_discovered(discover_for_config(&cfg, OsProfile::LinuxX11));
         let (cmd_tx, mut commands) = tokio_mpsc::unbounded_channel();
         manager.supervisor = Some(RunningSupervisor { cmd_tx });

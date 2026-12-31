@@ -45,8 +45,11 @@ pub(super) fn submit(
     // No curlrc, proxy environment, URL globbing, redirects, or sensitive argv.
     // Preserve sanitized absolute PATH entries and TLS CA variables so Homebrew/NixOS
     // curl binaries and custom CA bundles keep working without leaking other env vars.
+    #[cfg(windows)]
+    let mut cmd = Command::new(r"C:\Windows\System32\curl.exe");
+    #[cfg(not(windows))]
     let mut cmd = Command::new("curl");
-    cmd.env_clear();
+    crate::clear_transport_environment(&mut cmd);
     if let Some(path) = sanitized_path() {
         cmd.env("PATH", path);
     }

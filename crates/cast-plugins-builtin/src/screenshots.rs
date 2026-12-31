@@ -5,9 +5,16 @@ use cast_platform::OsProfile;
 mod gallery;
 #[cfg(unix)]
 mod native;
+#[cfg(any(windows, test))]
+mod windows;
+#[cfg(windows)]
+use windows as native;
 
 const ID: &str = "builtin.screenshots";
-const COMMANDS: &[(&str, &str, &str)] = &[
+const MAX_PNG: usize = 64 * 1024 * 1024;
+const MAX_TEXT: usize = 256 * 1024;
+type Capture = (&'static str, &'static str, &'static str);
+const COMMANDS: &[Capture] = &[
     (
         "region",
         "Capture Screenshot of Region",
@@ -30,8 +37,8 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-fn capture_actions(primary: &str) -> Vec<ActionNode> {
-    COMMANDS
+fn capture_actions(commands: &[Capture], primary: &str) -> Vec<ActionNode> {
+    commands
         .iter()
         .filter(|cmd| cmd.0 != primary)
         .map(|&(id, title, _)| ActionNode {
@@ -44,9 +51,13 @@ fn capture_actions(primary: &str) -> Vec<ActionNode> {
         .collect()
 }
 
-fn capture_id<'a>(key: &'a StableCommandKey, action: &'a str) -> Option<&'a str> {
+fn capture_id<'a>(
+    commands: &[Capture],
+    key: &'a StableCommandKey,
+    action: &'a str,
+) -> Option<&'a str> {
     let id = key.command_id()?;
-    let known = |id: &str| COMMANDS.iter().any(|cmd| cmd.0 == id);
+    let known = |id: &str| commands.iter().any(|cmd| cmd.0 == id);
     if key.plugin_id() != Some(ID) || !(known(id) || id == "gallery") {
         return None;
     }
@@ -61,7 +72,23 @@ pub(super) fn plugin(
     config: &AeroCastConfig,
     backend: Arc<dyn PlatformBackend>,
 ) -> Box<dyn BuiltinPlugin> {
-    Box::new(Screenshots(backend, gallery::Gallery::new(config)))
+    let commands = if backend.profile() == OsProfile::Windows {
+        #[cfg(windows)]
+        {
+            windows::commands(|path| std::path::Path::new(path).is_file())
+        }
+        #[cfg(not(windows))]
+        {
+            Vec::new()
+        }
+    } else {
+        COMMANDS.to_vec()
+    };
+    Box::new(Screenshots {
+        backend,
+        gallery: gallery::Gallery::new(config),
+        commands,
+    })
 }
 
 /// Run local OCR directly on raw PNG image bytes (used by Clipboard History image OCR).
@@ -73,25 +100,29 @@ pub fn ocr_png_bytes(
     if cancelled() || backend.is_session_locked() {
         return Err("OCR cancelled");
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         native::ocr_png_bytes(backend, png_bytes, cancelled)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = png_bytes;
-        Err("Local OCR requires macOS or Linux with tesseract")
+        Err("Local OCR unavailable")
     }
 }
 
-struct Screenshots(Arc<dyn PlatformBackend>, gallery::Gallery);
+struct Screenshots {
+    backend: Arc<dyn PlatformBackend>,
+    gallery: gallery::Gallery,
+    commands: Vec<Capture>,
+}
 
 impl BuiltinPlugin for Screenshots {
     fn manifest(&self) -> PluginManifest {
         let mut manifest = builtin_manifest(
             ID,
             "Screenshots",
-            "Capture, annotate and recognize on-screen text locally",
+            "Browse screenshots and use available local capture tools",
             vec![CommandContribution {
                 id: "commands".into(),
                 title: "Screenshots".into(),
@@ -108,14 +139,16 @@ impl BuiltinPlugin for Screenshots {
         manifest.preferences = settings::media::specs(ID);
         manifest.commands.push(gallery::command());
         manifest.capabilities.filesystem_read = self
-            .1
+            .gallery
             .scopes
             .iter()
             .flatten()
             .map(|p| p.display().to_string())
             .collect();
-        manifest.capabilities.filesystem_write = vec!["Pictures/AeroCast".into()];
-        let tools: &[&str] = match self.0.profile() {
+        if !self.commands.is_empty() {
+            manifest.capabilities.filesystem_write = vec!["Pictures/AeroCast".into()];
+        }
+        let tools: &[&str] = match self.backend.profile() {
             OsProfile::Macos => &["screencapture", "open", "osascript"],
             OsProfile::LinuxX11 => &["maim", "gnome-screenshot", "ksnip", "tesseract"],
             OsProfile::LinuxWaylandGnome | OsProfile::LinuxWaylandLayerShell => &[
@@ -126,17 +159,29 @@ impl BuiltinPlugin for Screenshots {
                 "ksnip",
                 "tesseract",
             ],
-            OsProfile::Windows => &[],
+            OsProfile::Windows => {
+                for &(id, _, _) in &self.commands {
+                    let binary = match id {
+                        "screen" => "powershell.exe",
+                        "annotate" => "mspaint.exe",
+                        "ocr" => "tesseract.exe",
+                        _ => continue,
+                    };
+                    manifest.capabilities.exec_binaries.push(binary.into());
+                }
+                return manifest;
+            }
         };
         manifest.capabilities.exec_binaries = tools.iter().map(|s| (*s).into()).collect();
         manifest
     }
 
     fn root_items(&self) -> Vec<CatalogEntry> {
-        if self.0.profile() == OsProfile::Windows {
-            return Vec::new();
-        }
-        COMMANDS
+        let mut gallery = gallery::root();
+        gallery
+            .actions
+            .extend(capture_actions(&self.commands, "gallery"));
+        self.commands
             .iter()
             .map(|&(id, title, subtitle)| CatalogEntry {
                 stable_key: StableCommandKey::new(ID, id),
@@ -154,7 +199,7 @@ impl BuiltinPlugin for Screenshots {
                     destructive: false,
                     section: None,
                 })
-                .chain(capture_actions(id))
+                .chain(capture_actions(&self.commands, id))
                 .chain([ActionNode {
                     id: ActionId("gallery".into()),
                     title: "Browse Screenshots".into(),
@@ -165,7 +210,7 @@ impl BuiltinPlugin for Screenshots {
                 .collect(),
                 payload: BTreeMap::new(),
             })
-            .chain([gallery::root()])
+            .chain([gallery])
             .collect()
     }
 
@@ -174,7 +219,7 @@ impl BuiltinPlugin for Screenshots {
     }
 
     fn search_filter(&self) -> Option<cast_protocol::ListFilter> {
-        Some(self.1.filter())
+        Some(self.gallery.filter())
     }
 
     fn search(
@@ -193,8 +238,8 @@ impl BuiltinPlugin for Screenshots {
         limit: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<CatalogEntry>, String> {
-        self.1.search(query, filter, limit, &|| {
-            cancelled() || self.0.is_session_locked()
+        self.gallery.search(query, filter, limit, &|| {
+            cancelled() || self.backend.is_session_locked()
         })
     }
 
@@ -204,7 +249,7 @@ impl BuiltinPlugin for Screenshots {
         action: &str,
         payload: &BTreeMap<String, String>,
     ) -> bool {
-        payload.is_empty() && capture_id(key, action).is_some()
+        payload.is_empty() && capture_id(&self.commands, key, action).is_some()
     }
 
     fn execute(
@@ -225,27 +270,35 @@ impl BuiltinPlugin for Screenshots {
         _text: Option<&str>,
         cancelled: &dyn Fn() -> bool,
     ) -> PluginActionOutcome {
-        if cancelled() || self.0.is_session_locked() {
+        if cancelled() || self.backend.is_session_locked() {
             return PluginActionOutcome::Error("Screenshot cancelled".into());
         }
-        if action == "gallery" && payload.is_empty() && capture_id(key, "run").is_some() {
-            return self.1.execute(action, payload);
+        if action == "gallery"
+            && payload.is_empty()
+            && capture_id(&self.commands, key, "run").is_some()
+        {
+            return self.gallery.execute(action, payload);
         }
-        if key == &StableCommandKey::new(ID, "gallery") && capture_id(key, action).is_none() {
-            return self.1.execute(action, payload);
+        let capture = capture_id(&self.commands, key, action);
+        if key == &StableCommandKey::new(ID, "gallery") && capture.is_none() {
+            let outcome = self.gallery.execute(action, payload);
+            if cancelled() || self.backend.is_session_locked() {
+                return PluginActionOutcome::Error("Screenshot cancelled".into());
+            }
+            return outcome;
         }
-        let Some(id) = capture_id(key, action) else {
+        let Some(id) = capture else {
             return PluginActionOutcome::Error("Unknown screenshot command".into());
         };
         if !payload.is_empty() {
             return PluginActionOutcome::Error("Screenshot cancelled".into());
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
-            native::execute(self.0.as_ref(), id, cancelled)
+            native::execute(self.backend.as_ref(), id, cancelled)
                 .unwrap_or_else(|message| PluginActionOutcome::Error(message.into()))
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         PluginActionOutcome::Error(format!("Screenshot {id} unavailable"))
     }
 }
@@ -257,7 +310,10 @@ mod tests {
 
     #[test]
     fn rejects_untrusted_or_stale_capture_requests() {
-        let backend = Arc::new(MockPlatformBackend::default());
+        let backend = Arc::new(MockPlatformBackend {
+            profile: Some(OsProfile::Macos),
+            ..Default::default()
+        });
         let plugin = plugin(
             &AeroCastConfig::default_for_profile(OsProfile::Macos),
             backend.clone(),
@@ -272,7 +328,7 @@ mod tests {
             PluginActionOutcome::PushGrid { .. }
         ));
         assert_eq!(
-            capture_id(&StableCommandKey::new(ID, "gallery"), "ocr"),
+            capture_id(COMMANDS, &StableCommandKey::new(ID, "gallery"), "ocr"),
             Some("ocr")
         );
         for outcome in [

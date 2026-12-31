@@ -5,8 +5,32 @@ use std::io::Read;
 use std::path::Path;
 use std::process::Stdio;
 
+#[cfg(windows)]
+mod job;
+#[cfg(any(windows, test))]
+pub(super) mod windows;
+
 pub const ID: &str = "builtin.scripts";
 type Payload = BTreeMap<String, String>;
+
+pub(super) fn expand_path(raw: &str) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    expand_tilde(raw)
+}
+
+fn script_root(raw: &str) -> Option<PathBuf> {
+    let root = expand_path(raw);
+    #[cfg(windows)]
+    if !windows::local_path(&root) {
+        return None;
+    }
+    root.canonicalize().ok()
+}
 
 fn inspect(path: &Path) -> Option<(ScriptMetadata, String)> {
     if !path.symlink_metadata().ok()?.is_file() {
@@ -31,7 +55,9 @@ fn inspect(path: &Path) -> Option<(ScriptMetadata, String)> {
         }
         file
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let file = windows::open_file(path).ok()?;
+    #[cfg(not(any(unix, windows)))]
     let file = std::fs::File::open(path).ok()?;
     const MAX: u64 = 4 * 1024 * 1024;
     let mut source = String::new();
@@ -40,6 +66,10 @@ fn inspect(path: &Path) -> Option<(ScriptMetadata, String)> {
         return None;
     }
     let meta = parse_script_header(&source).ok()?;
+    #[cfg(windows)]
+    store::check_managed_script(path, &source)?;
+    #[cfg(windows)]
+    let meta = windows::manual_script(path, meta)?;
     Some((meta, blake3::hash(source.as_bytes()).to_hex().to_string()))
 }
 
@@ -120,6 +150,11 @@ impl BuiltinPlugin for ScriptsPlugin {
             }],
         );
         manifest.capabilities.clipboard_write = true;
+        #[cfg(windows)]
+        if let Some(editor) = windows::editor() {
+            manifest.capabilities.exec_binaries.push(editor);
+        }
+        #[cfg(not(windows))]
         manifest
             .capabilities
             .exec_binaries
@@ -129,12 +164,11 @@ impl BuiltinPlugin for ScriptsPlugin {
 
     fn root_items(&self) -> Vec<CatalogEntry> {
         let mut items = BTreeMap::new();
-        // There is no Windows daemon or Job Object supervisor in this workspace.
-        if !cfg!(unix) {
+        if !cfg!(any(unix, windows)) {
             return vec![];
         }
         for root in &self.config.scripts.directories {
-            let Ok(dir) = expand_tilde(root).canonicalize() else {
+            let Some(dir) = script_root(root) else {
                 continue;
             };
             let Ok(files) = dir.read_dir() else { continue };
@@ -223,6 +257,16 @@ impl BuiltinPlugin for ScriptsPlugin {
                 return PluginActionOutcome::Error("Cancelled".into());
             }
             return match action {
+                #[cfg(windows)]
+                "editor" => {
+                    let Some(editor) = windows::editor() else {
+                        return PluginActionOutcome::Error("Windows editor unavailable".into());
+                    };
+                    let mut command = Command::new(editor);
+                    command.arg(path);
+                    repositories::launch(command)
+                }
+                #[cfg(not(windows))]
                 "editor" => repositories::Launchers::new(&self.config).open("editor", path),
                 "reveal" => PluginActionOutcome::OpenTarget {
                     target: parent.display().to_string(),
@@ -256,16 +300,16 @@ fn checked_script<'a>(
     payload: &'a Payload,
 ) -> Option<(&'a Path, &'a Path, ScriptMetadata)> {
     let path = payload.get("path")?;
-    if !cfg!(unix) || key != &StableCommandKey::new(ID, path) {
+    if !cfg!(any(unix, windows)) || key != &StableCommandKey::new(ID, path) {
         return None;
     }
     let path = Path::new(path);
     let parent = path.parent()?;
-    if !config.directories.iter().any(|root| {
-        expand_tilde(root)
-            .canonicalize()
-            .is_ok_and(|dir| dir == parent)
-    }) {
+    if !config
+        .directories
+        .iter()
+        .any(|root| script_root(root).as_deref() == Some(parent))
+    {
         return None;
     }
     let (meta, digest) = inspect(path)?;
@@ -297,12 +341,18 @@ pub fn run(
         .as_deref()
         .map(|p| {
             parent.join(if p == "~" {
-                expand_tilde("~/")
+                expand_path("~/")
             } else {
-                expand_tilde(p)
+                expand_path(p)
             })
         })
         .unwrap_or_else(|| parent.into());
+    #[cfg(windows)]
+    let mut cmd = match windows::command(path, &cwd) {
+        Ok(cmd) => cmd,
+        Err(msg) => return Error(msg.into()),
+    };
+    #[cfg(not(windows))]
     let mut cmd = Command::new(path);
     cmd.env_clear()
         .stdin(Stdio::null())
@@ -317,6 +367,12 @@ pub fn run(
     for var in ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TZ"] {
         if let Some(v) = std::env::var_os(var) {
             cmd.env(var, v);
+        }
+    }
+    #[cfg(windows)]
+    for var in ["SystemRoot", "USERPROFILE", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(var) {
+            cmd.env(var, value);
         }
     }
     let private = meta.arguments.iter().any(|a| a.arg_type == "password");
@@ -420,10 +476,14 @@ fn supervise(
         if cancelled() {
             return Err(Error::other("cancelled"));
         }
+        #[cfg(not(windows))]
         let mut cmd = tokio::process::Command::from(cmd);
         #[cfg(unix)]
         cmd.process_group(0);
+        #[cfg(not(windows))]
         let mut child = cmd.kill_on_drop(true).spawn()?;
+        #[cfg(windows)]
+        let mut child = job::WindowsScriptJob::spawn(cmd.into())?;
         #[cfg(unix)]
         let group = child
             .id()

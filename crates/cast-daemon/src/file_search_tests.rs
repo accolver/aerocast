@@ -5,6 +5,24 @@ use std::time::Duration;
 
 type Updates = std::sync::mpsc::Receiver<Box<dyn FnOnce(&mut BrainHost) + Send>>;
 
+fn fixture_files(mock: &MockPlatformBackend, names: &[&str]) -> tempfile::TempDir {
+    // Search excludes hidden components such as tempfile's default `.tmp…`.
+    let dir = tempfile::Builder::new()
+        .prefix("aerocast-files-")
+        .tempdir()
+        .unwrap();
+    *mock.files.lock().unwrap() = names
+        .iter()
+        .map(|name| {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+            path.to_str().unwrap().to_owned()
+        })
+        .collect();
+    dir
+}
+
 fn setup(enabled: bool) -> (BrainHost, Updates, Arc<MockPlatformBackend>) {
     let mock = Arc::new(MockPlatformBackend::default());
     let backend: Arc<dyn PlatformBackend> = mock.clone();
@@ -441,47 +459,243 @@ fn settings_lists_current_values_before_typing_and_after_clearing() {
     }
 }
 
-#[test]
-fn slow_inline_provider_cannot_stall_the_launcher() {
-    struct Slow(Arc<dyn BuiltinPlugin>);
-    impl BuiltinPlugin for Slow {
-        fn manifest(&self) -> PluginManifest {
-            self.0.manifest()
-        }
-        fn inline_query(
-            &self,
-            q: &str,
-            wall: SimWallTime,
-        ) -> Option<cast_plugin_api::InlineProviderResult> {
-            std::thread::sleep(Duration::from_millis(400));
-            self.0.inline_query(q, wall)
+struct InlineProbe<F>(Arc<dyn BuiltinPlugin>, F);
+
+impl<F: Fn(&str) + Send + Sync> BuiltinPlugin for InlineProbe<F> {
+    fn manifest(&self) -> PluginManifest {
+        self.0.manifest()
+    }
+
+    fn inline_query(
+        &self,
+        q: &str,
+        wall: SimWallTime,
+    ) -> Option<cast_plugin_api::InlineProviderResult> {
+        (self.1)(q);
+        self.0.inline_query(q, wall)
+    }
+}
+
+fn await_inline(brain: &mut BrainHost, updates: &Updates) -> ListItem {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let update = updates
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        update(brain);
+        if let Some(top) = list(brain).1.into_iter().next()
+            && top.id.0.starts_with("inline:")
+        {
+            return top;
         }
     }
-    let (mut brain, _, _) = setup(false);
-    let id = PluginId::new("builtin.calc-history");
-    let slow = Slow(brain.plugins[&id].clone());
-    brain.plugins.insert(id, Arc::new(slow));
-    let start = Instant::now();
+}
+
+#[test]
+fn slow_inline_provider_cannot_stall_the_launcher() {
+    let (mut brain, updates, _) = setup(false);
+    let id = PluginId::new("builtin.calc");
+    let mailbox = brain.mailbox.clone();
+    let (entered, calls) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = Mutex::new(wait);
+    let probe = InlineProbe(brain.plugins[&id].clone(), move |q: &str| {
+        let Some(ViewNode::List { query, .. }) = mailbox.read_latest().1.active_view else {
+            panic!("missing first publish");
+        };
+        entered.send((q.to_owned(), query)).unwrap();
+        if q == "6 * 7" {
+            wait.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap();
+        }
+    });
+    brain.plugins.insert(id, Arc::new(probe));
+
+    // A causal guard, independent of CI scheduler speed: even the first
+    // provider instruction must see the new local snapshot in the mailbox.
     query(&mut brain, "6 * 7");
-    assert!(start.elapsed() < Duration::from_millis(250));
+    let next = || calls.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(next(), ("6 * 7".into(), "6 * 7".into()));
+    for text in ["2", "2+", "2+3"] {
+        query(&mut brain, text);
+    }
+    assert!(calls.try_recv().is_err());
+    release.send(()).unwrap();
+    assert_eq!(next(), ("2+3".into(), "2+3".into()));
+    assert_eq!(await_inline(&mut brain, &updates).title, "= 5");
     assert!(!list(&brain).1.iter().any(|r| r.title == "= 42"));
 }
 
 #[test]
-fn only_accepted_calculations_enter_history_and_lock_resets_ans() {
-    let (mut brain, _updates, _) = setup(false);
+fn inline_result_over_budget_is_discarded_even_when_ticket_stays_current() {
+    let (mut brain, updates, _) = setup(false);
+    let id = PluginId::new("builtin.calc");
+    let budget = brain.state.config().plugins_runtime.inline_timeout_ms;
+    let (started, running) = std::sync::mpsc::channel();
+    let probe = InlineProbe(brain.plugins[&id].clone(), move |_: &str| {
+        started.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(budget + 1));
+    });
+    brain.plugins.insert(id, Arc::new(probe));
     query(&mut brain, "6 * 7");
-    query(&mut brain, "ans");
+    running.recv_timeout(Duration::from_secs(3)).unwrap();
+    // A fence on the same lane avoids racing the worker's deadline check.
+    let (done, finished) = std::sync::mpsc::channel();
+    brain.inline_with_budget(
+        move |_| {
+            done.send(()).unwrap();
+            None::<()>
+        },
+        |_, _| unreachable!(),
+    );
+    finished.recv_timeout(Duration::from_secs(3)).unwrap();
+    for update in updates.try_iter() {
+        update(&mut brain);
+    }
     assert!(!list(&brain).1.iter().any(|r| r.id.0.starts_with("inline:")));
+}
+
+#[test]
+fn queued_inline_answers_require_a_live_query_and_unlocked_epoch() {
+    let (mut brain, updates, _) = setup(false);
     query(&mut brain, "6 * 7");
-    let answer = list(&brain).1[0].clone();
+    let late = updates.recv_timeout(Duration::from_secs(3)).unwrap();
+    query(&mut brain, "Search Files");
+    let local = brain.mailbox.read_latest();
+    late(&mut brain);
+    assert_eq!(brain.mailbox.read_latest(), local);
+
+    query(&mut brain, "2+3");
+    let late = updates.recv_timeout(Duration::from_secs(3)).unwrap();
+    brain.sender.session_event(true, &brain.mailbox);
+    // The watcher has purged the mailbox; the Brain hasn't processed the lock yet.
+    late(&mut brain);
+    assert!(!list(&brain).1.iter().any(|r| r.id.0.starts_with("inline:")));
+    assert!(!brain.mailbox.read_latest().1.visible);
+}
+
+#[test]
+fn returning_to_the_same_root_ticket_retires_old_inline_actions() {
+    let (mut brain, updates, _) = setup(false);
+    query(&mut brain, "6 * 7");
+    let old = await_inline(&mut brain, &updates);
+    let ticket = brain.state.active_root_query().unwrap().0;
+    brain.state.push_search(
+        PluginId::new("builtin.dictionary"),
+        "Dictionary".into(),
+    );
+    brain.publish_snapshot();
+    assert!(brain.state.active_root_query().is_none());
+    brain.handle_intent(UiIntent::Escape {
+        session_id: ticket.session_id(),
+    });
+    assert_eq!(brain.state.active_root_query().unwrap().0, ticket);
+    assert!(!list(&brain).1.iter().any(|row| row.id == old.id));
+    activate(&mut brain, &old, old.actions[0].id.clone());
+    assert!(brain.state.is_visible());
+    assert_ne!(await_inline(&mut brain, &updates).id, old.id);
+}
+
+/// Includes UI dispatch, the real bounded Brain queue, built-in catalog,
+/// snapshot publication and mailbox readback, but not GPU painting or OS I/O.
+/// Set CAST_KEYSTROKE_P99_US on a dedicated runner to enforce a limit.
+#[test]
+#[ignore = "cargo test --release -p cast-daemon keystroke_latency -- --ignored --nocapture"]
+fn keystroke_latency() {
+    let (mut brain, updates, _) = setup(false);
+    query(&mut brain, "");
+    let sender = brain.sender.clone();
+    let ui = UiMailbox::new(brain.state.snapshot(), move |intent| sender.ui(intent));
+    brain.mailbox = ui.clone();
+    let session_id = brain.state.visible_session().unwrap();
+    let frame_id = list(&brain).0;
+    let (published, ready) = std::sync::mpsc::sync_channel(1);
+    let owner = std::thread::spawn(move || {
+        let mut previous = brain.state.active_root_query().unwrap().0;
+        while let Ok(update) = updates.recv_timeout(Duration::from_secs(3)) {
+            update(&mut brain);
+            let Some((ticket, _)) = brain.state.active_root_query() else {
+                break;
+            };
+            if previous != ticket {
+                previous = ticket;
+                published.send(()).unwrap();
+            }
+        }
+    });
+    let mut samples = Vec::new();
+    let mut expected = "";
+    let edits = ["s", "se", "sea", "se", "s", "", "é", "éd", "édi", "éd", "é", ""];
+    for (n, query) in edits.into_iter().cycle().take(600).enumerate() {
+        let intent = UiIntent::ReplaceQuery {
+            session_id,
+            frame_id,
+            panel_revision: None,
+            serial: n as u64 + 1,
+            expected: expected.into(),
+            query: query.into(),
+            typed: query.starts_with(expected),
+        };
+        let start = Instant::now();
+        ui.emit(intent);
+        ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (_, snapshot) = ui.read_latest();
+        samples.push(start.elapsed());
+        assert!(matches!(snapshot.active_view, Some(ViewNode::List { query: q, .. }) if q == query));
+        expected = query;
+    }
+    ui.emit(UiIntent::BlurHide);
+    owner.join().unwrap();
+    samples.sort_unstable();
+    let p99 = samples[samples.len() * 99 / 100 - 1];
+    eprintln!(
+        "UI → Brain → mailbox: median {:?}, p95 {:?}, p99 {p99:?}",
+        samples[samples.len() / 2],
+        samples[samples.len() * 95 / 100 - 1]
+    );
+    if let Ok(budget) = std::env::var("CAST_KEYSTROKE_P99_US") {
+        let limit = Duration::from_micros(budget.parse().unwrap());
+        assert!(p99 <= limit, "keystroke p99 {p99:?} exceeds {limit:?}");
+    }
+}
+
+#[test]
+fn inline_lock_checks_are_only_requested_for_relevant_intents() {
+    let (mut brain, updates, _) = setup(false);
+    let (tx, calls) = std::sync::mpsc::channel();
+    for name in ["builtin.dictionary", "builtin.calc-history"] {
+        let tx = tx.clone();
+        let id = PluginId::new(name);
+        let probe = InlineProbe(brain.plugins[&id].clone(), move |_: &str| tx.send(name).unwrap());
+        brain.plugins.insert(id, Arc::new(probe));
+    }
+    query(&mut brain, "6 * 7");
+    assert_eq!(await_inline(&mut brain, &updates).title, "= 42");
+    assert!(calls.try_recv().is_err());
+    query(&mut brain, "DEFINE ephemeral");
+    assert!(await_inline(&mut brain, &updates).title.contains("ephemeral"));
+    assert_eq!(calls.try_recv().unwrap(), "builtin.dictionary");
+    query(&mut brain, "(ANS)+1");
+    assert_eq!(calls.recv_timeout(Duration::from_secs(3)).unwrap(), "builtin.calc-history");
+}
+
+#[test]
+fn only_accepted_calculations_enter_history_and_lock_resets_ans() {
+    let (mut brain, updates, _) = setup(false);
+    query(&mut brain, "6 * 7");
+    assert_eq!(await_inline(&mut brain, &updates).title, "= 42");
+    let history = brain.plugins[&PluginId::new("builtin.calc-history")].clone();
+    assert!(history.inline_query("ans", SimWallTime(9)).is_none());
+    query(&mut brain, "6 * 7");
+    let answer = await_inline(&mut brain, &updates);
     assert_eq!(answer.title, "= 42");
     activate(&mut brain, &answer, answer.actions[0].id.clone());
     brain.state.show(None, SimInstant(10), SimWallTime(10));
     query(&mut brain, "ans+1");
-    assert_eq!(list(&brain).1[0].title, "= 43");
+    assert_eq!(await_inline(&mut brain, &updates).title, "= 43");
     brain.lock_for_test();
-    let history = &brain.plugins[&PluginId::new("builtin.calc-history")];
     assert!(history.inline_query("ans", SimWallTime(11)).is_none());
 }
 
@@ -565,7 +779,7 @@ fn files_oversized_edit_never_enters_snapshot_or_pending_work() {
 fn files_queued_open_is_cancelled_on_lock_and_reload() {
     for lock in [true, false] {
         let (mut b, updates, mock) = setup(true);
-        *mock.files.lock().unwrap() = vec!["/tmp/secret".into()];
+        let _dir = fixture_files(&mock, &["secret"]);
         enter(&mut b, &updates);
         query(&mut b, "secret");
         updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut b);
@@ -600,7 +814,7 @@ fn files_disabled_removes_command() {
 #[test]
 fn files_select_duplicate_basename_and_copy_exact_path_via_action_panel() {
     let (mut b, updates, mock) = setup(true);
-    *mock.files.lock().unwrap() = vec!["/tmp/a/name".into(), "/tmp/二/name".into()];
+    let dir = fixture_files(&mock, &["a/name", "二/name"]);
     enter(&mut b, &updates);
     query(&mut b, "name");
     updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut b);
@@ -645,7 +859,7 @@ fn files_select_duplicate_basename_and_copy_exact_path_via_action_panel() {
     }
     assert_eq!(
         mock.clipboard.lock().unwrap().as_deref(),
-        Some("/tmp/二/name")
+        dir.path().join("二/name").to_str()
     );
 }
 
@@ -671,7 +885,7 @@ fn files_reject_double_completion_and_foreign_or_destructive_rows() {
 #[test]
 fn files_ipc_hide_invalidates_even_a_queued_completion() {
     let (mut b, updates, mock) = setup(true);
-    *mock.files.lock().unwrap() = vec!["/tmp/secret".into()];
+    let _dir = fixture_files(&mock, &["secret"]);
     enter(&mut b, &updates);
     query(&mut b, "secret");
     let late = updates.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -686,7 +900,7 @@ fn files_ipc_hide_invalidates_even_a_queued_completion() {
 #[test]
 fn files_pending_result_dropped_on_catalog_reload() {
     let (mut b, updates, mock) = setup(true);
-    *mock.files.lock().unwrap() = vec!["/private/secret".into()];
+    let _dir = fixture_files(&mock, &["secret"]);
     enter(&mut b, &updates);
     query(&mut b, "secret");
     let late = updates.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -722,7 +936,7 @@ fn files_blank_and_invalid_query_leave_no_actionable_rows() {
 #[test]
 fn files_latest_only_stale_activation_rejected_and_opens_exact_path() {
     let (mut b, updates, mock) = setup(true);
-    *mock.files.lock().unwrap() = vec!["/tmp/old".into(), "/tmp/new file".into()];
+    let dir = fixture_files(&mock, &["old", "new file"]);
     enter(&mut b, &updates);
     query(&mut b, "old");
     assert!(list(&b).2);
@@ -746,7 +960,10 @@ fn files_latest_only_stale_activation_rejected_and_opens_exact_path() {
     activate(&mut b, &item, ActionId("forged".into()));
     activate(&mut b, &item, item.actions[0].id.clone());
     updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut b);
-    assert_eq!(*mock.opened.lock().unwrap(), ["/tmp/old"]);
+    assert_eq!(
+        *mock.opened.lock().unwrap(),
+        [dir.path().join("old").to_str().unwrap()]
+    );
     assert!(!b.state.is_visible());
 }
 

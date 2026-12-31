@@ -174,6 +174,7 @@ pub struct InstalledApp {
 }
 
 mod app_commands;
+pub mod settings;
 pub use app_commands::{AppCommand, NamedNote};
 
 /// Final argument check for explicit desktop launchers. The extension host
@@ -370,6 +371,10 @@ pub trait PlatformBackend: Send + Sync {
         None
     }
     fn system(&self) -> Option<&dyn system::SystemActionsBackend> {
+        None
+    }
+    /// Native media metadata for opt-in widgets, never queried during indexing.
+    fn now_playing(&self, _cancelled: &dyn Fn() -> bool) -> Option<(String, String)> {
         None
     }
     fn watch_sleep(&self, notify: &mut dyn FnMut(SleepEvent)) {

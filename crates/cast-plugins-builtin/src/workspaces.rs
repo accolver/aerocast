@@ -32,6 +32,7 @@ pub(super) fn plugin(
         backend,
         directory: dirs::config_dir().map(|p| p.join("aerocast/workspaces")),
         grid: config.aerogrid.clone(),
+        client: aerogrid_client(),
         schemes: config.security.allowed_url_schemes.clone(),
     })
 }
@@ -40,6 +41,7 @@ struct Workspaces {
     backend: Arc<dyn PlatformBackend>,
     directory: Option<PathBuf>,
     grid: cast_config::AeroGridConfig,
+    client: Option<PathBuf>,
     schemes: Vec<String>,
 }
 
@@ -144,6 +146,7 @@ fn resolve<'a>(apps: &'a [InstalledApp], name: &str) -> Option<&'a InstalledApp>
     match match_needle(name) {
         Ok(Some(app)) => Some(app),
         Err(()) => None,
+        Ok(None) if name.starts_with("uwp/") || name.to_ascii_lowercase().ends_with(".lnk") => None,
         Ok(None) => {
             let (_, tail) = name.rsplit_once('.')?;
             if tail.is_empty() {
@@ -155,6 +158,27 @@ fn resolve<'a>(apps: &'a [InstalledApp], name: &str) -> Option<&'a InstalledApp>
             match_needle(tail).ok().flatten()
         }
     }
+}
+
+// Match the actual image rather than a shortcut label (e.g. "Code.exe" vs
+// "Visual Studio Code"). Ambiguous shortcuts require an explicit launch set.
+#[cfg(any(windows, test))]
+fn shortcut_index<'a>(
+    apps: &'a [InstalledApp],
+    identify: impl Fn(&InstalledApp) -> Option<String>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<BTreeMap<String, Option<&'a InstalledApp>>, String> {
+    let mut shortcuts = BTreeMap::new();
+    for app in apps {
+        check_cancelled(cancelled)?;
+        if let Some(image) = identify(app) {
+            shortcuts
+                .entry(image)
+                .and_modify(|matched| *matched = None)
+                .or_insert(Some(app));
+        }
+    }
+    Ok(shortcuts)
 }
 
 impl Workspaces {
@@ -357,7 +381,7 @@ impl Workspaces {
         if matches!(action, "capture" | "save") {
             let (name, mut ws) = self.draft(payload.get("query").ok_or(INVALID)?)?;
             if action == "capture" {
-                let (desktop, windows) = self.capture(runner)?;
+                let (desktop, windows) = self.capture(runner, cancelled)?;
                 ws.desktop = Some(desktop);
                 ws.windows = windows;
             }
@@ -374,11 +398,25 @@ impl Workspaces {
             }
             let mut seen = HashSet::new();
             ws.apps.retain(|id| seen.insert(id.clone()));
+            #[cfg(windows)]
+            let shortcuts =
+                if matches!(ws.desktop, Some(Desktop::Windows)) && !ws.windows.is_empty() {
+                    Some(shortcut_index(&apps, desktop::shortcut_id, cancelled)?)
+                } else {
+                    None
+                };
             for window in &ws.windows {
                 if ws.apps.len() + ws.urls.len() >= 32 {
                     break;
                 }
-                if let Some(app) = resolve(&apps, window.application())
+                let app = match &ws.desktop {
+                    #[cfg(windows)]
+                    Some(Desktop::Windows) => shortcuts
+                        .as_ref()
+                        .and_then(|index| index.get(window.application()).copied().flatten()),
+                    _ => resolve(&apps, window.application()),
+                };
+                if let Some(app) = app
                     && seen.insert(app.app_id.clone())
                 {
                     ws.apps.push(app.app_id.clone());
@@ -402,6 +440,15 @@ impl Workspaces {
             self.switch(runner, ws.desktop.as_ref().ok_or(INVALID)?)?;
             return Ok(format!("Switched to {name}"));
         }
+        if action == "focus" && matches!(ws.desktop, Some(Desktop::Windows)) {
+            let live = self.windows(runner, &Desktop::Windows, cancelled)?;
+            let pairs = desktop::matches(&ws.windows, &live);
+            let target = desktop::focus_target(&ws.windows, &pairs)
+                .ok_or("No matching window on this Windows desktop")?;
+            check_cancelled(cancelled)?;
+            desktop::focus(target)?;
+            return Ok(format!("Focused {name}"));
+        }
         if !matches!(action, "restore" | "launch") {
             return Err(INVALID.into());
         }
@@ -418,15 +465,22 @@ impl Workspaces {
         let desktop = ws.desktop.as_ref().filter(|_| action == "restore");
         let mut live = Vec::new();
         if let Some(d) = desktop {
-            self.switch(runner, d)?;
-            live = self.windows(runner, d)?;
+            if !matches!(d, Desktop::Windows) {
+                self.switch(runner, d)?;
+            }
+            live = self.windows(runner, d, cancelled)?;
         }
         let mut launched = false;
         for app in targets {
-            if live
-                .iter()
-                .any(|w| resolve(&apps, w.application()) == Some(app))
-            {
+            let running = match desktop {
+                #[cfg(windows)]
+                Some(Desktop::Windows) => desktop::shortcut_id(app)
+                    .is_some_and(|image| live.iter().any(|w| w.application() == image)),
+                _ => live
+                    .iter()
+                    .any(|w| resolve(&apps, w.application()) == Some(app)),
+            };
+            if running {
                 continue;
             }
             check_cancelled(cancelled)?;
@@ -446,7 +500,7 @@ impl Workspaces {
                 for _ in 0..8 {
                     check_cancelled(cancelled)?;
                     std::thread::sleep(std::time::Duration::from_millis(150));
-                    live = self.windows(runner, d)?;
+                    live = self.windows(runner, d, cancelled)?;
                     if desktop::matches(&ws.windows, &live).len() == ws.windows.len() {
                         break;
                     }
@@ -457,8 +511,15 @@ impl Workspaces {
                 check_cancelled(cancelled)?;
                 self.place(runner, saved, current)?;
             }
+            let mut focus_status = "";
+            if let Some(target) = desktop::focus_target(&ws.windows, &pairs) {
+                check_cancelled(cancelled)?;
+                if desktop::focus(target).is_err() {
+                    focus_status = " · focus unavailable";
+                }
+            }
             return Ok(format!(
-                "{name} · applied {}/{} window layouts",
+                "{name} · applied {}/{} window layouts{focus_status}",
                 pairs.len(),
                 ws.windows.len()
             ));
@@ -538,11 +599,15 @@ impl BuiltinPlugin for Workspaces {
                         continue;
                     };
                     let mut actions = vec![];
-                    if ws.desktop.is_some() {
-                        actions.extend([
-                            ("restore", "Restore Desktop"),
-                            ("switch", "Switch Desktop Only"),
-                        ]);
+                    if let Some(desktop) = &ws.desktop {
+                        actions.push(("restore", "Restore Desktop"));
+                        if matches!(desktop, Desktop::Windows) {
+                            if !ws.windows.is_empty() {
+                                actions.push(("focus", "Focus Workspace Window"));
+                            }
+                        } else {
+                            actions.push(("switch", "Switch Desktop Only"));
+                        }
                     }
                     if !ws.apps.is_empty() || !ws.urls.is_empty() {
                         actions.push(("launch", "Open Apps and URLs Only"));

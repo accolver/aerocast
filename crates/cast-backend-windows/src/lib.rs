@@ -2,7 +2,16 @@
 
 mod app_commands;
 #[cfg(windows)]
+pub mod desktop;
+pub mod hotkeys;
+#[cfg(windows)]
+pub mod integration;
+#[cfg(windows)]
+pub mod managed_scripts;
+#[cfg(windows)]
 mod native;
+#[cfg(windows)]
+mod system;
 #[cfg(windows)]
 pub use native::WindowsBackend;
 
@@ -59,6 +68,25 @@ fn discover(roots: &[PathBuf]) -> Vec<InstalledApp> {
     apps
 }
 
+// AppsFolder also lists unpackaged Win32 programs; those are already indexed
+// from shortcuts. Only keep package-family-name!application-id identifiers.
+fn package_id(id: &str) -> bool {
+    let Some((family, application)) = id.split_once('!') else {
+        return false;
+    };
+    id.len() <= 130
+        && family.split_once('_').is_some_and(|(name, publisher)| {
+            !name.is_empty()
+                && publisher.len() == 13
+                && publisher.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        && !application.is_empty()
+        && [family, application].iter().all(|part| {
+            part.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+
 fn observation(active: bool, flags: u32) -> Option<bool> {
     // WTS_SESSIONSTATE_LOCK / UNLOCK on Windows 8 and later.
     match (active, flags) {
@@ -72,6 +100,20 @@ fn observation(active: bool, flags: u32) -> Option<bool> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn packaged_ids_exclude_shortcuts_and_shell_paths() {
+        assert!(package_id("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
+        for id in [
+            "Calculator.lnk",
+            "shell:AppsFolder",
+            "Foo!App",
+            "X_8wekyb3d8bbwe!",
+            "X_8wekyb3d8bbwe!../App",
+        ] {
+            assert!(!package_id(id));
+        }
+    }
 
     #[test]
     fn only_an_active_explicit_unlock_allows_private_data() {
