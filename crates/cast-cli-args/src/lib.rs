@@ -46,7 +46,7 @@ pub enum CliCommand {
         #[arg(long = "arg")]
         args: Vec<String>,
     },
-    /// Manage plugins (list, init, inspect, verify, install, remove, grant, revoke, dev).
+    /// Manage plugins, review installed code, approve execution and grant capabilities.
     Plugin {
         #[command(subcommand)]
         action: PluginCliAction,
@@ -94,15 +94,40 @@ pub enum PluginCliAction {
     Verify {
         path: String,
     },
+    /// Inspect the installed files, permissions and execution digest without running code.
+    Review {
+        id: String,
+        /// Installed package directory, when outside the default location.
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Pin these exact reviewed contents for isolated execution (Linux Node).
+    Approve {
+        id: String,
+        /// Full BLAKE3 execution digest printed by `plugin review`.
+        digest: String,
+        /// Installed package directory, as passed to `plugin review`.
+        #[arg(long)]
+        path: Option<String>,
+        /// Trust this package with full user privileges, bypassing OS isolation.
+        #[arg(long)]
+        unsandboxed: bool,
+    },
+    /// Withdraw execution approval without changing capability grants or data.
+    Unapprove {
+        id: String,
+    },
     Install {
         path: String,
     },
     Remove {
         id: String,
     },
+    /// Grant the declared broker capabilities. Execution approval is separate.
     Grant {
         id: String,
     },
+    /// Revoke execution approval and request capability revocation from the daemon.
     Revoke {
         id: String,
     },

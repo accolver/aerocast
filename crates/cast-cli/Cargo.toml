@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 cast-cli-args.workspace = true
+cast-ext-host.workspace = true
 cast-ipc.workspace = true
 cast-plugin-api.workspace = true
 cast-plugins-builtin.workspace = true
@@ -30,5 +31,4 @@ rustix = { version = "1.1", features = ["fs"] }
 workspace = true
 
 [dev-dependencies]
-cast-ext-host.workspace = true
 cast-platform.workspace = true

@@ -28,14 +28,108 @@ Command entrypoints are resolved strictly inside the extension root in this orde
 1. Explicit `plugin.toml` `[entrypoints].<command_id>` or `entrypoint`.
 2. `src/<id>.tsx`, `src/<id>.ts`, `src/<id>.jsx`, `src/<id>.js`, `dist/<id>.js`, `dist/<id>.mjs` (plus `bin/<id>` and `<id>` for `stdio`).
 
+## Review, approve and test a package
+
+**Installation does not permit execution.** Every external worker needs a local
+approval, even when the manifest requests no capabilities. The old
+`AEROCAST_ALLOW_UNSANDBOXED_EXTENSIONS=1` switch is ignored. Remove it from
+your launcher environment and restart the daemon after upgrading.
+
+For a local Node example, start AeroCast with the same user and local data
+directory as the CLI, then:
+
+```sh
+aerocast plugin init hello --template js
+aerocast plugin verify hello
+aerocast plugin dev hello
+aerocast plugin review ext.hello
+```
+
+`review` lists the installed directory, entrypoints, requested broker
+capabilities, file inventory, execution status and a **local execution digest**.
+Read the files in that directory, including dependencies. A digest identifies
+bytes; it does not establish authorship or safety. For a custom installation,
+pass `--path /absolute/path/to/package` to **both** `review` and `approve`.
+Use the exact manifest plugin ID, including `ext.` where applicable.
+
+On Linux with a trusted Node installation, system Bubblewrap at `/usr/bin/bwrap`
+and unprivileged user namespaces enabled, replace `DIGEST` with all 64 hex
+characters from the review:
+
+```sh
+aerocast plugin approve ext.hello DIGEST
+aerocast run ext.hello:main
+```
+
+Look for “Hello from AeroCast!” in the launcher. For a package requesting
+capabilities, also run `aerocast plugin grant ext.hello` before invoking it.
+This grants **only the declared broker capabilities**. It cannot authorize
+execution or relax the Linux profile. CLI activation is asynchronous; check
+the launcher for startup errors. Run `aerocast reload-config` if a live
+reload did not reach the daemon.
+
+### Execution modes
+
+- **Isolated** (`approve`, default): Linux `node-compat` with Node only.
+  This is a host-dependent profile; verify it on your system before relying on it.
+  AeroCast invokes Bubblewrap with separate namespaces including network,
+  PID, IPC and user, drops capabilities, disables nested user namespaces and
+  starts a new session. It mounts the staged package, Node, runtime scripts
+  and selected system library directories read-only. The profile includes
+  `/proc`, a minimal `/dev` and ephemeral `/tmp` (32 MiB), with
+  `supportPath` at `/tmp/support`. No host home or persistent support directory
+  is mounted. Use broker `LocalStorage` for persistent state. Direct network
+  access to the host or Internet is unavailable; network-domain grants govern
+  brokered URL opening, not `fetch`. The broker refuses host file open, reveal,
+  trash and named-application requests. The profile does not prevent subprocesses **inside**
+  the sandbox or enforce a hard process-tree resource budget.
+- **Unsandboxed** (`approve ext.hello DIGEST --unsandboxed`): only for code
+  you trust with **everything your account can access**. Includes direct native
+  file, process and network access outside the broker. Only the package files
+  are pinned; runtime binaries, system libraries and code loaded externally
+  are part of your trust decision. This is the only execution mode offered for
+  Bun, stdio and platforms without the Linux profile. Bun and stdio also
+  require Linux resident-memory monitoring. Node's memory limit covers V8 old
+  space, not total memory.
+
+Unsupported isolation, missing tools, incompatible Bubblewrap flags or
+denied namespace setup **do not fall back** to an unsandboxed worker. An
+approval records a policy, not proof that it works on your machine. To check
+the Linux profile on your installation from a source checkout:
+
+```sh
+cargo test -p cast-ext-host --test ext_host_e2e isolated_node_cannot_access_host_files_or_host_network -- --ignored
+```
+
+This live test uses a host-only file, a local listener, a read-only package
+write probe and a broker storage call. It is opt-in and requires the Linux
+prerequisites above.
+
+### Updates and revocation
+
+The pin covers the canonical installation path, ID, sorted relative paths,
+entry types, Unix executable bits and all file contents, including manifests,
+hidden files and store stamps. Packages must use UTF-8 names, regular files
+and directories only (64 MiB total, 8,192 entries, depth 32); links are
+rejected. On invocation the host verifies the package even for a warm worker.
+New workers run from private snapshots of the checked bytes. Editing the
+installation cannot replace the files already staged for a running worker.
+After edits rerun `dev`, review and approve the new digest. Existing broker
+grants continue to apply only while their capability hash matches.
+
+`aerocast plugin unapprove ext.hello` removes execution approval offline
+without deleting grants, preferences or storage. `aerocast plugin revoke ext.hello`
+also requests capability revocation from the running daemon. Workers check
+for approval withdrawal during operation. Revocation cannot undo prior
+actions or guarantee cleanup of detached unsandboxed processes. Approvals
+live under `aerocast/extension-approvals-v1` in the user's local data
+directory, outside package directories and config backups. Same-user programs
+can change those files. Explicitly unapprove before manually removing a
+package or removing it via the store: restoring identical bytes to the same
+path can otherwise match an earlier pin.
+
 ## Configuration
 
-External worker execution is disabled by default. To run trusted local extensions, start
-the daemon with `AEROCAST_ALLOW_UNSANDBOXED_EXTENSIONS=1`. This enables unsandboxed
-workers for **all** installed extensions. Check the configured directories first.
-These processes have your OS privileges; API grants only restrict calls through AeroCast.
-Node's memory setting limits V8 old space, not total process memory. Bun and stdio
-require resident-memory monitoring and may be unavailable on your platform.
 Opening preferences requests the config editor (`$EDITOR`).
 
 Configure the extension runtime in `~/.aerocast.toml` (supports `[os.<family>.extensions]` overrides):
@@ -106,6 +200,9 @@ aerocast plugin init <name> [--template stdio|js]
 aerocast plugin inspect <id>
 aerocast plugin verify <path>
 aerocast plugin install <path>
+aerocast plugin review <id> [--path <installed-directory>]
+aerocast plugin approve <id> <digest> [--path <installed-directory>] [--unsandboxed]
+aerocast plugin unapprove <id>
 aerocast plugin remove <id>
 aerocast plugin grant <id>
 aerocast plugin revoke <id>
@@ -115,7 +212,7 @@ aerocast plugin dev <path>
 - **`init <name>`** creates a new directory with `plugin.toml` and a `no-view` command that displays “Hello from AeroCast!”. The default `stdio` template writes an executable Python 3 worker at `bin/main`. Use `--template js` for a `node-compat` command at `src/main.js` (Node.js or Bun). `ts` is an alias for the same JavaScript starter. WASM, QuickJS, and theme-only runtimes are unsupported. For example, run `aerocast plugin init hello --template js`, then `aerocast plugin verify hello` and `aerocast plugin install hello`.
 - **`install <path>`** stages a copy without symlinks (max 64 MiB, max depth 32), checks the manifest again, then renames it into `~/.config/aerocast/plugins/<name>` and reloads the daemon. An existing directory is upgraded only if its manifest declares the exact same plugin ID. Both `install` and `dev` preserve grants and stored data on upgrades, and clear stale grants and credentials before a fresh install. If publishing an upgrade fails, AeroCast restores the previous directory or reports where to recover it.
 - **`remove <id>`** deletes the installed external plugin, revokes its capability grant, and reloads the daemon.
-- **`grant <id>` / `revoke <id>`** approves or revokes the extension's declared capability set in `ext_grants`.
+- **`grant <id>` / `revoke <id>`** manages the extension's declared capability set in `ext_grants`. The CLI also withdraws execution approval on revoke.
 - **`dev <path>`** installs a snapshot using the same checks as `install`. Discovery skips symlinks, so rerun `aerocast plugin dev <path>` after each edit. Keep the source outside its installation directory. If an older `dev` command left a symlink at the destination, verify where it points and remove only the link before retrying.
 
 ## Deeplinks (`aerocast://` & `raycast://`)
@@ -132,5 +229,5 @@ Open deeplinks via `aerocast open <url>` (all execution intents are parsed stric
 ## Security & Lifecycle
 
 - **Capability Pinning (`ext_grants`)**: External extensions run **default-deny**. Requested capabilities (`network_domains`, `filesystem_read`, `filesystem_write`, `clipboard_read`, `clipboard_write`, `clipboard_paste`, `exec_binaries`, `oauth_hosts`, `cross_plugin`) are canonicalized and hashed with BLAKE3 into SQLite `ext_grants`. Any capability change invalidates the prior grant until re-approved.
-- **Sanitized Environment**: Workers launch with `env_clear()` and receive only `PATH`, `HOME`, a private `TMPDIR` under `supportPath/tmp`, locale variables (`LANG`, `LC_ALL`, `TZ`), and `AEROCAST_*` runtime metadata—never parent credentials or API keys.
-- **Process-Group Isolation & Session Lock Termination**: Each worker runs in its own Unix process group. On session lock, system sleep, config reload, or daemon exit, `ExtensionHost::terminate_all()` immediately terminates every running extension process group with `SIGKILL`. Idle workers are automatically reaped.
+- **Environment**: The launcher clears inherited environment variables and sets runtime metadata. Unsandboxed workers also receive the user's `PATH`, `HOME`, selected locale variables and a temporary directory under `supportPath`. Extensions can receive declared preferences, including passwords, through the broker.
+- **Lifecycle**: Workers are reaped on idle and stopped on lock, sleep, config reload or daemon exit. Unix process groups aid cleanup; they are not an OS sandbox.

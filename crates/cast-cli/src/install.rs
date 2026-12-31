@@ -13,6 +13,7 @@ pub(super) fn run(path: &str, dev: bool) -> ExitCode {
         Ok((id, target)) => {
             let kind = if dev { "dev snapshot" } else { "plugin" };
             println!("Installed {kind} '{id}' into {}", target.display());
+            println!("Before running, review the installed files: aerocast plugin review {id}");
             if dev {
                 println!("Run `aerocast plugin dev` with the source path again after editing.");
             }

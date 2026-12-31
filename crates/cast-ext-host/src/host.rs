@@ -1,7 +1,9 @@
 //! Out-of-process Extension Host supervisor, capability guard, sanitized worker launcher,
 //! bounded JSON-RPC transport, and process-group lifecycle manager.
 
+use crate::approval::{Approval, ApprovalStore, ExecutionMode};
 use crate::discovery::{DiscoveredExtension, DiscoveryError};
+use crate::isolation;
 use crate::oauth::{
     DEFAULT_OAUTH_TIMEOUT, LoopbackOAuthServer, generate_pkce, load_tokens, remove_tokens,
     store_tokens,
@@ -124,8 +126,8 @@ pub struct ExtensionHostConfig {
     pub prefer_bun: bool,
     pub appearance: String,
     pub max_idle: Duration,
-    /// Only set for locally trusted code. These processes have the user's full OS privileges.
-    pub allow_unsandboxed_local: bool,
+    /// Unconfigured hosts cannot execute extensions, even with broker grants.
+    pub approvals: Option<ApprovalStore>,
     /// V8 old space on Node, sampled resident memory on Linux Bun/stdio.
     /// Neither is a hard process-tree memory limit.
     pub memory_limit_mb: usize,
@@ -143,7 +145,7 @@ impl ExtensionHostConfig {
             prefer_bun: false,
             appearance: "dark".to_string(),
             max_idle: Duration::from_secs(60),
-            allow_unsandboxed_local: false,
+            approvals: None,
             memory_limit_mb: 64,
             inline_timeout: Duration::from_millis(25),
             command_timeout: Duration::from_secs(30),
@@ -203,8 +205,8 @@ pub enum ExtensionEvent {
 
 #[derive(Debug, Error)]
 pub enum HostError {
-    #[error("no OS sandbox available; unsandboxed local extensions are disabled")]
-    SandboxUnavailable,
+    #[error("Extension {0:?}: {1}. Run `aerocast plugin review <id>`. See docs/extensions.md.")]
+    ExecutionDenied(String, String),
     #[error("invalid extension worker resource policy")]
     InvalidPolicy,
     #[error("cannot monitor Bun/stdio worker memory on this system")]
@@ -227,7 +229,8 @@ pub enum HostError {
 
 struct RunningExtension {
     root: PathBuf,
-    stdio_entry: Option<(String, PathBuf)>,
+    approval: Approval,
+    stdio_entry: Option<String>,
     grants: CapabilitySet,
     preferences: BTreeMap<String, String>,
     manifest: PluginManifest,
@@ -310,8 +313,7 @@ impl ExtensionHost {
         let hash_hex = hasher.finalize().to_hex();
         let dir_name = format!("aerocast-rt-{}", &hash_hex[..16]);
 
-        fs::create_dir_all(&self.config.runtime_cache_dir)?;
-        set_private_dir_perms(&self.config.runtime_cache_dir);
+        self.prepare_cache()?;
 
         let target_dir = self.config.runtime_cache_dir.join(dir_name);
         let paths = RuntimePaths {
@@ -321,7 +323,21 @@ impl ExtensionHost {
             dir: target_dir.clone(),
         };
 
-        if paths.loader.is_file() && paths.shim.is_file() && paths.jsx.is_file() {
+        let valid = || {
+            !target_dir.is_symlink()
+                && [
+                    (&paths.loader, LOADER_MJS),
+                    (&paths.shim, SHIM_MJS),
+                    (&paths.jsx, JSX_MJS),
+                ]
+                .iter()
+                .all(|(path, expected)| {
+                    path.symlink_metadata()
+                        .is_ok_and(|m| m.is_file() && m.len() == expected.len() as u64)
+                        && fs::read(path).is_ok_and(|bytes| bytes == expected.as_bytes())
+                })
+        };
+        if valid() {
             return Ok(paths);
         }
 
@@ -345,7 +361,7 @@ impl ExtensionHost {
             Err(err) => {
                 // Another task/process may have populated the identical content-hashed dir concurrently.
                 let _ = fs::remove_dir_all(&staging_dir);
-                if paths.loader.is_file() && paths.shim.is_file() && paths.jsx.is_file() {
+                if valid() {
                     Ok(paths)
                 } else {
                     Err(HostError::Io(err))
@@ -382,9 +398,6 @@ impl ExtensionHost {
         ) {
             return Err(HostError::UnsupportedRuntime(ext.manifest.runtime));
         }
-        if !self.config.allow_unsandboxed_local {
-            return Err(HostError::SandboxUnavailable);
-        }
         if !(16..=1024).contains(&self.config.memory_limit_mb)
             || self.config.max_idle.is_zero()
             || self.config.inline_timeout.is_zero()
@@ -392,17 +405,34 @@ impl ExtensionHost {
         {
             return Err(HostError::InvalidPolicy);
         }
+        let plugin_id = ext.manifest.id.clone();
+        let denied = |reason: String| HostError::ExecutionDenied(plugin_id.as_str().into(), reason);
+        let approvals = self
+            .config
+            .approvals
+            .clone()
+            .ok_or_else(|| denied("Execution approvals unavailable".into()))?;
+        // Check before *every* invocation, including reuse. On a failed check a
+        // previously running worker must not continue receiving UI messages.
+        let (approval, package) = approvals.authorize(ext).map_err(|e| {
+            self.terminate(&plugin_id);
+            denied(e.to_string())
+        })?;
+        let isolated = approval.mode == ExecutionMode::Isolated;
         let stdio_entry = if ext.manifest.runtime == PluginRuntimeKind::Stdio {
-            let id = command.ok_or_else(|| {
-                DiscoveryError::InvalidCommandId("explicit stdio command required".into())
-            })?;
-            Some((id.to_owned(), ext.resolve_command_entrypoint(id)?))
+            Some(
+                command
+                    .ok_or_else(|| {
+                        DiscoveryError::InvalidCommandId("explicit stdio command required".into())
+                    })?
+                    .to_owned(),
+            )
         } else {
             None
         };
-        let plugin_id = ext.manifest.id.clone();
         if let Some(existing) = self.workers.get(&plugin_id)
             && existing.is_alive()
+            && existing.approval == approval
             && existing.root == ext.root_dir
             && existing.manifest == ext.manifest
             && existing.stdio_entry == stdio_entry
@@ -418,19 +448,44 @@ impl ExtensionHost {
             stale.kill_now();
         }
 
-        let support_dir = self.ensure_support_dir(&plugin_id)?;
-        let assets_dir = ext
+        self.prepare_cache()?;
+        let (workspace, staged) = package.stage(&self.config.runtime_cache_dir)?;
+        let worker_root = if isolated {
+            Path::new(isolation::PACKAGE)
+        } else {
+            &staged.root_dir
+        };
+        let worker_path = |path: PathBuf| -> Result<PathBuf, HostError> {
+            let relative = path
+                .strip_prefix(&staged.root_dir)
+                .map_err(|_| HostError::InvalidPolicy)?;
+            Ok(worker_root.join(relative))
+        };
+        let support_dir = if isolated {
+            PathBuf::from(isolation::SUPPORT)
+        } else {
+            self.ensure_support_dir(&plugin_id)?
+        };
+        let assets_dir = staged
             .resolve_assets_dir()
+            .map(worker_path)
+            .transpose()?
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
 
-        // Pre-resolve every declared command entrypoint strictly inside `ext.root_dir`
+        // Resolve exclusively from the copy that matched the approval.
         let mut entrypoints_map: BTreeMap<String, String> = BTreeMap::new();
         let mut modes_map: BTreeMap<String, String> = BTreeMap::new();
         for cmd_spec in &ext.manifest.commands {
-            if let Ok(resolved) = ext.resolve_command_entrypoint(&cmd_spec.id) {
-                entrypoints_map
-                    .insert(cmd_spec.id.clone(), resolved.to_string_lossy().into_owned());
+            match staged.resolve_command_entrypoint(&cmd_spec.id) {
+                Ok(resolved) => {
+                    entrypoints_map.insert(
+                        cmd_spec.id.clone(),
+                        worker_path(resolved)?.to_string_lossy().into_owned(),
+                    );
+                }
+                Err(err) if command == Some(cmd_spec.id.as_str()) => return Err(err.into()),
+                Err(_) => {}
             }
             let mode_str = match cmd_spec.mode {
                 CommandMode::NoView => "no-view",
@@ -447,13 +502,31 @@ impl ExtensionHost {
             PluginRuntimeKind::NodeCompat => {
                 let runtime_paths = self.ensure_runtime_extracted()?;
                 let (bin, args, monitor_rss) = self.select_js_runtime(&runtime_paths.loader)?;
-                let mut c = Command::new(fs::canonicalize(bin)?);
-                c.args(args);
-                (c, Some(runtime_paths.dir), monitor_rss)
+                let bin = fs::canonicalize(bin)?;
+                if isolated {
+                    if monitor_rss {
+                        return Err(denied("Isolated extensions require Node, not Bun".into()));
+                    }
+                    let c = isolation::node(
+                        &bin,
+                        &staged.root_dir,
+                        &runtime_paths,
+                        self.config.memory_limit_mb,
+                    )?;
+                    (c, Some(PathBuf::from(isolation::RUNTIME)), false)
+                } else {
+                    let mut c = Command::new(bin);
+                    c.args(args);
+                    (c, Some(runtime_paths.dir), monitor_rss)
+                }
             }
             PluginRuntimeKind::Stdio => {
-                let (_, exec_path) = stdio_entry.as_ref().ok_or(HostError::InvalidPolicy)?;
-                (Command::new(exec_path), None, true)
+                let id = stdio_entry.as_deref().ok_or(HostError::InvalidPolicy)?;
+                (
+                    Command::new(staged.resolve_command_entrypoint(id)?),
+                    None,
+                    true,
+                )
             }
             other => return Err(HostError::UnsupportedRuntime(other)),
         };
@@ -467,16 +540,19 @@ impl ExtensionHost {
         apply_sanitized_env(
             &mut cmd,
             &plugin_id,
-            &ext.root_dir,
+            worker_root,
             runtime_dir.as_deref(),
             &support_dir,
             &assets_dir,
             &self.config.appearance,
             &entrypoints_map,
             &modes_map,
+            isolated,
         )?;
 
-        cmd.current_dir(&ext.root_dir);
+        if !isolated {
+            cmd.current_dir(worker_root);
+        }
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::null());
@@ -485,6 +561,9 @@ impl ExtensionHost {
         #[cfg(unix)]
         cmd.process_group(0);
 
+        if !approvals.current(&approval) {
+            return Err(denied("Execution approval changed".into()));
+        }
         let mut child = cmd.spawn()?;
         let pid = child.id();
         #[cfg(unix)]
@@ -536,7 +615,9 @@ impl ExtensionHost {
         let reader_stdin_tx = stdin_tx.clone();
         let reader_bridge = Arc::clone(&self.bridge);
         let reader_caps = granted_capabilities.clone();
-        let reader_support = support_dir.clone();
+        let reader_support = (!isolated).then(|| support_dir.clone());
+        let reader_approvals = approvals.clone();
+        let reader_approval = approval.clone();
         #[cfg(unix)]
         let reader_pgid = pgid;
 
@@ -570,12 +651,15 @@ impl ExtensionHost {
                                 op,
                                 params,
                             }) => {
+                                if !reader_approvals.current(&reader_approval) {
+                                    break;
+                                }
                                 let bridge = Arc::clone(&reader_bridge);
                                 let response = dispatch_host_request(
                                     bridge,
                                     &reader_plugin,
                                     &reader_caps,
-                                    &reader_support,
+                                    reader_support.as_deref(),
                                     request_id,
                                     &op,
                                     params,
@@ -667,9 +751,14 @@ impl ExtensionHost {
         let memory_kib = self.config.memory_limit_mb * 1024;
         let stop_reader = reader_task.abort_handle();
         let stop_writer = writer_task.abort_handle();
+        let waiter_approval = approval.clone();
         let waiter_task = tokio::spawn(async move {
+            let _workspace = workspace;
             let deadline = async {
                 loop {
+                    if !approvals.current(&waiter_approval) {
+                        break "extension execution approval revoked";
+                    }
                     if monitor_rss
                         && pid
                             .and_then(resident_kib)
@@ -688,9 +777,8 @@ impl ExtensionHost {
                     if remaining.is_zero() {
                         break "extension idle or command timeout";
                     }
-                    if monitor_rss {
-                        remaining = remaining.min(Duration::from_millis(100));
-                    }
+                    remaining =
+                        remaining.min(Duration::from_millis(if monitor_rss { 100 } else { 500 }));
                     tokio::select! {
                         _ = tokio::time::sleep(remaining) => {},
                         result = pending.changed() => if result.is_err() { break "worker channel closed"; },
@@ -698,7 +786,15 @@ impl ExtensionHost {
                 }
             };
             let code = tokio::select! {
-                status = child.wait() => status.ok().and_then(|s| s.code()),
+                status = child.wait() => {
+                    if isolated && !status.as_ref().is_ok_and(|s| s.success()) {
+                        let _ = waiter_event_tx.try_send(ExtensionEvent::Error {
+                            plugin_id: waiter_plugin.clone(),
+                            message: isolation::FAILURE.into(),
+                        });
+                    }
+                    status.ok().and_then(|s| s.code())
+                }
                 reason = deadline => {
                     stop_reader.abort();
                     stop_writer.abort();
@@ -741,6 +837,7 @@ impl ExtensionHost {
             plugin_id.clone(),
             RunningExtension {
                 root: ext.root_dir.clone(),
+                approval,
                 stdio_entry,
                 grants: granted_capabilities,
                 preferences,
@@ -773,12 +870,9 @@ impl ExtensionHost {
         preferences: BTreeMap<String, String>,
         granted_capabilities: CapabilitySet,
     ) -> Result<(), HostError> {
-        // Validate entrypoint exists strictly inside `ext.root_dir` BEFORE spawning.
         if !ext.manifest.commands.iter().any(|c| c.id == command_id) {
             return Err(DiscoveryError::InvalidCommandId(command_id.into()).into());
         }
-        ext.resolve_command_entrypoint(command_id)?;
-
         self.spawn_for_command(ext, Some(command_id), preferences, granted_capabilities)
             .await?;
 
@@ -810,6 +904,17 @@ impl ExtensionHost {
             .ok()
             .and_then(Result::ok)
             .ok_or_else(|| HostError::ChannelClosed(plugin_id.as_str().to_string()))?;
+        if !self
+            .config
+            .approvals
+            .as_ref()
+            .is_some_and(|store| store.current(&worker.approval))
+        {
+            return Err(HostError::ExecutionDenied(
+                plugin_id.as_str().into(),
+                "Execution approval changed".into(),
+            ));
+        }
         if let PluginRpcToGuest::InvokeCommand {
             session_id,
             command_id,
@@ -825,7 +930,7 @@ impl ExtensionHost {
                     worker
                         .stdio_entry
                         .as_ref()
-                        .is_none_or(|(id, _)| id == command_id)
+                        .is_none_or(|id| id == command_id)
                 })
                 .ok_or_else(|| DiscoveryError::InvalidCommandId(command_id.clone()))?;
             let timeout = if command.mode == CommandMode::InlineProvider {
@@ -995,6 +1100,23 @@ impl ExtensionHost {
             .and_then(|w| w.pid)
     }
 
+    fn prepare_cache(&self) -> Result<(), HostError> {
+        let cache = &self.config.runtime_cache_dir;
+        if !cache.is_absolute() || cache.is_symlink() {
+            return Err(HostError::InvalidPolicy);
+        }
+        fs::create_dir_all(cache)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if cache.symlink_metadata()?.uid() != rustix::process::geteuid().as_raw() {
+                return Err(HostError::InvalidPolicy);
+            }
+            fs::set_permissions(cache, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+
     fn ensure_support_dir(&self, plugin_id: &PluginId) -> Result<PathBuf, HostError> {
         let safe_id: String = plugin_id
             .as_str()
@@ -1110,7 +1232,7 @@ async fn dispatch_host_request(
     bridge: Arc<dyn HostBridge>,
     plugin_id: &PluginId,
     caps: &CapabilitySet,
-    support_dir: &Path,
+    support_dir: Option<&Path>,
     request_id: u64,
     op: &str,
     params: serde_json::Value,
@@ -1135,10 +1257,13 @@ async fn handle_host_request(
     bridge: Arc<dyn HostBridge>,
     plugin_id: &PluginId,
     caps: &CapabilitySet,
-    support_dir: &Path,
+    support_dir: Option<&Path>,
     op: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    if support_dir.is_none() {
+        isolation::check_request(op, &params)?;
+    }
     match op {
         // ---- Clipboard ----
         "clipboard.read" | "clipboard.read_text" => {
@@ -1284,8 +1409,7 @@ async fn handle_host_request(
                 }
                 bridge.open_target(parsed.as_str(), application)?;
             } else {
-                let path =
-                    checked_path(&caps.filesystem_read, Path::new(target), Some(support_dir))?;
+                let path = checked_path(&caps.filesystem_read, Path::new(target), support_dir)?;
                 bridge.open_target(path.to_str().ok_or("invalid path encoding")?, application)?;
             }
             Ok(serde_json::json!({ "ok": true }))
@@ -1295,7 +1419,7 @@ async fn handle_host_request(
                 .get("path")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "missing path".to_string())?;
-            let path = checked_path(&caps.filesystem_read, Path::new(path), Some(support_dir))?;
+            let path = checked_path(&caps.filesystem_read, Path::new(path), support_dir)?;
             bridge.open_target(
                 path.to_str().ok_or("invalid path encoding")?,
                 Some("__reveal__"),
@@ -1365,28 +1489,34 @@ async fn handle_host_request(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "missing command name".to_string())?
                 .to_string();
-            let target_extension = params
+            let mut target_extension = params
                 .get("extensionName")
                 .and_then(|v| v.as_str())
                 .map(ToString::to_string);
 
-            // Cross-plugin launch requires explicit `cross_plugin` grant
-            if let Some(ref target_ext) = target_extension {
-                let own_short = plugin_id
-                    .as_str()
-                    .strip_prefix("ext.")
-                    .unwrap_or(plugin_id.as_str());
-                if target_ext != own_short && target_ext != plugin_id.as_str() {
-                    let allowed = caps
+            // Authorize the exact ID the daemon will launch. In particular a
+            // dotted short name must never be treated as self here and as a
+            // different fully qualified plugin in the daemon.
+            if let Some(target) = target_extension.as_deref() {
+                let own = plugin_id.as_str();
+                if target == own || Some(target) == own.strip_prefix("ext.") {
+                    target_extension = None;
+                } else {
+                    let resolved = if target.contains('.') {
+                        target.to_owned()
+                    } else {
+                        format!("ext.{target}")
+                    };
+                    if !caps
                         .cross_plugin
                         .iter()
-                        .any(|p| p == "*" || p == target_ext || p == &format!("ext.{target_ext}"));
-                    if !allowed {
+                        .any(|p| p == "*" || p == target || p == &resolved)
+                    {
                         return Err(format!(
-                            "capability denied: '{}' lacks cross_plugin grant for '{target_ext}'",
-                            plugin_id.as_str()
+                            "capability denied: '{own}' lacks cross_plugin grant for '{target}'"
                         ));
                     }
+                    target_extension = Some(resolved);
                 }
             }
 
@@ -1805,22 +1935,27 @@ fn apply_sanitized_env(
     appearance: &str,
     entrypoints_map: &BTreeMap<String, String>,
     modes_map: &BTreeMap<String, String>,
+    isolated: bool,
 ) -> Result<(), HostError> {
-    let path_env =
-        std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string());
-    cmd.env("PATH", path_env);
-
-    if let Ok(home) = std::env::var("HOME") {
-        cmd.env("HOME", home);
-    }
-    let tmp_dir = support_dir.join("tmp");
-    fs::create_dir_all(&tmp_dir)?;
-    set_private_dir_perms(&tmp_dir);
-    cmd.env("TMPDIR", &tmp_dir);
-
-    for safe_locale in ["LANG", "LC_ALL", "TZ"] {
-        if let Ok(val) = std::env::var(safe_locale) {
-            cmd.env(safe_locale, val);
+    if isolated {
+        cmd.env("PATH", "/")
+            .env("HOME", support_dir)
+            .env("TMPDIR", "/tmp");
+    } else {
+        let path_env =
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string());
+        cmd.env("PATH", path_env);
+        if let Ok(home) = std::env::var("HOME") {
+            cmd.env("HOME", home);
+        }
+        let tmp_dir = support_dir.join("tmp");
+        fs::create_dir_all(&tmp_dir)?;
+        set_private_dir_perms(&tmp_dir);
+        cmd.env("TMPDIR", &tmp_dir);
+        for safe_locale in ["LANG", "LC_ALL", "TZ"] {
+            if let Ok(val) = std::env::var(safe_locale) {
+                cmd.env(safe_locale, val);
+            }
         }
     }
 

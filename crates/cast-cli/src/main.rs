@@ -22,6 +22,7 @@ const MAX_PLUGIN_COPY_DEPTH: usize = 32;
 
 mod install;
 mod password;
+mod review;
 
 fn main() {
     let cli = Cli::parse();
@@ -83,6 +84,26 @@ fn run(cli: Cli) -> ExitCode {
             PluginCliAction::Verify { path } => {
                 return verify_plugin_manifest(&path);
             }
+            PluginCliAction::Review { id, path } => {
+                return review::run(&id, path.as_deref(), None);
+            }
+            PluginCliAction::Approve {
+                id,
+                path,
+                digest,
+                unsandboxed,
+            } => {
+                return review::run(&id, path.as_deref(), Some((&digest, unsandboxed)));
+            }
+            PluginCliAction::Unapprove { id } => {
+                if let Err(e) = review::revoke(&id) {
+                    eprintln!("{e}");
+                    return ExitCode::Error;
+                }
+                println!("Execution approval removed for {id}.");
+                notify_reload_config();
+                return ExitCode::Ok;
+            }
             PluginCliAction::Install { path } => {
                 return install::run(&path, false);
             }
@@ -97,8 +118,8 @@ fn run(cli: Cli) -> ExitCode {
                 IpcRequest::PluginGrant { plugin_id: id }
             }
             PluginCliAction::Revoke { id } => {
-                if let Err(e) = validate_plugin_id(&id) {
-                    eprintln!("invalid plugin id: {e}");
+                if let Err(e) = review::revoke(&id) {
+                    eprintln!("{e}");
                     return ExitCode::Error;
                 }
                 IpcRequest::PluginRevoke { plugin_id: id }
@@ -343,6 +364,7 @@ fn plugin_database_path() -> Result<PathBuf, String> {
 }
 
 fn forget_plugin(id: &str) -> Result<(), String> {
+    review::revoke(id)?;
     let path = plugin_database_path()?;
     if path.try_exists().map_err(|e| e.to_string())? {
         cast_storage::Store::open(&path)

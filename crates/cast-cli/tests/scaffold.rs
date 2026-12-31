@@ -63,6 +63,38 @@ fn unsupported_runtimes_are_rejected_before_install_or_dev_link() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn execution_approval_requires_a_fresh_review_and_can_be_withdrawn_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    success(plugin(root, &["init", "hello", "--template", "js"]));
+    success(plugin(root, &["dev", "hello"]));
+    let review = || {
+        let out = plugin(root, &["review", "ext.hello"]);
+        let text = String::from_utf8(out.stdout.clone()).unwrap();
+        success(out);
+        text
+    };
+    let initial = review();
+    let digest = initial
+        .lines()
+        .find_map(|line| line.strip_prefix("Execution digest: "))
+        .unwrap();
+    assert_eq!(digest.len(), 64);
+    assert!(initial.contains("not approved"));
+    let approve = || plugin(root, &["approve", "ext.hello", digest, "--unsandboxed"]);
+    let source = root.join(".config/aerocast/plugins/hello/src/main.js");
+    let original = fs::read(&source).unwrap();
+    fs::write(&source, "changed").unwrap();
+    assert!(!approve().status.success());
+    fs::write(&source, original).unwrap();
+    success(approve());
+    assert!(review().contains("Execution: UNSANDBOXED"));
+    success(plugin(root, &["unapprove", "ext.hello"]));
+    assert!(review().contains("not approved"));
+}
+
 #[cfg(unix)]
 #[test]
 fn default_scaffold_runs_after_install() {
