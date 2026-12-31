@@ -4,7 +4,7 @@
 //! Tier-1 Script Commands, Tier-2 WASM/WIT & Stdio JSON-RPC plugins, and Tier-3 TS/React extensions.
 
 use cast_platform::{OsProfile, SimWallTime};
-use cast_protocol::{ActionNode, IconSpec, ListItem, StableCommandKey};
+use cast_protocol::{ActionId, ActionNode, IconSpec, ListItem, StableCommandKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -476,6 +476,21 @@ pub struct CatalogEntry {
     pub actions: Vec<ActionNode>,
     /// Opaque payload interpreted by the owning plugin on execution.
     pub payload: BTreeMap<String, String>,
+}
+
+impl CatalogEntry {
+    /// A searchable app verb deliberately shares the parent's `key#action`
+    /// binding. A literal '#' in an unrelated command ID is not a mirror.
+    pub fn mirrors_app_action(&self, parent: &CatalogEntry, action: &ActionId) -> bool {
+        self.plugin_id.as_str() == "builtin.apps"
+            && parent.plugin_id == self.plugin_id
+            && !parent.payload.contains_key("app_command")
+            && self.payload.get("app_command") == Some(&action.0)
+            && self.payload.get("app_id").is_some_and(|id| parent.payload.get("app_id") == Some(id))
+            && self.stable_key.as_str().rsplit_once('#')
+                == Some((parent.stable_key.as_str(), action.0.as_str()))
+            && self.actions.first().is_some_and(|a| a.id == *action)
+    }
 }
 
 /// Live instant result contributed by an `inline-provider` (e.g. `builtin.calc`).

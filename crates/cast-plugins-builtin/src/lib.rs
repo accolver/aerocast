@@ -66,6 +66,7 @@ mod markets;
 use config_edit::edit_config;
 
 mod ai;
+mod app_commands;
 mod browser;
 mod calc_history;
 mod calendar;
@@ -227,7 +228,7 @@ impl BuiltinPlugin for AppsPlugin {
         builtin_manifest(
             "builtin.apps",
             "Applications",
-            "Discover and launch installed OS applications",
+            "Launch installed applications and run their native commands",
             vec![CommandContribution {
                 id: "index".into(),
                 title: "Installed Applications".into(),
@@ -244,20 +245,24 @@ impl BuiltinPlugin for AppsPlugin {
 
     fn root_items(&self) -> Vec<CatalogEntry> {
         let apps = self.backend.discover_apps().unwrap_or_default();
+        let mut reserved = apps
+            .iter()
+            .map(|app| StableCommandKey::new("builtin.apps", &app.app_id))
+            .collect();
         apps.into_iter()
-            .map(|app| {
+            .flat_map(|app| {
                 let path_str = app.path.to_string_lossy().to_string();
                 let mut payload = BTreeMap::new();
                 payload.insert("app_id".into(), app.app_id.clone());
                 payload.insert("name".into(), app.name.clone());
                 payload.insert("path".into(), path_str.clone());
 
-                CatalogEntry {
+                let mut entry = CatalogEntry {
                     stable_key: StableCommandKey::new("builtin.apps", &app.app_id),
                     plugin_id: PluginId::new("builtin.apps"),
                     title: app.name.clone(),
                     subtitle: None,
-                    keywords: app.keywords,
+                    keywords: Vec::new(),
                     icon: IconSpec::AppPath(path_str),
                     category: "Application".into(),
                     priority: 20,
@@ -292,21 +297,37 @@ impl BuiltinPlugin for AppsPlugin {
                         },
                     ],
                     payload,
-                }
+                };
+                let mirrors =
+                    app_commands::attach(self.backend.as_ref(), &app, &mut entry, &mut reserved);
+                entry.keywords = app.keywords;
+                std::iter::once(entry).chain(mirrors)
             })
             .collect()
     }
 
     fn execute(
         &self,
-        _stable_key: &StableCommandKey,
+        stable_key: &StableCommandKey,
         action_id: &str,
         payload: &BTreeMap<String, String>,
         _fallback_text: Option<&str>,
     ) -> PluginActionOutcome {
+        let Some(app_id) = payload.get("app_id").filter(|id| !id.is_empty()) else {
+            return PluginActionOutcome::Error("Missing application ID".into());
+        };
+        let parent = StableCommandKey::new("builtin.apps", app_id);
+        if let Some(id) = payload.get("app_command") {
+            if id != action_id || *stable_key != app_commands::key(&parent, id) {
+                return PluginActionOutcome::Error("Invalid application command".into());
+            }
+            return app_commands::execute(self.backend.as_ref(), app_id, action_id);
+        }
+        if *stable_key != parent {
+            return PluginActionOutcome::Error("Invalid application key".into());
+        }
         let path = payload.get("path").cloned().unwrap_or_default();
         let name = payload.get("name").cloned().unwrap_or_default();
-        let app_id = payload.get("app_id").cloned().unwrap_or_default();
 
         match action_id {
             "copy_path" => PluginActionOutcome::CopyToClipboard {
@@ -337,9 +358,9 @@ impl BuiltinPlugin for AppsPlugin {
                     hide_overlay: true,
                 }
             }
-            _ => {
+            "open" => {
                 let app = InstalledApp {
-                    app_id,
+                    app_id: app_id.clone(),
                     name: name.clone(),
                     path: path.into(),
                     keywords: Vec::new(),
@@ -353,6 +374,7 @@ impl BuiltinPlugin for AppsPlugin {
                     Err(e) => PluginActionOutcome::Error(e.to_string()),
                 }
             }
+            _ => app_commands::execute(self.backend.as_ref(), app_id, action_id),
         }
     }
 }

@@ -640,6 +640,122 @@ fn edit(state: &mut LauncherState, query: &str) {
 }
 
 #[test]
+fn home_app_verbs_match_phrases_and_rank_pins_then_usage() {
+    let mut state = LauncherState::new(
+        AeroCastConfig::default_for_profile(OsProfile::Macos),
+        BackendCapabilities::all(),
+    );
+    state
+        .configure_plugins(
+            [
+                test_manifest("builtin.apps"),
+                test_manifest("builtin.favorites"),
+            ],
+            &HashMap::new(),
+        )
+        .unwrap();
+    let apps = PluginId::new("builtin.apps");
+    let mut app = entry("Obsidian");
+    app.plugin_id = apps.clone();
+    app.stable_key = StableCommandKey::new("builtin.apps", "obsidian");
+    app.category = "Application".into();
+    app.payload = BTreeMap::from([("app_id".into(), "obsidian".into())]);
+    let verb = |name: &str| {
+        let mut row = app.clone();
+        row.stable_key = StableCommandKey::new("builtin.apps", &format!("{name}.note"));
+        row.category = "App Command".into();
+        row.title = "New Note".into();
+        row.keywords = vec!["Create Note".into(), "Écrire Mémo".into()];
+        row.payload = BTreeMap::from([
+            ("app_id".into(), name.into()),
+            ("app_name".into(), name.into()),
+            ("app_command".into(), "new-note".into()),
+        ]);
+        row
+    };
+    let obsidian = verb("Obsidian");
+    let other = verb("Alpha");
+    let used = obsidian.stable_key.clone();
+    let pinned = other.stable_key.clone();
+    state
+        .set_plugin_entries(&apps, vec![app, obsidian, other], WALL)
+        .unwrap();
+    state.record_usage(&used, WALL);
+    state.show(None, NOW, WALL);
+    assert_eq!(state.ranked.len(), 1);
+    assert_eq!(first(&state).title, "Obsidian");
+    for query in [
+        "create note",
+        "new note",
+        "obsidian note",
+        "note obsidian",
+        "MÉMO écrire",
+    ] {
+        edit(&mut state, query);
+        assert_eq!(first(&state).stable_key, used, "{query}");
+    }
+    state.set_favorites(vec![pinned.0.clone()]);
+    edit(&mut state, "create note");
+    assert_eq!(first(&state).stable_key, pinned);
+    edit(&mut state, "");
+    assert_eq!(first(&state).stable_key, pinned);
+    assert_eq!(state.ranked.len(), 2);
+    state.set_favorites(vec![used.0.clone()]);
+    edit(&mut state, "OBSIDIAN");
+    assert_eq!(first(&state).title, "Obsidian");
+}
+
+#[test]
+fn app_menu_and_home_share_dispatch_usage_and_disable_policy() {
+    let mut state = launcher();
+    let apps = PluginId::new("builtin.apps");
+    state.configure_plugins([test_manifest("builtin.apps")], &HashMap::new()).unwrap();
+    let mut app = entry("Obsidian");
+    app.plugin_id = apps.clone();
+    app.stable_key = StableCommandKey::new("builtin.apps", "obsidian");
+    app.payload = BTreeMap::from([("app_id".into(), "obsidian".into())]);
+    let action = ActionId("new-note".into());
+    let mut verb = app.clone();
+    let binding = "builtin.apps:obsidian#new-note";
+    verb.stable_key = StableCommandKey(binding.into());
+    verb.title = "Create Note".into();
+    verb.actions[0].id = action.clone();
+    verb.payload.insert("app_command".into(), action.0.clone());
+    verb.payload.insert("app_name".into(), app.title.clone());
+    app.actions.push(verb.actions[0].clone());
+    let rows = vec![app.clone(), verb.clone()];
+    state.set_plugin_entries(&apps, rows.clone(), WALL).unwrap();
+    state.show(None, NOW, WALL);
+    edit(&mut state, "obsidian");
+    let ticket = state.active_root_query().unwrap().0;
+    let menu = UiIntent::Activate {
+        session_id: ticket.session,
+        frame_id: ticket.frame,
+        target_item_id: first(&state).id.clone(),
+        action_id: action.clone(),
+    };
+    let check = |effects: Vec<CoreEffect>| {
+        assert!(effects.iter().any(|e| matches!(e,
+            CoreEffect::ExecutePluginAction { stable_key, action_id, payload, .. }
+            if stable_key == &verb.stable_key && action_id == &action && payload == &verb.payload)));
+        assert!(effects.iter().any(|e| matches!(e,
+            CoreEffect::PersistFrecency { stable_key, .. } if stable_key == &verb.stable_key)));
+    };
+    check(state.handle_intent(menu, NOW, WALL));
+    let direct = state.focus_hotkey(binding, None, NOW, WALL).unwrap().unwrap();
+    check(state.handle_intent(direct, NOW, WALL));
+    state.config.search.disabled_commands.insert(binding.into());
+    state.set_plugin_entries(&apps, rows.clone(), WALL).unwrap();
+    assert!(!state.hotkey_available(binding));
+    assert_eq!(state.entries[state.by_key[&app.stable_key]].actions.len(), 1);
+    state.config.search.disabled_commands.clear();
+    state.config.search.excluded_apps.push("obsidian".into());
+    state.set_plugin_entries(&apps, rows, WALL).unwrap();
+    assert!(!state.hotkey_available(binding));
+    assert!(!state.hotkey_available(app.stable_key.as_str()));
+}
+
+#[test]
 fn stale_keyboard_target_cannot_run_after_selection_or_reranking() {
     let mut s = launcher();
     s.set_plugin_entries(
@@ -913,7 +1029,7 @@ fn detail_with_actions_confirms_destructive_executes_plugin_and_pops_on_done() {
             ActionNode {
                 id: ActionId("copy".into()),
                 title: "Copy Details".into(),
-                shortcut: None,
+                shortcut: Some("Mod+Enter".into()),
                 destructive: false,
                 section: None,
             },

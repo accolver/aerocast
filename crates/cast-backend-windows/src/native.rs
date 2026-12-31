@@ -1,6 +1,6 @@
 use cast_platform::{
-    BackendCapabilities, FrontmostApp, InstalledApp, OsProfile, PasteOutcome, PlatformBackend,
-    PlatformError, validate_open_with_target,
+    AppCommand, BackendCapabilities, FrontmostApp, InstalledApp, OsProfile, PasteOutcome,
+    PlatformBackend, PlatformError, validate_open_with_target,
 };
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -11,7 +11,9 @@ use windows_sys::Win32::System::Com::{
 };
 use windows_sys::Win32::System::RemoteDesktop::*;
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_CommonPrograms, FOLDERID_Programs, SHGetKnownFolderPath, ShellExecuteW,
+    FOLDERID_CommonPrograms, FOLDERID_Downloads, FOLDERID_LocalAppData, FOLDERID_Profile,
+    FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_Programs, FOLDERID_Windows,
+    SHGetKnownFolderPath, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows_sys::core::GUID;
@@ -25,7 +27,7 @@ impl WindowsBackend {
     }
 }
 
-fn programs(folder: &GUID) -> Option<PathBuf> {
+fn known_folder(folder: &GUID) -> Option<PathBuf> {
     let mut raw = null_mut();
     // SAFETY: on success the shell returns a NUL-terminated UTF-16 allocation.
     // Free the output even on failure, as required by SHGetKnownFolderPath.
@@ -41,6 +43,83 @@ fn programs(folder: &GUID) -> Option<PathBuf> {
         CoTaskMemFree(raw.cast());
         path
     }
+}
+
+fn shortcut_target(path: &OsStr) -> Option<PathBuf> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::{Interface, PCWSTR};
+
+    let mut wide: Vec<_> = path.encode_wide().collect();
+    if wide.contains(&0) {
+        return None;
+    }
+    wide.push(0);
+    // SAFETY: the path stays terminated and alive through Load. Release both
+    // interfaces before balancing COM initialization, including on errors.
+    unsafe {
+        let hr = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        // RPC_E_CHANGED_MODE means this thread already has another COM apartment.
+        if hr < 0 && hr != windows::Win32::Foundation::RPC_E_CHANGED_MODE.0 {
+            return None;
+        }
+        let target = (|| {
+            let link: IShellLinkW =
+                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+            let file: IPersistFile = link.cast().ok()?;
+            file.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+            let mut buf = vec![0u16; 32768];
+            link.GetPath(&mut buf, null_mut(), 0).ok()?;
+            let end = buf.iter().position(|&c| c == 0)?;
+            Some(PathBuf::from(OsString::from_wide(&buf[..end])))
+        })();
+        if hr >= 0 {
+            CoUninitialize();
+        }
+        target
+    }
+}
+
+fn app_command(app: &InstalledApp, command: AppCommand) -> Option<std::process::Command> {
+    use AppCommand::*;
+    if !super::app_commands::matches_shortcut(app, command)
+        || ![&FOLDERID_Programs, &FOLDERID_CommonPrograms]
+            .into_iter()
+            .filter_map(known_folder)
+            .any(|root| {
+                app.path.strip_prefix(root).is_ok_and(|relative| {
+                    relative
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+                        && relative.to_string_lossy().replace('\\', "/").to_lowercase()
+                            == app.app_id
+                })
+            })
+        || !app.path.is_file()
+    {
+        return None;
+    }
+    let target = shortcut_target(app.path.as_os_str())?;
+    let mut dirs = Vec::new();
+    match command {
+        NewNote | ComposeEmail => {
+            dirs.extend(
+                [&FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86]
+                    .into_iter()
+                    .filter_map(known_folder),
+            );
+            dirs.extend(known_folder(&FOLDERID_LocalAppData).map(|p| p.join("Programs")));
+        }
+        OpenHome | OpenDownloads => dirs.extend(known_folder(&FOLDERID_Windows)),
+    }
+    let folder = match command {
+        OpenHome => known_folder(&FOLDERID_Profile),
+        OpenDownloads => known_folder(&FOLDERID_Downloads),
+        _ => None,
+    };
+    super::app_commands::prepare(&target, command, dirs, folder)
 }
 
 fn open(target: &OsStr) -> Result<(), PlatformError> {
@@ -115,12 +194,26 @@ impl PlatformBackend for WindowsBackend {
     fn discover_apps(&self) -> Result<Vec<InstalledApp>, PlatformError> {
         let roots: Vec<_> = [&FOLDERID_Programs, &FOLDERID_CommonPrograms]
             .into_iter()
-            .filter_map(programs)
+            .filter_map(known_folder)
             .collect();
         if roots.is_empty() {
             return Err(PlatformError::Failed("Start Menu unavailable".into()));
         }
         Ok(super::discover(&roots))
+    }
+
+    fn supports_app_command(&self, app: &InstalledApp, command: AppCommand) -> bool {
+        app_command(app, command).is_some()
+    }
+
+    fn run_app_command(
+        &self,
+        app: &InstalledApp,
+        command: AppCommand,
+    ) -> Result<(), PlatformError> {
+        let mut cmd = app_command(app, command)
+            .ok_or_else(|| PlatformError::Unsupported("unverified Start Menu command".into()))?;
+        cast_launch::launch(&mut cmd)
     }
 
     fn launch_app(&self, app: &InstalledApp) -> Result<(), PlatformError> {

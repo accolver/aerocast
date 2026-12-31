@@ -22,6 +22,9 @@ use std::process::{Command, Stdio};
 pub mod capabilities;
 
 #[cfg(target_os = "linux")]
+mod app_commands;
+
+#[cfg(target_os = "linux")]
 pub mod desktop;
 
 #[cfg(target_os = "linux")]
@@ -266,6 +269,22 @@ impl PlatformBackend for LinuxBackend {
         let dirs = default_application_dirs();
         let current_desktops = current_desktop_list();
         Ok(discover_apps_in_dirs(&dirs, &current_desktops))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn supports_app_command(&self, app: &InstalledApp, command: cast_platform::AppCommand) -> bool {
+        app_commands::prepare(app, command).is_some()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_app_command(
+        &self,
+        app: &InstalledApp,
+        command: cast_platform::AppCommand,
+    ) -> Result<(), PlatformError> {
+        let mut cmd = app_commands::prepare(app, command)
+            .ok_or_else(|| PlatformError::Unsupported("unverified desktop command".into()))?;
+        launch(&mut cmd)
     }
 
     fn launch_app(&self, app: &InstalledApp) -> Result<(), PlatformError> {

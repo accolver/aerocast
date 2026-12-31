@@ -229,7 +229,10 @@ impl LauncherView {
             "down" => menu.move_by(1),
             "pageup" => menu.move_by(-8),
             "pagedown" => menu.move_by(8),
-            "enter" => {
+            "enter"
+                if action_labels::local_enter(k, cfg!(target_os = "macos"))
+                    == Some(LocalEnter::Plain) =>
+            {
                 if let Some(entry) = menu.selected() {
                     self.choose_entry(entry, cx)
                 }

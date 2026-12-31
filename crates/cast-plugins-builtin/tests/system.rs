@@ -68,10 +68,21 @@ fn trash_does_not_run_via_secondary_activation_or_cancel() {
         .flat_map(|s| &s.items)
         .find(|i| i.title == "Empty Trash")
         .expect("missing trash");
-    let activate = UiIntent::ActivateSecondary {
+    let unbound = UiIntent::ActivateSecondary {
         session_id,
         frame_id,
         target_item_id: row.id.clone(),
+    };
+    assert!(
+        s.handle_intent(unbound, SimInstant(1), SimWallTime(0))
+            .is_empty()
+    );
+    assert!(s.snapshot().confirmation.is_none());
+    let activate = UiIntent::Activate {
+        session_id,
+        frame_id,
+        target_item_id: row.id.clone(),
+        action_id: row.actions[0].id.clone(),
     };
     assert!(
         s.handle_intent(activate.clone(), SimInstant(1), SimWallTime(0))

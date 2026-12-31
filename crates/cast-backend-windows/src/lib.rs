@@ -1,5 +1,6 @@
 #![cfg(any(windows, test))]
 
+mod app_commands;
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]

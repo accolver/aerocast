@@ -94,18 +94,15 @@ impl LauncherView {
                     index: starts[(next - 1 + step) % starts.len()],
                 });
             }
-            "enter" => {
+            "enter"
+                if action_labels::local_enter(key, cfg!(target_os = "macos"))
+                    == Some(LocalEnter::Plain) =>
+            {
                 let Some((_, _, intent)) = results::item_at(sections, *i)
                     .and_then(|item| primary(item, session_id, *frame_id, *view_gen))
                 else {
                     return false;
                 };
-                // Leave modified Enter shortcuts for secondary actions to the list.
-                if (key.modifiers.platform || key.modifiers.control)
-                    && matches!(intent, UiIntent::ActivateSelection { .. })
-                {
-                    return false;
-                }
                 self.mailbox.emit(intent);
             }
             _ if quick_select_index(

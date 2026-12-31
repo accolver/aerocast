@@ -345,7 +345,7 @@ impl BuiltinPlugin for UninstallerPlugin {
                         action(
                             "uninstall",
                             "Move App & Leftovers to Trash",
-                            Some("Mod+Enter"),
+                            None,
                             true,
                             Some("Danger"),
                         ),
@@ -472,12 +472,12 @@ impl BuiltinPlugin for UninstallerPlugin {
                     actions.push(self::action(
                         "uninstall_app_only",
                         "Move App Only to Trash",
-                        Some("Mod+Enter"),
+                        None,
                         true,
                         Some("Danger"),
                     ));
                 }
-                actions.push(self::action("copy", "Copy Details", None, false, None));
+                actions.push(self::action("copy", "Copy Details", Some("Mod+Enter"), false, None));
                 PluginActionOutcome::PushDetailWithActions {
                     title: format!("Uninstall {}", app.name),
                     markdown: lines.join("\n"),
@@ -680,6 +680,8 @@ mod tests {
         assert_eq!(rows[0].actions[0].id.0, "preview");
         assert_eq!(rows[0].actions[1].id.0, "uninstall");
         assert!(rows[0].actions[1].destructive);
+        assert_eq!(rows[0].actions[1].shortcut, None);
+        assert_eq!(cast_protocol::LocalEnter::Mod.resolve(&rows[0].actions), None);
 
         // Preview returns PushDetailWithActions listing app path, leftover path, size, and uninstall actions.
         match plugin.execute(&rows[0].stable_key, "preview", &rows[0].payload, None) {
@@ -699,8 +701,13 @@ mod tests {
                 assert!(actions[0].destructive);
                 assert_eq!(actions[1].id.0, "uninstall_app_only");
                 assert!(actions[1].destructive);
+                assert_eq!(actions[1].shortcut, None);
                 assert_eq!(actions[2].id.0, "copy");
                 assert!(!actions[2].destructive);
+                assert_eq!(
+                    cast_protocol::LocalEnter::Mod.resolve(&actions),
+                    Some((2, &actions[2]))
+                );
                 assert_eq!(payload, rows[0].payload);
             }
             other => panic!("expected PushDetailWithActions, got {other:?}"),

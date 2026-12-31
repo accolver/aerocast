@@ -1,8 +1,26 @@
-use cast_protocol::{ActionPanelModel, SessionId, UiIntent};
+use cast_protocol::{ActionPanelModel, LocalEnter, SessionId, UiIntent};
 
 pub(super) fn preset_id(action: &str) -> Option<&str> {
     let (field, id) = action.split_once(':')?;
     matches!(field, "preset" | "light-theme" | "dark-theme").then_some(id)
+}
+
+pub(super) fn local_enter(stroke: &gpui::Keystroke, mac: bool) -> Option<LocalEnter> {
+    let m = stroke.modifiers;
+    if stroke.key != "enter" || m.alt || m.function {
+        return None;
+    }
+    if !m.control && !m.platform && !m.shift {
+        return Some(LocalEnter::Plain);
+    }
+    if m.platform != mac || m.control == mac {
+        return None;
+    }
+    Some(if m.shift {
+        LocalEnter::ModShift
+    } else {
+        LocalEnter::Mod
+    })
 }
 
 pub(super) fn enter(
@@ -11,24 +29,11 @@ pub(super) fn enter(
     stroke: &gpui::Keystroke,
     mac: bool,
 ) -> Option<UiIntent> {
-    let m = stroke.modifiers;
-    if m.alt || m.function {
-        return None;
-    }
-    if !m.control && !m.platform && !m.shift {
+    let key = local_enter(stroke, mac)?;
+    if key == LocalEnter::Plain {
         return panel.run_selected(session_id);
     }
-    if m.platform != mac || m.control == mac {
-        return None;
-    }
-    let hint = if m.shift { "Mod+Shift+Enter" } else { "Mod+Enter" };
-    let mut matches = panel.actions.iter().enumerate()
-        .filter(|(_, action)| action.shortcut.as_deref() == Some(hint));
-    let (index, action) = matches.next()?;
-    // Never guess between duplicate accelerators or fall back to the focused row.
-    if matches.next().is_some() {
-        return None;
-    }
+    let (index, action) = key.resolve(&panel.actions)?;
     Some(UiIntent::ActionPanelClick {
         session_id,
         revision: panel.revision,
@@ -88,6 +93,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_enter_requires_exact_platform_modifiers() {
+        for (key, mac) in [
+            ("shift-enter", false),
+            ("cmd-enter", false),
+            ("ctrl-enter", true),
+            ("ctrl-alt-enter", false),
+            ("cmd-shift-alt-enter", true),
+            ("cmd-ctrl-enter", true),
+        ] {
+            let stroke = gpui::Keystroke::parse(key).unwrap();
+            assert_eq!(local_enter(&stroke, mac), None, "{key}");
+        }
+        let mut stroke = gpui::Keystroke::parse("cmd-shift-enter").unwrap();
+        assert_eq!(local_enter(&stroke, true), Some(LocalEnter::ModShift));
+        stroke.modifiers.function = true;
+        assert_eq!(local_enter(&stroke, true), None);
+    }
+
+    #[test]
     fn theme_picker_panel_enter_only_runs_the_matching_visible_action() {
         use cast_protocol::{ActionId, ActionNode};
         let action = |name: &str, key: &str| ActionNode {
@@ -127,6 +151,12 @@ mod tests {
             }));
         }
         panel.actions.remove(1);
+        panel.selected_index = Some(1);
+        assert_eq!(press(&panel, "enter", false), panel.run_selected(SessionId(7)));
+        assert!(matches!(
+            press(&panel, "ctrl-shift-enter", false),
+            Some(UiIntent::ActionPanelClick { index: 1, .. })
+        ));
         for (key, mac) in [("ctrl-enter", false), ("ctrl-enter", true), ("alt-enter", false)] {
             assert!(press(&panel, key, mac).is_none());
         }

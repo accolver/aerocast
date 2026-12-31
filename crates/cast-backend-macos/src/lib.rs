@@ -6,7 +6,7 @@
 //! - `open` app / URL / path launching & `NSWorkspace::frontmostApplication()`
 
 use cast_platform::{
-    AppMenuItem, BackendCapabilities, FrontmostApp, InstalledApp, OsProfile, PasteOutcome,
+    AppCommand, AppMenuItem, BackendCapabilities, FrontmostApp, InstalledApp, OsProfile, PasteOutcome,
     PlatformBackend, PlatformError,
 };
 use std::collections::HashSet;
@@ -68,13 +68,52 @@ impl cast_platform::FileSearchBackend for MacOsBackend {
 
 fn named_application_command(path: &Path, target: &str) -> Result<Command, PlatformError> {
     cast_platform::validate_open_with_target(target)?;
-    if !path.is_absolute() || path.extension().and_then(|s| s.to_str()) != Some("app") {
+    open_in_bundle(path, target.as_ref())
+}
+
+fn is_bundle_path(path: &Path) -> bool {
+    path.is_absolute() && path.extension().and_then(|s| s.to_str()) == Some("app")
+}
+
+fn open_in_bundle(path: &Path, target: &std::ffi::OsStr) -> Result<Command, PlatformError> {
+    if !is_bundle_path(path) {
         return Err(PlatformError::Failed("expected an application bundle".into()));
     }
     let mut cmd = Command::new("/usr/bin/open");
     cmd.arg("-a").arg(path).arg("--").arg(target)
         .stderr(std::process::Stdio::null());
     Ok(cmd)
+}
+
+const FINDER_PATH: &str = "/System/Library/CoreServices/Finder.app";
+
+// Keep native URI schemes private to these fixed app/command pairs.
+fn app_command_target(
+    app: &InstalledApp,
+    command: AppCommand,
+    home: impl FnOnce() -> Option<PathBuf>,
+) -> Option<std::ffi::OsString> {
+    if !is_bundle_path(&app.path) {
+        return None;
+    }
+    match (app.app_id.as_str(), command) {
+        ("md.obsidian", AppCommand::NewNote) => Some("obsidian://new".into()),
+        ("com.apple.mail", AppCommand::ComposeEmail)
+            if app.path == Path::new("/System/Applications/Mail.app") =>
+        {
+            Some("mailto:".into())
+        }
+        ("com.apple.finder", AppCommand::OpenHome | AppCommand::OpenDownloads)
+            if app.path == Path::new(FINDER_PATH) =>
+        {
+            let mut path = home().filter(|p| p.is_absolute())?;
+            if command == AppCommand::OpenDownloads {
+                path.push("Downloads");
+            }
+            Some(path.into_os_string())
+        }
+        _ => None,
+    }
 }
 
 impl PlatformBackend for MacOsBackend {
@@ -132,7 +171,7 @@ impl PlatformBackend for MacOsBackend {
             scan_app_dir(&dir, 0, &mut seen_ids, &mut apps);
         }
 
-        let finder_path = Path::new("/System/Library/CoreServices/Finder.app");
+        let finder_path = Path::new(FINDER_PATH);
         if finder_path.exists() {
             if let Some(app) = parse_app_bundle(finder_path) {
                 if seen_ids.insert(app.app_id.clone()) {
@@ -149,6 +188,20 @@ impl PlatformBackend for MacOsBackend {
         self.open_url_or_path(app.path.to_str().ok_or_else(|| {
             PlatformError::Failed("invalid application path".into())
         })?)
+    }
+
+    fn supports_app_command(&self, app: &InstalledApp, command: AppCommand) -> bool {
+        app_command_target(app, command, dirs::home_dir).is_some()
+    }
+
+    fn run_app_command(&self, app: &InstalledApp, command: AppCommand) -> Result<(), PlatformError> {
+        let target = app_command_target(app, command, dirs::home_dir)
+            .ok_or_else(|| PlatformError::Unsupported("application command".into()))?;
+        // Discovery may be cached. Recheck the bundle identifier before dispatch.
+        if !parse_app_bundle(&app.path).is_some_and(|current| current.app_id == app.app_id) {
+            return Err(PlatformError::Failed("application bundle changed".into()));
+        }
+        cast_launch::launch(&mut open_in_bundle(&app.path, &target)?)
     }
 
     fn open_url_or_path_with(&self, target: &str, app: &InstalledApp) -> Result<(), PlatformError> {
@@ -1060,6 +1113,66 @@ mod macos_native {
 #[cfg(test)]
 mod tests {
     use super::app_aliases;
+
+    #[cfg(unix)]
+    mod app_commands {
+        use crate::{app_command_target, open_in_bundle, MacOsBackend, FINDER_PATH};
+        use cast_platform::{AppCommand::*, InstalledApp, PlatformBackend, PlatformError};
+
+        fn app(id: &str, path: &str) -> InstalledApp {
+            InstalledApp {
+                app_id: id.into(),
+                name: "Obsidian".into(),
+                path: path.into(),
+                keywords: vec![],
+            }
+        }
+
+        #[test]
+        fn commands_always_target_the_selected_bundle() {
+            let obsidian = app("md.obsidian", "/Applications/My Obsidian.app");
+            let mail = app("com.apple.mail", "/System/Applications/Mail.app");
+            let finder = app("com.apple.finder", FINDER_PATH);
+            for (app, command, expected) in [
+                (&obsidian, NewNote, "obsidian://new"),
+                (&mail, ComposeEmail, "mailto:"),
+                (&finder, OpenHome, "/Users/A B"),
+                (&finder, OpenDownloads, "/Users/A B/Downloads"),
+            ] {
+                let target = app_command_target(app, command, || Some("/Users/A B".into())).unwrap();
+                let cmd = open_in_bundle(&app.path, &target).unwrap();
+                assert_eq!(cmd.get_program(), "/usr/bin/open");
+                assert_eq!(
+                    cmd.get_args().collect::<Vec<_>>(),
+                    ["-a", app.path.to_str().unwrap(), "--", expected]
+                );
+            }
+            assert!(crate::named_application_command(&mail.path, "mailto:").is_err());
+            assert!(crate::named_application_command(&obsidian.path, "obsidian://new").is_err());
+            assert!(app_command_target(&finder, OpenHome, || None).is_none());
+        }
+
+        #[test]
+        fn rejects_lookalikes_wrong_commands_and_stale_bundles() {
+            for (app, command) in [
+                (app("other", "/Applications/Obsidian.app"), NewNote),
+                (app("md.obsidian", "Obsidian.app"), NewNote),
+                (app("com.apple.mail", "/tmp/Mail.app"), ComposeEmail),
+                (app("com.apple.finder", FINDER_PATH), ComposeEmail),
+            ] {
+                assert!(!MacOsBackend.supports_app_command(&app, command));
+                assert!(matches!(
+                    MacOsBackend.run_app_command(&app, command),
+                    Err(PlatformError::Unsupported(_))
+                ));
+            }
+            let missing = app("md.obsidian", "/dev/null/Obsidian.app");
+            assert!(matches!(
+                MacOsBackend.run_app_command(&missing, NewNote),
+                Err(PlatformError::Failed(_))
+            ));
+        }
+    }
 
     #[test]
     fn named_application_uses_bundle_path_and_terminates_options() {

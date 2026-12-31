@@ -6,6 +6,7 @@ use cast_plugin_api::CommandMode;
 #[derive(Debug, Clone, Default)]
 pub(super) struct SearchIndex {
     root: Vec<EntryId>,
+    app_verbs: HashMap<EntryId, String>,
     pickers: BTreeMap<PluginId, Picker>,
 }
 
@@ -55,6 +56,23 @@ impl LauncherState {
             .root
             .retain(|key| self.entries.contains_key(*key));
         self.search_index.pickers.remove(id);
+        if id.as_str() == "builtin.apps" {
+            // Keep verbs in root for Favorites, but index their searchable fields
+            // separately so phrase keywords can match across word boundaries.
+            self.search_index.app_verbs.clear();
+            for &key in &ids {
+                let entry = &self.entries[key];
+                if entry.payload.contains_key("app_command") {
+                    let mut text = entry.title.clone();
+                    let app_name = entry.payload.get("app_name");
+                    for field in app_name.into_iter().chain(&entry.keywords) {
+                        text.push(' ');
+                        text.push_str(field);
+                    }
+                    self.search_index.app_verbs.insert(key, text.to_lowercase());
+                }
+            }
+        }
         let Some((command, prefix)) = self.picker_command(id) else {
             self.search_index.root.extend(ids);
             return;
@@ -110,6 +128,10 @@ impl LauncherState {
 }
 
 impl SearchIndex {
+    pub(super) fn app_verb(&self, id: EntryId) -> Option<&str> {
+        self.app_verbs.get(&id).map(String::as_str)
+    }
+
     pub(super) fn candidates<'a>(
         &'a self,
         active: Option<&'a PluginId>,
@@ -132,6 +154,20 @@ impl SearchIndex {
             .map(|&id| (id, false))
             .chain(children.map(|&id| (id, true)))
     }
+}
+
+pub(super) fn app_verb_score(query: &str, terms: &[&str], text: &str) -> Option<i64> {
+    if terms.len() > 32 || query.len() > 1024 {
+        return None;
+    }
+    // Equivalent synonyms and word orders tie regardless of display title length.
+    terms.iter().try_fold(0, |score, &term| {
+        if text.split_whitespace().any(|word| word == term) {
+            Some(score + 100)
+        } else {
+            text.contains(term).then_some(score + 50)
+        }
+    })
 }
 
 // Providers supply newline-separated literal spellings distinct from keywords.

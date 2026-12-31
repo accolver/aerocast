@@ -89,12 +89,19 @@ impl BuiltinPlugin for Editor {
             .filter(|entry| !entry.stable_key.as_str().starts_with("builtin.settings:setting:"))
             .collect();
         entries.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.stable_key.0.len()));
+        let mirrors: BTreeMap<_, _> = entries.iter().copied()
+            .filter(|entry| entry.payload.contains_key("app_command"))
+            .map(|entry| (entry.stable_key.as_str(), entry))
+            .collect();
         for entry in entries {
             for (index, action) in entry.actions.iter().enumerate() {
                 let mut key = entry.stable_key.0.clone();
                 if index > 0 {
                     key.push('#');
                     key.push_str(&action.id.0);
+                    if mirrors.get(key.as_str()).is_some_and(|cmd| cmd.mirrors_app_action(entry, &action.id)) {
+                        continue;
+                    }
                 }
                 let title = if entry.title == action.title {
                     entry.title.clone()

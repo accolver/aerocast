@@ -66,6 +66,21 @@ impl ViewFrame {
 }
 
 impl LauncherState {
+    /// Both routes record usage and dispatch against the standalone command.
+    pub(super) fn app_action_entry(
+        &self,
+        key: &StableCommandKey,
+        action: &ActionId,
+    ) -> Option<EntryId> {
+        if key.plugin_id() != Some("builtin.apps") {
+            return None;
+        }
+        let parent = &self.entries[*self.by_key.get(key)?];
+        let binding = StableCommandKey(format!("{}#{}", key.as_str(), action.0));
+        let id = *self.by_key.get(&binding)?;
+        self.entries[id].mirrors_app_action(parent, action).then_some(id)
+    }
+
     /// Keep the provider's local hints unless this exact action has a binding.
     /// Only decorate the snapshot: dispatch always uses the original action.
     pub(super) fn panel_actions(
@@ -97,13 +112,17 @@ impl LauncherState {
                 ActionId(id.to_owned())
             } else if let Some(target) = catalog
                 && let Some((entry, action)) = self.catalog_binding(key)
-                && entry == target
             {
                 let Some(id) =
                     action.or_else(|| self.entries[entry].actions.first().map(|a| a.id.clone()))
                 else {
                     continue;
                 };
+                if entry != target
+                    && !self.entries[entry].mirrors_app_action(&self.entries[target], &id)
+                {
+                    continue;
+                }
                 id
             } else {
                 continue;
@@ -397,11 +416,37 @@ impl LauncherState {
     pub fn set_plugin_entries(
         &mut self,
         plugin_id: &PluginId,
-        new_entries: Vec<CatalogEntry>,
+        mut new_entries: Vec<CatalogEntry>,
         wall_now: SimWallTime,
     ) -> Result<(), String> {
         if !self.plugins.is_active(plugin_id) {
             return Err(format!("inactive provider {}", plugin_id.as_str()));
+        }
+        if plugin_id.as_str() == "builtin.apps" {
+            // A disabled standalone command must not remain reachable from
+            // its parent's action panel (or through a secondary hotkey).
+            let search = &self.config.search;
+            let mut hidden = HashMap::<String, HashSet<String>>::new();
+            new_entries.retain(|entry| {
+                let Some(app) = entry.payload.get("app_id") else { return true };
+                if search.excluded_apps.contains(app)
+                    || search.disabled_commands.contains(StableCommandKey::new("builtin.apps", app).as_str())
+                {
+                    return false;
+                }
+                if let Some(verb) = entry.payload.get("app_command")
+                    && search.disabled_commands.contains(entry.stable_key.as_str())
+                {
+                    hidden.entry(app.clone()).or_default().insert(verb.clone());
+                    return false;
+                }
+                true
+            });
+            for entry in &mut new_entries {
+                if let Some(actions) = entry.payload.get("app_id").and_then(|id| hidden.get(id)) {
+                    entry.actions.retain(|a| !actions.contains(&a.id.0));
+                }
+            }
         }
         let mut keys = HashSet::new();
         for entry in &new_entries {
@@ -709,13 +754,13 @@ impl LauncherState {
             .as_ref()
             .map_or(query.trim(), |(_, rest)| *rest)
             .to_ascii_lowercase();
-        let terms: Vec<_> = scope
-            .into_iter()
-            .flat_map(|_| q_lower.split_whitespace())
-            .take(33)
-            .collect();
+        let unicode_query =
+            (scope.is_none() && !q_lower.is_ascii()).then(|| query.trim().to_lowercase());
+        let search_text = unicode_query.as_deref().unwrap_or(&q_lower);
+        let terms: Vec<_> = search_text.split_whitespace().take(33).collect();
         let mut scored = Vec::new();
-        let favorites = self.favorite_ranks(&query);
+        // During search, pins only break ties between comparable app verbs.
+        let favorites = self.favorite_ranks("");
         let suggestion_ranks = if scope.is_none() && q_lower.is_empty() {
             self.suggestion_ranks(&query, &favorites, wall_now)
         } else {
@@ -729,6 +774,16 @@ impl LauncherState {
             .candidates(scope.map(|(id, _)| id), &q_lower)
         {
             let entry = &self.entries[id];
+            let verb = self.search_index.app_verb(id);
+            let pinned_verb = verb.is_some() && favorites.contains_key(&entry.stable_key);
+            if verb.is_some() && q_lower.is_empty() && !pinned_verb {
+                continue;
+            }
+            let exact_app = !q_lower.is_empty()
+                && verb.is_none()
+                && entry.plugin_id.as_str() == "builtin.apps"
+                && (self.titles[id] == search_text
+                    || (!entry.title.is_ascii() && entry.title.to_lowercase() == search_text));
             let alias_match = self
                 .config
                 .aliases
@@ -744,6 +799,10 @@ impl LauncherState {
                 scope::score(&q_lower, &terms, &self.titles[id], entry)
             } else if q_lower.is_empty() {
                 Some(0)
+            } else if let Some(text) = verb {
+                scope::app_verb_score(search_text, &terms, text)
+            } else if exact_app {
+                Some(100)
             } else if self.config.search.sensitivity == "high" {
                 // Strict matching keeps exact aliases, scoped pickers and empty search intact.
                 if self.titles[id].contains(&q_lower) {
@@ -787,7 +846,8 @@ impl LauncherState {
 
             let Some(fuzzy_pts) = fuzzy else { continue };
             let title_lower = &self.titles[id];
-            let prefix_match = !q_lower.is_empty() && title_lower.starts_with(&q_lower);
+            let prefix_match =
+                verb.is_none() && !q_lower.is_empty() && title_lower.starts_with(&q_lower);
             let frecency_pts = self
                 .frecency
                 .get(&entry.stable_key)
@@ -800,12 +860,16 @@ impl LauncherState {
             let descending = std::cmp::Reverse((
                 alias_match,
                 literal,
+                exact_app,
                 prefix_match,
                 fuzzy_pts,
+                pinned_verb,
                 frecency_pts,
                 priority,
             ));
-            let (tier, rank) = if let Some(&fav_rank) = favorites.get(&entry.stable_key) {
+            let (tier, rank) = if query.trim().is_empty()
+                && let Some(&fav_rank) = favorites.get(&entry.stable_key)
+            {
                 (0u8, fav_rank)
             } else if let Some(&sug_rank) = suggestion_ranks.get(&entry.stable_key) {
                 (1u8, sug_rank)

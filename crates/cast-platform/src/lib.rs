@@ -173,6 +173,15 @@ pub struct InstalledApp {
     pub keywords: Vec<String>,
 }
 
+/// Native actions scoped to a specific installed application.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum AppCommand {
+    NewNote,
+    ComposeEmail,
+    OpenDownloads,
+    OpenHome,
+}
+
 /// Final argument check for explicit desktop launchers. The extension host
 /// separately authorizes the domain or canonical filesystem root.
 pub fn validate_open_with_target(target: &str) -> Result<(), PlatformError> {
@@ -377,6 +386,17 @@ pub trait PlatformBackend: Send + Sync {
     fn capabilities(&self) -> BackendCapabilities;
     fn discover_apps(&self) -> Result<Vec<InstalledApp>, PlatformError>;
     fn launch_app(&self, app: &InstalledApp) -> Result<(), PlatformError>;
+    fn supports_app_command(&self, _app: &InstalledApp, _command: AppCommand) -> bool {
+        false
+    }
+    /// Run only in the selected application, never through a default handler.
+    fn run_app_command(
+        &self,
+        _app: &InstalledApp,
+        _command: AppCommand,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported("application command".into()))
+    }
     fn open_url_or_path(&self, target: &str) -> Result<(), PlatformError>;
     /// Open an authorized target using an entry returned by `discover_apps`.
     /// Never fall back to the default handler for an explicit app selection.

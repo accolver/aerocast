@@ -2924,26 +2924,24 @@ impl LauncherState {
                             if f.frame_id != frame_id {
                                 return None;
                             }
-                            match &f.kind {
+                            let actions = match &f.kind {
                                 FrameKind::RootSearch { rendered_items, .. } => rendered_items
                                     .iter()
-                                    .find(|it| it.id == target_item_id)
-                                    .and_then(|it| it.actions.get(1).or_else(|| it.actions.first()))
-                                    .map(|a| a.id.clone()),
+                                    .find(|it| it.id == target_item_id)?
+                                    .actions
+                                    .as_slice(),
                                 FrameKind::List { sections, .. }
                                 | FrameKind::Grid { sections, .. } => {
-                                    find_section_item(sections, &target_item_id)
-                                        .and_then(|it| {
-                                            it.actions.get(1).or_else(|| it.actions.first())
-                                        })
-                                        .map(|a| a.id.clone())
+                                    find_section_item(sections, &target_item_id)?
+                                        .actions
+                                        .as_slice()
                                 }
-                                FrameKind::Detail { actions, .. } => actions
-                                    .get(1)
-                                    .or_else(|| actions.first())
-                                    .map(|a| a.id.clone()),
-                                _ => None,
-                            }
+                                FrameKind::Detail { actions, .. } => actions.as_slice(),
+                                _ => return None,
+                            };
+                            cast_protocol::LocalEnter::Mod
+                                .resolve(actions)
+                                .map(|(_, action)| action.id.clone())
                         })
                     } else {
                         None
@@ -3201,6 +3199,9 @@ impl LauncherState {
                 };
 
                 if let Some((stable_key, item_title, is_destructive, query)) = resolved {
+                    let stable_key = self.app_action_entry(&stable_key, &action_id)
+                        .map(|id| self.entries[id].stable_key.clone())
+                        .unwrap_or(stable_key);
                     if stable_key.as_str() == "builtin.settings:search"
                         && (matches!(action_id.0.as_str(), "find-fallback" | "find-commands")
                             || action_id.0.starts_with("find-commands:"))
@@ -6241,13 +6242,18 @@ mod tests {
             ],
         };
 
+        let mut unbound = mk_item("g0", "Grin", "😀");
+        unbound.actions[1].shortcut = None;
+        unbound.actions[1].destructive = true;
+        let mut reordered = mk_item("g5", "Fire", "🔥");
+        reordered.actions.swap(0, 1);
         assert!(state.set_grid_sections(
             fid,
             vec![
                 ListSection {
                     title: Some("Smileys".into()),
                     items: vec![
-                        mk_item("g0", "Grin", "😀"),
+                        unbound,
                         mk_item("g1", "Joy", "😂"),
                         mk_item("g2", "Wink", "😉"),
                         mk_item("g3", "Cool", "😎"),
@@ -6255,7 +6261,7 @@ mod tests {
                 },
                 ListSection {
                     title: Some("Objects".into()),
-                    items: vec![mk_item("g4", "Rocket", "🚀"), mk_item("g5", "Fire", "🔥")],
+                    items: vec![mk_item("g4", "Rocket", "🚀"), reordered],
                 },
             ],
             false,
@@ -6275,6 +6281,19 @@ mod tests {
             }
             _ => panic!("expected grid"),
         };
+
+        // An unbound destructive action must not inherit the second slot.
+        let fx = state.handle_intent(
+            UiIntent::ActivateSecondary {
+                session_id: sid,
+                frame_id: fid,
+                target_item_id: ItemId("g0".into()),
+            },
+            SimInstant(2),
+            SimWallTime(1000),
+        );
+        assert!(fx.is_empty());
+        assert!(state.snapshot().confirmation.is_none());
 
         // Right (+1) -> 1, Down (+4) -> 5, Left (-1) -> 4, Up (-4) -> 0
         state.handle_intent(
@@ -6304,7 +6323,7 @@ mod tests {
                 ..
             })
         ));
-        // Secondary activation (Mod+Enter) emits paste on item g5
+        // Mod+Enter follows the explicit binding even when paste is first.
         let fx = state.handle_intent(
             UiIntent::ActivateSecondary {
                 session_id: sid,

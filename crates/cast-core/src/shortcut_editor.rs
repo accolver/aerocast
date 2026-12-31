@@ -150,7 +150,9 @@ impl LauncherState {
                     if index > 0 {
                         key.push('#');
                         key.push_str(&id.0);
-                        if self.catalog_binding(&key) != Some((*entry_id, Some(id.clone()))) {
+                        if self.app_action_entry(&entry.stable_key, &id).is_none()
+                            && self.catalog_binding(&key) != Some((*entry_id, Some(id.clone())))
+                        {
                             key = AeroCastConfig::scoped_hotkey(entry.stable_key.as_str(), &id.0);
                             title = format!("Key collision · Context only · {title}");
                         }

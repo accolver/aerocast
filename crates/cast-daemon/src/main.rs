@@ -707,17 +707,7 @@ fn index_catalog_with_snippets(
     state.configure_plugins(manifests, grants)?;
     plugins.retain(|id, _| state.plugins().is_active(id));
     for (id, plugin) in &plugins {
-        let mut entries = plugin.root_items();
-        if id.as_str() == "builtin.apps" {
-            let excluded = &state.config().search.excluded_apps;
-            entries.retain(|entry| {
-                !entry
-                    .payload
-                    .get("app_id")
-                    .is_some_and(|app| excluded.contains(app))
-            });
-        }
-        state.set_plugin_entries(id, entries, SimWallTime(0))?;
+        state.set_plugin_entries(id, plugin.root_items(), SimWallTime(0))?;
     }
     let active_external_manifests: Vec<PluginManifest> = state
         .plugins()

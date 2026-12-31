@@ -290,6 +290,58 @@ pub struct ActionNode {
     pub section: Option<String>,
 }
 
+/// Local action keys are independent of user-configured global hotkeys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalEnter {
+    Plain,
+    Mod,
+    ModShift,
+}
+
+impl LocalEnter {
+    /// Plain Enter runs the primary action. Modified Enter must be explicitly
+    /// and uniquely assigned, even when filtering or reordering actions.
+    pub fn resolve(self, actions: &[ActionNode]) -> Option<(usize, &ActionNode)> {
+        let hint = match self {
+            Self::Plain => return actions.first().map(|action| (0, action)),
+            Self::Mod => "Mod+Enter",
+            Self::ModShift => "Mod+Shift+Enter",
+        };
+        let mut matches = actions
+            .iter()
+            .enumerate()
+            .filter(|(_, action)| action.shortcut.as_deref() == Some(hint));
+        let found = matches.next()?;
+        matches.next().is_none().then_some(found)
+    }
+}
+
+#[test]
+fn modified_enter_never_inherits_an_action_by_position() {
+    let action = |id: &str, shortcut: Option<&str>, destructive| ActionNode {
+        id: ActionId(id.into()),
+        title: id.into(),
+        shortcut: shortcut.map(str::to_owned),
+        destructive,
+        section: None,
+    };
+    let mut actions = vec![
+        action("open", None, false),
+        action("delete", None, true),
+        action("reset", Some("mod-enter"), true),
+    ];
+    assert_eq!(LocalEnter::Plain.resolve(&actions), Some((0, &actions[0])));
+    assert_eq!(LocalEnter::Mod.resolve(&actions), None);
+    assert_eq!(LocalEnter::ModShift.resolve(&actions), None);
+    actions.push(action("copy", Some("Mod+Enter"), false));
+    assert_eq!(LocalEnter::Mod.resolve(&actions), Some((3, &actions[3])));
+    assert_eq!(LocalEnter::ModShift.resolve(&actions), None);
+    actions[1].shortcut = Some("Mod+Enter".into());
+    assert_eq!(LocalEnter::Mod.resolve(&actions), None);
+    actions.pop();
+    assert_eq!(LocalEnter::Mod.resolve(&actions), Some((1, &actions[1])));
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionPanelModel {
     #[serde(default)]

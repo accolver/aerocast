@@ -195,7 +195,7 @@ impl Lane {
                 actions.push(ActionNode {
                     id: ActionId("secondary".into()),
                     title: title.into(),
-                    shortcut: Some("Cmd+Enter".into()),
+                    shortcut: Some("Mod+Enter".into()),
                     destructive: false,
                     section: None,
                 });
@@ -386,7 +386,7 @@ fn checklist_rows_map_secondary_save_and_reuse_keys_only_for_quick_edits() {
     assert_eq!(actions, ["choose", "secondary"]);
     assert_eq!(
         first[0].item.actions[1].shortcut.as_deref(),
-        Some("Cmd+Enter")
+        Some("Mod+Enter")
     );
     assert_eq!(first[1].item.actions.len(), 1);
     assert_eq!(lane.secondary.len(), 1);

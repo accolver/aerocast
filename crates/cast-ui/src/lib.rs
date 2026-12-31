@@ -15,7 +15,7 @@ use components::{accessibility, adaptive_grid, editor, focus, footer};
 use accessibility::Accessible;
 use cast_protocol::{
     ActionPanelModel, BrainToUi, ConfirmFocus, ConfirmationDialogModel, FormFieldKind, FrameId,
-    IconSpec, ListItem, UiIntent, UiSnapshot, ViewNode,
+    IconSpec, ListItem, LocalEnter, UiIntent, UiSnapshot, ViewNode,
 };
 use gpui::{
     div, img, point, prelude::*, px, rgb, rgba, size, App, Application, AsyncApp, Bounds,
@@ -1405,6 +1405,7 @@ impl LauncherView {
         let key = navigation::resolve(self.mailbox.navigation_mode(), &event.keystroke);
         let mods = &event.keystroke.modifiers;
         let mod_pressed = mods.platform || mods.control;
+        let enter = action_labels::local_enter(&event.keystroke, cfg!(target_os = "macos"));
 
         // 1. ConfirmationDialog modal takes exclusive keyboard ownership (I6)
         if let Some(confirm) = &self.snapshot.confirmation {
@@ -1417,7 +1418,7 @@ impl LauncherView {
                     session_id,
                     confirm_gen: confirm.confirm_gen,
                 }),
-                "enter" => match confirm.focus {
+                "enter" if enter == Some(LocalEnter::Plain) => match confirm.focus {
                     ConfirmFocus::Cancel => self.mailbox.emit(UiIntent::ConfirmationCancel {
                         session_id,
                         confirm_gen: confirm.confirm_gen,
@@ -1560,7 +1561,7 @@ impl LauncherView {
                     frame_id: *frame_id,
                     delta: 1,
                 }),
-                "enter" if mod_pressed => self.mailbox.emit(UiIntent::FormSubmit {
+                "enter" if enter == Some(LocalEnter::Mod) => self.mailbox.emit(UiIntent::FormSubmit {
                     session_id,
                     frame_id: *frame_id,
                 }),
@@ -1826,17 +1827,14 @@ impl LauncherView {
         }) = &self.snapshot.active_view
         {
             if key == "enter" {
-                let action_idx = usize::from(mod_pressed);
-                let action_id = actions
-                    .get(action_idx)
-                    .or_else(|| actions.first())
-                    .map(|a| a.id.clone())
-                    .unwrap_or_else(|| cast_protocol::ActionId("copy".into()));
+                let Some((_, action)) = enter.and_then(|key| key.resolve(actions)) else {
+                    return;
+                };
                 self.mailbox.emit(UiIntent::Activate {
                     session_id,
                     frame_id: *frame_id,
                     target_item_id: cast_protocol::ItemId("detail".into()),
-                    action_id,
+                    action_id: action.id.clone(),
                 });
                 return;
             }
@@ -1865,17 +1863,7 @@ impl LauncherView {
             match key {
                 "enter" => {
                     if let Some(item) = selected_index.and_then(|i| results::item_at(sections, i)) {
-                        let action_idx = if mod_pressed && mods.shift {
-                            2
-                        } else {
-                            usize::from(mod_pressed)
-                        };
-                        let action = item
-                            .actions
-                            .get(action_idx)
-                            .or_else(|| mod_pressed.then(|| item.actions.get(1)).flatten())
-                            .or_else(|| item.actions.first());
-                        if let Some(action) = action {
+                        if let Some((_, action)) = enter.and_then(|key| key.resolve(&item.actions)) {
                             self.mailbox.emit(UiIntent::ActivateSelection {
                                 session_id,
                                 frame_id: *frame_id,
@@ -1926,7 +1914,6 @@ impl LauncherView {
             view_gen,
             sections,
             selected_index,
-            checklist,
             ..
         }) = &self.snapshot.active_view
         {
@@ -1956,22 +1943,7 @@ impl LauncherView {
                 }),
                 "enter" => {
                     if let Some(item) = selected_index.and_then(|i| results::item_at(sections, i)) {
-                        let action_idx = if mod_pressed && mods.shift {
-                            2
-                        } else {
-                            usize::from(mod_pressed)
-                        };
-                        let action = item
-                            .actions
-                            .get(action_idx)
-                            .or_else(|| mod_pressed.then(|| item.actions.get(1)).flatten())
-                            // In a checklist, ⌘↵ means Save; never fall back to toggling.
-                            .or_else(|| {
-                                (!mod_pressed || checklist.is_none())
-                                    .then(|| item.actions.first())
-                                    .flatten()
-                            });
-                        if let Some(action) = action {
+                        if let Some((_, action)) = enter.and_then(|key| key.resolve(&item.actions)) {
                             self.mailbox.emit(UiIntent::ActivateSelection {
                                 session_id,
                                 frame_id: *frame_id,
@@ -1980,7 +1952,9 @@ impl LauncherView {
                                 action_id: action.id.clone(),
                             });
                         }
-                    } else if !mod_pressed && sections.iter().all(|s| s.items.is_empty()) {
+                    } else if enter == Some(LocalEnter::Plain)
+                        && sections.iter().all(|s| s.items.is_empty())
+                    {
                         self.mailbox.emit(UiIntent::SubmitCurrentPath {
                             session_id,
                             frame_id: *frame_id,

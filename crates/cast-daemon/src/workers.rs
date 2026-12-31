@@ -258,6 +258,7 @@ pub(super) struct Workers {
     pub(crate) expander: expander::AutoExpander,
     actions: SyncSender<Job>,
     pending_submit: std::sync::Weak<(cast_protocol::SessionId, cast_protocol::FrameId)>,
+    pending_app_command: std::sync::Weak<(cast_protocol::SessionId, cast_protocol::StableCommandKey)>,
     inline: SyncSender<Job>,
     clipboard: SyncSender<Job>,
     storage: SyncSender<Job>,
@@ -297,6 +298,7 @@ impl Workers {
             expander: expander::AutoExpander::disabled(),
             actions: lane(),
             pending_submit: Default::default(),
+            pending_app_command: Default::default(),
             inline: bounded_lane(1),
             clipboard: lane(),
             storage,
@@ -523,11 +525,8 @@ impl BrainHost {
                         self.state.show_toast(ToastStyle::Failure, "Connections disabled", None);
                         continue;
                     }
-                    let pending = (calendar || plugin_id.as_str() == "builtin.todoist").then(|| {
-                        let guard = Arc::new((session_id, frame_id));
-                        self.workers.pending_submit = Arc::downgrade(&guard);
-                        guard
-                    });
+                    let pending = Arc::new((session_id, frame_id));
+                    self.workers.pending_submit = Arc::downgrade(&pending);
                     let cancelled = self.action_cancellation(true);
                     let sender = self.sender.clone();
                     let backend = self.backend.clone();
@@ -828,6 +827,23 @@ impl BrainHost {
                         continue;
                     }
                     let action_session = ticket.session_id();
+                    // Home and the app panel resolve to the same command. Keep
+                    // key repeat from creating a second note or draft while
+                    // the first launch is still waiting for the worker.
+                    let app_guard = if plugin_id.as_str() == "builtin.apps"
+                        && payload.contains_key("app_command")
+                    {
+                        if self.workers.pending_app_command.upgrade().is_some_and(|pending| {
+                            pending.0 == action_session && pending.1 == stable_key
+                        }) {
+                            continue;
+                        }
+                        let guard = Arc::new((action_session, stable_key.clone()));
+                        self.workers.pending_app_command = Arc::downgrade(&guard);
+                        Some(guard)
+                    } else {
+                        None
+                    };
                     let dismissed = plugin.dismiss_before_execute(&stable_key, &action_id.0, &payload);
                     let ticket = if dismissed {
                         self.state.hide_after_action(self.now_monotonic());
@@ -898,6 +914,7 @@ impl BrainHost {
                             };
                         }
                         let _ = sender.tx.send(Box::new(move |brain| {
+                            let _app_guard = app_guard;
                             let current = if recorder {
                                 brain.state.current_ticket()
                             } else {
