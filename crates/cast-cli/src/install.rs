@@ -59,6 +59,67 @@ fn require_owner(dir: &Path, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+// Serialize removal with installation, including the rename gap during upgrades.
+fn lock_root(root: &Path) -> Result<fs::File, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(root.join(".install.lock"))
+            .map_err(|e| format!("cannot lock plugin directory: {e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let lock = fs::File::open(root).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .map_err(|e| format!("cannot lock plugin directory: {e}"))?;
+        Ok(lock)
+    }
+}
+
+pub(super) fn remove(id: &str) -> Result<(PathBuf, String), String> {
+    let name = safe_install_dir_name(id)?;
+    let root = plugins_dir()?;
+    if !regular_directory(&root) {
+        return Err(format!(
+            "not a regular plugin directory: {}",
+            root.display()
+        ));
+    }
+    let _lock = lock_root(&root)?;
+    // An ID is not proof that a directory belongs to AeroCast. Only select
+    // actual children whose external manifest matches, including legacy names.
+    let mut found = None;
+    for entry in fs::read_dir(&root).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if entry.file_name().to_string_lossy().starts_with('.') || !regular_directory(&path) {
+            continue;
+        }
+        let Ok(manifest) = checked_manifest(&path) else {
+            continue;
+        };
+        let actual = manifest.id.0;
+        if actual == id || actual.strip_prefix("ext.") == Some(name.as_str()) {
+            if found.is_some() {
+                return Err(format!("multiple installations match plugin '{id}'"));
+            }
+            found = Some((path, actual));
+        }
+    }
+    let (path, actual) =
+        found.ok_or_else(|| format!("no verified installation of '{id}' in {}", root.display()))?;
+    require_owner(&path, &actual)?;
+    forget_plugin(&actual).map_err(|e| format!("clear plugin credentials: {e}"))?;
+    fs::remove_dir_all(&path).map_err(|e| format!("remove {}: {e}", path.display()))?;
+    Ok((path, actual))
+}
+
 fn deploy(source: &Path) -> Result<(String, PathBuf), String> {
     let source = source
         .canonicalize()
@@ -89,22 +150,7 @@ fn deploy(source: &Path) -> Result<(String, PathBuf), String> {
 
     // Prevent another CLI install from treating an upgrade's rename gap as a
     // fresh install and clearing credentials.
-    #[cfg(unix)]
-    let lock = fs::File::open(&root).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-        .map_err(|e| format!("cannot lock plugin directory: {e}"))?;
-    #[cfg(windows)]
-    let _lock = {
-        use std::os::windows::fs::OpenOptionsExt;
-        fs::File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .share_mode(0)
-            .open(root.join(".install.lock"))
-            .map_err(|e| format!("cannot lock plugin directory: {e}"))?
-    };
+    let _lock = lock_root(&root)?;
     match target.symlink_metadata() {
         Ok(_) => {
             require_owner(&target, id)?;

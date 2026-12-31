@@ -53,6 +53,31 @@ fn foreign_targets_survive_install_and_dev() {
 }
 
 #[test]
+fn removal_requires_one_verified_installation_and_preserves_unrelated_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let root = plugins(home);
+    let notes = root.join("notes");
+    fs::create_dir_all(&notes).unwrap();
+    fs::write(notes.join("private.txt"), "mine").unwrap();
+    package(&root.join("demo"), "ext.demo", "first");
+    package(&root.join("other"), "ext.demo", "second");
+    let remove = |id: &str| plugin_command(home).args(["remove", id]).output().unwrap();
+    for id in ["ext.", "ext.notes", "other", "ext.demo"] {
+        assert!(!remove(id).status.success(), "{id}");
+    }
+    assert!(root.join("demo/src/main.js").is_file());
+    assert!(root.join("other/src/main.js").is_file());
+    fs::rename(root.join("other"), home.join("backup")).unwrap();
+    assert!(remove("demo").status.success());
+    assert!(!root.join("demo").exists());
+    assert_eq!(
+        fs::read_to_string(notes.join("private.txt")).unwrap(),
+        "mine"
+    );
+}
+
+#[test]
 fn dev_never_replaces_its_own_source_or_parent() {
     for suffix in ["", "subdir"] {
         let tmp = tempfile::tempdir().unwrap();

@@ -418,76 +418,13 @@ fn remove_plugin(id: &str) -> ExitCode {
         eprintln!("cannot remove built-in plugin '{id}'");
         return ExitCode::Error;
     }
-    let root = match plugins_dir() {
-        Ok(d) => d,
+    let (target_path, canonical_id) = match install::remove(id) {
+        Ok(removed) => removed,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::Error;
         }
     };
-
-    let stripped = id.strip_prefix("ext.").unwrap_or(id);
-    let mut target: Option<(PathBuf, String)> = None;
-    for candidate_name in [stripped, id] {
-        let p = root.join(candidate_name);
-        if fs::symlink_metadata(&p).is_ok() {
-            let canonical_id = parse_external_manifest_in_dir(&p)
-                .map(|m| m.id.0)
-                .unwrap_or_else(|_| {
-                    if id.starts_with("ext.") {
-                        id.to_string()
-                    } else {
-                        format!("ext.{id}")
-                    }
-                });
-            target = Some((p, canonical_id));
-            break;
-        }
-    }
-
-    if target.is_none() {
-        if let Ok(entries) = fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if let Ok(m) = parse_external_manifest_in_dir(&p) {
-                    if m.id.as_str() == id || m.id.as_str().strip_prefix("ext.") == Some(stripped) {
-                        target = Some((p, m.id.0));
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    let Some((target_path, canonical_id)) = target else {
-        eprintln!("plugin '{id}' not found in {}", root.display());
-        return ExitCode::Error;
-    };
-
-    let meta = match fs::symlink_metadata(&target_path) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("failed to inspect {}: {e}", target_path.display());
-            return ExitCode::Error;
-        }
-    };
-    if canonical_id.strip_prefix("ext.").unwrap_or(&canonical_id) != stripped {
-        eprintln!("plugin directory does not match requested ID");
-        return ExitCode::Error;
-    }
-    if let Err(e) = forget_plugin(&canonical_id) {
-        eprintln!("failed to clear plugin credentials: {e}");
-        return ExitCode::Error;
-    }
-    let remove_res = if meta.file_type().is_symlink() || meta.file_type().is_file() {
-        fs::remove_file(&target_path)
-    } else {
-        fs::remove_dir_all(&target_path)
-    };
-    if let Err(e) = remove_res {
-        eprintln!("failed to remove {}: {e}", target_path.display());
-        return ExitCode::Error;
-    }
 
     println!(
         "Removed plugin '{canonical_id}' from {}",
