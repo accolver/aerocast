@@ -488,6 +488,7 @@ impl BrainHost {
                 CoreEffect::SubmitPluginForm {
                     plugin_id,
                     stable_key,
+                    action_id,
                     frame_id,
                     values,
                 } => {
@@ -541,7 +542,12 @@ impl BrainHost {
                         let mut outcome = if let Some(write) = writer {
                             write(&sender, &values.0, &|| cancelled() || backend.is_session_locked())
                         } else {
-                            plugin.submit_form(&stable_key, &values.0, &cancelled)
+                            plugin.submit_action_form(
+                                &stable_key,
+                                action_id.as_ref().map_or("", |id| id.0.as_str()),
+                                &values.0,
+                                &cancelled,
+                            )
                         };
                         drop(values);
                         if matches!(outcome, PluginActionOutcome::ReloadConfig) {
@@ -598,6 +604,7 @@ impl BrainHost {
                             brain.complete_outcome(
                                 plugin_id,
                                 Some(stable_key),
+                                action_id,
                                 outcome,
                                 false,
                                 Some((session_id, frame_id)),
@@ -715,6 +722,10 @@ impl BrainHost {
                         let Some(session_id) = self.state.visible_session() else {
                             continue;
                         };
+                        if action_id.0 != "run" {
+                            self.extension_catalog_action(&plugin_id, &stable_key, &action_id.0);
+                            continue;
+                        }
                         let command_id = stable_key.command_id().unwrap_or("default").to_string();
                         let launch_context = payload
                             .remove("__launch_context__")
@@ -820,10 +831,14 @@ impl BrainHost {
                     let Some(ticket) = (if recorder { self.state.current_ticket() } else { active }) else {
                         continue;
                     };
-                    if plugin_id.as_str() == cast_plugins_builtin::scripts::ID {
-                        if action_id.0 == "run" {
-                            self.open_script(stable_key, payload, ticket);
+                    if plugin_id.as_str() == cast_plugins_builtin::scripts::ID
+                        && matches!(action_id.0.as_str(), "run" | "run-output")
+                    {
+                        let mut payload = payload;
+                        if action_id.0 == "run-output" {
+                            payload.insert("show_output".into(), "true".into());
                         }
+                        self.open_script(stable_key, payload, ticket);
                         continue;
                     }
                     let action_session = ticket.session_id();
@@ -934,6 +949,7 @@ impl BrainHost {
                             brain.complete_outcome(
                                 plugin_id,
                                 Some(stable_key),
+                                Some(action_id),
                                 outcome,
                                 dismissed,
                                 None,
@@ -985,13 +1001,14 @@ impl BrainHost {
         outcome: PluginActionOutcome,
         dismissed: bool,
     ) {
-        self.complete_outcome(plugin_id, stable_key, outcome, dismissed, None, None);
+        self.complete_outcome(plugin_id, stable_key, None, outcome, dismissed, None, None);
     }
 
     fn complete_outcome(
         &mut self,
         plugin_id: PluginId,
         stable_key: Option<cast_protocol::StableCommandKey>,
+        action_id: Option<cast_protocol::ActionId>,
         outcome: PluginActionOutcome,
         dismissed: bool,
         form_target: Option<(cast_protocol::SessionId, cast_protocol::FrameId)>,
@@ -1062,7 +1079,7 @@ impl BrainHost {
                 let key = stable_key
                     .unwrap_or_else(|| cast_protocol::StableCommandKey::new(plugin_id.as_str(), "form"));
                 self.state
-                    .push_form_view(plugin_id, key, title, submit_label, fields);
+                    .push_action_form(plugin_id, key, action_id, title, submit_label, fields);
                 false
             }
             PluginActionOutcome::InsertTemplate { template } => {

@@ -640,6 +640,69 @@ fn edit(state: &mut LauncherState, query: &str) {
 }
 
 #[test]
+fn command_panel_offers_direct_alias_and_shortcut_editors_for_the_selected_command() {
+    for (query, alias) in [("keyword", true), ("shortcut", false)] {
+        let mut state = launcher();
+        state.configure_plugins(
+            [test_manifest("builtin.scripts"), test_manifest("builtin.shortcuts")],
+            &HashMap::new(),
+        ).unwrap();
+        let row = entry("Example");
+        let key = row.stable_key.0.clone();
+        state.set_plugin_entries(&row.plugin_id.clone(), vec![row], WALL).unwrap();
+        state.show(None, NOW, WALL);
+        edit(&mut state, "Example");
+        let (ticket, _) = state.active_root_query().unwrap();
+        let session_id = ticket.session;
+        state.handle_intent(UiIntent::ToggleActionPanel {
+            session_id, frame_id: ticket.frame,
+        }, NOW, WALL);
+        state.handle_intent(UiIntent::ActionPanelQueryChanged {
+            session_id, query: query.into(),
+        }, NOW, WALL);
+        let panel = state.snapshot().action_panel.unwrap();
+        assert_eq!(panel.actions.len(), 1);
+        let run = panel.run_selected(session_id).unwrap();
+        assert!(state.handle_intent(run, NOW, WALL).is_empty());
+        let recorder = state.snapshot().action_panel.unwrap().recorder.unwrap();
+        assert_eq!(recorder.key, key);
+        assert_eq!(recorder.alias, alias);
+    }
+}
+
+#[test]
+fn nested_picker_preserves_parent_and_rejects_cross_provider_and_stale_results() {
+    let mut state = launcher();
+    let owner = PluginId::new("builtin.scripts");
+    state.push_search_view(owner.clone(), "Scripts".into(), true);
+    let parent = state.active_search().unwrap().0;
+    assert!(state.finish_search(parent, Ok(vec![entry("demo")])));
+    state.push_search_view(PluginId::new("builtin.calc"), "Other".into(), false);
+    assert_eq!(state.active_search().unwrap().0, parent);
+    state.push_search_view(owner, "Choose…".into(), true);
+    let child = state.active_search().unwrap().0;
+    assert_ne!(child.frame, parent.frame);
+    state.handle_intent(UiIntent::Escape { session_id: child.session }, NOW, WALL);
+    assert!(!state.finish_search(child, Ok(vec![entry("late")])));
+    assert_eq!(first(&state).title, "demo");
+}
+
+#[test]
+fn form_submission_preserves_originating_action_outside_user_fields() {
+    let mut state = launcher();
+    let session_id = state.visible_session().unwrap();
+    let action = ActionId("named-note".into());
+    let frame_id = state.push_action_form(
+        PluginId::new("builtin.scripts"), entry("demo").stable_key,
+        Some(action.clone()), "Note".into(), "Create".into(), vec![],
+    ).unwrap();
+    let effects = state.handle_intent(UiIntent::FormSubmit { session_id, frame_id }, NOW, WALL);
+    assert!(matches!(effects.as_slice(), [CoreEffect::SubmitPluginForm {
+        action_id: Some(id), values, ..
+    }] if id == &action && values.is_empty()));
+}
+
+#[test]
 fn home_app_verbs_match_phrases_and_rank_pins_then_usage() {
     let mut state = LauncherState::new(
         AeroCastConfig::default_for_profile(OsProfile::Macos),
@@ -674,11 +737,15 @@ fn home_app_verbs_match_phrases_and_rank_pins_then_usage() {
         row
     };
     let obsidian = verb("Obsidian");
+    let mut named = obsidian.clone();
+    named.stable_key = StableCommandKey::new("builtin.apps", "obsidian#named");
+    named.title = "New Named Note".into();
+    named.payload.insert("app_command".into(), "named".into());
     let other = verb("Alpha");
     let used = obsidian.stable_key.clone();
     let pinned = other.stable_key.clone();
     state
-        .set_plugin_entries(&apps, vec![app, obsidian, other], WALL)
+        .set_plugin_entries(&apps, vec![app, obsidian, other, named.clone()], WALL)
         .unwrap();
     state.record_usage(&used, WALL);
     state.show(None, NOW, WALL);
@@ -703,6 +770,9 @@ fn home_app_verbs_match_phrases_and_rank_pins_then_usage() {
     state.set_favorites(vec![used.0.clone()]);
     edit(&mut state, "OBSIDIAN");
     assert_eq!(first(&state).title, "Obsidian");
+    state.set_favorites(vec![named.stable_key.0]);
+    edit(&mut state, "new note");
+    assert_eq!(first(&state).stable_key, used);
 }
 
 #[test]
@@ -897,6 +967,7 @@ fn late_results_and_forged_inline_owners_cannot_replace_rows() {
         plugin_id: pid.clone(),
         item: first(&s),
         copy_value: "old".into(),
+        action_values: BTreeMap::new(),
     };
     let snap = s.snapshot();
     s.set_inline_results(old, [(pid.clone(), Some(result.clone()))]);
@@ -1149,6 +1220,7 @@ fn enter_on_inline_item_reopens_at_home_while_blur_restores_query() {
                     }],
                 },
                 copy_value: "4".into(),
+                action_values: BTreeMap::new(),
             }),
         )],
     );

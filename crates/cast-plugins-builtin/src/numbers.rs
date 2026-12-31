@@ -196,7 +196,7 @@ impl Numbers {
 impl BuiltinPlugin for Numbers {
     fn manifest(&self) -> PluginManifest {
         let command = self.command();
-        builtin_manifest(
+        let mut manifest = builtin_manifest(
             ID,
             TITLE,
             "Choose display rounding and separators",
@@ -211,7 +211,9 @@ impl BuiltinPlugin for Numbers {
                 arguments: vec![],
                 preferences: vec![],
             }],
-        )
+        );
+        manifest.capabilities.clipboard_write = true;
+        manifest
     }
 
     fn root_items(&self) -> Vec<CatalogEntry> {
@@ -254,6 +256,7 @@ impl BuiltinPlugin for Numbers {
                 };
                 row.subtitle = Some(format!("{prefix}{}", choice.settings.display("12345.6789")));
                 row.actions[0].id = ActionId(choice.action());
+                row.actions.push(result_action(&format!("preview:{}", choice.action()), "Copy Formatted Example"));
                 row.title = choice.title;
                 row.actions[0].title = "Apply Setting".into();
                 row
@@ -274,9 +277,18 @@ impl BuiltinPlugin for Numbers {
                 placeholder: placeholder.into(),
             };
         }
+        let preview = action.strip_prefix("preview:");
         if key == &StableCommandKey::new(ID, "configure")
-            && let Some(choice) = self.choices().find(|choice| action == choice.action())
+            && let Some(choice) = self.choices().find(|choice| preview.unwrap_or(action) == choice.action())
         {
+            if preview.is_some() {
+                return PluginActionOutcome::CopyToClipboard {
+                    text: choice.settings.display("12345.6789"),
+                    concealed: false,
+                    hud: Some("Example copied".into()),
+                    hide_overlay: true,
+                };
+            }
             let family = self.profile.family();
             return config_edit::edit_config_for(self.profile, |doc| {
                 save(doc, family, choice.key, &choice.value)
@@ -348,8 +360,10 @@ mod tests {
             category: "Currency".into(),
         };
         let mut result = inline_answer("builtin.calc", result);
+        assert_eq!(result.action_values["copy-formatted"], "-999.995 USD");
         format_answer(&cfg, &mut result);
         assert_eq!(result.item.title, "= -1.000,00 USD");
+        assert_eq!(result.action_values["copy-formatted"], "-1.000,00 USD");
         assert_eq!(result.copy_value, "-999.995");
         assert_eq!(format_value(&cfg, "-0.001"), "0,00");
         assert_eq!(
@@ -420,6 +434,10 @@ mod tests {
         let rows = picker.search("2", 100, &|| false).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].subtitle.as_deref(), Some("12345.68"));
+        assert!(matches!(
+            picker.execute(&rows[0].stable_key, &rows[0].actions[1].id.0, &rows[0].payload, None),
+            PluginActionOutcome::CopyToClipboard { text, .. } if text == "12345.68"
+        ));
         assert!(picker.search("", 100, &|| true).unwrap().is_empty());
         assert!(matches!(
             picker.execute(&rows[0].stable_key, "precision:29", &BTreeMap::new(), None),

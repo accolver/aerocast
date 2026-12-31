@@ -1,6 +1,25 @@
 use super::*;
 
 pub const ID: &str = "builtin.connections";
+/// Slots are scoped to a random, single-view row key. Never encode account
+/// identifiers, destinations or clipboard contents in an action ID.
+pub const PRIVATE_ACTION_SLOTS: [&str; 6] =
+    ["choose", "secondary", "slot2", "slot3", "slot4", "slot5"];
+
+pub fn private_action(slot: &'static str, title: &'static str) -> ActionNode {
+    ActionNode {
+        id: ActionId(slot.into()),
+        title: title.into(),
+        shortcut: match slot {
+            "choose" => Some("Enter".into()),
+            "secondary" => Some("Mod+Enter".into()),
+            _ => None,
+        },
+        destructive: false,
+        section: None,
+    }
+}
+
 pub struct Connections(pub Vec<(&'static str, &'static str)>);
 
 impl BuiltinPlugin for Connections {

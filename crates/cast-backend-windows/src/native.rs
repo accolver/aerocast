@@ -11,9 +11,10 @@ use windows_sys::Win32::System::Com::{
 };
 use windows_sys::Win32::System::RemoteDesktop::*;
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_CommonPrograms, FOLDERID_Downloads, FOLDERID_LocalAppData, FOLDERID_Profile,
-    FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_Programs, FOLDERID_Windows,
-    SHGetKnownFolderPath, ShellExecuteW,
+    FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
+    FOLDERID_LocalAppData, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile,
+    FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_Programs, FOLDERID_RoamingAppData,
+    FOLDERID_Videos, FOLDERID_Windows, SHGetKnownFolderPath, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows_sys::core::GUID;
@@ -82,44 +83,60 @@ fn shortcut_target(path: &OsStr) -> Option<PathBuf> {
     }
 }
 
-fn app_command(app: &InstalledApp, command: AppCommand) -> Option<std::process::Command> {
+fn app_command(
+    app: &InstalledApp,
+    command: AppCommand,
+    note: Option<&cast_platform::NamedNote>,
+) -> Option<std::process::Command> {
+    use super::app_commands::Root;
     use AppCommand::*;
-    if !super::app_commands::matches_shortcut(app, command)
-        || ![&FOLDERID_Programs, &FOLDERID_CommonPrograms]
-            .into_iter()
-            .filter_map(known_folder)
-            .any(|root| {
-                app.path.strip_prefix(root).is_ok_and(|relative| {
-                    relative
-                        .components()
-                        .all(|c| matches!(c, std::path::Component::Normal(_)))
-                        && relative.to_string_lossy().replace('\\', "/").to_lowercase()
-                            == app.app_id
-                })
+    let launcher = super::app_commands::launcher(app, command, note, |op| {
+        known_folder(match op {
+            OpenHome => &FOLDERID_Profile,
+            OpenDownloads => &FOLDERID_Downloads,
+            OpenDesktop => &FOLDERID_Desktop,
+            OpenDocuments => &FOLDERID_Documents,
+            OpenMusic => &FOLDERID_Music,
+            OpenVideos => &FOLDERID_Videos,
+            OpenPictures => &FOLDERID_Pictures,
+            EditorSettings | EditorKeybindings => &FOLDERID_RoamingAppData,
+            _ => return None,
+        })
+    })?;
+    if ![&FOLDERID_Programs, &FOLDERID_CommonPrograms]
+        .into_iter()
+        .filter_map(known_folder)
+        .any(|root| {
+            app.path.strip_prefix(root).is_ok_and(|relative| {
+                relative
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                    && relative.to_string_lossy().replace('\\', "/").to_lowercase() == app.app_id
             })
+        })
         || !app.path.is_file()
     {
         return None;
     }
     let target = shortcut_target(app.path.as_os_str())?;
     let mut dirs = Vec::new();
-    match command {
-        NewNote | ComposeEmail => {
+    match launcher.root {
+        Root::Programs => {
             dirs.extend(
                 [&FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86]
                     .into_iter()
                     .filter_map(known_folder),
             );
             dirs.extend(known_folder(&FOLDERID_LocalAppData).map(|p| p.join("Programs")));
+            if command == BrowseExtensions {
+                dirs.extend(known_folder(&FOLDERID_LocalAppData));
+            }
         }
-        OpenHome | OpenDownloads => dirs.extend(known_folder(&FOLDERID_Windows)),
+        Root::Windows => dirs.extend(known_folder(&FOLDERID_Windows)),
+        Root::Roaming => dirs.extend(known_folder(&FOLDERID_RoamingAppData)),
+        Root::Local => dirs.extend(known_folder(&FOLDERID_LocalAppData)),
     }
-    let folder = match command {
-        OpenHome => known_folder(&FOLDERID_Profile),
-        OpenDownloads => known_folder(&FOLDERID_Downloads),
-        _ => None,
-    };
-    super::app_commands::prepare(&target, command, dirs, folder)
+    super::app_commands::prepare(&target, launcher, dirs)
 }
 
 fn open(target: &OsStr) -> Result<(), PlatformError> {
@@ -203,7 +220,13 @@ impl PlatformBackend for WindowsBackend {
     }
 
     fn supports_app_command(&self, app: &InstalledApp, command: AppCommand) -> bool {
-        app_command(app, command).is_some()
+        use AppCommand::*;
+        let probe = if command == CreateNamedNote {
+            NewNote
+        } else {
+            command
+        };
+        app_command(app, probe, None).is_some()
     }
 
     fn run_app_command(
@@ -211,7 +234,17 @@ impl PlatformBackend for WindowsBackend {
         app: &InstalledApp,
         command: AppCommand,
     ) -> Result<(), PlatformError> {
-        let mut cmd = app_command(app, command)
+        let mut cmd = app_command(app, command, None)
+            .ok_or_else(|| PlatformError::Unsupported("unverified Start Menu command".into()))?;
+        cast_launch::launch(&mut cmd)
+    }
+
+    fn run_named_note(
+        &self,
+        app: &InstalledApp,
+        note: &cast_platform::NamedNote,
+    ) -> Result<(), PlatformError> {
+        let mut cmd = app_command(app, AppCommand::CreateNamedNote, Some(note))
             .ok_or_else(|| PlatformError::Unsupported("unverified Start Menu command".into()))?;
         cast_launch::launch(&mut cmd)
     }

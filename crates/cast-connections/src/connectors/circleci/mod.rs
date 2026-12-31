@@ -277,6 +277,10 @@ impl Connector for CircleCi {
         }
     }
 
+    fn copy_field(&self, record: &Failure) -> Option<(&'static str, String)> {
+        Some(("Copy branch", record.branch.clone()))
+    }
+
     fn act(&self, _: &Failure) -> Action {
         Action::None
     }

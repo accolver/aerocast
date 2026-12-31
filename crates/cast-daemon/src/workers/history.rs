@@ -7,7 +7,7 @@ use cast_platform::{
     ClipboardCapture, ClipboardSensitivity, KeychainBackend, KeychainError,
     clipboard::{Policy, Watch},
 };
-use cast_plugins_builtin::clipboard::{ID, history_row};
+use cast_plugins_builtin::clipboard::{ID, contextual_copy, history_row};
 use cast_protocol::StableCommandKey;
 use cast_storage::{ClipboardItemKind, ClipboardLimits, KeyStateKind, StorageError};
 use std::sync::atomic::AtomicUsize;
@@ -260,6 +260,7 @@ impl Watch for History {
 enum Reply {
     List(Vec<PrivateRow>),
     Copy(Zeroizing<String>),
+    Paste(Zeroizing<String>),
     Next(Zeroizing<String>, Arc<AtomicUsize>),
     Reset,
     Empty,
@@ -329,10 +330,21 @@ fn action(
         }
         match action {
             "paste" | "plain" | "copy" | "preview" | "ocr" => {
-                return Ok(Reply::Copy(
+                let text =
                     s.db.decrypt_clipboard_item(&id)?
-                        .ok_or(StorageError::Crypto)?,
-                ));
+                        .ok_or(StorageError::Crypto)?;
+                return Ok(if matches!(action, "paste" | "plain") {
+                    Reply::Paste(text)
+                } else {
+                    Reply::Copy(text)
+                });
+            }
+            "copy-host" | "copy-filename" | "copy-hex" | "copy-trimmed" if s.recognize_types => {
+                let text =
+                    s.db.decrypt_clipboard_item(&id)?
+                        .ok_or(StorageError::Crypto)?;
+                let value = contextual_copy(action, &text).ok_or(StorageError::Crypto)?;
+                return Ok(Reply::Copy(Zeroizing::new(value)));
             }
             "pin" | "unpin" => {
                 if !s.db.pin(&id, action == "pin", s.limits)? {
@@ -751,7 +763,9 @@ impl BrainHost {
                             + r.item.subtitle.as_ref().map_or(0, String::capacity)
                     })
                     .sum(),
-                Ok(Reply::Copy(text) | Reply::Next(text, _)) => text.capacity(),
+                Ok(Reply::Copy(text) | Reply::Paste(text) | Reply::Next(text, _)) => {
+                    text.capacity()
+                }
                 Ok(Reply::Reset | Reply::Empty) => 0,
                 Err(_) => 0,
             };
@@ -760,7 +774,8 @@ impl BrainHost {
                 .keep(policy.epoch, policy.revision, reply, bytes);
             let update: Update = Box::new(move |brain| {
                 if cancelled()
-                    || (!mutation && !opening
+                    || (!mutation
+                        && !opening
                         && (brain.script_modal() || brain.state.current_ticket() != Some(ticket)))
                 {
                     return;
@@ -840,7 +855,8 @@ impl BrainHost {
                         brain.ocr_history_item(text, ticket);
                         return;
                     }
-                    Ok(Reply::Copy(text)) => brain.write_history(text, op != "copy", ticket),
+                    Ok(Reply::Copy(text)) => brain.write_history(text, false, ticket),
+                    Ok(Reply::Paste(text)) => brain.write_history(text, true, ticket),
                     Err(StorageError::Quota) => brain.state.show_toast(
                         ToastStyle::Warning,
                         "Pinned clipboard quota reached",
@@ -919,6 +935,70 @@ impl BrainHost {
             }));
         });
     }
+}
+
+#[test]
+fn history_transforms_copy_full_items_without_pasting_or_changing_originals() {
+    let policy = Policy {
+        auto_ocr: false,
+        epoch: 0,
+        revision: 0,
+        cap: 1024 * 1024,
+        unknown: true,
+        excluded: vec![],
+    };
+    let limits = ClipboardLimits {
+        items: 16,
+        bytes: policy.cap,
+        ttl: 3600,
+    };
+    let mut session = Session::open(
+        &policy,
+        limits,
+        false,
+        true,
+        false,
+        &Mutex::new(String::new()),
+        &|| false,
+    )
+    .unwrap();
+    let long_path = format!("/{}report.txt", "folder/".repeat(2048));
+    for (original, op, expected) in [
+        (
+            "https://example.org/private?x=1",
+            "copy-host",
+            "example.org",
+        ),
+        (long_path.as_str(), "copy-filename", "report.txt"),
+        ("#a3c8", "copy-hex", "#AA33CC88"),
+        ("  first\nsecond  ", "copy-trimmed", "first\nsecond"),
+    ] {
+        let uid = session.db.capture(original, None, wall(), limits).unwrap();
+        let key = StableCommandKey::new(ID, &format!("{:032x}", u128::from_be_bytes(uid)));
+        let Reply::List(rows) = action(&mut session, &key, "open", None, &|| false).unwrap() else {
+            panic!("missing clipboard list")
+        };
+        let row = rows.iter().find(|r| r.item.stable_key == key).unwrap();
+        assert!(row.item.actions.iter().any(|a| a.id.0 == op));
+        let run = |s: &mut Session, op: &str| action(s, &key, op, None, &|| false);
+        assert!(matches!(run(&mut session, op), Ok(Reply::Copy(text)) if *text == expected));
+        assert!(matches!(run(&mut session, "copy"), Ok(Reply::Copy(text)) if *text == original));
+        assert!(matches!(run(&mut session, "plain"), Ok(Reply::Paste(text)) if *text == original));
+        assert!(matches!(
+            action(&mut session, &key, op, None, &|| true),
+            Err(StorageError::Cancelled)
+        ));
+        session.recognize_types = false;
+        assert!(run(&mut session, op).is_err());
+        session.recognize_types = true;
+    }
+    let misleading = format!("https://example.org/{}\nsecond line", "x".repeat(16384));
+    let uid = session
+        .db
+        .capture(&misleading, None, wall(), limits)
+        .unwrap();
+    let key = StableCommandKey::new(ID, &format!("{:032x}", u128::from_be_bytes(uid)));
+    assert!(action(&mut session, &key, "copy-host", None, &|| false).is_err());
 }
 
 #[test]

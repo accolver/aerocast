@@ -156,7 +156,9 @@ pub(super) fn root() -> CatalogEntry {
         icon: IconSpec::Symbol("scan".into()),
         category: "Screenshots".into(),
         priority: 8,
-        actions: vec![action("gallery", "Browse Screenshots", "Enter")],
+        actions: std::iter::once(action("gallery", "Browse Screenshots", "Enter"))
+            .chain(super::capture_actions("gallery"))
+            .collect(),
         payload: BTreeMap::new(),
     }
 }
@@ -330,6 +332,8 @@ impl Gallery {
                     actions: vec![
                         action("open", "Open File", "Enter"),
                         action("copy-path", "Copy Path", "Mod+Enter"),
+                        action("open-folder", "Open Containing Folder", "Mod+Shift+Enter"),
+                        action("copy-name", "Copy File Name", "Mod+Shift+C"),
                     ],
                     payload: BTreeMap::from([("path".into(), path)]),
                     ..root()
@@ -362,6 +366,20 @@ impl Gallery {
         match action {
             "open" => PluginActionOutcome::OpenTarget {
                 target: path.clone(),
+                hide_overlay: true,
+            },
+            "open-folder" => PluginActionOutcome::OpenTarget {
+                target: Path::new(path).parent().unwrap().display().to_string(),
+                hide_overlay: true,
+            },
+            "copy-name" => PluginActionOutcome::CopyToClipboard {
+                text: Path::new(path)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                concealed: false,
+                hud: Some("Copied file name".into()),
                 hide_overlay: true,
             },
             "copy-path" => PluginActionOutcome::CopyToClipboard {

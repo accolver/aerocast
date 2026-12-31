@@ -15,7 +15,7 @@ const MAX_ENTRIES: usize = 32_768;
 
 pub(super) fn plugin(
     config: &AeroCastConfig,
-    _backend: Arc<dyn PlatformBackend>,
+    backend: Arc<dyn PlatformBackend>,
 ) -> Box<dyn BuiltinPlugin> {
     let prefs = config.plugin_overrides.get(ID).map(|p| &p.preferences);
     let get = |name: &str| prefs?.get(name).map(String::as_str);
@@ -37,14 +37,19 @@ pub(super) fn plugin(
             .and_then(|s| s.parse().ok())
             .unwrap_or(3usize)
             .min(8),
-        editor: get("editor").unwrap_or("code").into(),
-        terminal: get("terminal").map(str::to_owned),
+        launchers: Launchers::new(config),
+        backend,
     })
 }
 
 struct Repositories {
     roots: Vec<PathBuf>,
     depth: usize,
+    launchers: Launchers,
+    backend: Arc<dyn PlatformBackend>,
+}
+
+pub(super) struct Launchers {
     editor: String,
     terminal: Option<String>,
 }
@@ -92,6 +97,12 @@ fn row(path: String) -> CatalogEntry {
             action("terminal", "Open in Terminal", Some("Mod+Enter")),
             action("open", "Open in File Manager", None),
             action("copy_path", "Copy Path", None),
+            action("open-origin", "Open Origin in Browser", None),
+            action("copy-origin", "Copy Origin Web URL", None),
+            action("copy-branch", "Copy Current Branch", None),
+            action("copy-status", "Copy Git Status Command", None),
+            action("copy-log", "Copy Git Log Command", None),
+            action("copy-diff", "Copy Git Diff Summary Command", None),
         ],
         ..command()
     }
@@ -131,6 +142,33 @@ impl Repositories {
             })
             && repository(path)
     }
+}
+
+impl Launchers {
+    pub(super) fn new(config: &AeroCastConfig) -> Self {
+        let prefs = config.plugin_overrides.get(ID).map(|p| &p.preferences);
+        let get = |name: &str| prefs?.get(name).map(String::as_str);
+        Self {
+            editor: get("editor").unwrap_or("code").into(),
+            terminal: get("terminal").map(str::to_owned),
+        }
+    }
+
+    pub(super) fn programs(&self) -> [String; 2] {
+        let terminal = if cfg!(target_os = "macos") {
+            "/usr/bin/open"
+        } else {
+            "x-terminal-emulator"
+        };
+        [
+            self.editor.clone(),
+            self.terminal.as_deref().unwrap_or(terminal).into(),
+        ]
+    }
+
+    pub(super) fn open(&self, action: &str, path: &str) -> PluginActionOutcome {
+        launch(self.launcher(action, path))
+    }
 
     fn launcher(&self, action: &str, path: &str) -> Command {
         if action == "editor" {
@@ -151,7 +189,7 @@ impl Repositories {
 
 impl BuiltinPlugin for Repositories {
     fn manifest(&self) -> PluginManifest {
-        builtin_manifest(
+        let mut manifest = builtin_manifest(
             ID,
             TITLE,
             "Browse local Git working trees",
@@ -166,7 +204,13 @@ impl BuiltinPlugin for Repositories {
                 arguments: vec![],
                 preferences: vec![],
             }],
-        )
+        );
+        manifest.capabilities.clipboard_write = true;
+        manifest
+            .capabilities
+            .exec_binaries
+            .extend(self.launchers.programs());
+        manifest
     }
 
     fn root_items(&self) -> Vec<CatalogEntry> {
@@ -286,7 +330,10 @@ impl BuiltinPlugin for Repositories {
         _: Option<&str>,
         cancelled: &dyn Fn() -> bool,
     ) -> PluginActionOutcome {
-        if cancelled() || key.as_str() != "builtin.repositories:search" {
+        if cancelled()
+            || self.backend.is_session_locked()
+            || key.as_str() != "builtin.repositories:search"
+        {
             return PluginActionOutcome::Error("Repository action unavailable".into());
         }
         if payload.is_empty()
@@ -302,7 +349,7 @@ impl BuiltinPlugin for Repositories {
         else {
             return PluginActionOutcome::Error("Repository no longer available".into());
         };
-        if cancelled() {
+        if cancelled() || self.backend.is_session_locked() {
             return PluginActionOutcome::Error("Cancelled".into());
         }
         match action {
@@ -316,10 +363,123 @@ impl BuiltinPlugin for Repositories {
                 hud: Some("Path copied".into()),
                 hide_overlay: true,
             },
-            "editor" | "terminal" => launch(self.launcher(action, path)),
+            "editor" | "terminal" => self.launchers.open(action, path),
+            "copy-status" | "copy-log" | "copy-diff" => {
+                let args = match action {
+                    "copy-status" => "status --short --branch",
+                    "copy-log" => "log --oneline -10",
+                    _ => "diff --stat",
+                };
+                copied(
+                    format!("git -C '{}' {args}", path.replace('\'', "'\\''")),
+                    "Git command",
+                )
+            }
+            "copy-branch" => match git_file(Path::new(path), "HEAD")
+                .as_deref()
+                .and_then(|s| s.trim_end().strip_prefix("ref: refs/heads/"))
+                .filter(|s| {
+                    !s.is_empty() && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+                }) {
+                Some(branch) => copied(branch.into(), "Branch"),
+                None => PluginActionOutcome::Error("No local branch found in .git/HEAD".into()),
+            },
+            "open-origin" | "copy-origin" => {
+                let Some(target) = git_file(Path::new(path), "config").and_then(|s| origin_url(&s))
+                else {
+                    return PluginActionOutcome::Error(
+                        "No supported HTTPS or SSH origin found".into(),
+                    );
+                };
+                if action == "open-origin" {
+                    PluginActionOutcome::OpenTarget {
+                        target,
+                        hide_overlay: true,
+                    }
+                } else {
+                    copied(target, "Origin URL")
+                }
+            }
             _ => PluginActionOutcome::Error("Unknown repository action".into()),
         }
     }
+}
+
+fn copied(text: String, label: &str) -> PluginActionOutcome {
+    PluginActionOutcome::CopyToClipboard {
+        text,
+        concealed: false,
+        hud: Some(format!("{label} copied")),
+        hide_overlay: true,
+    }
+}
+
+// Never dereference a worktree pointer, follow an include, or run Git against
+// repository-controlled configuration just to inspect the current checkout.
+#[cfg(unix)]
+fn git_file(repo: &Path, name: &str) -> Option<String> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use std::io::Read;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let dir = open(repo.join(".git"), flags | OFlags::DIRECTORY, Mode::empty()).ok()?;
+    let file = std::fs::File::from(openat(dir, name, flags, Mode::empty()).ok()?);
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(65537).read_to_string(&mut text).ok()?;
+    (text.len() <= 65536).then_some(text)
+}
+
+#[cfg(not(unix))]
+fn git_file(_: &Path, _: &str) -> Option<String> {
+    None
+}
+
+fn origin_url(config: &str) -> Option<String> {
+    let mut origin = false;
+    for line in config.lines().map(str::trim) {
+        if line.starts_with('[') {
+            origin = line == "[remote \"origin\"]";
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if !origin || !key.trim().eq_ignore_ascii_case("url") {
+            continue;
+        }
+        let value = value.trim();
+        let remote = if let Some(s) = value.strip_prefix("git@") {
+            let (host, path) = s.split_once(':')?;
+            format!("{host}/{path}")
+        } else {
+            value
+                .strip_prefix("https://")
+                .or_else(|| value.strip_prefix("ssh://git@"))?
+                .to_owned()
+        };
+        let (host, path) = remote.split_once('/')?;
+        let path = path.trim_end_matches('/');
+        let path = path.strip_suffix(".git").unwrap_or(path);
+        if !host.contains('.')
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+            || !path.contains('/')
+            || path.split('/').any(|part| {
+                matches!(part, "" | "." | "..")
+                    || !part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+        {
+            return None;
+        }
+        let url = url::Url::parse(&format!("https://{host}/{path}")).ok()?;
+        return Some(url.to_string());
+    }
+    None
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -379,12 +539,12 @@ fn resolve_program(program: &str, safe_path: &OsStr) -> Result<PathBuf, String> 
     ))
 }
 
-fn launch(cmd: Command) -> PluginActionOutcome {
+pub(super) fn launch(cmd: Command) -> PluginActionOutcome {
     // A terminal may stay alive for hours. Bound outstanding waiters and keep
     // the action worker free after handoff.
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
     let Ok(slot) = SLOTS.try_acquire() else {
-        return PluginActionOutcome::Error("Too many running repository launchers".into());
+        return PluginActionOutcome::Error("Too many running launchers".into());
     };
     let program = cmd.get_program().to_string_lossy().into_owned();
     // Never resolve a launcher relative to a repository's working directory.

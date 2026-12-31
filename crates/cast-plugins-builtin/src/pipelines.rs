@@ -178,8 +178,30 @@ impl<'a> Recipe<'a> {
     }
 }
 
-fn row(id: &str, title: &str, description: &str) -> CatalogEntry {
+fn row(id: &str, title: &str, description: &str, input: &str) -> CatalogEntry {
     let search = id == "search";
+    let action = |id: &str, title: &str, shortcut: Option<&str>| ActionNode {
+        id: ActionId(id.into()),
+        title: title.into(),
+        shortcut: shortcut.map(str::to_owned),
+        destructive: false,
+        section: None,
+    };
+    let mut actions = vec![if search {
+        action("search", "Open Pipelines", Some("Enter"))
+    } else {
+        action("run", "Run and Copy", Some("Enter"))
+    }];
+    if !search {
+        if !input.trim_start().starts_with("screenshot") {
+            actions.push(action(
+                "preview",
+                "Preview Result Without Copying",
+                Some("Mod+Enter"),
+            ));
+        }
+        actions.push(action("copy-recipe", "Copy Pipeline Recipe", None));
+    }
     CatalogEntry {
         plugin_id: PluginId::new(ID),
         stable_key: StableCommandKey::new(ID, id),
@@ -189,18 +211,7 @@ fn row(id: &str, title: &str, description: &str) -> CatalogEntry {
         keywords: vec!["pipeline".into(), "pipe".into()],
         priority: 10,
         icon: IconSpec::Symbol("workflow".into()),
-        actions: vec![ActionNode {
-            id: ActionId(if search { "search" } else { "run" }.into()),
-            title: if search {
-                "Open Pipelines"
-            } else {
-                "Run and Copy"
-            }
-            .into(),
-            shortcut: Some("Enter".into()),
-            destructive: false,
-            section: None,
-        }],
+        actions,
         payload: BTreeMap::new(),
     }
 }
@@ -209,16 +220,18 @@ impl Pipelines {
     fn recipe<'a>(
         &'a self,
         key: &StableCommandKey,
-        action: &str,
         payload: &'a BTreeMap<String, String>,
-    ) -> Result<Recipe<'a>, &'static str> {
-        let input = match (key.plugin_id(), key.command_id(), action) {
-            (Some(ID), Some("interactive"), "run") if payload.len() == 1 => payload.get("recipe"),
-            (Some(ID), Some(name), "run") => self.saved.get(name),
+    ) -> Result<(&'a str, Recipe<'a>), &'static str> {
+        let input = match (key.plugin_id(), key.command_id()) {
+            (Some(ID), Some("interactive")) if payload.len() == 1 => payload.get("recipe"),
+            (Some(ID), Some(name)) => self.saved.get(name),
             _ => None,
         }
         .ok_or("Unknown pipeline")?;
-        Recipe::parse(input, self.screen.is_some(), self.dev_enabled)
+        Ok((
+            input,
+            Recipe::parse(input, self.screen.is_some(), self.dev_enabled)?,
+        ))
     }
 
     fn run_text(
@@ -276,9 +289,7 @@ impl Pipelines {
                 handle.join().ok().flatten()
             });
             check()?;
-            capture
-                .ok_or("No eligible clipboard text available")?
-                .text
+            capture.ok_or("No eligible clipboard text available")?.text
         };
         for op in operations {
             check()?;
@@ -333,7 +344,7 @@ impl BuiltinPlugin for Pipelines {
     }
 
     fn root_items(&self) -> Vec<CatalogEntry> {
-        let mut rows = vec![row("search", "Pipelines", HINT)];
+        let mut rows = vec![row("search", "Pipelines", HINT, "")];
         rows.extend(self.saved.iter().map(|(name, input)| {
             row(
                 name,
@@ -343,6 +354,7 @@ impl BuiltinPlugin for Pipelines {
                 } else {
                     "Run saved pipeline and copy"
                 },
+                input,
             )
         }));
         rows
@@ -362,7 +374,7 @@ impl BuiltinPlugin for Pipelines {
         action: &str,
         payload: &BTreeMap<String, String>,
     ) -> bool {
-        matches!(self.recipe(key, action, payload), Ok(Recipe::Screen))
+        action == "run" && matches!(self.recipe(key, payload), Ok((_, Recipe::Screen)))
     }
 
     fn search(
@@ -375,7 +387,7 @@ impl BuiltinPlugin for Pipelines {
             return Ok(vec![]);
         }
         let interactive = |input: &str| {
-            let mut entry = row("interactive", input, "Run pipeline and copy");
+            let mut entry = row("interactive", input, "Run pipeline and copy", input);
             entry.payload.insert("recipe".into(), input.into());
             entry
         };
@@ -416,8 +428,23 @@ impl BuiltinPlugin for Pipelines {
                 placeholder: placeholder.into(),
             };
         }
-        let result = match self.recipe(key, action, payload) {
-            Ok(Recipe::Screen) => {
+        if !matches!(action, "run" | "copy-recipe" | "preview") {
+            return PluginActionOutcome::Error("Unknown pipeline action".into());
+        }
+        let result = match self.recipe(key, payload) {
+            Ok((input, _)) if action == "copy-recipe" => {
+                if cancelled() || self.backend.is_session_locked() {
+                    return PluginActionOutcome::Error("Pipeline cancelled".into());
+                }
+                return PluginActionOutcome::CopyToClipboard {
+                    text: input.into(),
+                    concealed: false,
+                    hud: Some("Pipeline recipe copied".into()),
+                    hide_overlay: true,
+                };
+            }
+            Ok((_, Recipe::Screen)) if action == "preview" => Err("Screen preview unavailable"),
+            Ok((_, Recipe::Screen)) => {
                 let stopped = || cancelled() || self.backend.is_session_locked();
                 if !stopped()
                     && let Some(screen) = &self.screen
@@ -426,13 +453,24 @@ impl BuiltinPlugin for Pipelines {
                 }
                 Err("Pipeline cancelled")
             }
-            Ok(Recipe::Text {
-                literal,
-                operations,
-            }) => self.run_text(literal, operations, cancelled),
+            Ok((
+                _,
+                Recipe::Text {
+                    literal,
+                    operations,
+                },
+            )) => self.run_text(literal, operations, cancelled),
             Err(error) => Err(error),
         };
         match result {
+            Ok(text) if action == "preview" => {
+                let fence = files::code_fence(&text);
+                PluginActionOutcome::PushDetail {
+                    title: "Pipeline Result".into(),
+                    markdown: format!("{fence}\n{text}\n{fence}"),
+                    metadata: vec![("Bytes".into(), text.len().to_string())],
+                }
+            }
             Ok(text) => PluginActionOutcome::CopyToClipboard {
                 text,
                 concealed: false,
@@ -488,6 +526,11 @@ mod tests {
         *backend.clipboard_capture.lock().unwrap() = Some(capture());
         let forged =
             BTreeMap::from([("recipe".into(), "text other | base64 encode | copy".into())]);
+        assert!(matches!(plugin.execute(key, "copy-recipe", &forged, None),
+            PluginActionOutcome::CopyToClipboard { text, .. } if text == "clipboard | format json | copy"));
+        assert!(matches!(plugin.execute(key, "preview", &forged, None),
+            PluginActionOutcome::PushDetail { markdown, .. } if markdown.contains("\"n\": 1")));
+        *backend.clipboard_capture.lock().unwrap() = Some(capture());
         let PluginActionOutcome::CopyToClipboard { text, .. } =
             plugin.execute(key, "run", &forged, None)
         else {
@@ -677,7 +720,8 @@ mod tests {
             }
             fn discover_apps(
                 &self,
-            ) -> Result<Vec<cast_platform::InstalledApp>, cast_platform::PlatformError> {
+            ) -> Result<Vec<cast_platform::InstalledApp>, cast_platform::PlatformError>
+            {
                 self.inner.discover_apps()
             }
             fn launch_app(
@@ -732,13 +776,10 @@ mod tests {
         let provider = plugin(&config(), backend);
         let row = provider.search(HINT, 1, &|| false).unwrap().remove(0);
         let start = Instant::now();
-        let outcome = provider.execute_cancellable(
-            &row.stable_key,
-            "run",
-            &row.payload,
-            None,
-            &|| start.elapsed() >= Duration::from_millis(30),
-        );
+        let outcome =
+            provider.execute_cancellable(&row.stable_key, "run", &row.payload, None, &|| {
+                start.elapsed() >= Duration::from_millis(30)
+            });
         assert!(matches!(outcome, PluginActionOutcome::Error(_)));
         assert!(saw_cancel.load(Ordering::Acquire));
         assert!(start.elapsed() < Duration::from_millis(500));

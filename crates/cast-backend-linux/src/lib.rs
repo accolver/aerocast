@@ -273,7 +273,13 @@ impl PlatformBackend for LinuxBackend {
 
     #[cfg(target_os = "linux")]
     fn supports_app_command(&self, app: &InstalledApp, command: cast_platform::AppCommand) -> bool {
-        app_commands::prepare(app, command).is_some()
+        use cast_platform::AppCommand::*;
+        let probe = if command == CreateNamedNote {
+            NewNote
+        } else {
+            command
+        };
+        app_commands::prepare(app, probe, None).is_some()
     }
 
     #[cfg(target_os = "linux")]
@@ -282,8 +288,20 @@ impl PlatformBackend for LinuxBackend {
         app: &InstalledApp,
         command: cast_platform::AppCommand,
     ) -> Result<(), PlatformError> {
-        let mut cmd = app_commands::prepare(app, command)
+        let mut cmd = app_commands::prepare(app, command, None)
             .ok_or_else(|| PlatformError::Unsupported("unverified desktop command".into()))?;
+        launch(&mut cmd)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_named_note(
+        &self,
+        app: &InstalledApp,
+        note: &cast_platform::NamedNote,
+    ) -> Result<(), PlatformError> {
+        let mut cmd =
+            app_commands::prepare(app, cast_platform::AppCommand::CreateNamedNote, Some(note))
+                .ok_or_else(|| PlatformError::Unsupported("unverified desktop command".into()))?;
         launch(&mut cmd)
     }
 

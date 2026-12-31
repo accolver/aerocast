@@ -261,7 +261,11 @@ impl BuiltinPlugin for Translate {
             .collect();
         let subtitle = format!("{label} ({} bytes): {preview}", text.len());
         let row = |action: &str, title: String| {
+            let paste_title = title.replace("& copy", "& paste");
             let mut row = entry(action, title, subtitle.clone());
+            let mut paste = result_action(&format!("{action}-paste"), &paste_title);
+            paste.shortcut = Some("Mod+Enter".into());
+            row.actions.extend([paste, result_action("copy-source", "Copy Original Text")]);
             row.payload.insert("text".into(), text.clone());
             row.payload.insert("provider".into(), action.into());
             row
@@ -313,15 +317,34 @@ impl BuiltinPlugin for Translate {
                 placeholder: hint.into(),
             };
         }
-        if payload.get("provider").map(String::as_str) != Some(action)
-            || self.backend.is_session_locked()
-        {
+        let Some(provider @ ("offline" | "send")) = payload.get("provider").map(String::as_str) else {
+            return PluginActionOutcome::Error("Translation unavailable".into());
+        };
+        if self.backend.is_session_locked() {
             return PluginActionOutcome::Error("Translation unavailable".into());
         }
         let text = payload.get("text").map_or("", String::as_str);
         let stale = || cancelled() || self.backend.is_session_locked();
-        match self.translate(action, text, &stale) {
-            Ok(text) if !cancelled() && !self.backend.is_session_locked() => {
+        if action == "copy-source" && !stale() && !text.is_empty() && text.len() <= MAX_INPUT {
+            return PluginActionOutcome::CopyToClipboard {
+                text: text.to_owned(),
+                concealed: true,
+                hud: Some("Original text copied".into()),
+                hide_overlay: true,
+            };
+        }
+        let paste = action.strip_suffix("-paste") == Some(provider);
+        if !paste && action != provider {
+            return PluginActionOutcome::Error("Translation unavailable".into());
+        }
+        match self.translate(provider, text, &stale) {
+            Ok(_) if stale() => PluginActionOutcome::Error("Translation cancelled".into()),
+            Ok(text) if paste => PluginActionOutcome::PasteToOrigin {
+                text,
+                hud: None,
+                hide_overlay: true,
+            },
+            Ok(text) => {
                 PluginActionOutcome::CopyToClipboard {
                     text,
                     concealed: true,
@@ -329,7 +352,6 @@ impl BuiltinPlugin for Translate {
                     hide_overlay: true,
                 }
             }
-            Ok(_) => PluginActionOutcome::Error("Translation cancelled".into()),
             Err(reason) => PluginActionOutcome::Error(reason.into()),
         }
     }
@@ -502,6 +524,14 @@ mod tests {
         assert_eq!(rows[0].payload["provider"], "offline");
         let row = &rows[1];
         assert!(row.title.contains("127.0.0.1"));
+        assert!(matches!(
+            p.execute(&row.stable_key, "send-paste", &rows[0].payload, None),
+            PluginActionOutcome::Error(_)
+        ));
+        assert!(matches!(
+            p.execute(&row.stable_key, "copy-source", &row.payload, None),
+            PluginActionOutcome::CopyToClipboard { text: source, concealed: true, .. } if source == text
+        ));
         assert!(matches!(
             p.execute(&row.stable_key, "send", &rows[0].payload, None),
             PluginActionOutcome::Error(_)

@@ -4,6 +4,7 @@
 
 ### December 30, 2026
 
+- Find more installed-app commands from Home, assign hotkeys and aliases in ⌘K, and use new actions tailored to browser tabs, files, clipboard items, contacts, tasks, and connected records.
 - File search favors folders even when you type only part of their name. Press Enter on a folder to complete its path and browse its contents.
 - Toggle Actions with Ctrl+L in Vim or Ctrl+F in Emacs. Go back like Escape with Ctrl+H or Ctrl+B, respectively.
 - Search Home or open an app’s action menu to create an Obsidian note, compose email, or open Home and Downloads in supported file managers. Modified Enter shortcuts now run only explicitly assigned actions.

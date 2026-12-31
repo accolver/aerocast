@@ -178,6 +178,7 @@ pub(super) fn picker(query: &str, limit: usize, recent: &[String]) -> Vec<Catalo
             row.actions.push(action("rgb", "Copy RGB", "Mod+Enter"));
             row.actions
                 .push(action("hsl", "Copy HSL", "Mod+Shift+Enter"));
+            row.actions.push(result_action("paste", "Paste HEX"));
             row.payload.insert("hex".into(), hex);
             row
         })

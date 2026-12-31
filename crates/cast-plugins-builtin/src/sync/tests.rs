@@ -28,6 +28,34 @@ fn test_sync(
 }
 
 #[test]
+fn preview_uses_local_scope_without_a_repository() {
+    let sync = test_sync(
+        None,
+        Arc::new(cast_platform::MockPlatformBackend::default()),
+        vec!["config".into()],
+        Ok(settings("[general]\ntheme='forest'")),
+        None,
+        None,
+    );
+    let preview = |id| {
+        sync.execute(
+            &StableCommandKey::new(ID, id),
+            "preview-sync",
+            &BTreeMap::new(),
+            None,
+        )
+    };
+    assert!(
+        matches!(preview("sync"), PluginActionOutcome::PushDetail { markdown, .. }
+        if markdown.contains("forest"))
+    );
+    assert!(matches!(
+        preview("export-bundle"),
+        PluginActionOutcome::Error(_)
+    ));
+}
+
+#[test]
 fn snapshot_only_contains_validated_scalars() {
     let local = settings(
         r#"

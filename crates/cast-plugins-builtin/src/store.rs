@@ -577,6 +577,9 @@ impl Store {
     ) -> Result<PluginActionOutcome, String> {
         let stale = "Store selection changed or expired; review again";
         let id = payload.get("id").filter(|id| valid_id(id)).ok_or(stale)?;
+        if action == "copy-id" {
+            return Ok(settings::copy_text(id, "Copied package ID"));
+        }
         let kind = payload
             .get("kind")
             .and_then(|k| PackageKind::from_str(k))
@@ -615,6 +618,33 @@ impl Store {
             return Err(stale.into());
         }
         let change = change(old.as_ref(), new.as_ref());
+        if action == "package-info" {
+            let markdown = match selected.kind {
+                PackageKind::Script => "This script runs with your account privileges. Review the full source before installing.".into(),
+                PackageKind::Extension => {
+                    let manifest = selected.validate_extension()?;
+                    let commands = manifest.commands.iter()
+                        .map(|c| format!("- {}", review_text(&c.title)))
+                        .collect::<Vec<_>>().join("\n");
+                    format!("{}\n\n## Commands\n{commands}\n\n## Requested capabilities\n{}",
+                        review_text(&manifest.description), format_capabilities(&manifest.capabilities))
+                }
+            };
+            return Ok(PluginActionOutcome::PushDetailWithActions {
+                title: selected.title()?,
+                markdown,
+                metadata: vec![
+                    ("Package".into(), id.clone()),
+                    ("Version".into(), selected.version.to_string()),
+                    ("BLAKE3".into(), selected.blake3.clone()),
+                ],
+                actions: vec![
+                    settings::action("review", "Review Source"),
+                    settings::action("copy-id", "Copy Package ID"),
+                ],
+                payload: payload.clone(),
+            });
+        }
         if action == "review" {
             let mut instructions = Vec::new();
             if let Some(verb) = change {
@@ -702,13 +732,21 @@ impl BuiltinPlugin for Store {
     }
 
     fn root_items(&self) -> Vec<CatalogEntry> {
-        vec![row(
+        let mut command = row(
             TITLE.into(),
             "Browse and review Script Commands and Extensions".into(),
             "browse",
             "Browse",
             Payload::new(),
-        )]
+        );
+        command
+            .actions
+            .push(settings::action("guide", "View Store Guide"));
+        command.actions.push(settings::action(
+            "configure",
+            "Configure Catalog in Config File",
+        ));
+        vec![command]
     }
 
     fn search_on_empty(&self) -> bool {
@@ -825,13 +863,18 @@ impl BuiltinPlugin for Store {
                 PackageKind::Script => "Script",
                 PackageKind::Extension => "Extension",
             };
-            rows.push(row(
+            let mut item = row(
                 title,
                 format!("{id} · {kind_label} · {status} · Review source"),
                 "review",
                 "Review Source",
                 selection(old.as_ref(), new),
-            ));
+            );
+            item.actions
+                .push(settings::action("package-info", "View Package Info"));
+            item.actions
+                .push(settings::action("copy-id", "Copy Package ID"));
+            rows.push(item);
         }
         Ok(rows)
     }
@@ -856,6 +899,16 @@ impl BuiltinPlugin for Store {
     ) -> PluginActionOutcome {
         if key.as_str() != "builtin.store:browse" || cancelled() {
             return PluginActionOutcome::Error("Invalid store action".into());
+        }
+        if action == "configure" {
+            return settings::open_config();
+        }
+        if action == "guide" {
+            return PluginActionOutcome::PushDetail {
+                title: TITLE.into(),
+                markdown: "Search for a package or type `installed` to browse local packages offline. Select **Review Source** and inspect the code and permissions. Return to search and type the exact install, update or remove command shown in the review.".into(),
+                metadata: vec![("Catalog setting".into(), "plugins.\"builtin.store\".preferences.catalog".into())],
+            };
         }
         if let Some(placeholder) = self.search_placeholder(key, action) {
             return PluginActionOutcome::PushSearch {

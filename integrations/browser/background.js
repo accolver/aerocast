@@ -31,20 +31,65 @@ async function allowed(source) {
 }
 
 function page(item, source) {
-  if (source === "tabs" && (item.incognito !== false || !Number.isInteger(item.id))) return;
+  if (source === "tabs" && (item.incognito !== false || !Number.isInteger(item.id) || item.id < 0)) return;
   let url;
   try { url = new URL(item.url); } catch { return; }
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return;
   // Browsers often use the full URL as an untitled page's title.
   const title = (item.title || "").replace(/[\p{Cc}\p{Cf}]/gu, " ").trim();
+  const looksLikeUrl = /:\/\/|[?#]\S+=/i.test(title) ||
+    title.toLowerCase().includes(`${url.host.toLowerCase()}/`);
   return {
     host: url.hostname,
-    title: /https?:\/\/|[?#]\S+=/i.test(title) ? "" : Array.from(title).slice(0, 200).join(""),
+    title: looksLikeUrl ? "" : Array.from(title).slice(0, 200).join(""),
     url: item.url,
     href: url.href,
     target: item.id,
+    pinned: item.pinned,
+    muted: item.mutedInfo?.muted,
     source,
   };
+}
+
+const copyOps = ["copy_url", "copy_markdown", "copy_title"];
+
+function copyText(entry, op) {
+  const label = entry.title || entry.host;
+  if (op === "copy_title") return label;
+  if (op === "copy_url") return entry.href;
+  const escaped = label.replace(/[\\[\]`*_<>~&]/g, "\\$&");
+  const href = entry.href.replaceAll("(", "%28").replaceAll(")", "%29");
+  return `[${escaped}](${href})`;
+}
+
+async function copy(entry, op, validate) {
+  const text = copyText(entry, op);
+  if (!api.offscreen) {
+    await validate();
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  await api.offscreen.createDocument({
+    url: "clipboard.html", reasons: ["CLIPBOARD"], justification: "Copy a selected browser result",
+  });
+  try {
+    await validate();
+    if (await api.runtime.sendMessage({ target: "clipboard", text }) !== true) throw new Error();
+  } finally {
+    await api.offscreen.closeDocument();
+  }
+}
+
+function operations(entry, clipboard, bookmarks) {
+  const ops = [entry.source === "tabs" ? "switch" : "open"];
+  if (clipboard) ops.push(...copyOps);
+  if (bookmarks && entry.source !== "bookmarks") ops.push("bookmark");
+  if (entry.source === "tabs") {
+    if (api.tabs.reload) ops.push("reload");
+    if (typeof entry.pinned === "boolean") ops.push(entry.pinned ? "unpin" : "pin");
+    if (typeof entry.muted === "boolean") ops.push(entry.muted ? "unmute" : "mute");
+  }
+  return ops;
 }
 
 async function find(source, query) {
@@ -75,6 +120,10 @@ async function handle(request) {
       return items.slice(0, 100).map(item => page(item, source)).filter(Boolean);
     }));
     const groups = settled.filter(r => r.status === "fulfilled").map(r => r.value);
+    const [clipboard, bookmarks] = await Promise.all([
+      api.permissions.contains({ permissions: ["clipboardWrite"] }),
+      allowed("bookmarks"),
+    ]);
     if (groups.length === 0 || started !== generation) throw new Error();
     // Interleave sources so a large tab list cannot hide every bookmark.
     const now = Date.now();
@@ -87,9 +136,10 @@ async function handle(request) {
         if (!entry || rows.length === limit) continue;
         const id = crypto.randomUUID().replaceAll("-", "");
         entry.expires = expires;
+        entry.ops = operations(entry, clipboard, bookmarks);
         results.set(id, entry);
         const { source, host, title } = entry;
-        rows.push({ id, source, host, title });
+        rows.push({ id, source, host, title, ops: [...entry.ops] });
       }
     }
     pruneResults(now);
@@ -100,16 +150,44 @@ async function handle(request) {
   const { source, id, op } = request;
   pruneResults();
   const entry = results.get(id);
-  if (!entry || entry.source !== source || op !== (source === "tabs" ? "switch" : "open") ||
-      !await allowed(source) || entry.expires <= Date.now() || !results.delete(id)) throw new Error();
-  if (source === "tabs" && op === "switch") {
-    const tab = await api.tabs.get(entry.target);
-    if (started !== generation || tab.incognito !== false || tab.url !== entry.url) throw new Error();
+  if (!entry || entry.source !== source || !entry.ops.includes(op) || !await allowed(source) ||
+      (op === "bookmark" && !await allowed("bookmarks")) ||
+      (copyOps.includes(op) && !await api.permissions.contains({ permissions: ["clipboardWrite"] })) ||
+      !results.delete(id)) throw new Error();
+  const check = () => {
+    if (started !== generation || entry.expires <= Date.now()) throw new Error();
+  };
+  const validate = async () => {
+    let tab;
+    if (source === "tabs") {
+      tab = await api.tabs.get(entry.target);
+      if (tab.id !== entry.target || tab.incognito !== false || tab.url !== entry.url ||
+          (tab.pendingUrl && tab.pendingUrl !== entry.url)) throw new Error();
+    }
+    check();
+    return tab;
+  };
+  if (copyOps.includes(op)) {
+    // Validate after opening the clipboard document, just before the write.
+    await copy(entry, op, validate);
+    return { ok: true };
+  }
+  const tab = await validate();
+  if (op === "bookmark") {
+    await api.bookmarks.create({ title: entry.title || entry.host, url: entry.href });
+  } else if (op === "reload") {
+    await api.tabs.reload(tab.id);
+  } else if (op === "pin" || op === "unpin") {
+    await api.tabs.update(tab.id, { pinned: op === "pin" });
+  } else if (op === "mute" || op === "unmute") {
+    await api.tabs.update(tab.id, { muted: op === "mute" });
+  } else if (op === "switch") {
     await api.tabs.update(tab.id, { active: true });
     await api.windows.update(tab.windowId, { focused: true });
   } else if (source !== "tabs" && op === "open") {
     const win = await api.windows.getLastFocused({ windowTypes: ["normal"] });
-    if (started !== generation || !win || win.incognito !== false) throw new Error();
+    check();
+    if (!win || win.incognito !== false) throw new Error();
     await api.tabs.create({ windowId: win.id, url: entry.href, active: true });
     await api.windows.update(win.id, { focused: true });
   } else throw new Error();

@@ -93,9 +93,7 @@ fn validates_targets_again_at_activation() {
 
 #[test]
 fn launcher_keeps_paths_literal() {
-    let p = Repositories {
-        roots: vec![],
-        depth: 0,
+    let p = Launchers {
         editor: "/opt/My Editor".into(),
         terminal: Some("kitty".into()),
     };
@@ -112,9 +110,7 @@ fn launcher_keeps_paths_literal() {
     assert_eq!(terminal.get_args().len(), 0);
     #[cfg(target_os = "macos")]
     {
-        let mac_default = Repositories {
-            roots: vec![],
-            depth: 0,
+        let mac_default = Launchers {
             editor: "code".into(),
             terminal: None,
         }
@@ -129,6 +125,42 @@ fn launcher_keeps_paths_literal() {
                 std::ffi::OsStr::new(path),
             ]
         );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn repository_metadata_is_local_and_commands_quote_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let git = tmp.path().join("it's mine/.git");
+    fs::create_dir_all(&git).unwrap();
+    fs::write(git.join("HEAD"), "ref: refs/heads/feature/one\n").unwrap();
+    fs::write(
+        git.join("config"),
+        "[remote \"origin\"]\n url = git@example.org:org/repo.git",
+    )
+    .unwrap();
+    let p = provider(tmp.path(), 1);
+    let row = p.search("", 1, &|| false).unwrap().remove(0);
+    let run = |id| p.execute(&row.stable_key, id, &row.payload, None);
+    assert!(
+        matches!(run("copy-branch"), PluginActionOutcome::CopyToClipboard { text, .. } if text == "feature/one")
+    );
+    assert!(
+        matches!(run("open-origin"), PluginActionOutcome::OpenTarget { target, .. } if target == "https://example.org/org/repo")
+    );
+    assert!(
+        matches!(run("copy-status"), PluginActionOutcome::CopyToClipboard { text, .. } if text.ends_with("it'\\''s mine' status --short --branch"))
+    );
+    fs::remove_file(git.join("HEAD")).unwrap();
+    std::os::unix::fs::symlink("config", git.join("HEAD")).unwrap();
+    assert!(git_file(git.parent().unwrap(), "HEAD").is_none());
+    for value in [
+        "https://secret@example.org/a/b",
+        "file:///tmp/a/b",
+        "https://example.org/a/b?token=x",
+    ] {
+        assert!(origin_url(&format!("[remote \"origin\"]\nurl={value}")).is_none());
     }
 }
 

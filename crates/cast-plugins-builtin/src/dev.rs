@@ -222,6 +222,11 @@ impl BuiltinPlugin for Dev {
             pick_color,
             color_picker,
         ];
+        rows[0].actions.extend([
+            action("paste", "Generate and Paste UUID", "Mod+Enter"),
+            result_action("uppercase", "Copy Uppercase UUID"),
+            result_action("compact", "Copy UUID Without Hyphens"),
+        ]);
         rows.extend(TOOLS.iter().map(|&(id, title)| {
             if self.max_bytes == 0 {
                 return entry(
@@ -232,7 +237,7 @@ impl BuiltinPlugin for Dev {
                 );
             }
             let validate = id == "validate-json";
-            entry(
+            let mut row = entry(
                 id,
                 title,
                 if validate {
@@ -249,7 +254,12 @@ impl BuiltinPlugin for Dev {
                     },
                     "Enter",
                 ),
-            )
+            );
+            if !validate {
+                row.actions.push(action("paste", "Transform and Paste", "Mod+Enter"));
+            }
+            row.actions.push(result_action("help", "Show Example"));
+            row
         }));
         rows
     }
@@ -299,6 +309,15 @@ impl BuiltinPlugin for Dev {
             },
         );
         if let Some((hex, _)) = color {
+            for (format, id, title) in [
+                ("hex", "copy-hex", "Copy HEX"),
+                ("rgb", "copy-rgb", "Copy RGB"),
+                ("hsl", "copy-hsl", "Copy HSL"),
+            ] {
+                if let Some((_, value)) = color::convert(&format!("{hex} to {format}")) {
+                    alternate_value(&mut answer, id, title, &value);
+                }
+            }
             answer.item.icon = color::swatch(hex);
         }
         Some(answer)
@@ -396,13 +415,18 @@ impl BuiltinPlugin for Dev {
             };
         }
         let result = match (key.as_str(), action) {
-            ("builtin.dev:uuid", "copy") => uuid(),
-            ("builtin.dev:color-picker" | "builtin.dev:colors", "hex" | "rgb" | "hsl") => payload
+            ("builtin.dev:uuid", "copy" | "paste") => uuid(),
+            ("builtin.dev:uuid", "uppercase") => uuid().map(|s| s.to_ascii_uppercase()),
+            ("builtin.dev:uuid", "compact") => uuid().map(|s| s.replace('-', "")),
+            ("builtin.dev:color-picker" | "builtin.dev:colors", "hex" | "rgb" | "hsl" | "paste") => payload
                 .get("hex")
-                .and_then(|hex| color::convert(&format!("{hex} to {action}")))
+                .and_then(|hex| {
+                    let format = if action == "paste" { "hex" } else { action };
+                    color::convert(&format!("{hex} to {format}"))
+                })
                 .map(|(_, value)| value)
                 .ok_or_else(|| "Invalid color".into()),
-            (_, "run" | "help") => {
+            (_, "run" | "help" | "paste") => {
                 let Some(&(id, op)) = TOOLS
                     .iter()
                     .find(|(id, _)| *key == StableCommandKey::new(ID, id))
@@ -425,6 +449,9 @@ impl BuiltinPlugin for Dev {
                         metadata: vec![],
                     };
                 }
+                if action == "paste" && id == "validate-json" {
+                    return PluginActionOutcome::Error("Validation has no paste result".into());
+                }
                 let result = self.clipboard(op, cancelled);
                 if id == "validate-json" {
                     return match result {
@@ -440,10 +467,15 @@ impl BuiltinPlugin for Dev {
             }
             _ => return PluginActionOutcome::Error("Unknown developer action".into()),
         };
-        if cancelled() || (action == "run" && self.backend.is_session_locked()) {
+        if cancelled() || (matches!(action, "run" | "paste") && self.backend.is_session_locked()) {
             return PluginActionOutcome::Error("Cancelled".into());
         }
         match result {
+            Ok(text) if action == "paste" => PluginActionOutcome::PasteToOrigin {
+                text,
+                hud: None,
+                hide_overlay: true,
+            },
             Ok(text) => PluginActionOutcome::CopyToClipboard {
                 text,
                 concealed: action == "run",

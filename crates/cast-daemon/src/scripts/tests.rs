@@ -22,8 +22,14 @@ mod integration {
             config.scripts.directories = vec![dir.path().display().to_string()];
             let backend: Arc<dyn PlatformBackend> =
                 Arc::new(cast_platform::MockPlatformBackend::default());
-            let (mut state, plugins) =
-                index_catalog(config, &backend, vec![], &HashMap::new(), CatalogLoad::Startup).unwrap();
+            let (mut state, plugins) = index_catalog(
+                config,
+                &backend,
+                vec![],
+                &HashMap::new(),
+                CatalogLoad::Startup,
+            )
+            .unwrap();
             state.show(None, SimInstant(0), SimWallTime(0));
             let mailbox = UiMailbox::new(state.snapshot(), |_| {});
             let (sender, updates) = BrainSender::channel(0);

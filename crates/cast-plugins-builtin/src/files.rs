@@ -7,6 +7,7 @@ const ID: &str = "builtin.files";
 const TITLE: &str = "Search Files";
 const MAX_PREVIEW_BYTES: usize = 64 * 1024;
 const MAX_COPY_ATTEMPTS: u32 = 1000;
+const EMAIL: &str = "/usr/bin/xdg-email";
 #[cfg(unix)]
 const COMPRESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -14,6 +15,7 @@ pub(super) struct FilesPlugin {
     backend: Arc<dyn PlatformBackend>,
     options: Result<cast_platform::FileSearchOptions, String>,
     root_contents: bool,
+    launchers: repositories::Launchers,
 }
 
 impl FilesPlugin {
@@ -34,6 +36,7 @@ impl FilesPlugin {
         Self {
             backend,
             options,
+            launchers: repositories::Launchers::new(config),
             root_contents: macos && pref(config, ID, "root-search-contents") == "true",
         }
     }
@@ -93,8 +96,8 @@ impl FilesPlugin {
                         path: path.clone(),
                         is_dir,
                     },
+                    actions: file_actions(p, is_dir, self.backend.profile()),
                     payload: BTreeMap::from([("path".into(), path)]),
-                    actions: file_actions(),
                     ..command()
                 }
             })
@@ -137,20 +140,165 @@ fn preview_actions() -> Vec<ActionNode> {
     vec![
         action("open", "Open", Some("Enter"), false, None),
         action("copy-path", "Copy Path", Some("Mod+Enter"), false, None),
-        action("reveal", "Reveal in Finder / File Manager", None, false, None),
+        action(
+            "reveal",
+            "Reveal in Finder / File Manager",
+            None,
+            false,
+            None,
+        ),
     ]
 }
 
-fn file_actions() -> Vec<ActionNode> {
+fn preview_app_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "pdf" | "jpg" | "jpeg" | "png" | "tif" | "tiff" | "heic" | "gif" | "webp"
+            )
+        })
+}
+
+fn file_actions(path: &Path, is_dir: bool, profile: OsProfile) -> Vec<ActionNode> {
     let mut actions = preview_actions();
+    let text = !is_dir && is_text_preview_path(path);
+    if is_dir || text {
+        actions.push(action(
+            "editor",
+            "Open in Editor",
+            None,
+            false,
+            Some("Open"),
+        ));
+    }
+    if !is_dir && profile == OsProfile::Macos && preview_app_file(path) {
+        actions.push(action(
+            "open-preview",
+            "Open in Preview",
+            None,
+            false,
+            Some("Open"),
+        ));
+    }
+    actions.push(action(
+        "terminal",
+        if is_dir {
+            "Open in Terminal"
+        } else {
+            "Open Containing Folder in Terminal"
+        },
+        None,
+        false,
+        Some("Open"),
+    ));
+    actions.push(action(
+        "quicklook",
+        if is_dir {
+            "Show Folder Info"
+        } else {
+            "Preview File"
+        },
+        None,
+        false,
+        Some("Preview"),
+    ));
+    actions.push(action(
+        "copy-name",
+        if is_dir {
+            "Copy Folder Name"
+        } else {
+            "Copy File Name"
+        },
+        None,
+        false,
+        Some("Copy"),
+    ));
+    actions.push(action(
+        "copy-parent",
+        "Copy Parent Path",
+        None,
+        false,
+        Some("Copy"),
+    ));
+    if !is_dir && path.extension().is_some() {
+        actions.push(action(
+            "copy-stem",
+            "Copy Name Without Extension",
+            None,
+            false,
+            Some("Copy"),
+        ));
+    }
+    if text {
+        actions.push(action(
+            "copy-text",
+            "Copy File Contents",
+            None,
+            false,
+            Some("Copy"),
+        ));
+    }
     actions.extend([
-        action("quicklook", "Preview File", None, false, Some("Preview")),
-        action("copy-name", "Copy File Name", None, false, Some("Copy")),
-        action("duplicate", "Duplicate", None, false, Some("File")),
+        action("copy-url", "Copy File URL", None, false, Some("Share")),
+        action(
+            "copy-link",
+            "Copy Markdown Link",
+            None,
+            false,
+            Some("Share"),
+        ),
+    ]);
+    if !is_dir {
+        if !matches!(profile, OsProfile::Macos | OsProfile::Windows) && Path::new(EMAIL).is_file() {
+            actions.push(action(
+                "email",
+                "Attach to New Email",
+                None,
+                false,
+                Some("Share"),
+            ));
+        }
+        actions.push(action("duplicate", "Duplicate", None, false, Some("File")));
+    }
+    actions.extend([
         action("compress", "Compress to ZIP", None, false, Some("File")),
         action("trash", "Move to Trash", None, true, Some("Danger")),
     ]);
     actions
+}
+
+fn copy_file_value(path: &Path, action: &str) -> Option<String> {
+    match action {
+        "copy-parent" => Some(path.parent()?.to_str()?.into()),
+        "copy-stem" => Some(path.file_stem()?.to_str()?.into()),
+        "copy-url" | "copy-link" => {
+            let url = url::Url::from_file_path(path).ok()?;
+            if action == "copy-url" {
+                return Some(url.to_string());
+            }
+            let name = path
+                .file_name()?
+                .to_str()?
+                .replace('\\', "\\\\")
+                .replace('[', "\\[")
+                .replace(']', "\\]");
+            Some(format!("[{name}](<{url}>)"))
+        }
+        "copy-text" if is_text_preview_path(path) => {
+            let file = open_nofollow_readonly(path).ok()?;
+            if !file.metadata().ok()?.is_file() {
+                return None;
+            }
+            let mut text = String::new();
+            file.take(MAX_PREVIEW_BYTES as u64 + 1)
+                .read_to_string(&mut text)
+                .ok()?;
+            (text.len() <= MAX_PREVIEW_BYTES && !text.contains('\0')).then_some(text)
+        }
+        _ => None,
+    }
 }
 
 fn is_text_preview_path(path: &Path) -> bool {
@@ -295,7 +443,7 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn code_fence(content: &str) -> String {
+pub(super) fn code_fence(content: &str) -> String {
     let mut max_run = 0usize;
     let mut run = 0usize;
     for ch in content.chars() {
@@ -466,7 +614,11 @@ fn duplicate_file(src: &Path) -> PluginActionOutcome {
     let Some(parent) = src.parent() else {
         return PluginActionOutcome::Error("Cannot determine parent directory".into());
     };
-    let Some(stem) = src.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()) else {
+    let Some(stem) = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+    else {
         return PluginActionOutcome::Error("Invalid file name".into());
     };
     let ext = src.extension().and_then(|e| e.to_str());
@@ -497,7 +649,9 @@ fn duplicate_file(src: &Path) -> PluginActionOutcome {
                 };
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => return PluginActionOutcome::Error(format!("Failed to create duplicate: {e}")),
+            Err(e) => {
+                return PluginActionOutcome::Error(format!("Failed to create duplicate: {e}"));
+            }
         }
     }
     PluginActionOutcome::Error("Too many duplicate copies already exist".into())
@@ -559,7 +713,11 @@ fn compress_with(
     let Some(parent) = src.parent() else {
         return PluginActionOutcome::Error("Cannot determine parent directory".into());
     };
-    let Some(name) = src.file_name().and_then(|n| n.to_str()).filter(|s| !s.is_empty()) else {
+    let Some(name) = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+    else {
         return PluginActionOutcome::Error("Invalid target name".into());
     };
     let (dst, zip_name) = match next_zip_destination(parent, name) {
@@ -732,11 +890,17 @@ impl BuiltinPlugin for FilesPlugin {
         manifest.preferences =
             settings::media::specs_for(ID, self.backend.profile() == OsProfile::Macos);
         let tools: &[&str] = match self.backend.profile() {
-            OsProfile::Macos => &["mdfind", "ditto"],
+            OsProfile::Macos => &["mdfind", "ditto", "/usr/bin/open"],
             OsProfile::Windows => &[],
-            _ => &["fd", "fdfind", "find", "zip"],
+            _ => &["fd", "fdfind", "find", "zip", EMAIL],
         };
         manifest.capabilities.exec_binaries = tools.iter().map(|s| (*s).into()).collect();
+        manifest
+            .capabilities
+            .exec_binaries
+            .extend(self.launchers.programs());
+        manifest.capabilities.exec_binaries.sort();
+        manifest.capabilities.exec_binaries.dedup();
         manifest
     }
 
@@ -810,6 +974,16 @@ impl BuiltinPlugin for FilesPlugin {
         let Some(path) = payload.get("path").filter(|p| valid(p)) else {
             return PluginActionOutcome::Error("Invalid path".into());
         };
+        if matches!(
+            action,
+            "editor" | "terminal" | "email" | "open-preview" | "copy-text"
+        ) && !self
+            .options
+            .as_ref()
+            .is_ok_and(|options| options.allows(Path::new(path), true))
+        {
+            return PluginActionOutcome::Error("Path outside file search settings".into());
+        }
         match action {
             "open" => PluginActionOutcome::OpenTarget {
                 target: path.clone(),
@@ -846,6 +1020,64 @@ impl BuiltinPlugin for FilesPlugin {
                 }
             }
             "quicklook" => quicklook_preview(path),
+            "open-preview" | "email" => {
+                let target = Path::new(path);
+                if !target.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+                    return PluginActionOutcome::Error("Choose a regular file".into());
+                }
+                let mut cmd = match (action, self.backend.profile()) {
+                    ("open-preview", OsProfile::Macos) if preview_app_file(target) => {
+                        let mut cmd = Command::new("/usr/bin/open");
+                        cmd.args(["-a", "Preview", "--"]);
+                        cmd
+                    }
+                    ("email", profile)
+                        if !matches!(profile, OsProfile::Macos | OsProfile::Windows) =>
+                    {
+                        let mut cmd = Command::new(EMAIL);
+                        cmd.arg("--attach");
+                        cmd
+                    }
+                    _ => return PluginActionOutcome::Error("Action unavailable".into()),
+                };
+                cmd.arg(path);
+                repositories::launch(cmd)
+            }
+            "terminal" | "editor" => {
+                let target = Path::new(path);
+                let Ok(meta) = target.symlink_metadata() else {
+                    return PluginActionOutcome::Error("Path unavailable".into());
+                };
+                if !meta.is_dir()
+                    && (!meta.is_file() || (action == "editor" && !is_text_preview_path(target)))
+                {
+                    return PluginActionOutcome::Error("Unsupported file type".into());
+                }
+                let dir = if action == "terminal" && meta.is_file() {
+                    target.parent().and_then(Path::to_str).unwrap_or(path)
+                } else {
+                    path
+                };
+                self.launchers.open(action, dir)
+            }
+            "copy-parent" | "copy-stem" | "copy-url" | "copy-link" | "copy-text" => {
+                let Some(text) = copy_file_value(Path::new(path), action) else {
+                    return PluginActionOutcome::Error(if action == "copy-text" {
+                        "Choose a regular UTF-8 text file up to 64 KiB".into()
+                    } else {
+                        "File information unavailable".into()
+                    });
+                };
+                if cancelled() || self.backend.is_session_locked() {
+                    return PluginActionOutcome::Error("Cancelled".into());
+                }
+                PluginActionOutcome::CopyToClipboard {
+                    text,
+                    concealed: action == "copy-text",
+                    hud: Some("Copied".into()),
+                    hide_overlay: true,
+                }
+            }
             "duplicate" => duplicate_file(Path::new(path)),
             "compress" => compress_to_zip(Path::new(path), cancelled, &|| {
                 self.backend.is_session_locked()

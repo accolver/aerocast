@@ -260,6 +260,14 @@ impl BuiltinPlugin for SnippetsPlugin {
                     keywords.push(kw.clone());
                 }
                 let mut actions = s.actions();
+                actions.push(ActionNode {
+                    id: ActionId("preview".into()),
+                    title: "Preview Template".into(),
+                    shortcut: Some("Mod+Enter".into()),
+                    destructive: false,
+                    section: None,
+                });
+                actions.extend(s.copy_actions());
                 if self.source.is_some() {
                     actions.push(ActionNode {
                         id: ActionId("delete-snippet".into()),
@@ -298,6 +306,36 @@ impl BuiltinPlugin for SnippetsPlugin {
                 .iter()
                 .find(|s| Some(s.id.as_str()) == key.command_id())
         {
+            if action == "preview" {
+                let mut actions = s.actions();
+                actions.extend(s.copy_actions());
+                return PluginActionOutcome::PushDetailWithActions {
+                    title: s.name.clone(),
+                    markdown: format!("    {}", s.text.replace('\n', "\n    ")),
+                    metadata: s
+                        .keyword
+                        .iter()
+                        .map(|k| ("Keyword".into(), k.clone()))
+                        .collect(),
+                    actions,
+                    payload: BTreeMap::new(),
+                };
+            }
+            if action.starts_with("copy-") {
+                let text = match action {
+                    "copy-template" => Some(s.text.clone()),
+                    "copy-keyword" => s.keyword.clone(),
+                    _ => None,
+                };
+                if let Some(text) = text {
+                    return PluginActionOutcome::CopyToClipboard {
+                        text,
+                        concealed: false,
+                        hud: Some("Copied".into()),
+                        hide_overlay: true,
+                    };
+                }
+            }
             if action == "delete-snippet" {
                 return match self.delete(s) {
                     Ok(()) => PluginActionOutcome::ReloadConfig,
@@ -311,6 +349,25 @@ impl BuiltinPlugin for SnippetsPlugin {
             }
         }
         PluginActionOutcome::Error("Unknown snippet or action".into())
+    }
+}
+
+impl Snippet {
+    fn copy_actions(&self) -> Vec<ActionNode> {
+        let mut items = vec![("copy-template", "Copy Template as Written")];
+        if self.keyword.is_some() {
+            items.push(("copy-keyword", "Copy Keyword"));
+        }
+        items
+            .into_iter()
+            .map(|(id, title)| ActionNode {
+                id: ActionId(id.into()),
+                title: title.into(),
+                shortcut: None,
+                destructive: false,
+                section: Some("Copy".into()),
+            })
+            .collect()
     }
 }
 
@@ -725,6 +782,30 @@ mod tests {
         .unwrap();
         assert_eq!(expanded.text, "Hi 👩🏽‍💻 e\u{301}!");
         assert_eq!(expanded.cursor_left, 3);
+    }
+
+    #[test]
+    fn preview_and_copy_never_expand_private_placeholders() {
+        let plugin = SnippetsPlugin::parse_toml(
+            r#"
+            [[snippets]]
+            id = "private"
+            name = "Private"
+            text = "{clipboard} {selection}"
+        "#,
+        )
+        .unwrap();
+        let row = &plugin.root_items()[0];
+        let run = |action| plugin.execute(&row.stable_key, action, &row.payload, None);
+        assert!(
+            matches!(run("preview"), PluginActionOutcome::PushDetailWithActions { markdown, actions, .. }
+            if markdown.contains("{clipboard}") && actions[0].id.0 == "paste")
+        );
+        assert!(
+            matches!(run("copy-template"), PluginActionOutcome::CopyToClipboard { text, .. }
+            if text == "{clipboard} {selection}")
+        );
+        assert!(matches!(run("copy-keyword"), PluginActionOutcome::Error(_)));
     }
 
     #[test]

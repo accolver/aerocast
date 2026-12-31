@@ -6,8 +6,115 @@ use cast_protocol::{ShortcutEdit, ShortcutRecorder};
 
 const EDITOR: &str = "builtin.shortcuts";
 const LAUNCHER: &str = "general.hotkey";
+const ASSIGN: &str = "builtin.shortcuts:assign";
+const ALIAS: &str = "builtin.shortcuts:alias";
+
+/// Match the words people type as well as the provider's label. Don't index
+/// action IDs: for some providers they contain opaque tokens.
+pub(super) fn action_matches(action: &ActionNode, query: &str) -> bool {
+    let title = action.title.to_lowercase();
+    if title.contains(query) {
+        return true;
+    }
+    if action.id.0.starts_with("preset:") {
+        return action
+            .section
+            .as_ref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(query));
+    }
+    let aliases = match action.id.0.as_str() {
+        ASSIGN => "assign record shortcut hotkey keybinding",
+        ALIAS => "edit assign keyword alias",
+        "reveal" => "show reveal finder file manager explorer",
+        "create_note" => "create new blank note",
+        "compose_email" => "write new mail message email",
+        _ if title.contains("url") => "link",
+        _ if title.contains("link") => "url",
+        _ => "",
+    };
+    query
+        .split_whitespace()
+        .all(|word| title.contains(word) || aliases.contains(word))
+}
 
 impl LauncherState {
+    fn editable_catalog_item(&self, target: &ItemId) -> Option<&ListItem> {
+        if !target.0.starts_with("catalog:")
+            || self.active_root_query().is_none()
+            || !self.plugins.is_active(&PluginId::new(EDITOR))
+        {
+            return None;
+        }
+        let item = self.ranked.iter().find(|item| &item.id == target)?;
+        let key = item.stable_key.as_str();
+        if key.starts_with("builtin.settings:setting:")
+            || !self.hotkey_available(key)
+            || item
+                .actions
+                .iter()
+                .any(|a| matches!(a.id.0.as_str(), ASSIGN | ALIAS))
+        {
+            return None;
+        }
+        Some(item)
+    }
+
+    pub(super) fn append_shortcut_actions(&mut self) {
+        let OverlayState::Visible {
+            action_panel: Some(panel),
+            ..
+        } = &self.overlay
+        else {
+            return;
+        };
+        let Some(item) = panel
+            .target_item_id
+            .as_ref()
+            .and_then(|t| self.editable_catalog_item(t))
+        else {
+            return;
+        };
+        let key = item.stable_key.as_str();
+        let hotkey = if self.config.hotkeys.contains_key(key) {
+            "Edit Hotkey"
+        } else {
+            "Assign Hotkey"
+        };
+        let alias = if self.config.aliases.contains_key(key) {
+            "Edit Alias"
+        } else {
+            "Assign Alias"
+        };
+        if let OverlayState::Visible {
+            action_panel: Some(panel),
+            ..
+        } = &mut self.overlay
+        {
+            for (id, title) in [(ASSIGN, hotkey), (ALIAS, alias)] {
+                let action = ActionNode {
+                    id: ActionId(id.into()),
+                    title: title.into(),
+                    shortcut: None,
+                    destructive: false,
+                    section: Some("AeroCast".into()),
+                };
+                panel.all_actions.push(action.clone());
+                panel.filtered_actions.push(action);
+            }
+        }
+    }
+
+    pub(super) fn run_shortcut_action(&mut self, target: &ItemId, id: &ActionId) -> bool {
+        if !matches!(id.0.as_str(), ASSIGN | ALIAS) {
+            return false;
+        }
+        let Some(item) = self.editable_catalog_item(target) else {
+            return false;
+        };
+        self.start_recorder(item.stable_key.0.clone(), item.title.clone(), id.0 == ALIAS);
+        true
+    }
+
     /// Desktop grabs may deliver the chord to the daemon instead of the window.
     /// Keep the recorder modal and show the same conflict as a local keypress.
     pub fn capture_registered_shortcut(&mut self, chord: &str) -> bool {
@@ -121,6 +228,12 @@ impl LauncherState {
                 return None;
             }
             let mut title = action.title.clone();
+            if matches!(id.0.as_str(), ASSIGN | ALIAS)
+                && let Some(target) = panel.target_item_id.clone()
+            {
+                self.run_shortcut_action(&target, &id);
+                return None;
+            }
             let frame = stack.last()?;
             let mut key = if panel.system.is_empty() {
                 frame.context_hotkey_key(&id)

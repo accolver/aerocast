@@ -1305,6 +1305,7 @@ fn entry_to_catalog(entry: &Entry) -> CatalogEntry {
     payload.insert("word".into(), entry.word.clone());
     payload.insert("definition".into(), primary_def.to_owned());
     payload.insert("synonyms".into(), synonyms_joined);
+    payload.insert("antonyms".into(), entry.all_antonyms().join(", "));
     payload.insert("source".into(), entry.source.clone());
     if let Some(phonetic) = &entry.phonetic {
         payload.insert("phonetic".into(), phonetic.clone());
@@ -1334,6 +1335,17 @@ fn entry_to_catalog(entry: &Entry) -> CatalogEntry {
         destructive: false,
         section: (!synonyms.is_empty()).then(|| "Details".into()),
     });
+    actions.extend([
+        result_action("paste-definition", "Paste Definition"),
+        result_action("copy-word", "Copy Word"),
+        result_action("copy-markdown", "Copy Full Entry as Markdown"),
+    ]);
+    if !payload["antonyms"].is_empty() {
+        actions.push(result_action("copy-antonyms", "Copy Antonyms"));
+    }
+    if entry.phonetic.as_ref().is_some_and(|s| !s.is_empty()) {
+        actions.push(result_action("copy-phonetic", "Copy Pronunciation"));
+    }
 
     CatalogEntry {
         plugin_id: PluginId::new(ID),
@@ -1529,7 +1541,7 @@ impl BuiltinPlugin for Dictionary {
             }
         };
 
-        Some(InlineProviderResult {
+        let mut answer = InlineProviderResult {
             plugin_id: PluginId::new(ID),
             item: ListItem {
                 id: ItemId(format!("inline:{ID}")),
@@ -1544,14 +1556,14 @@ impl BuiltinPlugin for Dictionary {
                 actions: vec![
                     ActionNode {
                         id: ActionId("copy".into()),
-                        title: "Copy".into(),
+                        title: format!("Copy {tag}"),
                         shortcut: Some("Enter".into()),
                         destructive: false,
                         section: None,
                     },
                     ActionNode {
                         id: ActionId("paste".into()),
-                        title: "Paste".into(),
+                        title: format!("Paste {tag}"),
                         shortcut: Some("Mod+Enter".into()),
                         destructive: false,
                         section: None,
@@ -1559,7 +1571,15 @@ impl BuiltinPlugin for Dictionary {
                 ],
             },
             copy_value,
-        })
+            action_values: BTreeMap::new(),
+        };
+        alternate_value(&mut answer, "copy-word", "Copy Word", &entry.word);
+        if let Some((_, definition)) = entry.primary_definition() {
+            alternate_value(&mut answer, "copy-definition", "Copy Definition", definition);
+        }
+        alternate_value(&mut answer, "copy-synonyms", "Copy Synonyms", &entry.all_synonyms().join(", "));
+        alternate_value(&mut answer, "copy-antonyms", "Copy Antonyms", &entry.all_antonyms().join(", "));
+        Some(answer)
     }
 
     fn search(
@@ -1638,24 +1658,26 @@ impl BuiltinPlugin for Dictionary {
             };
         }
         match action {
-            "copy-definition" => match payload.get("definition").filter(|s| !s.is_empty()) {
-                Some(def) => PluginActionOutcome::CopyToClipboard {
-                    text: def.clone(),
+            "paste-definition" | "copy-definition" | "copy-synonyms" | "copy-word"
+            | "copy-antonyms" | "copy-phonetic" | "copy-markdown" => {
+                let field = action.split_once('-').unwrap().1;
+                let Some(text) = payload.get(field).filter(|s| !s.is_empty()).cloned() else {
+                    return PluginActionOutcome::Error("Dictionary field unavailable".into());
+                };
+                if action == "paste-definition" {
+                    return PluginActionOutcome::PasteToOrigin {
+                        text,
+                        hud: None,
+                        hide_overlay: true,
+                    };
+                }
+                PluginActionOutcome::CopyToClipboard {
+                    text,
                     concealed: false,
-                    hud: Some("Copied Definition".into()),
+                    hud: Some("Copied to Clipboard".into()),
                     hide_overlay: true,
-                },
-                None => PluginActionOutcome::Error("No definition available".into()),
-            },
-            "copy-synonyms" => match payload.get("synonyms").filter(|s| !s.is_empty()) {
-                Some(syns) => PluginActionOutcome::CopyToClipboard {
-                    text: syns.clone(),
-                    concealed: false,
-                    hud: Some("Copied Synonyms".into()),
-                    hide_overlay: true,
-                },
-                None => PluginActionOutcome::Error("No synonyms available".into()),
-            },
+                }
+            }
             "detail" => {
                 let Some(word) = payload.get("word").filter(|s| !s.is_empty()) else {
                     return PluginActionOutcome::Error("Missing dictionary entry".into());
@@ -1711,11 +1733,15 @@ mod tests {
         assert_eq!(def.item.stable_key.as_str(), "builtin.dictionary:inline");
         assert!(def.item.title.contains("ephemeral"));
         assert!(def.copy_value.contains("short time"));
+        assert_eq!(def.action_values["copy-word"], "ephemeral");
+        assert!(!def.action_values.contains_key("copy-definition"));
 
         let syn = p
             .inline_query("synonyms ephemeral", SimWallTime(0))
             .expect("synonyms should resolve offline");
         assert!(syn.copy_value.contains("fleeting"));
+        assert_eq!(syn.action_values["copy-definition"], def.copy_value);
+        assert_eq!(def.action_values["copy-synonyms"], syn.copy_value);
         assert_eq!(syn.item.accessories[0].text, "Synonyms");
 
         let syn_singular = p
@@ -1829,6 +1855,14 @@ mod tests {
         let rows = p.search("ephemeral", 10, &|| false).unwrap();
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
+        assert!(matches!(
+            p.execute(&row.stable_key, "copy-antonyms", &row.payload, None),
+            PluginActionOutcome::CopyToClipboard { text, .. } if text.contains("permanent")
+        ));
+        assert!(matches!(
+            p.execute(&row.stable_key, "paste-definition", &row.payload, None),
+            PluginActionOutcome::PasteToOrigin { text, .. } if text == row.payload["definition"]
+        ));
         assert!(matches!(
             p.execute(&row.stable_key, "copy-definition", &row.payload, None),
             PluginActionOutcome::CopyToClipboard { text, .. } if text.contains("short time")

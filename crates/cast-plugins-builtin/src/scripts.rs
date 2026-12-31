@@ -46,14 +46,64 @@ fn inspect(path: &Path) -> Option<(ScriptMetadata, String)> {
 pub fn metadata(payload: &Payload) -> Option<ScriptMetadata> {
     serde_json::from_str(payload.get("schema")?).ok()
 }
+
+#[cfg(all(test, unix))]
+#[test]
+fn script_actions_revalidate_before_handoff() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("test");
+    std::fs::write(&file, "#!/bin/sh\n# @raycast.schemaVersion 1\n# @raycast.title Test\n# @raycast.mode compact\nexit 0\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = AeroCastConfig::default_for_profile(cast_platform::OsProfile::Macos);
+    config.scripts.directories = vec![dir.path().display().to_string()];
+    let plugin = ScriptsPlugin { config };
+    let row = plugin.root_items().pop().unwrap();
+    let execute = |id| plugin.execute(&row.stable_key, id, &row.payload, None);
+    assert!(
+        row.actions
+            .iter()
+            .any(|a| a.id.0 == "run-output" && a.destructive == row.actions[0].destructive)
+    );
+    assert!(
+        matches!(execute("reveal"), PluginActionOutcome::OpenTarget { target, .. } if Path::new(&target) == dir.path().canonicalize().unwrap())
+    );
+    std::fs::write(file, "changed").unwrap();
+    for id in ["copy-path", "reveal", "editor"] {
+        assert!(matches!(execute(id), PluginActionOutcome::Error(_)));
+    }
+}
+
 /// Tier-1 Adapter Plugin: `builtin.scripts` (Raycast `@raycast.schemaVersion 1` Script Commands)
 pub struct ScriptsPlugin {
     pub(super) config: AeroCastConfig,
 }
 
+fn script_actions(meta: &ScriptMetadata) -> Vec<ActionNode> {
+    let action = |id: &str, title: &str| ActionNode {
+        id: ActionId(id.into()),
+        title: title.into(),
+        shortcut: (id == "run").then(|| "Enter".into()),
+        destructive: matches!(id, "run" | "run-output") && meta.needs_confirmation,
+        section: None,
+    };
+    let mut actions = vec![action("run", "Run Script")];
+    if meta.mode != ScriptMode::FullOutput
+        && !meta.arguments.iter().any(|a| a.arg_type == "password")
+    {
+        actions.push(action("run-output", "Run and Show Full Output"));
+    }
+    actions.extend([
+        action("editor", "Edit Script"),
+        action("reveal", "Reveal Script in File Manager"),
+        action("copy-path", "Copy Script Path"),
+    ]);
+    actions
+}
+
 impl BuiltinPlugin for ScriptsPlugin {
     fn manifest(&self) -> PluginManifest {
-        builtin_manifest(
+        let mut manifest = builtin_manifest(
             "builtin.scripts",
             "Raycast Script Commands",
             "Indexes and runs @raycast.schemaVersion 1 scripts with zero shell interpolation",
@@ -68,7 +118,13 @@ impl BuiltinPlugin for ScriptsPlugin {
                 arguments: Vec::new(),
                 preferences: Vec::new(),
             }],
-        )
+        );
+        manifest.capabilities.clipboard_write = true;
+        manifest
+            .capabilities
+            .exec_binaries
+            .push(repositories::Launchers::new(&self.config).programs()[0].clone());
+        manifest
     }
 
     fn root_items(&self) -> Vec<CatalogEntry> {
@@ -101,6 +157,7 @@ impl BuiltinPlugin for ScriptsPlugin {
                         meta.needs_confirmation.to_string(),
                     ),
                 ]);
+                let actions = script_actions(&meta);
                 let icon = meta
                     .icon_dark
                     .or(meta.icon)
@@ -123,13 +180,7 @@ impl BuiltinPlugin for ScriptsPlugin {
                         icon,
                         category: "Script Command".into(),
                         priority: 10,
-                        actions: vec![ActionNode {
-                            id: ActionId("run".into()),
-                            title: "Run Script".into(),
-                            shortcut: Some("Enter".into()),
-                            destructive: meta.needs_confirmation,
-                            section: None,
-                        }],
+                        actions,
                         payload,
                     },
                 );
@@ -156,6 +207,35 @@ impl BuiltinPlugin for ScriptsPlugin {
         _: Option<&str>,
         cancelled: &dyn Fn() -> bool,
     ) -> PluginActionOutcome {
+        if matches!(action, "editor" | "reveal" | "copy-path") {
+            let Some((path, parent, _)) = checked_script(&self.config.scripts, key, payload) else {
+                return PluginActionOutcome::Error(
+                    "Script changed or unavailable; reload config".into(),
+                );
+            };
+            let Some(path) = path
+                .to_str()
+                .filter(|p| cast_platform::valid_file_search_path(p))
+            else {
+                return PluginActionOutcome::Error("Invalid script path".into());
+            };
+            if cancelled() {
+                return PluginActionOutcome::Error("Cancelled".into());
+            }
+            return match action {
+                "editor" => repositories::Launchers::new(&self.config).open("editor", path),
+                "reveal" => PluginActionOutcome::OpenTarget {
+                    target: parent.display().to_string(),
+                    hide_overlay: true,
+                },
+                _ => PluginActionOutcome::CopyToClipboard {
+                    text: path.into(),
+                    concealed: false,
+                    hud: Some("Script path copied".into()),
+                    hide_overlay: true,
+                },
+            };
+        }
         if action != "run" || metadata(payload).is_none_or(|m| m.needs_confirmation) {
             return PluginActionOutcome::Error("Use the launcher to confirm".into());
         }
@@ -170,6 +250,31 @@ impl BuiltinPlugin for ScriptsPlugin {
     }
 }
 
+fn checked_script<'a>(
+    config: &ScriptsConfig,
+    key: &StableCommandKey,
+    payload: &'a Payload,
+) -> Option<(&'a Path, &'a Path, ScriptMetadata)> {
+    let path = payload.get("path")?;
+    if !cfg!(unix) || key != &StableCommandKey::new(ID, path) {
+        return None;
+    }
+    let path = Path::new(path);
+    let parent = path.parent()?;
+    if !config.directories.iter().any(|root| {
+        expand_tilde(root)
+            .canonicalize()
+            .is_ok_and(|dir| dir == parent)
+    }) {
+        return None;
+    }
+    let (meta, digest) = inspect(path)?;
+    if payload.get("digest") != Some(&digest) || metadata(payload).as_ref() != Some(&meta) {
+        return None;
+    }
+    Some((path, parent, meta))
+}
+
 /// Called after launcher policy checks. Only the indexed path and schema may run.
 pub fn run(
     config: &ScriptsConfig,
@@ -180,30 +285,9 @@ pub fn run(
     progress: &dyn Fn(bool, &[u8]),
 ) -> PluginActionOutcome {
     use PluginActionOutcome::*;
-    let invalid = || Error("Script changed or unavailable; reload config".into());
-    let Some(path) = payload.get("path") else {
-        return invalid();
+    let Some((path, parent, meta)) = checked_script(config, key, payload) else {
+        return Error("Script changed or unavailable; reload config".into());
     };
-    if !cfg!(unix) || key != &StableCommandKey::new(ID, path) {
-        return invalid();
-    }
-    let path = Path::new(path);
-    let Some(parent) = path.parent() else {
-        return invalid();
-    };
-    if !config.directories.iter().any(|root| {
-        expand_tilde(root)
-            .canonicalize()
-            .is_ok_and(|dir| dir == parent)
-    }) {
-        return invalid();
-    }
-    let Some((meta, digest)) = inspect(path) else {
-        return invalid();
-    };
-    if payload.get("digest") != Some(&digest) || metadata(payload).as_ref() != Some(&meta) {
-        return invalid();
-    }
     let args = match meta.argv(values) {
         Ok(a) => a,
         Err((_, e)) => return Error(e.into()),
@@ -247,7 +331,9 @@ pub fn run(
     let stdout = String::from_utf8_lossy(&out);
     let stderr = String::from_utf8_lossy(&err);
     let code = status.code().unwrap_or(-1);
-    if meta.mode == ScriptMode::FullOutput {
+    if meta.mode == ScriptMode::FullOutput
+        || payload.get("show_output").is_some_and(|v| v == "true")
+    {
         return PushDetail {
             title: format!("{} · Exit {code}", meta.title),
             markdown: if private {

@@ -349,7 +349,14 @@ impl Notes {
         }
     }
 
-    fn snippet_contains(&self, dir: &NotesDir, root: &Path, name: &str, stamp: &FileStamp, needle: &str) -> bool {
+    fn snippet_contains(
+        &self,
+        dir: &NotesDir,
+        root: &Path,
+        name: &str,
+        stamp: &FileStamp,
+        needle: &str,
+    ) -> bool {
         let key = root.join(name);
         if let Some(cached) = self.cache.lock().unwrap().get(&key)
             && cached.stamp == *stamp
@@ -383,6 +390,15 @@ impl Notes {
         matched
     }
 
+    fn open_actions(&self) -> Vec<(&'static str, &'static str)> {
+        let mut actions = vec![("open", "Edit in Default App")];
+        if self.obsidian {
+            actions.push(("obsidian", "Open in Obsidian"));
+        }
+        actions.push(("folder", "Open Notes Folder"));
+        actions
+    }
+
     fn run(
         &self,
         action: &str,
@@ -404,19 +420,27 @@ impl Notes {
         match action {
             "preview" => {
                 let file = dir.open_read(name).ok_or("Note no longer available")?;
-                Ok(PluginActionOutcome::PushDetail {
+                // The detail frame handles "copy" locally, including the truncation marker.
+                let mut actions = self.open_actions();
+                actions.insert(1, ("copy", "Copy Note Preview"));
+                Ok(PluginActionOutcome::PushDetailWithActions {
+                    actions: row(name, name, &actions).actions,
+                    payload: payload.clone(),
                     title: name.clone(),
-                    markdown: read_file_bounded(file, PREVIEW_BYTES)
-                        .ok_or("Cannot read note")?,
+                    markdown: read_file_bounded(file, PREVIEW_BYTES).ok_or("Cannot read note")?,
                     metadata: vec![("Path".into(), target.into())],
                 })
             }
-            "open" => {
+            "open" | "folder" => {
                 if !dir.is_regular_file(name) {
                     return Err("Note no longer available");
                 }
                 Ok(PluginActionOutcome::OpenTarget {
-                    target: target.into(),
+                    target: if action == "folder" {
+                        root.to_str().ok_or(INVALID)?.into()
+                    } else {
+                        target.into()
+                    },
                     hide_overlay: true,
                 })
             }
@@ -583,10 +607,8 @@ impl BuiltinPlugin for Notes {
         }
         files.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
         let needle = query.to_lowercase();
-        let mut actions = vec![("preview", "Preview Note"), ("open", "Edit in Default App")];
-        if self.obsidian {
-            actions.push(("obsidian", "Open in Obsidian"));
-        }
+        let mut actions = vec![("preview", "Preview Note")];
+        actions.extend(self.open_actions());
         let mut rows = Vec::new();
         for (i, (_, stamp, name)) in files.into_iter().enumerate() {
             if self.backend.is_session_locked() {

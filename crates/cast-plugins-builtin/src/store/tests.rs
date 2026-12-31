@@ -65,6 +65,12 @@ mode = "view"
         .preferences
         .insert("catalog".into(), catalog.display().to_string());
     let store = provider(&cfg);
+    let item = store.search("demo", 1, &|| false).unwrap().remove(0);
+    assert!(matches!(
+        store.execute(&item.stable_key, "package-info", &item.payload, None),
+        PluginActionOutcome::PushDetailWithActions { actions, .. } if actions[0].id.0 == "review"
+    ));
+    assert!(store.search("install demo", 1, &|| false).is_err());
     let PluginActionOutcome::PushDetail { markdown, .. } = activate(&*store, "demo") else {
         panic!()
     };

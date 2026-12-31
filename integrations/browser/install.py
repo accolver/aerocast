@@ -79,14 +79,14 @@ if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode
 src = Path(__file__).resolve().parent
 extension = root / args.browser
 ensure_dir(extension)
-for name in ["background.js", "popup.html", "popup.js"]:
+for name in ["background.js", "popup.html", "popup.js", "clipboard.html", "clipboard.js"]:
     atomic_write(extension / name, (src / name).read_bytes())
 manifest = {
     "manifest_version": 3,
     "name": "AeroCast Browser",
-    "version": "1.0",
+    "version": "1.1",
     "permissions": ["nativeMessaging", "alarms"],
-    "optional_permissions": ["tabs", "bookmarks", "history"],
+    "optional_permissions": ["tabs", "bookmarks", "history", "clipboardWrite"],
     "incognito": "not_allowed",
     "action": {"default_popup": "popup.html"},
     "background": {"service_worker": "background.js"},
@@ -95,6 +95,8 @@ addon_id = "browser@aerocast.local"
 if firefox:
     manifest["background"] = {"scripts": ["background.js"]}
     manifest["browser_specific_settings"] = {"gecko": {"id": addon_id}}
+else:
+    manifest["permissions"].append("offscreen")
 atomic_write(extension / "manifest.json", json.dumps(manifest, indent=2).encode("utf-8"))
 print("Extension:", extension)
 if not firefox and not args.extension_id:

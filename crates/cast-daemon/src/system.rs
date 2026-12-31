@@ -130,6 +130,7 @@ impl BrainHost {
         self.plugins = staged.plugins;
         self.workers.extensions.set_discovered(staged.discovered);
         self.watch_extensions(staged.extension_files);
+        self.watch_apps();
         self.workers.extensions.update_policy(self.state.config());
         self.workers.expander.reload(
             self.state.config(),

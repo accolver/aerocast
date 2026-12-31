@@ -179,6 +179,10 @@ impl Connector for Linear {
         }
     }
 
+    fn copy_field(&self, issue: &Issue) -> Option<(&'static str, String)> {
+        Some(("Copy issue ID", issue.identifier.clone()))
+    }
+
     fn act(&self, _: &Issue) -> Action {
         Action::None
     }

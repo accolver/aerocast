@@ -65,6 +65,7 @@ impl Menu {
 struct Widgets {
     calendar: Calendar,
     order: Vec<Kind>,
+    media_controls: Vec<(&'static str, &'static str, SystemAction)>,
     tasks: Option<Box<dyn BuiltinPlugin>>,
     snapshot: Mutex<Snapshot>,
 }
@@ -134,6 +135,17 @@ fn configured_widgets(config: &AeroCastConfig, backend: Arc<dyn PlatformBackend>
     Widgets {
         calendar,
         order,
+        media_controls: [
+            ("media-next", "Next Track", SystemAction::MediaNext),
+            (
+                "media-previous",
+                "Previous Track",
+                SystemAction::MediaPrevious,
+            ),
+        ]
+        .into_iter()
+        .filter(|(id, _, _)| enabled("builtin.system", id))
+        .collect(),
         tasks,
         snapshot: Mutex::default(),
     }
@@ -343,7 +355,10 @@ fn track_row(title: String, artist: &str) -> CatalogEntry {
             format!("{label} · {artist}")
         }),
         category: label.into(),
-        actions: vec![action("toggle", "Play / Pause")],
+        actions: vec![
+            action("toggle", "Play / Pause"),
+            secondary_action("copy-track", "Copy Track Info", None),
+        ],
         icon: IconSpec::Symbol("♫".into()),
         ..preview()
     }
@@ -587,7 +602,12 @@ impl BuiltinPlugin for Widgets {
                             .to_lowercase()
                             .contains(&query.trim().to_lowercase())
                         {
-                            rows.push(track_row(title, &artist));
+                            let mut row = track_row(title, &artist);
+                            row.actions
+                                .extend(self.media_controls.iter().map(|(id, label, _)| {
+                                    secondary_action(id, *label, Some("Playback"))
+                                }));
+                            rows.push(row);
                         }
                     } else {
                         errors.push(
@@ -634,14 +654,38 @@ impl BuiltinPlugin for Widgets {
         }
         match action {
             "preview" => return self.load(cancelled),
-            "toggle"
+            "toggle" | "media-next" | "media-previous" | "copy-track"
                 if self.order.contains(&Kind::Playing)
                     && self.snapshot.lock().unwrap().track.is_some() =>
             {
+                if action == "copy-track" {
+                    let Some((title, artist)) = self.snapshot.lock().unwrap().track.clone() else {
+                        return PluginActionOutcome::Error("No track available".into());
+                    };
+                    return PluginActionOutcome::CopyToClipboard {
+                        text: if artist.is_empty() {
+                            title
+                        } else {
+                            format!("{title} — {artist}")
+                        },
+                        concealed: true,
+                        hud: Some("Copied track info".into()),
+                        hide_overlay: true,
+                    };
+                }
+                let operation = if action == "toggle" {
+                    &SystemAction::MediaPlayPause
+                } else if let Some((_, _, operation)) =
+                    self.media_controls.iter().find(|(id, _, _)| *id == action)
+                {
+                    operation
+                } else {
+                    return PluginActionOutcome::Error("Media control unavailable".into());
+                };
                 let Some(system) = self.calendar.backend.system() else {
                     return PluginActionOutcome::Error("No media controls".into());
                 };
-                return match system.perform(&SystemAction::MediaPlayPause, cancelled) {
+                return match system.perform(operation, cancelled) {
                     Ok(()) => PluginActionOutcome::Done {
                         hide_overlay: false,
                         hud: None,
@@ -954,6 +998,7 @@ mod tests {
         let widgets = Widgets {
             calendar: configured(&cfg, backend),
             order: vec![Kind::Playing, Kind::Today],
+            media_controls: vec![("media-next", "Next Track", SystemAction::MediaNext)],
             tasks: Some(Box::new(Tasks)),
             snapshot: Mutex::new(Snapshot {
                 track: Some(("Track".into(), "Artist".into())),
@@ -964,6 +1009,11 @@ mod tests {
         let rows = widgets.search("", 10, &|| false).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].title, "Track");
+        assert!(rows[0].actions.iter().any(|a| a.id.0 == "media-next"));
+        assert!(
+            matches!(widgets.execute(&rows[0].stable_key, "copy-track", &rows[0].payload, None),
+            PluginActionOutcome::CopyToClipboard { text, concealed: true, .. } if text == "Track — Artist")
+        );
         let task = &rows[1];
         assert_eq!(task.title, "Email Sam");
         assert_eq!(task.stable_key.as_str(), "builtin.widgets:preview");

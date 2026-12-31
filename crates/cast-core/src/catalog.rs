@@ -316,8 +316,8 @@ impl LauncherState {
             !frame.is_extension
                 && frame.owner_plugin == entry.plugin_id
                 && &action_id == primary
-                && matches!(&frame.kind, FrameKind::Form { stable_key: Some(key), .. }
-                    if key == &entry.stable_key)
+                && matches!(&frame.kind, FrameKind::Form { stable_key: Some(key), action_id: origin, .. }
+                    if key == &entry.stable_key && origin.as_ref().is_none_or(|op| op == &action_id))
         };
         const FINISH_FORM: &str = "Finish or cancel the current form first";
         if let OverlayState::Visible {
@@ -412,6 +412,34 @@ impl LauncherState {
         }))
     }
 
+    /// Apply the same exclusions when comparing a background scan and
+    /// installing the resulting catalog.
+    pub fn filter_app_entries(search: &cast_config::SearchConfig, new_entries: &mut Vec<CatalogEntry>) {
+        // A disabled standalone command must not remain reachable from
+        // its parent's action panel (or through a secondary hotkey).
+        let mut hidden = HashMap::<String, HashSet<String>>::new();
+        new_entries.retain(|entry| {
+            let Some(app) = entry.payload.get("app_id") else { return true };
+            if search.excluded_apps.contains(app)
+                || search.disabled_commands.contains(StableCommandKey::new("builtin.apps", app).as_str())
+            {
+                return false;
+            }
+            if let Some(verb) = entry.payload.get("app_command")
+                && search.disabled_commands.contains(entry.stable_key.as_str())
+            {
+                hidden.entry(app.clone()).or_default().insert(verb.clone());
+                return false;
+            }
+            true
+        });
+        for entry in new_entries {
+            if let Some(actions) = entry.payload.get("app_id").and_then(|id| hidden.get(id)) {
+                entry.actions.retain(|a| !actions.contains(&a.id.0));
+            }
+        }
+    }
+
     /// Replaces all cached catalog entries belonging to `plugin_id` (`I11` enforced).
     pub fn set_plugin_entries(
         &mut self,
@@ -423,29 +451,18 @@ impl LauncherState {
             return Err(format!("inactive provider {}", plugin_id.as_str()));
         }
         if plugin_id.as_str() == "builtin.apps" {
-            // A disabled standalone command must not remain reachable from
-            // its parent's action panel (or through a secondary hotkey).
-            let search = &self.config.search;
-            let mut hidden = HashMap::<String, HashSet<String>>::new();
-            new_entries.retain(|entry| {
-                let Some(app) = entry.payload.get("app_id") else { return true };
-                if search.excluded_apps.contains(app)
-                    || search.disabled_commands.contains(StableCommandKey::new("builtin.apps", app).as_str())
-                {
-                    return false;
-                }
-                if let Some(verb) = entry.payload.get("app_command")
-                    && search.disabled_commands.contains(entry.stable_key.as_str())
-                {
-                    hidden.entry(app.clone()).or_default().insert(verb.clone());
-                    return false;
-                }
-                true
-            });
+            Self::filter_app_entries(&self.config.search, &mut new_entries);
+        }
+        if plugin_id.as_str() == "builtin.system" && !self.config.search.disabled_commands.is_empty() {
+            // Related controls reuse their target command's ID. Disabling a
+            // command also removes that route from other controls' menus.
             for entry in &mut new_entries {
-                if let Some(actions) = entry.payload.get("app_id").and_then(|id| hidden.get(id)) {
-                    entry.actions.retain(|a| !actions.contains(&a.id.0));
-                }
+                entry.actions.retain(|a| {
+                    matches!(a.id.0.as_str(), "open" | "run")
+                        || !self.config.search.disabled_commands.contains(
+                            StableCommandKey::new("builtin.system", &a.id.0).as_str()
+                        )
+                });
             }
         }
         let mut keys = HashSet::new();
@@ -861,6 +878,7 @@ impl LauncherState {
                 alias_match,
                 literal,
                 exact_app,
+                verb.is_some() && title_lower == search_text,
                 prefix_match,
                 fuzzy_pts,
                 pinned_verb,

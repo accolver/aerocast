@@ -1,6 +1,6 @@
 //! Native application actions. See `../APP_INTEGRATIONS.md` for the connector contract.
 
-use cast_platform::{AppCommand, InstalledApp, PlatformBackend};
+use cast_platform::{AppCommand, InstalledApp, NamedNote, PlatformBackend};
 use cast_plugin_api::{CatalogEntry, PluginActionOutcome};
 use cast_protocol::{ActionId, ActionNode, StableCommandKey};
 use std::collections::{BTreeMap, HashSet};
@@ -16,36 +16,8 @@ struct Command {
     operation: AppCommand,
 }
 
-const COMMANDS: &[Command] = &[
-    Command {
-        id: "create_note",
-        alternate: true,
-        title: "Create Note",
-        keywords: &["new note", "blank note"],
-        operation: AppCommand::NewNote,
-    },
-    Command {
-        id: "compose_email",
-        alternate: true,
-        title: "Compose Email",
-        keywords: &["new message", "new email", "write mail"],
-        operation: AppCommand::ComposeEmail,
-    },
-    Command {
-        id: "open_downloads",
-        alternate: true,
-        title: "Open Downloads",
-        keywords: &["downloads folder"],
-        operation: AppCommand::OpenDownloads,
-    },
-    Command {
-        id: "open_home",
-        alternate: false,
-        title: "Open Home Folder",
-        keywords: &["home directory", "user folder"],
-        operation: AppCommand::OpenHome,
-    },
-];
+mod catalog;
+use catalog::COMMANDS;
 
 pub(super) fn key(parent: &StableCommandKey, action: &str) -> StableCommandKey {
     StableCommandKey(format!("{}#{action}", parent.as_str()))
@@ -112,6 +84,45 @@ pub(super) fn execute(
     app_id: &str,
     action_id: &str,
 ) -> PluginActionOutcome {
+    dispatch(backend, app_id, action_id, None, &|| false)
+}
+
+pub(super) fn submit(
+    backend: &dyn PlatformBackend,
+    stable_key: &StableCommandKey,
+    action_id: &str,
+    values: &BTreeMap<String, String>,
+    cancelled: &dyn Fn() -> bool,
+) -> PluginActionOutcome {
+    let Some(app_id) = stable_key
+        .as_str()
+        .strip_prefix("builtin.apps:")
+        .and_then(|id| id.strip_suffix("#create_named_note"))
+        .filter(|id| !id.is_empty() && action_id == "create_named_note")
+    else {
+        return PluginActionOutcome::Error("Invalid note command".into());
+    };
+    let Some(note) = values
+        .get("vault")
+        .zip(values.get("title"))
+        .filter(|_| values.len() == 2)
+        .and_then(|(vault, title)| NamedNote::new(vault, title))
+    else {
+        return PluginActionOutcome::Error(
+            "Enter a vault name and note title without paths or invalid filename characters."
+                .into(),
+        );
+    };
+    dispatch(backend, app_id, action_id, Some(&note), cancelled)
+}
+
+fn dispatch(
+    backend: &dyn PlatformBackend,
+    app_id: &str,
+    action_id: &str,
+    note: Option<&NamedNote>,
+    cancelled: &dyn Fn() -> bool,
+) -> PluginActionOutcome {
     let Some(command) = COMMANDS.iter().find(|c| c.id == action_id) else {
         return PluginActionOutcome::Error("Unknown application command".into());
     };
@@ -130,7 +141,35 @@ pub(super) fn execute(
     {
         return PluginActionOutcome::Error("Application command is unavailable".into());
     }
-    match backend.run_app_command(app, command.operation) {
+    if cancelled() {
+        return PluginActionOutcome::Error("Cancelled".into());
+    }
+    let result = match (command.operation, note) {
+        (AppCommand::CreateNamedNote, None) => {
+            return PluginActionOutcome::PushForm {
+                title: command.title.into(),
+                submit_label: "Create Note".into(),
+                fields: [
+                    ("vault", "Vault", "Vault name"),
+                    ("title", "Title", "Note title"),
+                ]
+                .into_iter()
+                .map(|(id, label, placeholder)| cast_protocol::FormField {
+                    id: id.into(),
+                    label: label.into(),
+                    placeholder: placeholder.into(),
+                    kind: cast_protocol::FormFieldKind::Text,
+                    value: String::new(),
+                    required: true,
+                })
+                .collect(),
+            };
+        }
+        (AppCommand::CreateNamedNote, Some(note)) => backend.run_named_note(app, note),
+        (_, Some(_)) => return PluginActionOutcome::Error("Invalid note command".into()),
+        (operation, None) => backend.run_app_command(app, operation),
+    };
+    match result {
         Ok(()) => PluginActionOutcome::Done {
             hide_overlay: true,
             hud: None,

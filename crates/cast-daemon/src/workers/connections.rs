@@ -3,8 +3,8 @@
 use super::*;
 use cast_connections::{Error, Intent, Row, Session};
 use cast_core::{PrivateRow, QueryTicket};
-use cast_plugins_builtin::connections::ID;
-use cast_protocol::{ActionId, ActionNode, IconSpec, ItemId, ListItem, StableCommandKey};
+use cast_plugins_builtin::connections::{ID, PRIVATE_ACTION_SLOTS as ACTION_SLOTS, private_action};
+use cast_protocol::{IconSpec, ItemId, ListItem, StableCommandKey};
 
 const PENDING_ERROR_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
@@ -13,9 +13,7 @@ pub(super) struct Lane {
     session: Arc<Mutex<Option<Session>>>,
     queue: Option<SyncSender<Job>>,
     generation: Arc<AtomicU64>,
-    intents: HashMap<String, Intent>,
-    /// ⌘↵ intents keyed like `intents`; consumed together with them.
-    secondary: HashMap<String, Intent>,
+    intents: HashMap<String, Vec<Intent>>,
     active: Option<QueryTicket>,
     pending_error: Option<(u64, Instant, Error)>,
     /// Opaque row keys from the last display, reused only when a quick
@@ -157,7 +155,6 @@ impl Lane {
     pub(super) fn purge(&mut self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.intents.clear();
-        self.secondary.clear();
         self.prev_keys.clear();
         self.reuse_keys = false;
         self.active = None;
@@ -165,9 +162,19 @@ impl Lane {
         // A busy worker drops its local session when it observes cancellation.
         self.session.lock().unwrap().take();
     }
+    /// Validate before retiring the entire row, so a forged slot or busy
+    /// picker cannot consume valid siblings.
+    fn take_action(&mut self, key: &str, action: &str) -> Option<(Intent, Vec<Intent>)> {
+        let slot = ACTION_SLOTS.iter().position(|&id| id == action)?;
+        let intent = self.intents.get(key)?.get(slot)?;
+        if self.active.is_some() && !intent.is_cancel() {
+            return None;
+        }
+        Some((intent.clone(), self.intents.remove(key)?))
+    }
+
     fn display(&mut self, rows: Vec<Row>) -> Vec<PrivateRow> {
         self.intents.clear();
-        self.secondary.clear();
         let prev = std::mem::take(&mut self.prev_keys);
         let reuse = std::mem::take(&mut self.reuse_keys) && prev.len() == rows.len();
         let mut out = Vec::with_capacity(rows.len());
@@ -182,24 +189,16 @@ impl Lane {
                 format!("row-{:032x}", u128::from_le_bytes(bytes))
             };
             self.prev_keys.push(key.clone());
-            self.intents.insert(key.clone(), r.intent);
-            let mut actions = vec![ActionNode {
-                id: ActionId("choose".into()),
-                title: r.action.into(),
-                shortcut: Some("Enter".into()),
-                destructive: false,
-                section: None,
-            }];
-            if let Some((title, intent)) = r.secondary {
-                self.secondary.insert(key.clone(), intent);
-                actions.push(ActionNode {
-                    id: ActionId("secondary".into()),
-                    title: title.into(),
-                    shortcut: Some("Mod+Enter".into()),
-                    destructive: false,
-                    section: None,
-                });
+            let mut intents = Vec::new();
+            let mut actions = Vec::new();
+            for (slot, (title, intent)) in ACTION_SLOTS
+                .into_iter()
+                .zip(std::iter::once((r.action, r.intent)).chain(r.alternatives))
+            {
+                intents.push(intent);
+                actions.push(private_action(slot, title));
             }
+            self.intents.insert(key.clone(), intents);
             // Include the section (account) so local filtering can match it.
             let preview = match &r.group {
                 Some(g) => format!("{}\n\n{}\n\n{g}", r.title, r.detail),
@@ -363,12 +362,40 @@ fn private_launcher_activation_filters_locally_and_rejects_late_completion() {
 }
 
 #[test]
+fn private_action_slots_are_bounded_opaque_and_expire_on_redisplay() {
+    let mut lane = Lane::default();
+    let mut row = Row::new(
+        "Private title",
+        "Private account",
+        "View details",
+        Intent::manage(),
+    );
+    row.alternatives = vec![("Copy subject", Intent::feature("private".into())); 25];
+    let first = lane.display(vec![row]);
+    let item = &first[0].item;
+    assert_eq!(item.actions.len(), ACTION_SLOTS.len());
+    assert_eq!(lane.intents[&item.id.0].len(), ACTION_SLOTS.len());
+    assert!(
+        item.actions
+            .iter()
+            .map(|a| a.id.0.as_str())
+            .eq(ACTION_SLOTS)
+    );
+    assert!(!item.id.0.contains("private"));
+    assert!(lane.take_action(&item.id.0, "slot6").is_none());
+    assert!(lane.take_action(&item.id.0, "slot5").is_some());
+    assert!(lane.take_action(&item.id.0, "choose").is_none());
+    lane.display(vec![Row::new("Other", "", "Open", Intent::manage())]);
+    assert!(!lane.intents.contains_key(&item.id.0));
+}
+
+#[test]
 fn checklist_rows_map_secondary_save_and_reuse_keys_only_for_quick_edits() {
     let rows = || {
         vec![
             Row {
                 checked: Some(false),
-                secondary: Some(("Save", Intent::manage())),
+                alternatives: vec![("Save", Intent::manage())],
                 ..Row::new("Family", "", "Select", Intent::manage())
             },
             Row::new("Cancel setup", "", "Cancel", Intent::cancel()),
@@ -389,7 +416,7 @@ fn checklist_rows_map_secondary_save_and_reuse_keys_only_for_quick_edits() {
         Some("Mod+Enter")
     );
     assert_eq!(first[1].item.actions.len(), 1);
-    assert_eq!(lane.secondary.len(), 1);
+    assert_eq!(lane.intents[&first[0].item.id.0].len(), 2);
     let ids = |rows: &[PrivateRow]| rows.iter().map(|r| r.item.id.0.clone()).collect::<Vec<_>>();
     // A quick edit re-renders the same picker with the same opaque keys.
     lane.reuse_keys = true;
@@ -403,7 +430,7 @@ fn checklist_rows_map_secondary_save_and_reuse_keys_only_for_quick_edits() {
     let fourth = lane.display(vec![Row::new("Working…", "", "Cancel", Intent::cancel())]);
     assert!(!ids(&third).contains(&fourth[0].item.id.0));
     lane.purge();
-    assert!(lane.secondary.is_empty() && lane.prev_keys.is_empty());
+    assert!(lane.intents.is_empty() && lane.prev_keys.is_empty());
 }
 
 #[test]
@@ -439,8 +466,8 @@ fn in_flight_job_ignores_edits_but_allows_cancel() {
     let before = brain.workers.connections.generation.load(Ordering::Acquire);
     // Pretend an edit row and its ⌘↵ Save are on screen.
     let lane = &mut brain.workers.connections;
-    lane.intents.insert("row-edit".into(), Intent::manage());
-    lane.secondary.insert("row-edit".into(), Intent::manage());
+    lane.intents
+        .insert("row-edit".into(), vec![Intent::manage(), Intent::manage()]);
     brain.connection_action(StableCommandKey::new(ID, "row-edit"), "secondary");
     let lane = &brain.workers.connections;
     assert_eq!(
@@ -458,7 +485,7 @@ fn in_flight_job_ignores_edits_but_allows_cancel() {
         .connections
         .intents
         .iter()
-        .find(|(_, i)| i.is_cancel())
+        .find(|(_, intents)| intents[0].is_cancel())
         .map(|(k, _)| k.clone())
         .expect("working row offers cancel");
     brain.connection_action(StableCommandKey::new(ID, &cancel), "choose");
@@ -645,7 +672,7 @@ impl BrainHost {
         }
         let lane = &mut self.workers.connections;
         let command = key.command_id().unwrap_or_default();
-        let mut removed_pair: Option<(String, Intent, Option<Intent>)> = None;
+        let mut removed = None;
         let intent = match action {
             "connections" if key.plugin_id() == Some("builtin.settings") || command == "manage" => {
                 Intent::manage()
@@ -657,38 +684,18 @@ impl BrainHost {
             {
                 Intent::feature(command.into())
             }
-            "choose" | "secondary" if self.state.private_owner() == Some(owner.clone()) => {
-                // Only Cancel may supersede an in-flight job; otherwise a second edit
-                // would cancel the first and drop the setup session it holds.
-                let peek = if action == "choose" {
-                    lane.intents.get(command)
-                } else {
-                    lane.secondary.get(command)
-                };
-                let Some(peek) = peek else {
+            _ if self.state.private_owner() == Some(owner.clone())
+                && key.plugin_id() == Some(ID)
+                && self.state.is_visible() =>
+            {
+                let Some((intent, list)) = lane.take_action(command, action) else {
                     return;
                 };
-                if lane.active.is_some() && !peek.is_cancel() {
-                    return;
-                }
-                // Consuming either action retires both for this row.
-                let (taken, other) = if action == "choose" {
-                    (&mut lane.intents, &mut lane.secondary)
-                } else {
-                    (&mut lane.secondary, &mut lane.intents)
-                };
-                let Some(intent) = taken.remove(command) else {
-                    return;
-                };
-                let other_intent = other.remove(command);
-                removed_pair = Some((command.to_owned(), intent.clone(), other_intent));
+                removed = Some(list);
                 intent
             }
             _ => return,
         };
-        if action != "connections" && lane.active.is_some() && !intent.is_cancel() {
-            return;
-        }
         if action == "connections" && lane.active.is_none() {
             if let Some((err_epoch, when, err)) = lane.pending_error {
                 if err_epoch == epoch && when.elapsed() <= PENDING_ERROR_TTL {
@@ -749,14 +756,21 @@ impl BrainHost {
                 return;
             }
             let mut current = session.lock().unwrap().take().unwrap_or_default();
+            let mut copy = None;
             let result = (|| {
                 let mut store = connection_store(&sender)?;
-                current.run(&mut store, intent, &cancelled, &|url| {
-                    if cancelled() {
-                        return Err(Error::Cancelled);
-                    }
-                    backend.open_url_or_path(url).map_err(|_| Error::Offline)
-                })
+                current.run_action(
+                    &mut store,
+                    intent,
+                    &cancelled,
+                    &|url| {
+                        if cancelled() {
+                            return Err(Error::Cancelled);
+                        }
+                        backend.open_url_or_path(url).map_err(|_| Error::Offline)
+                    },
+                    |value| copy = Some(value),
+                )
             })();
             {
                 let mut slot = session.lock().unwrap();
@@ -768,24 +782,28 @@ impl BrainHost {
                 }
             }
             let _ = sender.tx.send(Box::new(move |brain| {
+                if let Some(mut value) = copy
+                    && result.is_ok()
+                    && brain.sender.epoch() == epoch
+                    && brain.sender.monitored.load(Ordering::Acquire)
+                    && brain.workers.connections.generation.load(Ordering::Acquire) == seq
+                    && brain.workers.connections.active.is_some()
+                    && brain.state.same_frame(ticket)
+                    && brain.state.plugins().is_active(&owner)
+                    && brain.state.lock_epoch() == epoch
+                    && brain.state.is_visible()
+                    && brain.state.private_owner() == Some(owner.clone())
+                {
+                    brain.clipboard(std::mem::take(&mut *value), true, None);
+                }
                 brain.finish_connection_job(epoch, seq, owner, result, bring_to_front);
             }));
         };
         if queue.try_send(Box::new(job)).is_err() {
             lane.active = None;
             lane.reuse_keys = false;
-            if let Some((k, primary_i, secondary_i)) = removed_pair {
-                if action == "choose" {
-                    lane.intents.insert(k.clone(), primary_i);
-                    if let Some(s) = secondary_i {
-                        lane.secondary.insert(k, s);
-                    }
-                } else {
-                    lane.secondary.insert(k.clone(), primary_i);
-                    if let Some(s) = secondary_i {
-                        lane.intents.insert(k, s);
-                    }
-                }
+            if quick && let Some(list) = removed {
+                lane.intents.insert(command.to_owned(), list);
             }
             self.state
                 .show_toast(ToastStyle::Warning, "Connections busy · Try again", None);

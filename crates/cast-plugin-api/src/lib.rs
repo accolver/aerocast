@@ -499,6 +499,10 @@ pub struct InlineProviderResult {
     pub plugin_id: PluginId,
     pub item: ListItem,
     pub copy_value: String,
+    /// Alternate clipboard text keyed by the stable action IDs advertised in `item`.
+    /// Keep these values out of action identifiers and rendered list metadata.
+    #[serde(default)]
+    pub action_values: BTreeMap<String, String>,
 }
 
 /// Execution outcome returned by a plugin command or action.
@@ -630,6 +634,18 @@ pub trait BuiltinPlugin: Send + Sync {
             rows: self.search_with_filter(query, filter, limit, cancelled)?,
             empty_state: None,
         })
+    }
+
+    /// The initiating operation is supplied by the host, never a form field.
+    /// Older forms and providers use only the stable key.
+    fn submit_action_form(
+        &self,
+        stable_key: &StableCommandKey,
+        _action_id: &str,
+        values: &BTreeMap<String, String>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> PluginActionOutcome {
+        self.submit_form(stable_key, values, cancelled)
     }
 
     /// Submit values from a `PushForm` view owned by this plugin.

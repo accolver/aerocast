@@ -281,6 +281,21 @@ impl BuiltinPlugin for SettingsSync {
                     payload: BTreeMap::new(),
                 }),
         );
+        for item in &mut items {
+            if item.stable_key.as_str().ends_with("-bundle") {
+                item.actions.push(settings::action(
+                    "bundle-info",
+                    "View Backup Contents Guide",
+                ));
+            } else {
+                item.actions
+                    .push(settings::action("preview-sync", "Preview Local Sync Data"));
+                item.actions.push(settings::action(
+                    "configure",
+                    "Configure Git Sync in Config File",
+                ));
+            }
+        }
         items
     }
 
@@ -307,6 +322,62 @@ impl BuiltinPlugin for SettingsSync {
         }
         if cancelled() {
             return PluginActionOutcome::Error("Cancelled".into());
+        }
+        if action == "bundle-info"
+            && BUNDLE_COMMANDS
+                .iter()
+                .any(|c| key == &StableCommandKey::new(ID, c.0))
+        {
+            return PluginActionOutcome::PushDetail {
+                title: "Encrypted Settings Backup".into(),
+                markdown: "A backup can include your configuration, snippets, favorites and workspaces. Keep the passphrase separate from the archive. Restoring a backup can replace local data.".into(),
+                metadata: vec![("Default file".into(), default_bundle_path())],
+            };
+        }
+        if GIT_COMMANDS
+            .iter()
+            .any(|c| key == &StableCommandKey::new(ID, c.0))
+        {
+            if action == "configure" {
+                return settings::open_config();
+            }
+            if action == "preview-sync" {
+                let mut markdown =
+                    String::from("Local data selected for Git sync. Remote changes are not shown.");
+                if self.includes("config") {
+                    match &self.local {
+                        Ok(local) => {
+                            markdown.push_str(&format!("\n\n```toml\n{}\n```", encode(local)))
+                        }
+                        Err(err) => return PluginActionOutcome::Error(err.clone()),
+                    }
+                }
+                let scopes = ["config", "snippets", "workspaces", "favorites"]
+                    .into_iter()
+                    .filter(|scope| self.includes(scope))
+                    .collect::<Vec<_>>();
+                return PluginActionOutcome::PushDetail {
+                    title: "Local Git Sync Preview".into(),
+                    markdown,
+                    metadata: vec![
+                        (
+                            "Included".into(),
+                            if scopes.is_empty() {
+                                "None".into()
+                            } else {
+                                scopes.join(", ")
+                            },
+                        ),
+                        (
+                            "Repository".into(),
+                            self.repo
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| "Not configured".into()),
+                        ),
+                    ],
+                };
+            }
         }
         if key == &StableCommandKey::new(ID, "export-bundle") && action == "export-bundle" {
             return bundle_form(true);

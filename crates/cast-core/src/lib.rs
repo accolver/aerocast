@@ -88,6 +88,7 @@ pub enum CoreEffect {
     SubmitPluginForm {
         plugin_id: PluginId,
         stable_key: StableCommandKey,
+        action_id: Option<ActionId>,
         frame_id: FrameId,
         values: BTreeMap<String, String>,
     },
@@ -181,6 +182,7 @@ enum FrameKind {
     },
     Form {
         stable_key: Option<StableCommandKey>,
+        action_id: Option<ActionId>,
         title: String,
         submit_label: String,
         fields: Vec<FormField>,
@@ -996,6 +998,9 @@ impl LauncherState {
         }
         for (_, result) in self.inline_results.values_mut() {
             result.copy_value.zeroize();
+            for value in result.action_values.values_mut() {
+                value.zeroize();
+            }
             result.item.title.zeroize();
             result.item.subtitle.zeroize();
             zeroize_icon(&mut result.item.icon);
@@ -1411,6 +1416,18 @@ impl LauncherState {
         submit_label: String,
         fields: Vec<FormField>,
     ) -> Option<FrameId> {
+        self.push_action_form(plugin_id, stable_key, None, title, submit_label, fields)
+    }
+
+    pub fn push_action_form(
+        &mut self,
+        plugin_id: PluginId,
+        stable_key: StableCommandKey,
+        action_id: Option<ActionId>,
+        title: String,
+        submit_label: String,
+        fields: Vec<FormField>,
+    ) -> Option<FrameId> {
         if !self.can_push_for_plugin(&plugin_id) {
             return None;
         }
@@ -1441,6 +1458,7 @@ impl LauncherState {
             owner_plugin: plugin_id,
             kind: FrameKind::Form {
                 stable_key: Some(stable_key),
+                action_id,
                 title,
                 submit_label,
                 fields,
@@ -2776,6 +2794,7 @@ impl LauncherState {
                                 target_item_id: target_id,
                             });
                             self.append_favorite_actions();
+                            self.append_shortcut_actions();
                         }
                     }
                 }
@@ -2790,16 +2809,11 @@ impl LauncherState {
                 {
                     if *cur_sid == session_id {
                         ap.filter_query = query;
-                        let q_lower = ap.filter_query.to_ascii_lowercase();
+                        let q_lower = ap.filter_query.trim().to_lowercase();
                         ap.filtered_actions = ap
                             .all_actions
                             .iter()
-                            .filter(|a| {
-                                q_lower.is_empty()
-                                    || a.title.to_ascii_lowercase().contains(&q_lower)
-                                    || (a.id.0.starts_with("preset:")
-                                        && a.section.as_ref().is_some_and(|s| s.eq_ignore_ascii_case(&q_lower)))
-                            })
+                            .filter(|a| shortcut_editor::action_matches(a, &q_lower))
                             .cloned()
                             .collect();
                         ap.selected_index = initial_action_index(
@@ -2893,6 +2907,9 @@ impl LauncherState {
                     None
                 };
                 if let Some((frame_id, item_id, action_id)) = target {
+                    if self.run_shortcut_action(&item_id, &action_id) {
+                        return effects;
+                    }
                     if let Some(effect) = self.run_favorite_action(&item_id, &action_id, wall_now) {
                         return vec![effect];
                     }
@@ -3323,14 +3340,31 @@ impl LauncherState {
                         .values()
                         .find(|(_, r)| r.item.stable_key == stable_key)
                     {
-                        let copy_val = inline.copy_value.clone();
+                        // The rendered item's action list was checked above. Resolve
+                        // alternate formats only from that same live inline result.
+                        let Some(action) = inline.item.actions.iter().find(|a| a.id == action_id) else {
+                            return effects;
+                        };
+                        let copy_val = match action.id.0.as_str() {
+                            "copy" | "paste" => inline.copy_value.clone(),
+                            "copy-expression" => query.clone(),
+                            "copy-equation" => {
+                                let formatted = inline.action_values.get("copy-formatted")
+                                    .unwrap_or(&inline.copy_value);
+                                format!("{query} = {formatted}")
+                            }
+                            id => match inline.action_values.get(id).filter(|v| !v.is_empty()) {
+                                Some(value) => value.clone(),
+                                None => return effects,
+                            },
+                        };
                         if matches!(inline.plugin_id.as_str(), "builtin.calc" | "builtin.math" | "builtin.calc-history")
                             && self.plugins.is_active(&PluginId::new("builtin.calc-history"))
                             && let Some((_, expression)) = self.active_root_query()
                         {
                             effects.push(CoreEffect::RecordCalculation {
                                 expression: expression.to_owned(),
-                                value: copy_val.clone(),
+                                value: inline.copy_value.clone(),
                             });
                         }
                         if action_id.0 == "paste" {
@@ -3685,6 +3719,7 @@ impl LauncherState {
                                 let owner = frame.owner_plugin.clone();
                                 if let FrameKind::Form {
                                     stable_key,
+                                    action_id,
                                     fields,
                                     focused_index,
                                     validation_errors,
@@ -3726,6 +3761,7 @@ impl LauncherState {
                                             effects.push(CoreEffect::SubmitPluginForm {
                                                 plugin_id: owner,
                                                 stable_key: key,
+                                                action_id: action_id.clone(),
                                                 frame_id: frame.frame_id,
                                                 values,
                                             });
@@ -4585,6 +4621,7 @@ fn view_node_to_frame(view: ViewNode) -> (FrameKind, Option<usize>) {
             (
                 FrameKind::Form {
                     stable_key: None,
+                    action_id: None,
                     title,
                     submit_label,
                     fields,
@@ -4779,6 +4816,86 @@ mod tests {
             tools: Vec::new(),
             preferences: Vec::new(),
             capabilities: Default::default(),
+        }
+    }
+
+    #[test]
+    fn inline_actions_use_selected_text_but_record_the_canonical_value() {
+        let now = SimInstant(100);
+        let wall = SimWallTime(100);
+        for (id, expected) in [
+            ("copy", "1000"),
+            ("copy-formatted", "1,000"),
+            ("copy-expression", "10^3"),
+            ("copy-equation", "10^3 = 1,000"),
+            ("copy-hex", "0x3E8"),
+            ("paste", "1000"),
+        ] {
+            let mut state = LauncherState::new(
+                AeroCastConfig::default_for_profile(OsProfile::Macos),
+                BackendCapabilities::all(),
+            );
+            state.configure_plugins(
+                [test_manifest("builtin.calc"), test_manifest("builtin.calc-history")],
+                &HashMap::new(),
+            ).unwrap();
+            state.show(Some(FrontmostApp {
+                pid: 42,
+                process_start_time: 100,
+                app_id: "editor".into(),
+                name: "Editor".into(),
+            }), now, wall);
+            let ticket = state.current_ticket().unwrap();
+            state.handle_intent(UiIntent::QueryChanged {
+                session_id: ticket.session,
+                frame_id: ticket.frame,
+                query: "10^3".into(),
+            }, now, wall);
+            let ticket = state.active_root_query().unwrap().0;
+            let pid = PluginId::new("builtin.calc");
+            let result = InlineProviderResult {
+                plugin_id: pid.clone(),
+                item: ListItem {
+                    id: ItemId("inline".into()),
+                    stable_key: StableCommandKey::new("builtin.calc", "inline"),
+                    title: "= 1,000".into(),
+                    subtitle: Some("10^3 · explanation".into()),
+                    icon: IconSpec::Symbol("=".into()),
+                    accessories: vec![],
+                    actions: vec![ActionNode {
+                        id: ActionId(id.into()),
+                        title: id.into(),
+                        shortcut: None,
+                        destructive: false,
+                        section: None,
+                    }],
+                },
+                copy_value: "1000".into(),
+                action_values: BTreeMap::from([
+                    ("copy-formatted".into(), "1,000".into()),
+                    ("copy-hex".into(), "0x3E8".into()),
+                    ("copy-hidden".into(), "not advertised".into()),
+                ]),
+            };
+            state.set_inline_results(ticket, [(pid.clone(), Some(result))]);
+            let target = state.inline_results[&pid].1.item.id.clone();
+            let activate = |action: &str| UiIntent::Activate {
+                session_id: ticket.session,
+                frame_id: ticket.frame,
+                target_item_id: target.clone(),
+                action_id: ActionId(action.into()),
+            };
+            assert!(state.handle_intent(activate("copy-hidden"), now, wall).is_empty());
+            let effects = state.handle_intent(activate(id), now, wall);
+            assert!(effects.iter().any(|e| matches!(e,
+                CoreEffect::RecordCalculation { expression, value } if expression == "10^3" && value == "1000"
+            )));
+            assert!(effects.iter().any(|e| match e {
+                CoreEffect::PasteToOriginApp { text, origin_app } =>
+                    id == "paste" && origin_app.pid == 42 && text == expected,
+                CoreEffect::CopyToClipboard { text, .. } => id != "paste" && text == expected,
+                _ => false,
+            }));
         }
     }
 
@@ -6599,6 +6716,7 @@ mod tests {
             [CoreEffect::SubmitPluginForm {
                 plugin_id,
                 stable_key,
+                action_id: None,
                 frame_id,
                 values,
             }] => {

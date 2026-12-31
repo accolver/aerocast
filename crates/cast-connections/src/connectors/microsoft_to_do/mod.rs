@@ -85,6 +85,10 @@ impl Connector for MicrosoftToDo {
         }
     }
 
+    fn copy_field(&self, task: &Task) -> Option<(&'static str, String)> {
+        Some(("Copy due date", task.due.to_string()))
+    }
+
     fn act(&self, _: &Task) -> Action {
         Action::None
     }

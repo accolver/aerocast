@@ -281,6 +281,8 @@ impl BuiltinPlugin for History {
                     action("copy", "Copy Answer", Some("Enter")),
                     action("reuse", "Use as ans", Some("Mod+Enter")),
                     action("copy_expression", "Copy Expression", None),
+                    action("copy-equation", "Copy Expression and Answer", None),
+                    action("paste", "Paste Answer", None),
                 ],
                 payload: BTreeMap::from([("id".into(), e.id.to_string())]),
                 ..item("search", &format!("= {}", e.value), &e.expression)
@@ -332,15 +334,20 @@ impl BuiltinPlugin for History {
                     toast: None,
                 }
             }
-            "copy" | "copy_expression" => {
+            "paste" => PluginActionOutcome::PasteToOrigin {
+                text: session.entries[index].value.clone(),
+                hud: None,
+                hide_overlay: true,
+            },
+            "copy" | "copy_expression" | "copy-equation" => {
                 let entry = &session.entries[index];
-                let (text, hud) = if action == "copy" {
-                    (&entry.value, "Answer copied")
-                } else {
-                    (&entry.expression, "Expression copied")
+                let (text, hud) = match action {
+                    "copy" => (entry.value.clone(), "Answer copied"),
+                    "copy_expression" => (entry.expression.clone(), "Expression copied"),
+                    _ => (format!("{} = {}", entry.expression, entry.value), "Calculation copied"),
                 };
                 PluginActionOutcome::CopyToClipboard {
-                    text: text.clone(),
+                    text,
                     concealed: false,
                     hud: Some(hud.into()),
                     hide_overlay: true,
@@ -402,7 +409,8 @@ mod tests {
         p.record_calculation("2+3", "5");
         let row = p.search("42", 1, &|| false).unwrap().remove(0);
         let run = |action| p.execute(&row.stable_key, action, &row.payload, None);
-        for (action, expected) in [("copy", "42"), ("copy_expression", "6*7")] {
+        assert!(matches!(run("paste"), PluginActionOutcome::PasteToOrigin { text, .. } if text == "42"));
+        for (action, expected) in [("copy", "42"), ("copy_expression", "6*7"), ("copy-equation", "6*7 = 42")] {
             assert!(
                 matches!(run(action), PluginActionOutcome::CopyToClipboard { text, .. } if text == expected)
             );

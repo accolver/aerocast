@@ -45,6 +45,7 @@ fn quick_add_publishes_a_form_before_any_worker_reply_and_preserves_the_draft() 
     brain.complete_outcome(
         PluginId::new("builtin.todoist"),
         None,
+        None,
         PluginActionOutcome::FormValidationErrors(std::collections::BTreeMap::from([(
             "text".into(),
             "Offline".into(),

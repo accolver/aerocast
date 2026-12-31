@@ -222,6 +222,27 @@ pub(super) fn action(id: &str, title: &str) -> ActionNode {
     }
 }
 
+pub(super) fn open_config() -> PluginActionOutcome {
+    match config_edit::config_path()
+        .and_then(|path| std::path::absolute(path).map_err(|e| e.to_string()))
+    {
+        Ok(path) => PluginActionOutcome::OpenTarget {
+            target: path.to_string_lossy().into_owned(),
+            hide_overlay: true,
+        },
+        Err(e) => PluginActionOutcome::Error(e),
+    }
+}
+
+pub(super) fn copy_text(text: &str, hud: &str) -> PluginActionOutcome {
+    PluginActionOutcome::CopyToClipboard {
+        text: text.into(),
+        concealed: false,
+        hud: Some(hud.into()),
+        hide_overlay: true,
+    }
+}
+
 pub(super) fn entry(title: &str, subtitle: &str, mut actions: Vec<ActionNode>) -> CatalogEntry {
     actions[0].shortcut = Some("Enter".into());
     CatalogEntry {
@@ -670,6 +691,7 @@ impl Setting {
             row.actions
                 .push(action("reset-setting", "Reset to Inherited Value"));
         }
+        row.actions.push(action("copy-setting", "Copy Setting Key"));
         row.payload.insert("group".into(), group.into());
         row.payload.insert("current".into(), current);
         row.payload.insert("setting".into(), self.path.into());
@@ -790,6 +812,9 @@ impl Settings {
     }
 
     fn execute_setting_action(&self, setting: &Setting, action: &str) -> PluginActionOutcome {
+        if action == "copy-setting" {
+            return copy_text(setting.path, "Copied setting key");
+        }
         if action == "reset-setting" {
             let (section, key) = setting.path.split_once('.').expect("known setting");
             return config_edit::edit_config_for(self.profile, |doc| {
@@ -903,6 +928,9 @@ impl BuiltinPlugin for Settings {
                     row.actions = vec![open];
                 }
             }
+            row.actions
+                .push(action("reset-setting", "Reset to Inherited Value"));
+            row.actions.push(action("copy-setting", "Copy Setting Key"));
             items.push(row);
         }
         items
@@ -994,6 +1022,9 @@ impl BuiltinPlugin for Settings {
             if self.launcher.has_commands(id) {
                 actions.push(action(&format!("find-commands:{id}"), "Browse Commands"));
             }
+            actions.push(action("provider-info", "View Plugin Info"));
+            actions.push(action("open", "Configure Plugin in Config File"));
+            actions.push(action("copy-provider", "Copy Plugin ID"));
             let hint = if *enabled && !*active {
                 "Inactive · Check extension permissions and dependencies"
             } else if description.is_empty() {
@@ -1116,31 +1147,35 @@ impl BuiltinPlugin for Settings {
             a if a.starts_with("set-media:") => config_edit::edit_config_for(self.profile, |doc| {
                 media::write(doc, self.family, payload, a)
             }),
-            "toggle-plugin" => {
-                let Some((id, Provider { enabled, .. })) = payload
+            "toggle-plugin" | "provider-info" | "copy-provider" => {
+                let Some((id, provider)) = payload
                     .get("provider")
                     .and_then(|id| self.providers.get_key_value(id))
                 else {
                     return PluginActionOutcome::Error("Unknown plugin".into());
                 };
+                if action == "copy-provider" {
+                    return copy_text(id, "Copied plugin ID");
+                }
+                if action == "provider-info" {
+                    return PluginActionOutcome::PushDetail {
+                        title: provider.name.clone(),
+                        markdown: provider.description.clone(),
+                        metadata: vec![
+                            ("Plugin ID".into(), id.clone()),
+                            ("Enabled".into(), provider.enabled.to_string()),
+                            ("Active".into(), provider.active.to_string()),
+                        ],
+                    };
+                }
                 config_edit::edit_config_for(self.profile, |doc| {
-                    set_enabled(doc, self.family, id, !enabled)
+                    set_enabled(doc, self.family, id, !provider.enabled)
                 })
             }
             "search" => PluginActionOutcome::PushSearch {
                 placeholder: HINT.into(),
             },
-            "open" => {
-                match config_edit::config_path()
-                    .and_then(|path| std::path::absolute(path).map_err(|e| e.to_string()))
-                {
-                    Ok(path) => PluginActionOutcome::OpenTarget {
-                        target: path.to_string_lossy().into_owned(),
-                        hide_overlay: true,
-                    },
-                    Err(e) => PluginActionOutcome::Error(e),
-                }
-            }
+            "open" => open_config(),
             _ => {
                 if let Some(field) = payload
                     .get("setting")
@@ -1192,6 +1227,29 @@ mod tests {
             Arc::new(MockPlatformBackend::default()),
             &[],
         )
+    }
+
+    #[test]
+    fn copy_setting_uses_the_registered_key_and_rejects_mismatched_rows() {
+        let plugin = settings();
+        let mut row = plugin
+            .root_items()
+            .into_iter()
+            .find(|row| {
+                row.payload
+                    .get("setting")
+                    .is_some_and(|key| key == "search.max-results")
+            })
+            .unwrap();
+        assert!(
+            matches!(plugin.execute(&row.stable_key, "copy-setting", &row.payload, None),
+            PluginActionOutcome::CopyToClipboard { text, .. } if text == "search.max-results")
+        );
+        row.payload.insert("setting".into(), "other.key".into());
+        assert!(matches!(
+            plugin.execute(&row.stable_key, "copy-setting", &row.payload, None),
+            PluginActionOutcome::Error(_)
+        ));
     }
 
     #[test]

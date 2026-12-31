@@ -128,7 +128,7 @@ fn parse(bytes: &[u8], openai: bool) -> Result<String, &'static str> {
     let text = response
         .pointer(path)
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
         .ok_or(FAILURE)?;
     if text.len() > 32 * 1024 {
         return Err("AI answer too long. Ask for a shorter response.");

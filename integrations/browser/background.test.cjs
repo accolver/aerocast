@@ -9,6 +9,7 @@ function companion(...grants) {
   const event = { addListener() {} };
   const tab = {
     id: 8, windowId: 3, title: "Work", incognito: false,
+    pinned: false, mutedInfo: { muted: true },
     url: "https://example.org/notes?value=hidden#fragment",
   };
   const state = {
@@ -27,7 +28,8 @@ function companion(...grants) {
         { ...tab, url: "https://user:pass@example.org/" }, tab,
       ],
       get: async () => tab,
-      update: async id => calls.push(["switch", id]),
+      update: async (id, opts) => calls.push(opts.active ? ["switch", id] : ["update", id, { ...opts }]),
+      reload: async id => calls.push(["reload", id]),
       create: async opts => calls.push(["open", opts.url]),
     },
     windows: {
@@ -36,15 +38,88 @@ function companion(...grants) {
     },
     history: { search: async () => [{ url: tab.url, title: tab.url }] },
     bookmarks: {
+      create: async opts => calls.push(["bookmark", opts.title, opts.url]),
       getRecent: async () => [{ url: state.bookmarkUrl, title: "Saved" }],
       search: async () => [{ url: state.bookmarkUrl, title: "Saved" }],
     },
   };
   const script = fs.readFileSync(`${__dirname}/background.js`, "utf8");
-  const handle = vm.runInNewContext(`${script}\nhandle`, { browser, URL, crypto, setTimeout() {} });
+  const navigator = { clipboard: { writeText: async text => calls.push(["copy", text]) } };
+  const handle = vm.runInNewContext(`${script}\nhandle`, { browser, URL, crypto, navigator, setTimeout() {} });
   const search = (...sources) => handle({ op: "search", query: "", sources, limit: 10 });
-  return { handle, search, calls, tab, state };
+  return { handle, search, calls, tab, state, grants, browser };
 }
+
+test("copy uses only the selected result and never returns the target to the launcher", async () => {
+  const { search, handle, tab, calls } = companion("tabs", "history", "bookmarks", "clipboardWrite");
+  tab.title = "Work [draft]";
+  tab.url = "https://example.org/(hidden)";
+  const { rows } = await search("tabs", "history", "bookmarks");
+  assert.doesNotMatch(JSON.stringify(rows), /hidden|notes|fragment/);
+  for (const row of rows) {
+    const op = { tabs: "copy_markdown", bookmarks: "copy_title", history: "copy_url" }[row.source];
+    assert.ok(row.ops.includes(op));
+    const request = { ...row, op, url: "https://unrelated.invalid/", title: "forged" };
+    assert.equal(JSON.stringify(await handle(request)), '{"ok":true}');
+    await assert.rejects(handle(request));
+  }
+  assert.deepEqual(calls, [
+    ["copy", "[Work \\[draft\\]](https://example.org/%28hidden%29)"],
+    ["copy", "Saved"], ["copy", tab.url],
+  ]);
+});
+
+test("Chromium closes the clipboard document even on failure", async () => {
+  const { search, handle, browser, calls } = companion("bookmarks", "clipboardWrite");
+  browser.offscreen = {
+    createDocument: async opts => calls.push(opts.url),
+    closeDocument: async () => calls.push("close"),
+  };
+  browser.runtime.sendMessage = async msg => { calls.push(msg.target); return false; };
+  const { rows } = await search("bookmarks");
+  await assert.rejects(handle({ ...rows[0], op: "copy_url" }));
+  assert.deepEqual(calls, ["clipboard.html", "clipboard", "close"]);
+});
+
+test("bookmark, clipboard and tab controls enforce source and live grants", async () => {
+  const { search, handle, grants, calls, tab } = companion("history", "tabs");
+  const { rows } = await search("history");
+  for (const op of ["pin", "reload", "bookmark", "copy_url"]) {
+    assert.ok(!rows[0].ops.includes(op));
+    await assert.rejects(handle({ ...rows[0], op }));
+  }
+  grants.push("bookmarks", "clipboardWrite");
+  const result = (await search("history")).rows[0];
+  grants.pop();
+  await assert.rejects(handle({ ...result, op: "copy_url" }));
+  grants.pop();
+  await assert.rejects(handle({ ...result, op: "bookmark" }));
+  grants.push("bookmarks");
+  await handle({ ...result, op: "bookmark", title: "forged", url: "https://invalid.example/" });
+  assert.deepEqual(calls, [["bookmark", "example.org", tab.url]]);
+});
+
+test("tab actions are state-specific and reject stale, private or pending navigation", async () => {
+  const { search, handle, tab, calls } = companion("tabs", "clipboardWrite", "bookmarks");
+  const row = async () => (await search("tabs")).rows[0];
+  const initial = await row();
+  for (const op of ["unpin", "mute", "close"]) await assert.rejects(handle({ ...initial, op }));
+  for (const op of ["reload", "pin", "unmute"]) await handle({ ...await row(), op });
+  tab.pinned = true;
+  tab.mutedInfo.muted = false;
+  for (const op of ["unpin", "mute", "bookmark"]) await handle({ ...await row(), op });
+  const pending = await row();
+  tab.pendingUrl = "https://example.org/new";
+  await assert.rejects(handle({ ...pending, op: "reload" }));
+  delete tab.pendingUrl;
+  tab.incognito = true;
+  await assert.rejects(handle({ ...initial, op: "copy_url" }));
+  assert.deepEqual(calls, [
+    ["reload", 8], ["update", 8, { pinned: true }], ["update", 8, { muted: false }],
+    ["update", 8, { pinned: false }], ["update", 8, { muted: true }],
+    ["bookmark", "Work", tab.url],
+  ]);
+});
 
 test("only granted sources and normal web tabs; no URL in responses", async () => {
   const { search, handle, calls } = companion("tabs");
