@@ -96,6 +96,30 @@ fn key() -> StableCommandKey {
 }
 
 fn row(title: &str, subtitle: String, action: &str) -> CatalogEntry {
+    let mut actions = vec![ActionNode {
+        id: ActionId(action.into()),
+        title: if action == "view" {
+            "View Response"
+        } else {
+            title
+        }
+        .into(),
+        shortcut: Some("Enter".into()),
+        destructive: action == "clear",
+        section: None,
+    }];
+    match action {
+        "open" => actions.push(settings::action("provider-info", "View AI Provider Info")),
+        "send" | "follow" => actions.push(settings::action("copy-prompt", "Copy Prompt")),
+        "view" => actions.extend(response_actions()),
+        _ => {}
+    }
+    if action != "clear" {
+        actions.push(settings::action(
+            "configure",
+            "Configure AI Provider in Config File",
+        ));
+    }
     CatalogEntry {
         plugin_id: PluginId::new(ID),
         stable_key: key(),
@@ -105,15 +129,16 @@ fn row(title: &str, subtitle: String, action: &str) -> CatalogEntry {
         category: "Command".into(),
         priority: 10,
         icon: IconSpec::Symbol("sparkles".into()),
-        actions: vec![ActionNode {
-            id: ActionId(action.into()),
-            title: title.into(),
-            shortcut: Some("Enter".into()),
-            destructive: false,
-            section: None,
-        }],
+        actions,
         payload: BTreeMap::new(),
     }
+}
+
+fn response_actions() -> Vec<ActionNode> {
+    vec![
+        settings::action("copy-response", "Copy Response"),
+        settings::action("copy-prompt", "Copy Prompt"),
+    ]
 }
 
 fn valid_prompt(prompt: &str) -> bool {
@@ -253,6 +278,24 @@ impl BuiltinPlugin for Ai {
         if cancelled() || command != &key() {
             return PluginActionOutcome::Error("Cancelled".into());
         }
+        if action == "configure" && self.settings.is_ok() {
+            return settings::open_config();
+        }
+        if action == "provider-info"
+            && let Ok(provider) = &self.settings
+        {
+            return PluginActionOutcome::PushDetailWithActions {
+                title: "Quick AI Provider".into(),
+                markdown: "Edit `provider`, `model` and `chat` under `[plugins.\"builtin.ai\".preferences]`. Use `ollama` for the local service, or `openai` with a complete HTTPS `endpoint`.".into(),
+                metadata: vec![
+                    ("Provider".into(), if provider.openai { "OpenAI-compatible" } else { "Ollama" }.into()),
+                    ("Destination".into(), provider.destination()),
+                    ("Chat history".into(), if provider.chat { "Session only" } else { "Off" }.into()),
+                ],
+                actions: vec![settings::action("configure", "Configure AI Provider in Config File")],
+                payload: BTreeMap::new(),
+            };
+        }
         if let Some(placeholder) = self.search_placeholder(command, action) {
             return PluginActionOutcome::PushSearch {
                 placeholder: placeholder.into(),
@@ -276,10 +319,12 @@ impl Ai {
             self.clear_session();
             return Err("Session locked");
         }
-        let detail = |markdown| PluginActionOutcome::PushDetail {
+        let detail = |markdown, payload| PluginActionOutcome::PushDetailWithActions {
             title: "Quick AI".into(),
             markdown,
             metadata: vec![("Model".into(), settings.destination())],
+            actions: response_actions(),
+            payload,
         };
         let mut session = self.session.lock().unwrap();
         let revision = session.revision;
@@ -288,13 +333,30 @@ impl Ai {
         }
         let mut messages = Vec::new();
         match action {
-            "view" if settings.chat => {
+            "view" | "copy-prompt" | "copy-response"
+                if settings.chat && payload.contains_key("index") =>
+            {
                 let index = payload
                     .get("index")
                     .and_then(|s| s.parse::<usize>().ok())
                     .ok_or("Missing turn")?;
                 let (question, answer) = session.turns.get(index).ok_or("Missing turn")?;
-                return Ok(detail(format!("{question}\n\n{answer}")));
+                return Ok(match action {
+                    "copy-prompt" => settings::copy_text(question, "Copied prompt"),
+                    "copy-response" => settings::copy_text(answer, "Copied response"),
+                    _ => detail(format!("{question}\n\n{answer}"), payload.clone()),
+                });
+            }
+            "copy-prompt" => {
+                let prompt = payload
+                    .get("prompt")
+                    .filter(|s| valid_prompt(s))
+                    .ok_or("Invalid prompt")?;
+                return Ok(settings::copy_text(prompt, "Copied prompt"));
+            }
+            "copy-response" if !settings.chat => {
+                let answer = payload.get("answer").ok_or("Missing response")?;
+                return Ok(settings::copy_text(answer, "Copied response"));
             }
             "clear" if settings.chat => {
                 session.turns.clear();
@@ -346,7 +408,16 @@ impl Ai {
             session.turns.push((prompt.clone(), answer.clone()));
             session.revision += 1;
         }
-        Ok(detail(answer))
+        // Chat references the bounded session; one-shot text lives only on the detail frame.
+        let mut detail_payload =
+            BTreeMap::from([("revision".into(), session.revision.to_string())]);
+        if settings.chat {
+            detail_payload.insert("index".into(), (session.turns.len() - 1).to_string());
+        } else {
+            detail_payload.insert("prompt".into(), prompt.clone());
+            detail_payload.insert("answer".into(), answer.clone());
+        }
+        Ok(detail(answer, detail_payload))
     }
 }
 

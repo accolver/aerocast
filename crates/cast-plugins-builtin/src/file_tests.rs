@@ -85,22 +85,40 @@ fn search_exposes_rich_file_actions_and_quicklook_dismiss_behavior() {
 
     let rows = files.search("", 10, &|| false).unwrap();
     assert_eq!(rows.len(), 2);
-    assert!(rows[0].subtitle.as_deref().is_some_and(|s| s.ends_with("notes.md")));
-    assert!(rows[1].subtitle.as_deref().is_some_and(|s| s.ends_with("diagram.png")));
-    let ids: Vec<&str> = rows[0].actions.iter().map(|a| a.id.0.as_str()).collect();
-    assert_eq!(
-        ids,
-        vec![
-            "open",
-            "copy-path",
-            "reveal",
-            "quicklook",
-            "copy-name",
-            "duplicate",
-            "compress",
-            "trash",
-        ]
+    assert!(
+        rows[0]
+            .subtitle
+            .as_deref()
+            .is_some_and(|s| s.ends_with("notes.md"))
     );
+    assert!(
+        rows[1]
+            .subtitle
+            .as_deref()
+            .is_some_and(|s| s.ends_with("diagram.png"))
+    );
+    let ids: Vec<&str> = rows[0].actions.iter().map(|a| a.id.0.as_str()).collect();
+    assert_eq!(&ids[..3], &["open", "copy-path", "reveal"]);
+    for id in [
+        "quicklook",
+        "copy-name",
+        "duplicate",
+        "compress",
+        "editor",
+        "terminal",
+        "copy-text",
+        "copy-url",
+        "copy-link",
+    ] {
+        assert!(ids.contains(&id));
+    }
+    assert!(
+        !rows[1]
+            .actions
+            .iter()
+            .any(|a| matches!(a.id.0.as_str(), "copy-text" | "editor"))
+    );
+    assert!(rows[1].actions.iter().any(|a| a.id.0 == "open-preview"));
     assert_eq!(rows[0].actions[0].shortcut.as_deref(), Some("Enter"));
     assert_eq!(rows[0].actions[1].shortcut.as_deref(), Some("Mod+Enter"));
     assert!(rows[0].actions.last().unwrap().destructive);
@@ -116,11 +134,52 @@ fn search_exposes_rich_file_actions_and_quicklook_dismiss_behavior() {
 
     // Platforms without Quick Look can still show metadata and file actions.
     let (_linux_backend, linux_files) = provider_with_profile(OsProfile::LinuxWaylandLayerShell);
-    assert!(!linux_files.dismiss_before_execute(&rows[1].stable_key, "quicklook", &rows[1].payload));
+    assert!(!linux_files.dismiss_before_execute(
+        &rows[1].stable_key,
+        "quicklook",
+        &rows[1].payload
+    ));
     assert!(matches!(
         linux_files.execute(&rows[1].stable_key, "quicklook", &rows[1].payload, None),
         PluginActionOutcome::PushDetailWithActions { .. }
     ));
+}
+
+#[test]
+fn folder_actions_and_bounded_file_copies() {
+    let (backend, files) = provider_with_backend();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("notes #1.md");
+    std::fs::write(&file, "hello").unwrap();
+    *backend.files.lock().unwrap() =
+        vec![dir.path().display().to_string(), file.display().to_string()];
+    let rows = files.search("", 2, &|| false).unwrap();
+    assert!(rows[0].actions.iter().any(|a| a.id.0 == "terminal"));
+    assert!(
+        !rows[0]
+            .actions
+            .iter()
+            .any(|a| matches!(a.id.0.as_str(), "copy-text" | "duplicate" | "copy-stem"))
+    );
+    let run = |id| files.execute(&rows[1].stable_key, id, &rows[1].payload, None);
+    assert!(
+        matches!(run("copy-text"), PluginActionOutcome::CopyToClipboard { text, concealed: true, .. } if text == "hello")
+    );
+    assert!(
+        matches!(run("copy-url"), PluginActionOutcome::CopyToClipboard { text, .. } if text.ends_with("notes%20%231.md"))
+    );
+    std::fs::write(&file, vec![b'x'; 65537]).unwrap();
+    assert!(matches!(run("copy-text"), PluginActionOutcome::Error(_)));
+    #[cfg(unix)]
+    {
+        let other = dir.path().join("other.md");
+        std::fs::write(&other, "private").unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(other, file).unwrap();
+        for id in ["copy-text", "editor", "terminal"] {
+            assert!(matches!(run(id), PluginActionOutcome::Error(_)));
+        }
+    }
 }
 
 #[test]
@@ -181,7 +240,11 @@ fn quicklook_previews_text_files_and_rejects_symlinks() {
         } => {
             assert_eq!(title, "config.json");
             assert!(markdown.contains(r#"{"hello":"world"}"#));
-            assert!(metadata.iter().any(|(k, v)| k == "Path" && v == &json_path.to_string_lossy()));
+            assert!(
+                metadata
+                    .iter()
+                    .any(|(k, v)| k == "Path" && v == &json_path.to_string_lossy())
+            );
             assert!(metadata.iter().any(|(k, _)| k == "Size"));
             assert!(metadata.iter().any(|(k, v)| k == "Type" && v == "JSON"));
         }
@@ -239,6 +302,11 @@ fn trash_invokes_backend_and_session_lock_blocks_every_action() {
         "open",
         "reveal",
         "quicklook",
+        "open-preview",
+        "email",
+        "terminal",
+        "editor",
+        "copy-text",
         "copy-path",
         "copy-name",
         "duplicate",

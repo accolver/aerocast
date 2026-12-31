@@ -87,6 +87,10 @@ impl Connector for OutlookMail {
         }
     }
 
+    fn copy_field(&self, record: &Header) -> Option<(&'static str, String)> {
+        Some(("Copy sender", record.sender.clone()))
+    }
+
     fn act(&self, _: &Header) -> Action {
         // Graph webLink does not bind the browser session to this account.
         Action::None

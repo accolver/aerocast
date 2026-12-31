@@ -184,7 +184,9 @@ fn is_color_string(s: &str) -> bool {
 }
 
 fn extract_link_host(s: &str) -> Option<String> {
-    if s.chars().any(char::is_whitespace) {
+    if s.chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
         return None;
     }
     let (scheme, rest) = s.split_once("://")?;
@@ -192,13 +194,42 @@ fn extract_link_host(s: &str) -> Option<String> {
         return None;
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() {
+    if authority.is_empty() || authority.contains('@') {
         return None;
     }
     let url = Url::parse(s).ok()?;
     let host = url.host_str()?;
     let sanitized = cast_core::sanitize_bidi_and_controls(host);
     (!sanitized.is_empty()).then_some(sanitized)
+}
+
+/// Recheck the decrypted item: the history preview can be truncated.
+pub fn contextual_copy(action: &str, text: &str) -> Option<String> {
+    let value = text.trim();
+    match (action, classify_preview(text)) {
+        ("copy-host", "link") => extract_link_host(value),
+        ("copy-filename", "file") => {
+            let name = value
+                .trim_end_matches(['/', '\\'])
+                .rsplit(['/', '\\'])
+                .next()?;
+            (!matches!(name, "" | "." | ".." | "~") && !name.ends_with(':'))
+                .then(|| name.to_owned())
+        }
+        ("copy-hex", "color") => {
+            let mut hex = normalize_hex_color(value)?;
+            match value.len() {
+                5 => hex.push_str(&value[4..].repeat(2).to_ascii_uppercase()),
+                9 => hex.push_str(&value[7..].to_ascii_uppercase()),
+                _ => {}
+            }
+            Some(hex)
+        }
+        ("copy-trimmed", "text") if !value.is_empty() && value != text && !text.contains('\0') => {
+            Some(value.into())
+        }
+        _ => None,
+    }
 }
 
 fn is_file_path(s: &str) -> bool {
@@ -383,6 +414,17 @@ pub fn history_row(
     if image {
         actions.push(action("ocr", "Extract Text (OCR)", None));
     } else {
+        if recognize_types {
+            let (id, title) = match kind {
+                "link" => ("copy-host", "Copy Hostname"),
+                "file" => ("copy-filename", "Copy File Name"),
+                "color" => ("copy-hex", "Copy Expanded Hex Color"),
+                _ => ("copy-trimmed", "Copy Without Surrounding Whitespace"),
+            };
+            if contextual_copy(id, preview).is_some() {
+                actions.push(action(id, title, None));
+            }
+        }
         actions.push(action("plain", "Paste as Plain Text", None));
         actions.push(action("preview", "View Full Text", None));
     }
@@ -532,6 +574,36 @@ mod tests {
         assert_eq!(classify_preview("just some plain text"), "text");
         assert_eq!(classify_preview("https://example.com\nsecond line"), "text");
         assert_eq!(classify_preview("   "), "text");
+    }
+
+    #[test]
+    fn transformed_copies_validate_full_values_and_preserve_alpha() {
+        assert_eq!(
+            contextual_copy("copy-hex", "#abc8").as_deref(),
+            Some("#AABBCC88")
+        );
+        assert_eq!(
+            contextual_copy("copy-filename", r"C:\dir\a.txt").as_deref(),
+            Some("a.txt")
+        );
+        assert_eq!(
+            contextual_copy("copy-trimmed", " x \n").as_deref(),
+            Some("x")
+        );
+        assert_eq!(
+            contextual_copy("copy-host", "https://example.org/x").as_deref(),
+            Some("example.org")
+        );
+        for bad in [
+            "https://user@example.org",
+            "javascript:x",
+            "https://a/\nother",
+            "\0PNG x",
+        ] {
+            assert!(contextual_copy("copy-host", bad).is_none());
+        }
+        let plain = history_row([0; 16], "#abc", None, 0, false, true, false);
+        assert!(!plain.actions.iter().any(|a| a.id.0 == "copy-hex"));
     }
 
     #[test]

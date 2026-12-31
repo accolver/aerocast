@@ -40,7 +40,14 @@ impl BuiltinPlugin for Math {
     }
 
     fn inline_query(&self, query: &str, now: SimWallTime) -> Option<InlineProviderResult> {
-        evaluate(query, now).map(|answer| inline_answer(ID, answer))
+        let result = evaluate(query, now)?;
+        let mut answer = inline_answer(ID, result);
+        if let Some(percent) = answer.copy_value.strip_suffix('%')
+            && let Some(decimal) = number(percent).and_then(|n| n.checked_div(Decimal::ONE_HUNDRED))
+        {
+            alternate_value(&mut answer, "copy-decimal", "Copy as Decimal", &display(decimal));
+        }
+        Some(answer)
     }
 }
 
@@ -109,6 +116,13 @@ fn answer(category: &str, value: String, detail: String) -> CalcResult {
         copy_value: value,
         category: category.into(),
     }
+}
+
+#[test]
+fn percentage_actions_include_decimal_equivalent() {
+    let result = Math.inline_query("1 out of 4", SimWallTime(0)).unwrap();
+    assert_eq!(result.copy_value, "25%");
+    assert_eq!(result.action_values["copy-decimal"], "0.25");
 }
 
 fn display(value: Decimal) -> String {

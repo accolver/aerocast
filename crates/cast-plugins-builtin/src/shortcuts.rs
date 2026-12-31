@@ -298,15 +298,23 @@ impl BuiltinPlugin for Editor {
                     })
                 };
                 if table.is_empty() {
-                    if browse && !secondary {
+                    if !browse && !missing {
+                        add("record", "Assign Shortcut");
+                    }
+                    if !missing && !secondary {
                         add("edit-alias", "Edit Alias");
                     }
                     if hotkey.is_some() {
+                        add("copy-hotkey", "Copy Shortcut");
                         add("remove-hotkey", "Remove Shortcut");
                     }
                     add("reset-hotkey", "Reset Shortcut to Inherited Value");
                     if alias.is_some() {
+                        add("copy-alias", "Copy Alias");
                         add("remove-alias", "Remove Alias");
+                    }
+                    if !secondary {
+                        add("reset-alias", "Reset Alias to Inherited Value");
                     }
                     if browse {
                         add("copy", "Copy Command Key");
@@ -348,6 +356,17 @@ impl BuiltinPlugin for Editor {
             other => other,
         };
         match action {
+            "copy-hotkey" | "copy-alias" => {
+                let (bindings, hud) = if action == "copy-hotkey" {
+                    (&self.config.hotkeys, "Copied shortcut")
+                } else {
+                    (&self.config.aliases, "Copied alias")
+                };
+                bindings
+                    .get(key)
+                    .map(|binding| settings::copy_text(binding, hud))
+                    .unwrap_or_else(|| PluginActionOutcome::Error("Binding not found".into()))
+            }
             "copy" => PluginActionOutcome::CopyToClipboard {
                 text: key.clone(),
                 concealed: false,
@@ -357,8 +376,13 @@ impl BuiltinPlugin for Editor {
             "hotkeys" | "aliases" => config_edit::edit_config_for(self.profile, |doc| {
                 write(doc, self.family, action, key, value)
             }),
-            "reset-hotkey" => config_edit::edit_config_for(self.profile, |doc| {
-                reset(doc, self.family, "hotkeys", key)
+            "reset-hotkey" | "reset-alias" => config_edit::edit_config_for(self.profile, |doc| {
+                let section = if action == "reset-hotkey" {
+                    "hotkeys"
+                } else {
+                    "aliases"
+                };
+                reset(doc, self.family, section, key)
             }),
             _ => PluginActionOutcome::Error(HELP.into()),
         }
@@ -553,6 +577,13 @@ mod tests {
         assert_eq!(tool[0].payload["key"], "example:tool");
         assert_eq!(tool[1].payload["key"], "example:tool#change");
         assert_eq!(find("edit ctrl-t")[0].actions[0].id.0, "record");
+        let assigned = find("list example:tool#change").remove(0);
+        assert!(assigned.actions.iter().any(|a| a.id.0 == "record"));
+        assert!(!assigned.actions.iter().any(|a| a.id.0 == "edit-alias"));
+        assert!(
+            matches!(editor.execute(&assigned.stable_key, "copy-hotkey", &assigned.payload, None),
+            PluginActionOutcome::CopyToClipboard { text, .. } if text == "ctrl-t")
+        );
         assert_eq!(find("alias ex example:tool").len(), 1);
         assert_eq!(find("gone:app")[0].actions[0].id.0, "copy");
         assert_eq!(find("unbind gone:app")[0].actions[0].id.0, "hotkeys");

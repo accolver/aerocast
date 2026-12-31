@@ -451,6 +451,76 @@ fn setup(s: &mut Session, db: &mut Store, f: &mut Fake) {
     run(s, db, f, Save).unwrap();
 }
 #[test]
+fn cached_record_actions_recheck_consent_and_do_not_fetch_or_copy_account_labels() {
+    let (mut s, mut db, mut f) = (Session::default(), db(), Fake::default());
+    setup(&mut s, &mut db, &mut f);
+    let id = saved(&db)[0].id.clone();
+    run(&mut s, &mut db, &mut f, Read(id.clone())).unwrap();
+    let rows = run(&mut s, &mut db, &mut f, Read(id.clone())).unwrap();
+    let mail = rows.iter().find(|r| r.title == "Synthetic header").unwrap();
+    let action = |name| {
+        mail.alternatives
+            .iter()
+            .find(|(label, _)| *label == name)
+            .unwrap()
+            .1
+            .0
+            .clone()
+    };
+    let details = run(&mut s, &mut db, &mut f, action("View details")).unwrap();
+    assert!(details.iter().any(|r| r.action == "Copy subject"));
+    let copy = action("Copy message details");
+    let Record(snapshot, op) = &copy else {
+        panic!("expected a record")
+    };
+    assert_eq!(snapshot.copy_value(*op), Some("Unread"));
+    run(&mut s, &mut db, &mut f, copy.clone()).unwrap();
+    assert_eq!(f.reads, 1);
+    run(&mut s, &mut db, &mut f, Confirm(id, true)).unwrap();
+    for stale in [copy, action("View details"), mail.intent.0.clone()] {
+        assert!(matches!(
+            run(&mut s, &mut db, &mut f, stale),
+            Err(Error::Denied)
+        ));
+    }
+}
+
+#[test]
+fn invalid_destination_only_offers_clean_display_fields() {
+    let row = records::connected(
+        Mail.definition(),
+        "private",
+        1,
+        "inbox",
+        "account",
+        Presented {
+            display: Display {
+                title: "A\nB".into(),
+                detail: "Unread".into(),
+            },
+            action: Action::Open("https://evil.example/secret".into()),
+            field: Some(("Copy sender", "a\u{202e}@example.org".into())),
+        },
+    );
+    assert_eq!(row.action, "View details");
+    assert_eq!(row.title, "AB");
+    assert!(
+        !row.alternatives
+            .iter()
+            .any(|(label, _)| *label == "Copy link")
+    );
+    let (_, sender) = row
+        .alternatives
+        .iter()
+        .find(|(label, _)| *label == "Copy sender")
+        .unwrap();
+    let Record(snapshot, op) = &sender.0 else {
+        panic!("expected a record")
+    };
+    assert_eq!(snapshot.copy_value(*op), Some("a@example.org"));
+}
+
+#[test]
 fn two_subjects_denial_rotation_retry_and_disconnect() {
     let (mut s, mut db, mut f) = (Session::default(), db(), Fake::default());
     setup(&mut s, &mut db, &mut f);
@@ -719,7 +789,7 @@ fn setup_and_manage_views_use_plain_language_sections_and_status() {
     assert_eq!(inbox.group.as_deref(), section);
     assert_eq!(inbox.checked, Some(false));
     // Nothing selected yet: no Save anywhere, and Save re-renders the picker.
-    assert!(picker.iter().all(|r| r.secondary.is_none()));
+    assert!(picker.iter().all(|r| r.alternatives.is_empty()));
     assert_eq!(picker.last().unwrap().title, "Cancel setup");
     let again = run(&mut s, &mut db, &mut f, Save).unwrap();
     assert!(
@@ -734,8 +804,8 @@ fn setup_and_manage_views_use_plain_language_sections_and_status() {
     assert_eq!(inbox.action, "Deselect");
     // Every picker row, including Setup rows, can save with ⌘↵.
     assert!(picked.iter().all(|r| {
-        r.secondary
-            .as_ref()
+        r.alternatives
+            .first()
             .is_some_and(|(label, _)| *label == "Save")
     }));
     assert_eq!(picked.len(), picker.len(), "row positions stay stable");

@@ -2,7 +2,7 @@ use super::*;
 
 fn snapshot() -> Snapshot {
     let page: Page = serde_json::from_value(json!({"results":[
-        {"id":"abc123","content":"Call Sam","due":{"date":"2026-12-29"},"labels":["work"]},
+        {"id":"abc123","content":"Call Sam","description":"Private details","due":{"date":"2026-12-29"},"labels":["work"]},
         {"id":"xyz","content":"Call Sam","due":null,"labels":["home"]},
         {"id":"last","content":"Buy milk","due":null,"labels":["home"]}
     ]}))
@@ -16,6 +16,22 @@ fn no_send(_: &str, _: Value, _: &dyn Fn() -> bool) -> Result<(), &'static str> 
 
 fn choose(tasks: &Tasks, row: &CatalogEntry, action: &str) -> PluginActionOutcome {
     tasks.action(&row.stable_key, action, &row.payload, &|| false, no_send)
+}
+
+#[test]
+fn preview_keeps_description_out_of_results_and_checks_snapshot() {
+    let tasks = Tasks(Mutex::new(snapshot()));
+    let row = &tasks.search("", 10, &|| false).unwrap()[0];
+    assert!(!row.subtitle.as_deref().unwrap().contains("Private details"));
+    assert!(matches!(choose(&tasks, row, "preview"),
+        PluginActionOutcome::PushDetailWithActions { markdown, metadata, actions, .. }
+        if markdown.contains("Private details") && metadata.len() == 2
+            && actions.iter().any(|a| a.id.0 == "complete" && a.destructive)));
+    tasks.clear();
+    assert!(matches!(
+        choose(&tasks, row, "preview"),
+        PluginActionOutcome::Error(_)
+    ));
 }
 
 #[test]

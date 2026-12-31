@@ -249,6 +249,10 @@ impl Connector for GoogleTasks {
         }
     }
 
+    fn copy_field(&self, task: &DatedTask) -> Option<(&'static str, String)> {
+        Some(("Copy task list", task.list.clone()))
+    }
+
     fn act(&self, _: &DatedTask) -> Action {
         Action::None
     }

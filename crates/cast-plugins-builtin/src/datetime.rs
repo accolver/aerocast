@@ -42,7 +42,35 @@ impl BuiltinPlugin for DateTimePlugin {
     fn inline_query(&self, query: &str, wall_now: SimWallTime) -> Option<InlineProviderResult> {
         let now = Timestamp::from_second(wall_now.epoch_secs()).ok()?;
         let local = self.0.clone().unwrap_or_else(TimeZone::system);
-        Some(inline_answer(ID, evaluate(query, now, &local)?))
+        let result = evaluate(query, now, &local)?;
+        let mut answer = inline_answer(ID, result);
+        let value = answer.copy_value.clone();
+        match answer.item.accessories[0].text.as_str() {
+            "Date" => {
+                if let Ok(date) = value.parse::<Date>() {
+                    alternate_value(&mut answer, "copy-long-date", "Copy Long Date", &date.strftime("%B %-d, %Y").to_string());
+                    alternate_value(&mut answer, "copy-weekday", "Copy Weekday", &date.strftime("%A").to_string());
+                }
+            }
+            "Time" => {
+                if let Some((date, rest)) = value.split_once(' ')
+                    && let Some((time, offset)) = rest.split_once(' ')
+                {
+                    alternate_value(&mut answer, "copy-date", "Copy Date", date);
+                    alternate_value(&mut answer, "copy-time", "Copy Time", time);
+                    alternate_value(&mut answer, "copy-iso8601", "Copy ISO 8601", &format!("{date}T{time}{offset}"));
+                }
+            }
+            "Unix time" => {
+                if let Ok(seconds) = value.parse::<i64>() {
+                    alternate_value(&mut answer, "copy-unix-ms", "Copy Unix Milliseconds", &(seconds * 1000).to_string());
+                } else if let Ok(timestamp) = value.parse::<Timestamp>() {
+                    alternate_value(&mut answer, "copy-unix-seconds", "Copy Unix Seconds", &timestamp.as_second().to_string());
+                }
+            }
+            _ => {}
+        }
+        Some(answer)
     }
 }
 
@@ -413,6 +441,10 @@ mod tests {
             .unwrap();
         assert_eq!(result.plugin_id, PluginId::new(ID));
         assert_eq!(result.copy_value, "2023-11-14 22:13:20 +00:00");
+        assert_eq!(result.action_values["copy-iso8601"], "2023-11-14T22:13:20+00:00");
+        let date = plugin.inline_query("today", SimWallTime(1_700_000_000)).unwrap();
+        assert_eq!(date.action_values["copy-weekday"], "Tuesday");
+        assert!(date.item.actions.iter().any(|a| a.id.0 == "copy-formatted"));
         assert!(plugin.inline_query("now", SimWallTime(i64::MAX)).is_none());
     }
 

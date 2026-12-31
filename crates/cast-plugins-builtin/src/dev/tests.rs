@@ -119,6 +119,14 @@ fn color_answers_and_picker_actions() {
     assert_eq!(p.search("", 3, &|| false).unwrap().len(), 3);
     assert!(p.search("blue", 5, &|| true).unwrap().is_empty());
     let row = p.search("#ff5733", 1, &|| false).unwrap().remove(0);
+    let inline = p.inline_query("#ff5733 to rgb", SimWallTime(0)).unwrap();
+    assert_eq!(inline.action_values["copy-hex"], "#FF5733");
+    assert!(inline.item.actions.iter().any(|a| a.id.0 == "copy-hex"));
+    assert!(inline.item.actions.iter().all(|a| !a.id.0.contains("#FF5733")));
+    assert!(matches!(
+        p.execute(&row.stable_key, "paste", &row.payload, None),
+        PluginActionOutcome::PasteToOrigin { text, .. } if text == "#FF5733"
+    ));
     assert!(
         matches!(p.execute(&row.stable_key, "rgb", &row.payload, None),
         PluginActionOutcome::CopyToClipboard { text, .. } if text == "rgb(255, 87, 51)")

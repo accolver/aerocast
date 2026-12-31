@@ -49,13 +49,25 @@ Results are interleaved, up to 50 total. Search again if an action expires or
 the tab navigates. If unavailable, verify that every configured source is
 granted, close other connected profiles and click **Reconnect** in the popup.
 
+## Actions
+
+Select a result and press **⌘K** (Ctrl+K on Linux). Tabs offer reload,
+pin/unpin and mute/unmute. Grant **Bookmarks** in the companion to add a
+bookmark from a tab or history result. The optional **clipboard** permission
+enables copying a title, URL or Markdown link. Copying is performed by the
+browser, not by sending the destination to AeroCast.
+
+If upgrading from version 1.0, rerun the installer above with the same profile
+and extension ID, reload the companion, then enable the permissions you want.
+
 ## Privacy and removal
 
 Only the dedicated view sends searches to the companion. It uses the public
 tabs/windows, bookmarks and history APIs. It excludes private tabs, non-web
 URLs and URLs with embedded credentials. The extension returns titles,
-hostnames, source labels and single-use IDs; full target URLs stay in browser
-memory, with mappings cleared on the next completed search or after one minute.
+hostnames, source labels, available actions and single-use IDs. Full target
+URLs stay in browser memory until you request an action such as copying a link.
+The bounded result cache expires handles after one minute.
 Titles, hosts and typed queries can themselves contain private information.
 The integration does not log searches, store results, read cookies or session
 files, or send searches to a network service.

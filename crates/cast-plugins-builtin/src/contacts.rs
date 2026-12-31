@@ -447,7 +447,10 @@ fn validate_email(raw: &str) -> Option<&str> {
         || email.chars().any(|c| {
             c.is_control()
                 || c.is_whitespace()
-                || matches!(c, '?' | '#' | '&' | '<' | '>' | '"' | '\'' | '\\' | '/')
+                || matches!(
+                    c,
+                    '?' | '#' | '&' | '<' | '>' | '"' | '\'' | '\\' | '/' | '%' | ',' | ';' | ':'
+                )
         })
     {
         return None;
@@ -561,11 +564,7 @@ fn contact_initials(name: &str) -> String {
     if let Some(second) = chars.next() {
         badge.extend(second.to_uppercase());
     }
-    if badge.is_empty() {
-        "CT".into()
-    } else {
-        badge
-    }
+    if badge.is_empty() { "CT".into() } else { badge }
 }
 
 fn contact_card_markdown(contact: &Contact) -> String {
@@ -647,39 +646,16 @@ fn contact_entry(contact: &Contact) -> CatalogEntry {
     }
     payload.insert("card".into(), contact_card_markdown(contact));
 
-    let mut action_defs: Vec<(&str, &str)> = Vec::new();
-    if !contact.emails.is_empty() {
-        action_defs.push(("copy-email", "Copy Email"));
+    for (field, values) in [
+        ("email", &contact.emails),
+        ("phone", &contact.phones),
+        ("address", &contact.addresses),
+    ] {
+        for (i, value) in values.iter().take(5).enumerate().skip(1) {
+            payload.insert(format!("{field}:{i}"), value.clone());
+        }
     }
-    if !contact.phones.is_empty() {
-        action_defs.push(("copy-phone", "Copy Phone"));
-    }
-    action_defs.push(("preview", "View Contact Card"));
-    if contact
-        .emails
-        .first()
-        .is_some_and(|e| validate_email(e).is_some())
-    {
-        action_defs.push(("email", "Send Email"));
-    }
-    if payload.contains_key("tel") {
-        action_defs.push(("call", "Call"));
-    }
-    if !contact.addresses.is_empty() {
-        action_defs.push(("copy-address", "Copy Address"));
-    }
-
-    let actions = action_defs
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (id, title))| ActionNode {
-            id: ActionId(id.into()),
-            title: title.into(),
-            shortcut: ["Enter", "Mod+Enter"].get(idx).map(|s| (*s).into()),
-            destructive: false,
-            section: (idx >= 3).then(|| "More".into()),
-        })
-        .collect();
+    let actions = contact_actions(&payload, true);
 
     CatalogEntry {
         plugin_id: PluginId::new(ID),
@@ -696,6 +672,86 @@ fn contact_entry(contact: &Contact) -> CatalogEntry {
         actions,
         payload,
     }
+}
+
+fn contact_actions(payload: &BTreeMap<String, String>, preview: bool) -> Vec<ActionNode> {
+    let mut actions = Vec::new();
+    let mut add = |id: String, title: String| {
+        let idx = actions.len();
+        actions.push(ActionNode {
+            id: ActionId(id),
+            title,
+            shortcut: ["Enter", "Mod+Enter"].get(idx).map(|s| (*s).into()),
+            destructive: false,
+            section: (idx >= 3).then(|| "More".into()),
+        });
+    };
+    for i in 0..5 {
+        let suffix = if i == 0 {
+            String::new()
+        } else {
+            format!(":{i}")
+        };
+        for (field, label) in [
+            ("email", "Email"),
+            ("phone", "Phone"),
+            ("address", "Address"),
+        ] {
+            let Some(value) = payload.get(&format!("{field}{suffix}")) else {
+                continue;
+            };
+            let detail = if i == 0 {
+                String::new()
+            } else {
+                format!(
+                    ": {}",
+                    cast_core::sanitize_bidi_and_controls(value)
+                        .chars()
+                        .take(64)
+                        .collect::<String>()
+                )
+            };
+            add(
+                format!("copy-{field}{suffix}"),
+                format!("Copy {label}{detail}"),
+            );
+            if i == 0 {
+                continue;
+            }
+            if field == "email" && validate_email(value).is_some() {
+                add(format!("email{suffix}"), format!("Send Email{detail}"));
+            } else if field == "phone" && normalize_tel_for_uri(value).is_some() {
+                add(format!("call{suffix}"), format!("Call{detail}"));
+            }
+        }
+        if i == 0 {
+            if preview {
+                add("preview".into(), "View Contact Card".into());
+            } else {
+                add("copy".into(), "Copy Contact Card".into());
+            }
+            if payload
+                .get("email")
+                .and_then(|v| validate_email(v))
+                .is_some()
+            {
+                add("email".into(), "Send Email".into());
+            }
+            if payload.contains_key("tel") {
+                add("call".into(), "Call".into());
+            }
+            for (field, label) in [
+                ("name", "Name"),
+                ("org", "Organization"),
+                ("birthday", "Birthday"),
+            ] {
+                if payload.contains_key(field) {
+                    add(format!("copy-{field}"), format!("Copy {label}"));
+                }
+            }
+        }
+    }
+    actions
 }
 
 impl Contacts {
@@ -941,10 +997,10 @@ impl BuiltinPlugin for Contacts {
             .collect();
 
         matched.sort_by(|a, b| {
-            let a_prefix = !trimmed_lower.is_empty()
-                && a.name.to_lowercase().starts_with(&trimmed_lower);
-            let b_prefix = !trimmed_lower.is_empty()
-                && b.name.to_lowercase().starts_with(&trimmed_lower);
+            let a_prefix =
+                !trimmed_lower.is_empty() && a.name.to_lowercase().starts_with(&trimmed_lower);
+            let b_prefix =
+                !trimmed_lower.is_empty() && b.name.to_lowercase().starts_with(&trimmed_lower);
             b_prefix
                 .cmp(&a_prefix)
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
@@ -978,46 +1034,46 @@ impl BuiltinPlugin for Contacts {
                 placeholder: placeholder.into(),
             };
         }
+        let (action, suffix) = match action.split_once(':') {
+            Some((
+                base @ ("copy-email" | "copy-phone" | "copy-address" | "email" | "call"),
+                n @ ("1" | "2" | "3" | "4"),
+            )) => (base, format!(":{n}")),
+            Some(_) => return PluginActionOutcome::Error("Invalid contact action".into()),
+            None => (action, String::new()),
+        };
         match action {
-            "copy-email" => match payload.get("email").filter(|s| !s.is_empty()) {
-                Some(email) => PluginActionOutcome::CopyToClipboard {
-                    text: email.clone(),
+            "copy-email" | "copy-phone" | "copy-address" | "copy-name" | "copy-org"
+            | "copy-birthday" => match payload
+                .get(&format!("{}{suffix}", &action[5..]))
+                .filter(|s| !s.is_empty())
+            {
+                Some(value) => PluginActionOutcome::CopyToClipboard {
+                    text: value.clone(),
                     concealed: false,
-                    hud: Some("Copied Email".into()),
+                    hud: Some("Copied contact detail".into()),
                     hide_overlay: true,
                 },
-                None => PluginActionOutcome::Error("Contact has no email address".into()),
+                None => PluginActionOutcome::Error("Missing contact detail".into()),
             },
-            "copy-phone" => match payload.get("phone").filter(|s| !s.is_empty()) {
-                Some(phone) => PluginActionOutcome::CopyToClipboard {
-                    text: phone.clone(),
-                    concealed: false,
-                    hud: Some("Copied Phone Number".into()),
-                    hide_overlay: true,
-                },
-                None => PluginActionOutcome::Error("Contact has no phone number".into()),
-            },
-            "copy-address" => match payload.get("address").filter(|s| !s.is_empty()) {
-                Some(address) => PluginActionOutcome::CopyToClipboard {
-                    text: address.clone(),
-                    concealed: false,
-                    hud: Some("Copied Address".into()),
-                    hide_overlay: true,
-                },
-                None => PluginActionOutcome::Error("Contact has no postal address".into()),
-            },
-            "email" => match payload.get("email").and_then(|e| validate_email(e)) {
+            "email" => match payload
+                .get(&format!("email{suffix}"))
+                .and_then(|e| validate_email(e))
+            {
                 Some(email) => PluginActionOutcome::OpenTarget {
                     target: format!("mailto:{email}"),
                     hide_overlay: true,
                 },
                 None => PluginActionOutcome::Error("Invalid email address".into()),
             },
-            "call" => match payload
-                .get("tel")
-                .or_else(|| payload.get("phone"))
-                .and_then(|p| validate_tel(p))
-            {
+            "call" => match payload.get(&format!("tel{suffix}")).map_or_else(
+                || {
+                    payload
+                        .get(&format!("phone{suffix}"))
+                        .and_then(|p| normalize_tel_for_uri(p))
+                },
+                |p| validate_tel(p),
+            ) {
                 Some(tel) => PluginActionOutcome::OpenTarget {
                     target: format!("tel:{tel}"),
                     hide_overlay: true,
@@ -1048,7 +1104,9 @@ impl BuiltinPlugin for Contacts {
                 if let Some(bday) = payload.get("birthday") {
                     metadata.push(("Birthday".into(), bday.clone()));
                 }
-                PluginActionOutcome::PushDetail {
+                PluginActionOutcome::PushDetailWithActions {
+                    actions: contact_actions(payload, false),
+                    payload: payload.clone(),
                     title: name.clone(),
                     markdown,
                     metadata,
@@ -1185,13 +1243,27 @@ mod tests {
         ));
         assert!(matches!(
             p.execute(&row.stable_key, "preview", &row.payload, None),
-            PluginActionOutcome::PushDetail { title, markdown, .. }
+            PluginActionOutcome::PushDetailWithActions { title, markdown, actions, .. }
                 if title == "Grace Hopper" && markdown.contains("grace@navy.example")
+                    && actions.iter().any(|a| a.id.0 == "copy")
         ));
 
         // Reject injected mailto / tel payloads
         let mut evil = row.payload.clone();
-        evil.insert("email".into(), "grace@navy.example\r\nBcc:evil@x.test".into());
+        evil.insert("email:1".into(), "other@example.org".into());
+        assert!(matches!(
+            p.execute(&row.stable_key, "copy-email:1", &evil, None),
+            PluginActionOutcome::CopyToClipboard { text, .. } if text == "other@example.org"
+        ));
+        evil.insert("email:1".into(), "other%0a@example.org".into());
+        assert!(matches!(
+            p.execute(&row.stable_key, "email:1", &evil, None),
+            PluginActionOutcome::Error(_)
+        ));
+        evil.insert(
+            "email".into(),
+            "grace@navy.example\r\nBcc:evil@x.test".into(),
+        );
         evil.insert("tel".into(), "+1555;evil".into());
         assert!(matches!(
             p.execute(&row.stable_key, "email", &evil, None),

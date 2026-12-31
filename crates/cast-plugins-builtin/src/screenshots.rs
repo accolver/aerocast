@@ -30,6 +30,33 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+fn capture_actions(primary: &str) -> Vec<ActionNode> {
+    COMMANDS
+        .iter()
+        .filter(|cmd| cmd.0 != primary)
+        .map(|&(id, title, _)| ActionNode {
+            id: ActionId(id.into()),
+            title: title.into(),
+            shortcut: None,
+            destructive: false,
+            section: Some("Capture".into()),
+        })
+        .collect()
+}
+
+fn capture_id<'a>(key: &'a StableCommandKey, action: &'a str) -> Option<&'a str> {
+    let id = key.command_id()?;
+    let known = |id: &str| COMMANDS.iter().any(|cmd| cmd.0 == id);
+    if key.plugin_id() != Some(ID) || !(known(id) || id == "gallery") {
+        return None;
+    }
+    match action {
+        "run" if known(id) => Some(id),
+        other if other != id && known(other) => Some(other),
+        _ => None,
+    }
+}
+
 pub(super) fn plugin(
     config: &AeroCastConfig,
     backend: Arc<dyn PlatformBackend>,
@@ -120,13 +147,22 @@ impl BuiltinPlugin for Screenshots {
                 icon: IconSpec::Symbol("scan".into()),
                 category: "Screenshots".into(),
                 priority: 8,
-                actions: vec![ActionNode {
+                actions: std::iter::once(ActionNode {
                     id: ActionId("run".into()),
                     title: title.into(),
                     shortcut: Some("Enter".into()),
                     destructive: false,
                     section: None,
-                }],
+                })
+                .chain(capture_actions(id))
+                .chain([ActionNode {
+                    id: ActionId("gallery".into()),
+                    title: "Browse Screenshots".into(),
+                    shortcut: None,
+                    destructive: false,
+                    section: None,
+                }])
+                .collect(),
                 payload: BTreeMap::new(),
             })
             .chain([gallery::root()])
@@ -166,9 +202,9 @@ impl BuiltinPlugin for Screenshots {
         &self,
         key: &StableCommandKey,
         action: &str,
-        _: &BTreeMap<String, String>,
+        payload: &BTreeMap<String, String>,
     ) -> bool {
-        key.plugin_id() == Some(ID) && action == "run"
+        payload.is_empty() && capture_id(key, action).is_some()
     }
 
     fn execute(
@@ -189,19 +225,19 @@ impl BuiltinPlugin for Screenshots {
         _text: Option<&str>,
         cancelled: &dyn Fn() -> bool,
     ) -> PluginActionOutcome {
-        if key == &StableCommandKey::new(ID, "gallery")
-            && !cancelled()
-            && !self.0.is_session_locked()
-        {
+        if cancelled() || self.0.is_session_locked() {
+            return PluginActionOutcome::Error("Screenshot cancelled".into());
+        }
+        if action == "gallery" && payload.is_empty() && capture_id(key, "run").is_some() {
             return self.1.execute(action, payload);
         }
-        let Some(id) = key
-            .command_id()
-            .filter(|&id| key.plugin_id() == Some(ID) && COMMANDS.iter().any(|cmd| cmd.0 == id))
-        else {
+        if key == &StableCommandKey::new(ID, "gallery") && capture_id(key, action).is_none() {
+            return self.1.execute(action, payload);
+        }
+        let Some(id) = capture_id(key, action) else {
             return PluginActionOutcome::Error("Unknown screenshot command".into());
         };
-        if action != "run" || !payload.is_empty() || cancelled() || self.0.is_session_locked() {
+        if !payload.is_empty() {
             return PluginActionOutcome::Error("Screenshot cancelled".into());
         }
         #[cfg(unix)]
@@ -229,6 +265,16 @@ mod tests {
         let key = StableCommandKey::new(ID, "screen");
         let empty = BTreeMap::new();
         let forged = BTreeMap::from([("path".into(), "/tmp/injected".into())]);
+        assert!(plugin.dismiss_before_execute(&key, "annotate", &empty));
+        assert!(!plugin.dismiss_before_execute(&key, "gallery", &empty));
+        assert!(matches!(
+            plugin.execute(&key, "gallery", &empty, None),
+            PluginActionOutcome::PushGrid { .. }
+        ));
+        assert_eq!(
+            capture_id(&StableCommandKey::new(ID, "gallery"), "ocr"),
+            Some("ocr")
+        );
         for outcome in [
             plugin.execute(
                 &StableCommandKey::new("other", "screen"),

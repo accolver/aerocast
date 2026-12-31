@@ -90,7 +90,17 @@ pub trait Connector: Send + Sync + 'static {
         cursor: Option<&str>,
     ) -> Result<Page<Self::Record>>;
     fn present(&self, record: &Self::Record) -> Display;
+    /// A separately copyable part of the displayed metadata, never a raw payload.
+    fn copy_field(&self, _: &Self::Record) -> Option<(&'static str, String)> {
+        None
+    }
     fn act(&self, record: &Self::Record) -> Action;
+}
+
+struct Presented {
+    display: Display,
+    action: Action,
+    field: Option<(&'static str, String)>,
 }
 
 trait Adapter: Send + Sync {
@@ -102,7 +112,7 @@ trait Adapter: Send + Sync {
         id: &str,
         bounds: Bounds,
         cursor: Option<&str>,
-    ) -> Result<Page<(Display, Action)>>;
+    ) -> Result<Page<Presented>>;
 }
 impl<T: Connector> Adapter for T {
     fn spec(&self) -> Definition {
@@ -117,14 +127,18 @@ impl<T: Connector> Adapter for T {
         id: &str,
         bounds: Bounds,
         cursor: Option<&str>,
-    ) -> Result<Page<(Display, Action)>> {
+    ) -> Result<Page<Presented>> {
         let page = self.fetch(c, id, bounds, cursor)?;
         Ok(Page {
             next: page.next,
             items: page
                 .items
                 .iter()
-                .map(|r| (self.present(r), self.act(r)))
+                .map(|r| Presented {
+                    display: self.present(r),
+                    action: self.act(r),
+                    field: self.copy_field(r),
+                })
                 .collect(),
         })
     }

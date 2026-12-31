@@ -47,7 +47,7 @@ pub(super) fn rows() -> Result<Vec<Row>> {
     if let Some(data) = read(TASKS, asana::MAX_BYTES)? {
         let tasks = asana::Snapshot::import(&data).map_err(|_| Error::Invalid)?;
         for task in tasks.find("") {
-            rows.push(row(&task.name, asana::TITLE, "Back", Manage));
+            rows.push(records::local("asana", &task.name, asana::TITLE, None));
         }
     }
     Ok(rows)
@@ -60,11 +60,11 @@ fn bookmark(args: &[&str]) -> Result<Row> {
         ["strava"] => strava::shortcut(),
         ["todoist"] => {
             let (display, today) = todoist::shortcut();
-            return Ok(row(
+            return Ok(records::local(
+                "todoist",
                 &display.title,
                 &display.detail,
-                "Open in app",
-                Shortcut(today.uri().into()),
+                Some(today.uri().into()),
             ));
         }
         ["jira", site, key] => jira_cloud::shortcut(site, key).ok_or(Error::Invalid)?,
@@ -162,11 +162,11 @@ fn bookmark(args: &[&str]) -> Result<Row> {
         return Err(Error::Denied);
     }
     let host = url.host_str().ok_or(Error::Invalid)?;
-    Ok(row(
+    Ok(records::local(
+        args[0],
         &display.title,
         &format!("{host} · {}", display.detail),
-        "Open in app",
-        Shortcut(link),
+        Some(link),
     ))
 }
 
@@ -181,9 +181,23 @@ fn only_typed_local_actions_reach_private_rows() {
         assert!(bookmark(args).is_err());
     }
     let local = bookmark(&["todoist"]).unwrap();
-    assert!(matches!(local.intent.0, Shortcut(url) if url == "todoist://today"));
-    let web = bookmark(&["jira", "example", "ABC-1"]).unwrap();
+    assert_eq!(local.action, "Open in app");
     assert!(
-        matches!(web.intent.0, Shortcut(url) if url == "https://example.atlassian.net/browse/ABC-1")
+        matches!(&local.intent.0, Command::Record(r, _) if r.target() == Some("todoist://today"))
+    );
+    assert!(
+        !local
+            .alternatives
+            .iter()
+            .any(|(name, _)| *name == "Copy link")
+    );
+    let web = bookmark(&["jira", "example", "ABC-1"]).unwrap();
+    assert_eq!(web.action, "Open in app");
+    assert!(matches!(&web.intent.0, Command::Record(r, _)
+        if r.target() == Some("https://example.atlassian.net/browse/ABC-1")));
+    assert!(
+        web.alternatives
+            .iter()
+            .any(|(name, _)| *name == "Copy link")
     );
 }

@@ -87,34 +87,8 @@ fn open_in_bundle(path: &Path, target: &std::ffi::OsStr) -> Result<Command, Plat
 
 const FINDER_PATH: &str = "/System/Library/CoreServices/Finder.app";
 
-// Keep native URI schemes private to these fixed app/command pairs.
-fn app_command_target(
-    app: &InstalledApp,
-    command: AppCommand,
-    home: impl FnOnce() -> Option<PathBuf>,
-) -> Option<std::ffi::OsString> {
-    if !is_bundle_path(&app.path) {
-        return None;
-    }
-    match (app.app_id.as_str(), command) {
-        ("md.obsidian", AppCommand::NewNote) => Some("obsidian://new".into()),
-        ("com.apple.mail", AppCommand::ComposeEmail)
-            if app.path == Path::new("/System/Applications/Mail.app") =>
-        {
-            Some("mailto:".into())
-        }
-        ("com.apple.finder", AppCommand::OpenHome | AppCommand::OpenDownloads)
-            if app.path == Path::new(FINDER_PATH) =>
-        {
-            let mut path = home().filter(|p| p.is_absolute())?;
-            if command == AppCommand::OpenDownloads {
-                path.push("Downloads");
-            }
-            Some(path.into_os_string())
-        }
-        _ => None,
-    }
-}
+mod app_commands;
+use app_commands::app_command_target;
 
 impl PlatformBackend for MacOsBackend {
     fn file_search(&self) -> Option<&dyn cast_platform::FileSearchBackend> {
@@ -191,17 +165,34 @@ impl PlatformBackend for MacOsBackend {
     }
 
     fn supports_app_command(&self, app: &InstalledApp, command: AppCommand) -> bool {
+        if command == AppCommand::CreateNamedNote {
+            return app.app_id == "md.obsidian" && is_bundle_path(&app.path);
+        }
         app_command_target(app, command, dirs::home_dir).is_some()
     }
 
-    fn run_app_command(&self, app: &InstalledApp, command: AppCommand) -> Result<(), PlatformError> {
+    fn run_app_command(
+        &self,
+        app: &InstalledApp,
+        command: AppCommand,
+    ) -> Result<(), PlatformError> {
         let target = app_command_target(app, command, dirs::home_dir)
             .ok_or_else(|| PlatformError::Unsupported("application command".into()))?;
-        // Discovery may be cached. Recheck the bundle identifier before dispatch.
-        if !parse_app_bundle(&app.path).is_some_and(|current| current.app_id == app.app_id) {
-            return Err(PlatformError::Failed("application bundle changed".into()));
+        app_commands::launch(app, &target)
+    }
+
+    fn run_named_note(
+        &self,
+        app: &InstalledApp,
+        note: &cast_platform::NamedNote,
+    ) -> Result<(), PlatformError> {
+        if !self.supports_app_command(app, AppCommand::CreateNamedNote) {
+            return Err(PlatformError::Unsupported("named note".into()));
         }
-        cast_launch::launch(&mut open_in_bundle(&app.path, &target)?)
+        let uri = AppCommand::CreateNamedNote
+            .obsidian_uri(Some(note))
+            .ok_or_else(|| PlatformError::Unsupported("named note".into()))?;
+        app_commands::launch(app, uri.as_ref())
     }
 
     fn open_url_or_path_with(&self, target: &str, app: &InstalledApp) -> Result<(), PlatformError> {
@@ -1135,11 +1126,34 @@ mod tests {
             let finder = app("com.apple.finder", FINDER_PATH);
             for (app, command, expected) in [
                 (&obsidian, NewNote, "obsidian://new"),
+                (&obsidian, DailyNote, "obsidian://daily"),
+                (&obsidian, SearchVault, "obsidian://search"),
+                (
+                    &app("com.spotify.client", "/Applications/Spotify.app"),
+                    LikedSongs,
+                    "spotify:collection:tracks",
+                ),
+                (
+                    &app("org.mozilla.firefox", "/Applications/Firefox.app"),
+                    BrowseExtensions,
+                    "https://addons.mozilla.org/firefox/",
+                ),
+                (
+                    &app(
+                        "com.microsoft.Outlook",
+                        "/Applications/Microsoft Outlook.app",
+                    ),
+                    ComposeEmail,
+                    "mailto:",
+                ),
                 (&mail, ComposeEmail, "mailto:"),
                 (&finder, OpenHome, "/Users/A B"),
                 (&finder, OpenDownloads, "/Users/A B/Downloads"),
+                (&finder, OpenVideos, "/Users/A B/Movies"),
+                (&finder, OpenUtilities, "/System/Applications/Utilities"),
             ] {
-                let target = app_command_target(app, command, || Some("/Users/A B".into())).unwrap();
+                let target =
+                    app_command_target(app, command, || Some("/Users/A B".into())).unwrap();
                 let cmd = open_in_bundle(&app.path, &target).unwrap();
                 assert_eq!(cmd.get_program(), "/usr/bin/open");
                 assert_eq!(
@@ -1156,6 +1170,11 @@ mod tests {
         fn rejects_lookalikes_wrong_commands_and_stale_bundles() {
             for (app, command) in [
                 (app("other", "/Applications/Obsidian.app"), NewNote),
+                (app("other", "/Applications/Spotify.app"), LikedSongs),
+                (
+                    app("org.mozilla.firefox", "/Applications/Firefox.app"),
+                    CreateNamedNote,
+                ),
                 (app("md.obsidian", "Obsidian.app"), NewNote),
                 (app("com.apple.mail", "/tmp/Mail.app"), ComposeEmail),
                 (app("com.apple.finder", FINDER_PATH), ComposeEmail),

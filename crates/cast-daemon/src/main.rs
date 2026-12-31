@@ -14,6 +14,7 @@ mod desktop;
 #[cfg(target_os = "macos")]
 #[path = "mac_desktop.rs"]
 mod desktop;
+mod app_watch;
 mod expander;
 mod extension_watch;
 mod extensions;
@@ -1003,6 +1004,7 @@ fn main() {
     };
     brain.workers.extensions.set_discovered(discovered);
     brain.watch_extensions(extension_files);
+    brain.watch_apps();
     brain.workers.extensions.update_policy(brain.state.config());
     brain.workers.expander =
         expander::AutoExpander::from_config(brain.state.config(), backend.profile(), auto_expand);

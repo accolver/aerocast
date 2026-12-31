@@ -377,6 +377,16 @@ impl BuiltinPlugin for AppsPlugin {
             _ => app_commands::execute(self.backend.as_ref(), app_id, action_id),
         }
     }
+
+    fn submit_action_form(
+        &self,
+        stable_key: &StableCommandKey,
+        action_id: &str,
+        values: &BTreeMap<String, String>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> PluginActionOutcome {
+        app_commands::submit(self.backend.as_ref(), stable_key, action_id, values, cancelled)
+    }
 }
 
 /// Tier-0 Plugin: `builtin.calc`
@@ -437,11 +447,43 @@ pub fn format_answer(config: &AeroCastConfig, answer: &mut InlineProviderResult)
         )
     {
         answer.item.title = format!("= {display}");
+        update_formatted_action(answer);
+    }
+}
+
+fn result_action(id: &str, title: &str) -> ActionNode {
+    ActionNode {
+        id: ActionId(id.into()),
+        title: title.into(),
+        shortcut: None,
+        destructive: false,
+        section: None,
+    }
+}
+
+fn alternate_value(answer: &mut InlineProviderResult, id: &'static str, title: &str, value: &str) {
+    if value.is_empty() || value == answer.copy_value {
+        return;
+    }
+    if !answer.item.actions.iter().any(|a| a.id.0 == id) {
+        answer.item.actions.push(result_action(id, title));
+        answer.action_values.insert(id.into(), value.into());
+    }
+}
+
+fn update_formatted_action(answer: &mut InlineProviderResult) {
+    answer.item.actions.retain(|a| a.id.0 != "copy-formatted");
+    answer.action_values.remove("copy-formatted");
+    if let Some(formatted) = answer.item.title.strip_prefix("= ")
+        && formatted != answer.copy_value
+    {
+        answer.action_values.insert("copy-formatted".into(), formatted.into());
+        answer.item.actions.push(result_action("copy-formatted", "Copy Formatted Answer"));
     }
 }
 
 fn inline_answer(id: &str, res: cast_calc::CalcResult) -> InlineProviderResult {
-    InlineProviderResult {
+    let mut answer = InlineProviderResult {
         plugin_id: PluginId::new(id),
         item: ListItem {
             id: ItemId(format!("inline:{id}")),
@@ -474,12 +516,72 @@ fn inline_answer(id: &str, res: cast_calc::CalcResult) -> InlineProviderResult {
             ],
         },
         copy_value: res.copy_value,
+        action_values: BTreeMap::new(),
+    };
+    if id == "builtin.dev" {
+        answer.item.actions.push(result_action("copy-expression", "Copy Original Query"));
+    } else {
+        answer.item.actions.extend([
+            result_action("copy-expression", "Copy Expression"),
+            result_action("copy-equation", "Copy Expression and Answer"),
+        ]);
+        update_formatted_action(&mut answer);
+        if matches!(id, "builtin.calc" | "builtin.math" | "builtin.calc-history")
+            && let Ok(n) = answer.copy_value.parse::<u64>()
+        {
+            alternate_value(&mut answer, "copy-hex", "Copy as Hexadecimal", &format!("{n:#X}"));
+            alternate_value(&mut answer, "copy-binary", "Copy as Binary", &format!("{n:#b}"));
+            alternate_value(&mut answer, "copy-octal", "Copy as Octal", &format!("{n:#o}"));
+        }
     }
+    answer
 }
 
 /// Tier-0 Plugin: `builtin.quicklinks`
 pub struct QuicklinksPlugin {
     config: AeroCastConfig,
+}
+
+const QUICKLINK_QUERY: &str = "{argument name=\"query\"}";
+
+fn quicklink_actions(url: bool, parameterized: bool) -> Vec<ActionNode> {
+    let node = |id: &str, title: &str, shortcut: Option<&str>| ActionNode {
+        id: ActionId(id.into()),
+        title: title.into(),
+        shortcut: shortcut.map(String::from),
+        destructive: false,
+        section: (id != "open").then(|| "Copy".into()),
+    };
+    let kind = if url { "URL" } else { "Path" };
+    let resolved = if parameterized { "Resolved " } else { "" };
+    let mut actions = vec![
+        node("open", "Open Quicklink", Some("Enter")),
+        node(
+            if url { "copy_url" } else { "copy_path" },
+            &format!("Copy {resolved}{kind}"),
+            Some("Mod+Enter"),
+        ),
+    ];
+    if url {
+        actions.push(node("copy_markdown", "Copy as Markdown Link", None));
+    }
+    if parameterized {
+        actions.push(node("copy_template", &format!("Copy {kind} Template"), None));
+    }
+    actions.push(node("copy_name", "Copy Quicklink Name", None));
+    actions
+}
+
+fn quicklink_markdown(name: &str, target: &str) -> String {
+    let mut label = String::new();
+    for ch in name.chars() {
+        if "\\[]`*_<>~&".contains(ch) {
+            label.push('\\');
+        }
+        label.push(if ch.is_control() { ' ' } else { ch });
+    }
+    let href = target.replace('(', "%28").replace(')', "%29").replace(' ', "%20");
+    format!("[{label}]({href})")
 }
 
 impl BuiltinPlugin for QuicklinksPlugin {
@@ -527,22 +629,10 @@ impl BuiltinPlugin for QuicklinksPlugin {
                     icon: IconSpec::Symbol("link".into()),
                     category: "Quicklink".into(),
                     priority: 5,
-                    actions: vec![
-                        ActionNode {
-                            id: ActionId("open".into()),
-                            title: "Open Quicklink".into(),
-                            shortcut: Some("Enter".into()),
-                            destructive: false,
-                            section: None,
-                        },
-                        ActionNode {
-                            id: ActionId("copy_url".into()),
-                            title: "Copy URL".into(),
-                            shortcut: Some("Mod+Enter".into()),
-                            destructive: false,
-                            section: None,
-                        },
-                    ],
+                    actions: quicklink_actions(
+                        ql.url.is_some(),
+                        ql.url.as_ref().or(ql.path.as_ref()).is_some_and(|s| s.contains(QUICKLINK_QUERY)),
+                    ),
                     payload,
                 }
             })
@@ -551,58 +641,99 @@ impl BuiltinPlugin for QuicklinksPlugin {
 
     fn execute(
         &self,
-        _stable_key: &StableCommandKey,
+        stable_key: &StableCommandKey,
         action_id: &str,
         payload: &BTreeMap<String, String>,
         fallback_text: Option<&str>,
     ) -> PluginActionOutcome {
-        let arg = fallback_text.unwrap_or("");
-        if let Some(url_tpl) = payload.get("url") {
-            match sanitize_quicklink_url(url_tpl, arg, &self.config.security.allowed_url_schemes) {
-                Ok(url) => {
-                    if action_id == "copy_url" {
-                        PluginActionOutcome::CopyToClipboard {
-                            text: url,
-                            concealed: false,
-                            hud: Some("Copied URL".into()),
-                            hide_overlay: true,
-                        }
-                    } else {
-                        PluginActionOutcome::OpenTarget {
-                            target: url,
-                            hide_overlay: true,
-                        }
-                    }
-                }
-                Err(e) => PluginActionOutcome::Error(e),
-            }
-        } else if let Some(path_tpl) = payload.get("path") {
-            let arg_opt = if path_tpl.contains("{argument name=\"query\"}") {
-                Some(arg)
-            } else {
-                None
-            };
-            match sanitize_quicklink_path(path_tpl, arg_opt) {
-                Ok(safe_path) => {
-                    if action_id == "copy_url" {
-                        PluginActionOutcome::CopyToClipboard {
-                            text: safe_path,
-                            concealed: false,
-                            hud: Some("Copied Path".into()),
-                            hide_overlay: true,
-                        }
-                    } else {
-                        PluginActionOutcome::OpenTarget {
-                            target: safe_path,
-                            hide_overlay: true,
-                        }
-                    }
-                }
-                Err(e) => PluginActionOutcome::Error(e),
-            }
+        let Some(ql) = self.config.quicklinks.iter().find(|ql| {
+            StableCommandKey::new("builtin.quicklinks", &ql.id) == *stable_key
+                && ql.url.as_ref() == payload.get("url")
+                && ql.path.as_ref() == payload.get("path")
+        }) else {
+            return PluginActionOutcome::Error("Quicklink unavailable".into());
+        };
+        let Some(template) = ql.url.as_ref().or(ql.path.as_ref()) else {
+            return PluginActionOutcome::Error("Quicklink missing URL or path".into());
+        };
+        let url = ql.url.is_some();
+        let parameterized = template.contains(QUICKLINK_QUERY);
+        // Copying the configured template or name never substitutes the current search.
+        let arg = if matches!(action_id, "copy_template" | "copy_name") {
+            "placeholder"
+        } else if parameterized {
+            fallback_text.unwrap_or_default()
         } else {
-            PluginActionOutcome::Error("quicklink missing url/path".into())
+            ""
+        };
+        let resolved = if url {
+            sanitize_quicklink_url(template, arg, &self.config.security.allowed_url_schemes)
+        } else {
+            sanitize_quicklink_path(template, parameterized.then_some(arg))
+        };
+        let target = match resolved {
+            Ok(value) => value,
+            Err(e) => return PluginActionOutcome::Error(e),
+        };
+        let (text, hud) = match action_id {
+            "open" => return PluginActionOutcome::OpenTarget { target, hide_overlay: true },
+            "copy_url" if url => (target, "Copied URL"),
+            "copy_path" | "copy_url" if !url => (target, "Copied path"),
+            "copy_markdown" if url => (quicklink_markdown(&ql.name, &target), "Copied Markdown link"),
+            "copy_template" if parameterized => (template.clone(), "Copied template"),
+            "copy_name" => (ql.name.clone(), "Copied name"),
+            _ => return PluginActionOutcome::Error("Unsupported quicklink action".into()),
+        };
+        PluginActionOutcome::CopyToClipboard {
+            text,
+            concealed: false,
+            hud: Some(hud.into()),
+            hide_overlay: true,
         }
+    }
+}
+
+#[cfg(test)]
+mod quicklink_action_tests {
+    use super::*;
+
+    #[test]
+    fn resolved_links_encode_input_and_templates_preserve_placeholders() {
+        let mut config = AeroCastConfig::default_for_profile(cast_platform::OsProfile::Macos);
+        config.quicklinks[0].name = "Find [docs]".into();
+        config.quicklinks[0].url = Some(format!("https://example.org/(find)?q={QUICKLINK_QUERY}"));
+        let plugin = QuicklinksPlugin { config };
+        let row = &plugin.root_items()[0];
+        let run = |id| plugin.execute(&row.stable_key, id, &row.payload, Some("a & b"));
+        for (action, expected) in [
+            ("copy_url", "https://example.org/(find)?q=a%20%26%20b"),
+            ("copy_markdown", r"[Find \[docs\]](https://example.org/%28find%29?q=a%20%26%20b)"),
+            ("copy_template", row.payload["url"].as_str()),
+            ("copy_name", "Find [docs]"),
+        ] {
+            assert!(row.actions.iter().any(|a| a.id.0 == action));
+            assert!(matches!(run(action), PluginActionOutcome::CopyToClipboard { text, .. } if text == expected));
+        }
+        assert!(matches!(run("copy_path"), PluginActionOutcome::Error(_)));
+        assert!(matches!(run("unknown"), PluginActionOutcome::Error(_)));
+    }
+
+    #[test]
+    fn paths_offer_path_actions_and_validate_only_resolved_arguments() {
+        let mut config = AeroCastConfig::default_for_profile(cast_platform::OsProfile::Macos);
+        config.quicklinks[0].url = None;
+        config.quicklinks[0].path = Some(format!("~/dev/{QUICKLINK_QUERY}"));
+        config.quicklinks[1].url = Some("https://example.org".into());
+        let plugin = QuicklinksPlugin { config };
+        let rows = plugin.root_items();
+        let row = &rows[0];
+        assert!(row.actions.iter().any(|a| a.id.0 == "copy_path"));
+        assert!(!row.actions.iter().any(|a| a.id.0 == "copy_markdown"));
+        assert!(!rows[1].actions.iter().any(|a| a.id.0 == "copy_template"));
+        let run = |id, query| plugin.execute(&row.stable_key, id, &row.payload, Some(query));
+        assert!(matches!(run("copy_path", "../bad"), PluginActionOutcome::Error(_)));
+        assert!(matches!(run("copy_path", "docs"), PluginActionOutcome::CopyToClipboard { text, .. } if text == "~/dev/docs"));
+        assert!(matches!(run("copy_template", "../bad"), PluginActionOutcome::CopyToClipboard { text, .. } if text == row.payload["path"]));
     }
 }
 
@@ -1118,13 +1249,7 @@ impl BuiltinPlugin for SystemPlugin {
                 icon: IconSpec::Symbol(system::icon_name(id).into()),
                 category: "AeroCast".into(),
                 priority: 8,
-                actions: vec![ActionNode {
-                    id: ActionId("run".into()),
-                    title: "Run".into(),
-                    shortcut: Some("Enter".into()),
-                    destructive: system::command(id).is_some_and(|cmd| cmd.destructive()),
-                    section: None,
-                }],
+                actions: system::actions(id, title, self.backend.profile()),
                 payload: BTreeMap::new(),
             })
             .collect();
@@ -1139,13 +1264,7 @@ impl BuiltinPlugin for SystemPlugin {
                 icon: IconSpec::AppPath("/System/Applications/System Settings.app".into()),
                 category: "System Settings".into(),
                 priority: 6,
-                actions: vec![ActionNode {
-                    id: ActionId("open".into()),
-                    title: "Open Settings Pane".into(),
-                    shortcut: Some("Enter".into()),
-                    destructive: false,
-                    section: None,
-                }],
+                actions: system::actions(pane.id, pane.title, self.backend.profile()),
                 payload: BTreeMap::new(),
             }));
         }
@@ -1199,6 +1318,17 @@ impl BuiltinPlugin for SystemPlugin {
         {
             let disk = payload.get("disk").map(String::as_str).unwrap_or("");
             return system::eject_disk_outcome(self.backend.as_ref(), disk, cancelled);
+        }
+        if action_id != "run"
+            && !(action_id == "open"
+                && stable_key.command_id().is_some_and(|id| id.starts_with("settings-")))
+        {
+            return system::execute_related(
+                self.backend.as_ref(),
+                stable_key.command_id().unwrap_or_default(),
+                action_id,
+                cancelled,
+            );
         }
         match stable_key.command_id() {
             Some("doctor") => PluginActionOutcome::PushDetail {

@@ -173,14 +173,8 @@ pub struct InstalledApp {
     pub keywords: Vec<String>,
 }
 
-/// Native actions scoped to a specific installed application.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum AppCommand {
-    NewNote,
-    ComposeEmail,
-    OpenDownloads,
-    OpenHome,
-}
+mod app_commands;
+pub use app_commands::{AppCommand, NamedNote};
 
 /// Final argument check for explicit desktop launchers. The extension host
 /// separately authorizes the domain or canonical filesystem root.
@@ -396,6 +390,9 @@ pub trait PlatformBackend: Send + Sync {
         _command: AppCommand,
     ) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported("application command".into()))
+    }
+    fn run_named_note(&self, _app: &InstalledApp, _note: &NamedNote) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported("named note".into()))
     }
     fn open_url_or_path(&self, target: &str) -> Result<(), PlatformError>;
     /// Open an authorized target using an entry returned by `discover_apps`.

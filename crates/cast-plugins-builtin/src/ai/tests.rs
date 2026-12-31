@@ -91,7 +91,7 @@ fn follow_up_is_explicit_and_lock_invalidates_inflight_response() {
     let history = rows("");
     assert!(
         matches!(ai.execute(&key(), "view", &history[0].payload, None),
-        PluginActionOutcome::PushDetail { markdown, .. } if markdown.contains("one"))
+        PluginActionOutcome::PushDetailWithActions { markdown, .. } if markdown.contains("one"))
     );
     let next = rows("second");
     assert_eq!(next[1].actions[0].id.0, "follow");
@@ -120,6 +120,36 @@ fn follow_up_is_explicit_and_lock_invalidates_inflight_response() {
         ai.run("send", &next[0].payload, &|| false, |_, _, _| panic!())
             .is_err()
     );
+}
+
+#[test]
+fn copy_actions_are_local_and_expire_with_the_session() {
+    for chat in [false, true] {
+        let ai = configured(chat);
+        let draft = ai.search("hello", 1, &|| false).unwrap().remove(0);
+        let copy = |action, payload: &BTreeMap<String, String>| {
+            ai.run(action, payload, &|| false, |_, _, _| {
+                panic!("unexpected submission")
+            })
+        };
+        assert!(matches!(copy("copy-prompt", &draft.payload),
+            Ok(PluginActionOutcome::CopyToClipboard { text, .. }) if text == "hello"));
+        let PluginActionOutcome::PushDetailWithActions { payload, .. } = ai
+            .run("send", &draft.payload, &|| false, |_, _, _| {
+                Ok("world".into())
+            })
+            .unwrap()
+        else {
+            panic!("missing response actions")
+        };
+        assert_eq!(payload.contains_key("answer"), !chat);
+        for (action, expected) in [("copy-prompt", "hello"), ("copy-response", "world")] {
+            assert!(matches!(copy(action, &payload),
+                Ok(PluginActionOutcome::CopyToClipboard { text, .. }) if text == expected));
+        }
+        ai.clear_session();
+        assert!(copy("copy-response", &payload).is_err());
+    }
 }
 
 #[test]

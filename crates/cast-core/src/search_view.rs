@@ -202,7 +202,15 @@ impl LauncherState {
         let shortcuts_from_settings = stack.len() == 2
             && stack[1].owner_plugin.as_str() == "builtin.settings"
             && owner.as_str() == "builtin.shortcuts";
-        if (stack.len() != 1 && !shortcuts_from_settings) || !self.plugins.is_active(&owner) {
+        // Keep the parent row and its payloads in their original frame. A
+        // child may never switch provider or inherit a private session.
+        let nested_picker = stack.len() < 4 && owner.is_builtin() && stack.last().is_some_and(|f| {
+            f.owner_plugin == owner && !f.is_extension && f.private.is_none()
+                && f.search.as_ref().is_some_and(|s| !s.loading)
+        });
+        if (stack.len() != 1 && !shortcuts_from_settings && !nested_picker)
+            || !self.plugins.is_active(&owner)
+        {
             return;
         }
         stack.push(ViewFrame {

@@ -32,6 +32,7 @@ struct State {
 
 struct Session {
     phase: Phase,
+    duration: u64,
     deadline: Instant,
     blocking: bool,
     // Removing a session disconnects its worker, including on plugin drop.
@@ -184,6 +185,7 @@ impl Focus {
             id,
             Session {
                 phase,
+                duration,
                 deadline,
                 blocking,
                 _keep_alive: tx,
@@ -332,12 +334,17 @@ impl BuiltinPlugin for Focus {
                 Some(seconds(duration).ok_or("Use 1s to 24h, e.g. 10m or focus 45m")?)
             }
         };
-        if matches!(kind, "" | "stop") {
-            let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap();
+        let full = state.running.len() >= 16;
+        let focusing = state.running.values().any(|s| s.phase != Phase::Timer);
+        if matches!(kind, "" | "stop") || (focusing && matches!(kind, "focus" | "pomodoro")) || full
+        {
             for (id, session) in &state.running {
+                if !full && matches!(kind, "focus" | "pomodoro") && session.phase == Phase::Timer {
+                    continue;
+                }
                 if kind == "stop" && !arg.is_empty() {
-                    let haystack =
-                        format!("{} #{id}", session.phase.label()).to_ascii_lowercase();
+                    let haystack = format!("{} #{id}", session.phase.label()).to_ascii_lowercase();
                     if !haystack.contains(arg) {
                         continue;
                     }
@@ -348,19 +355,37 @@ impl BuiltinPlugin for Focus {
                 } else {
                     ""
                 };
-                rows.push(row(
-                    format!("Stop {} #{id}", session.phase.label()),
+                let mut item = row(
+                    format!("{} #{id}", session.phase.label()),
                     format!(
                         "{} remaining{suffix}",
                         clock(left.as_secs() + u64::from(left.subsec_nanos() != 0))
                     ),
-                    "stop",
-                    "Stop Session",
+                    "status",
+                    "Check Time Remaining",
                     id.to_string(),
-                ));
+                );
+                if session.phase == Phase::Timer && !full {
+                    item.actions.push(ActionNode {
+                        id: ActionId("duplicate".into()),
+                        title: format!("Start Another {} Timer", clock(session.duration)),
+                        shortcut: None,
+                        destructive: false,
+                        section: None,
+                    });
+                }
+                item.actions.push(ActionNode {
+                    id: ActionId("stop".into()),
+                    title: "Stop Session…".into(),
+                    shortcut: Some("Mod+Enter".into()),
+                    destructive: true,
+                    section: None,
+                });
+                rows.push(item);
             }
         }
-        if kind != "stop" {
+        drop(state);
+        if kind != "stop" && !full {
             if !matches!(kind, "focus" | "pomodoro") {
                 let n = custom.unwrap_or(300);
                 rows.push(row(
@@ -371,7 +396,7 @@ impl BuiltinPlugin for Focus {
                     format!("{n}s"),
                 ));
             }
-            if kind != "timer" {
+            if kind != "timer" && !focusing {
                 let n = custom.unwrap_or(self.work);
                 let title = format!(
                     "Pomodoro · {} focus + {} break",
@@ -432,7 +457,34 @@ impl BuiltinPlugin for Focus {
             };
         }
         let value = payload.get("value").map(String::as_str).unwrap_or_default();
-        let result = if action == "stop" {
+        let result = if matches!(action, "status" | "duplicate") {
+            let state = self.state.lock().unwrap();
+            let Some(session) = value
+                .parse::<u64>()
+                .ok()
+                .and_then(|id| state.running.get(&id))
+            else {
+                return PluginActionOutcome::Error("Session already ended".into());
+            };
+            if action == "status" {
+                let left = session.deadline.saturating_duration_since(Instant::now());
+                return PluginActionOutcome::Done {
+                    hide_overlay: false,
+                    hud: None,
+                    toast: Some(format!(
+                        "{} · {} remaining",
+                        session.phase.label(),
+                        clock(left.as_secs() + u64::from(left.subsec_nanos() != 0))
+                    )),
+                };
+            }
+            if session.phase != Phase::Timer || session.deadline <= Instant::now() {
+                return PluginActionOutcome::Error("Timer unavailable".into());
+            }
+            let duration = session.duration;
+            drop(state);
+            self.start("timer", duration, cancelled)
+        } else if action == "stop" {
             value
                 .parse::<u64>()
                 .ok()
@@ -471,6 +523,34 @@ mod tests {
     }
 
     #[test]
+    fn active_timer_defaults_to_status_and_duplicates_only_live_sessions() {
+        let focus = Focus::new(
+            &AeroCastConfig::default_for_profile(cast_platform::OsProfile::LinuxX11),
+            Arc::new(MockPlatformBackend::default()),
+        );
+        focus.start("timer", 180, &|| false).unwrap();
+        let item = &focus.search("", 10, &|| false).unwrap()[0];
+        let run = |action| focus.execute(&item.stable_key, action, &item.payload, None);
+        assert_eq!(item.actions[0].id.0, "status");
+        assert!(
+            item.actions
+                .iter()
+                .any(|a| a.id.0 == "stop" && a.destructive)
+        );
+        assert!(matches!(
+            run("status"),
+            PluginActionOutcome::Done {
+                hide_overlay: false,
+                ..
+            }
+        ));
+        assert!(matches!(run("duplicate"), PluginActionOutcome::Done { .. }));
+        assert_eq!(focus.search("stop", 10, &|| false).unwrap().len(), 2);
+        focus.clear_session();
+        assert!(matches!(run("duplicate"), PluginActionOutcome::Error(_)));
+    }
+
+    #[test]
     fn concurrent_timers_stop_individually_and_clear_on_lock() {
         let focus = Focus::new(
             &AeroCastConfig::default_for_profile(cast_platform::OsProfile::LinuxX11),
@@ -486,8 +566,13 @@ mod tests {
         }
         let choices = search("stop");
         assert_eq!(choices.len(), 2);
-        assert!(matches!(run(&choices[0]), PluginActionOutcome::Done { .. }));
-        assert!(matches!(run(&choices[0]), PluginActionOutcome::Error(_)));
+        let choice = &choices[0];
+        assert!(!choice.actions[0].destructive);
+        let stop = choice.actions.iter().find(|a| a.id.0 == "stop").unwrap();
+        assert!(stop.destructive);
+        let stop_session = || focus.execute(&choice.stable_key, &stop.id.0, &choice.payload, None);
+        assert!(matches!(stop_session(), PluginActionOutcome::Done { .. }));
+        assert!(matches!(stop_session(), PluginActionOutcome::Error(_)));
         assert_eq!(search("stop").len(), 1);
         focus.clear_session();
         assert!(search("stop").is_empty());
@@ -524,6 +609,7 @@ mod tests {
                 1,
                 Session {
                     phase,
+                    duration: 1,
                     deadline,
                     blocking: false,
                     _keep_alive: tx,

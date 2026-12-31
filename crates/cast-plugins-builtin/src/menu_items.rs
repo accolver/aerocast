@@ -94,12 +94,22 @@ fn filter_items(items: &[AppMenuItem], query: &str, limit: usize) -> Vec<Catalog
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_default();
+            let mut actions = vec![
+                action("invoke", &format!("Choose {}", item.title), Some("Enter")),
+                action("copy-path", "Copy Menu Path", Some("Mod+C")),
+                action("copy-title", "Copy Menu Item Name", None),
+            ];
+            let mut payload = BTreeMap::from([("path_json".into(), path_json)]);
+            if !shortcut.is_empty() {
+                actions.push(action("copy-shortcut", "Copy Keyboard Shortcut", None));
+                payload.insert("shortcut".into(), shortcut.into());
+            }
             Some(CatalogEntry {
                 title: item.title.clone(),
                 subtitle: Some(item.path.join(" › ")),
                 category: shortcut.into(),
-                actions: vec![action("invoke", "Run Menu Item", Some("Enter"))],
-                payload: BTreeMap::from([("path_json".into(), path_json)]),
+                actions,
+                payload,
                 ..command()
             })
         })
@@ -216,7 +226,7 @@ impl BuiltinPlugin for MenuItemsPlugin {
         if self.backend.is_session_locked() {
             return PluginActionOutcome::Error("Session is locked".into());
         }
-        if key.as_str() != "builtin.menu-items:search" || action != "invoke" {
+        if key.as_str() != "builtin.menu-items:search" {
             return PluginActionOutcome::Error("Unknown menu item action".into());
         }
         let Some(path_json) = payload.get("path_json") else {
@@ -230,6 +240,30 @@ impl BuiltinPlugin for MenuItemsPlugin {
         }
         if cancelled() || self.backend.is_session_locked() {
             return PluginActionOutcome::Error("Cancelled".into());
+        }
+        if action != "invoke" {
+            let text = match action {
+                "copy-path" => Some(path.join(" › ")),
+                "copy-title" => path.last().cloned(),
+                "copy-shortcut" => payload
+                    .get("shortcut")
+                    .filter(|s| {
+                        !s.trim().is_empty()
+                            && s.len() <= MAX_SEGMENT_BYTES
+                            && !s.chars().any(char::is_control)
+                    })
+                    .cloned(),
+                _ => None,
+            };
+            return match text {
+                Some(text) => PluginActionOutcome::CopyToClipboard {
+                    text,
+                    concealed: false,
+                    hud: Some("Copied".into()),
+                    hide_overlay: true,
+                },
+                None => PluginActionOutcome::Error("Unknown menu item action".into()),
+            };
         }
         self.invalidate();
         match self.backend.invoke_app_menu_item(&path) {
@@ -306,6 +340,17 @@ mod tests {
         assert_eq!(all[0].subtitle.as_deref(), Some("File › Save As…"));
         assert_eq!(all[0].category, "⇧⌘S");
         assert_eq!(all[0].actions[0].id.0, "invoke");
+        for (action, expected) in [
+            ("copy-path", "File › Save As…"),
+            ("copy-title", "Save As…"),
+            ("copy-shortcut", "⇧⌘S"),
+        ] {
+            assert!(
+                matches!(p.execute(&all[0].stable_key, action, &all[0].payload, None),
+                PluginActionOutcome::CopyToClipboard { text, .. } if text == expected)
+            );
+        }
+        assert!(backend.invoked_menu_items.lock().unwrap().is_empty());
 
         let by_path = p.search("edit > find", 10, &|| false).unwrap();
         assert_eq!(by_path.len(), 1);
@@ -364,8 +409,7 @@ mod tests {
             ));
         }
 
-        let valid_payload =
-            BTreeMap::from([("path_json".into(), r#"["File","Save As…"]"#.into())]);
+        let valid_payload = BTreeMap::from([("path_json".into(), r#"["File","Save As…"]"#.into())]);
         assert!(p.search("", 10, &|| true).unwrap().is_empty());
         assert!(matches!(
             p.execute_cancellable(&key, "invoke", &valid_payload, None, &|| true),

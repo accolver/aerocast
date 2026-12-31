@@ -73,6 +73,32 @@ pub(crate) fn catalog_entries_for_manifest(manifest: &PluginManifest) -> Vec<Cat
         keywords.push(cmd.id.to_ascii_lowercase());
         keywords.push("extension".into());
 
+        let mut actions = vec![ActionNode {
+            id: ActionId("run".into()),
+            title: format!("Run {}", cmd.title),
+            shortcut: Some("Enter".into()),
+            destructive: false,
+            section: None,
+        }];
+        let mut add = |id: &str, title: &str| {
+            actions.push(ActionNode {
+                id: ActionId(id.into()),
+                title: title.into(),
+                shortcut: None,
+                destructive: false,
+                section: None,
+            });
+        };
+        add("extension-info", "View Extension Info");
+        if manifest
+            .preferences
+            .iter()
+            .chain(&cmd.preferences)
+            .any(|p| p.kind != cast_plugin_api::PreferenceKind::Password)
+        {
+            add("extension-config", "Configure Extension in Config File");
+        }
+        add("copy-command", "Copy Command Key");
         entries.push(CatalogEntry {
             stable_key: StableCommandKey::new(manifest.id.as_str(), &cmd.id),
             plugin_id: manifest.id.clone(),
@@ -85,18 +111,81 @@ pub(crate) fn catalog_entries_for_manifest(manifest: &PluginManifest) -> Vec<Cat
             },
             category: "Extension".into(),
             priority: 0,
-            actions: vec![ActionNode {
-                id: ActionId("run".into()),
-                title: format!("Run {}", cmd.title),
-                shortcut: Some("Enter".into()),
-                destructive: false,
-                section: None,
-            }],
+            actions,
             payload: BTreeMap::new(),
         });
     }
 
     entries
+}
+
+impl BrainHost {
+    /// Catalog actions are host-owned. Never send them or their payload to the extension.
+    pub(crate) fn extension_catalog_action(
+        &mut self,
+        id: &PluginId,
+        key: &StableCommandKey,
+        action: &str,
+    ) {
+        let Some(plugin) = self.state.plugins().get(id).filter(|p| p.is_authorized()) else {
+            return;
+        };
+        let manifest = &plugin.manifest;
+        let Some(cmd) = manifest
+            .commands
+            .iter()
+            .find(|c| StableCommandKey::new(id.as_str(), &c.id) == *key)
+        else {
+            return;
+        };
+        let preferences = manifest.preferences.iter().chain(&cmd.preferences);
+        match action {
+            "extension-info" => {
+                let mut metadata = vec![
+                    ("Extension".into(), manifest.name.clone()),
+                    ("Version".into(), manifest.version.clone()),
+                    ("Command".into(), key.as_str().into()),
+                ];
+                for pref in preferences {
+                    let label = if pref.kind == cast_plugin_api::PreferenceKind::Password {
+                        "Password preference"
+                    } else if pref.required {
+                        "Required preference"
+                    } else {
+                        "Preference"
+                    };
+                    metadata.push((label.into(), pref.name.clone()));
+                }
+                let title = cmd.title.clone();
+                let description = if manifest.description.is_empty() {
+                    format!("{} · {}", manifest.name, cmd.title)
+                } else {
+                    manifest.description.clone()
+                };
+                self.state
+                    .push_detail(id.clone(), title, description, metadata);
+            }
+            "extension-config"
+                if preferences
+                    .clone()
+                    .any(|p| p.kind != cast_plugin_api::PreferenceKind::Password) =>
+            {
+                if let cast_protocol::IpcResponse::Error { message, .. } =
+                    self.run_command("builtin.system:open-config", None)
+                {
+                    self.state.show_toast(ToastStyle::Failure, message, None);
+                }
+            }
+            "copy-command" => {
+                self.apply_effects(vec![cast_core::CoreEffect::CopyToClipboard {
+                    text: key.as_str().into(),
+                    concealed: false,
+                }]);
+                self.state.show_hud("Copied command key");
+            }
+            _ => {}
+        }
+    }
 }
 
 fn badge_initials(name: &str) -> String {
@@ -1763,6 +1852,32 @@ mode = "view"
                 .iter()
                 .any(|s| s.title.as_deref() == Some("Favorites"))
         );
+    }
+
+    #[test]
+    fn catalog_info_does_not_start_extension_code() {
+        let tmp = TempDir::new().unwrap();
+        write_sample_extension(tmp.path(), "ext.demo", "Demo", false);
+        let mut cfg = AeroCastConfig::default_for_profile(OsProfile::LinuxX11);
+        cfg.extensions.directories = vec![tmp.path().display().to_string()];
+        let (mut brain, _updates) = make_brain(cfg, Arc::new(Mutex::new(None)), Arc::default());
+        let id = PluginId::new("ext.demo");
+        let row = catalog_entries_for_manifest(&brain.state.plugins().get(&id).unwrap().manifest)
+            .remove(0);
+        assert_eq!(row.actions[0].id.0, "run");
+        assert!(!row.actions.iter().any(|a| a.id.0 == "extension-config"));
+        brain.apply_effects(vec![CoreEffect::ExecutePluginAction {
+            plugin_id: id,
+            stable_key: row.stable_key,
+            action_id: ActionId("extension-info".into()),
+            payload: BTreeMap::new(),
+            fallback_text: None,
+        }]);
+        assert!(brain.workers.extensions.supervisor.is_none());
+        assert!(matches!(
+            brain.state.snapshot().active_view,
+            Some(ViewNode::Detail { .. })
+        ));
     }
 
     #[test]

@@ -62,7 +62,11 @@ fn action(id: &str, title: &str) -> ActionNode {
     ActionNode {
         id: ActionId(id.into()),
         title: title.into(),
-        shortcut: Some("Enter".into()),
+        shortcut: match id {
+            "search" | "copy" => Some("Enter".into()),
+            "paste" => Some("Mod+Enter".into()),
+            _ => None,
+        },
         destructive: false,
         section: None,
     }
@@ -122,11 +126,25 @@ impl Market {
 
     fn row(&self, symbol: &str, subtitle: String, value: String, currency: &str) -> CatalogEntry {
         let (Self::Currencies(_, _, numbers) | Self::Stocks(_, _, numbers)) = self;
+        let formatted = format!("{} {currency}", numbers.display(&value));
+        let title = format!("{symbol} = {formatted}");
+        let code = symbol.strip_prefix("1 ").unwrap_or(symbol);
         CatalogEntry {
-            title: format!("{symbol} = {} {currency}", numbers.display(&value)),
+            title: title.clone(),
             subtitle: Some(subtitle),
-            actions: vec![action("copy", "Copy Value")],
-            payload: BTreeMap::from([("value".into(), value)]),
+            actions: vec![
+                action("copy", "Copy Value"),
+                action("paste", "Paste Value"),
+                action("formatted", "Copy Value with Currency"),
+                action("quote", "Copy Full Quote"),
+                action("symbol", "Copy Symbol"),
+            ],
+            payload: BTreeMap::from([
+                ("value".into(), value),
+                ("formatted".into(), formatted),
+                ("quote".into(), title),
+                ("symbol".into(), code.into()),
+            ]),
             ..self.command()
         }
     }
@@ -238,10 +256,20 @@ impl BuiltinPlugin for Market {
                 placeholder: placeholder.into(),
             };
         }
-        if key == &self.command().stable_key
-            && action == "copy"
-            && let Some(value) = payload.get("value")
+        let field = match action {
+            "copy" | "paste" => "value",
+            "formatted" | "quote" | "symbol" => action,
+            _ => return PluginActionOutcome::Error("Unknown market action".into()),
+        };
+        if key == &self.command().stable_key && let Some(value) = payload.get(field)
         {
+            if action == "paste" {
+                return PluginActionOutcome::PasteToOrigin {
+                    text: value.clone(),
+                    hud: None,
+                    hide_overlay: true,
+                };
+            }
             return PluginActionOutcome::CopyToClipboard {
                 text: value.clone(),
                 concealed: false,
@@ -461,6 +489,12 @@ mod tests {
         );
         let rows = currencies.search("Euro", 5, &|| false).unwrap();
         assert_eq!(rows[0].title, "1 EUR = 173.21 JPY");
+        for (action, expected) in [("symbol", "EUR"), ("formatted", "173.21 JPY"), ("quote", "1 EUR = 173.21 JPY")] {
+            assert!(matches!(
+                currencies.execute(&rows[0].stable_key, action, &rows[0].payload, None),
+                PluginActionOutcome::CopyToClipboard { text, .. } if text == expected
+            ));
+        }
         assert!(
             matches!(currencies.execute(&rows[0].stable_key, "copy", &rows[0].payload, None),
             PluginActionOutcome::CopyToClipboard {text, ..} if text == "173.21")

@@ -131,6 +131,13 @@ impl Connector for GitHub {
         }
     }
 
+    fn copy_field(&self, item: &WorkItem) -> Option<(&'static str, String)> {
+        Some((
+            "Copy reference",
+            format!("{}#{}", item.repository, item.number),
+        ))
+    }
+
     fn act(&self, item: &WorkItem) -> Action {
         Action::Open(item.link.clone())
     }

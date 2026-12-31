@@ -32,7 +32,11 @@ fn system_catalog_is_complete_and_dangerous_commands_fail_closed() {
             .iter()
             .find(|e| e.stable_key.command_id() == Some(id))
             .unwrap_or_else(|| panic!("missing {id}"));
-        assert_eq!(row.actions.len(), 1);
+        assert_eq!(row.actions[0].id.0, "run");
+        assert_ne!(row.actions[0].title, "Run");
+        assert!(row.actions[1..].iter().all(|a| {
+            !a.destructive && a.id.0 != "run" && a.shortcut.as_deref() != Some("Enter")
+        }), "{id} has an unsafe secondary action");
         assert_eq!(
             row.actions[0].destructive,
             matches!(id, "sleep" | "empty-trash" | "restart"),

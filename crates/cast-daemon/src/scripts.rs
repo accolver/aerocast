@@ -386,9 +386,12 @@ impl BrainHost {
         payload: Payload,
         ticket: QueryTicket,
     ) {
-        let Some(meta) = metadata(&payload) else {
+        let Some(mut meta) = metadata(&payload) else {
             return;
         };
+        if payload.get("show_output").is_some_and(|v| v == "true") {
+            meta.mode = ScriptMode::FullOutput;
+        }
         let ready = meta.arguments.is_empty();
         let Some(session) = self.state.snapshot().session_id else {
             return;

@@ -184,6 +184,10 @@ impl Connector for Sentry {
         }
     }
 
+    fn copy_field(&self, issue: &Issue) -> Option<(&'static str, String)> {
+        Some(("Copy project", issue.project.slug.clone()))
+    }
+
     fn act(&self, r: &Issue) -> Action {
         // Never use provider-supplied permalinks or organization hosts.
         let Ok(org) = self.slug() else {

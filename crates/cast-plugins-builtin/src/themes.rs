@@ -371,6 +371,20 @@ impl Themes {
             hint.into()
         };
         let mut row = entry("apply", &title, &subtitle, accent);
+        if field == "preset" {
+            row.actions
+                .push(settings::action("palette", "Preview Color Palette"));
+            row.actions
+                .push(settings::action("copy-palette", "Copy Color Palette"));
+        }
+        if field != "reset" {
+            let label = if COLORS.contains(&field) {
+                "Copy Hex Color"
+            } else {
+                "Copy Value"
+            };
+            row.actions.push(settings::action("copy-value", label));
+        }
         row.payload = BTreeMap::from([
             ("field".into(), field.into()),
             ("value".into(), input.into()),
@@ -497,14 +511,41 @@ impl BuiltinPlugin for Themes {
                 placeholder: hint.into(),
             };
         }
-        if action == "apply"
-            && key == &StableCommandKey::new(ID, "editor")
+        if key == &StableCommandKey::new(ID, "editor")
             && let (Some(field), Some(input)) = (payload.get("field"), payload.get("value"))
+            && validate(field, input).is_ok()
         {
-            let family = self.profile.family();
-            return super::config_edit::edit_config_for(self.profile, |doc| {
-                apply(doc, family, field, input)
-            });
+            if action == "copy-value" && field != "reset" {
+                return settings::copy_text(input, "Copied theme value");
+            }
+            if field == "preset" && matches!(action, "palette" | "copy-palette") {
+                let preset = appearance::lookup(input);
+                let palette = COLORS
+                    .iter()
+                    .zip(preset.colors.iter())
+                    .map(|(name, color)| format!("{name} = \"#{color:06X}\""))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if action == "copy-palette" {
+                    return settings::copy_text(&palette, "Copied palette");
+                }
+                return PluginActionOutcome::PushDetailWithActions {
+                    title: format!("{} Palette", preset.name),
+                    markdown: format!("```toml\n{palette}\n```"),
+                    metadata: vec![],
+                    actions: vec![
+                        settings::action("apply", "Apply Theme"),
+                        settings::action("copy-palette", "Copy Color Palette"),
+                    ],
+                    payload: payload.clone(),
+                };
+            }
+            if action == "apply" {
+                let family = self.profile.family();
+                return super::config_edit::edit_config_for(self.profile, |doc| {
+                    apply(doc, family, field, input)
+                });
+            }
         }
         PluginActionOutcome::Error("Unknown theme action".into())
     }
@@ -525,6 +566,12 @@ mod tests {
         assert!(editor.search("", 3, &|| true).unwrap().is_empty());
         let rows = editor.search("font IBM Plex Sans", 1, &|| false).unwrap();
         assert_eq!(rows[0].payload["value"], "IBM Plex Sans");
+        let preset = editor.row("preset", "forest", "");
+        assert!(
+            matches!(editor.execute(&preset.stable_key, "palette", &preset.payload, None),
+            PluginActionOutcome::PushDetailWithActions { payload, markdown, .. }
+                if payload == preset.payload && markdown.contains("accent = \"#"))
+        );
         for q in ["accent #ZZ9999", "text #abc", "size 20", "font A\nB"] {
             assert!(editor.search(q, 1, &|| false).is_err());
         }

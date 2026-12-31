@@ -10,6 +10,7 @@ use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 mod agenda;
 mod calendar;
+mod records;
 mod shortcuts;
 pub use calendar::{CalendarEvent, calendar_destinations};
 #[cfg(test)]
@@ -82,8 +83,8 @@ enum Command {
     Refresh(String),
     Meet(String, u64),
     Open(String, u64, &'static str, String),
+    Record(std::sync::Arc<records::Record>, records::Operation),
     Local,
-    Shortcut(String),
     Remove(String, bool),
     Confirm(String, bool),
     Manual(&'static str),
@@ -111,6 +112,7 @@ impl Intent {
         matches!(self.0, Connect(_, _) | EnableWrite(_))
     }
 }
+#[derive(Clone)]
 pub struct Row {
     pub title: String,
     pub detail: String,
@@ -124,8 +126,8 @@ pub struct Row {
     pub badge: Option<String>,
     /// Checkbox state; `Some` renders the view as a multi-select checklist.
     pub checked: Option<bool>,
-    /// Second action (⌘↵), e.g. saving a checklist from any row.
-    pub secondary: Option<(&'static str, Intent)>,
+    /// Additional actions in display order; the first uses ⌘↵.
+    pub alternatives: Vec<(&'static str, Intent)>,
 }
 impl Row {
     pub fn new(title: &str, detail: &str, action: &'static str, intent: Intent) -> Self {
@@ -138,7 +140,7 @@ impl Row {
             icon: "settings",
             badge: None,
             checked: None,
-            secondary: None,
+            alternatives: vec![],
         }
     }
     fn in_group(mut self, group: &str) -> Self {
@@ -470,7 +472,20 @@ impl Session {
                         remaining,
                     };
                     let page = a.records(client, &resource, bounds, cursor.as_deref())?;
-                    for (display, action) in page.items.into_iter().take(remaining) {
+                    for item in page.items.into_iter().take(remaining) {
+                        remaining -= 1;
+                        if !matches!(
+                            d.id,
+                            "google.calendar" | "microsoft.calendar" | "google.meet"
+                        ) {
+                            rows.push(records::connected(
+                                d, &id, revision, &resource, &label, item,
+                            ));
+                            continue;
+                        }
+                        let Presented {
+                            display, action, ..
+                        } = item;
                         let (title, cmd) = match action {
                             Action::Open(link) if destination(d, &link).is_ok() => {
                                 ("Open original", Open(id.clone(), revision, d.id, link))
@@ -483,7 +498,6 @@ impl Session {
                             title,
                             cmd,
                         ));
-                        remaining -= 1;
                     }
                     cursor = page.next;
                     if cursor.is_none() || remaining == 0 {
@@ -916,26 +930,19 @@ impl Session {
                         )
                         .with_icon("refresh-cw"),
                     );
-                    rows.extend(
-                        c.rows
-                            .iter()
-                            .map(|r| row(&r.title, &r.detail, r.action, r.intent.0.clone())),
-                    );
+                    rows.extend(c.rows.iter().cloned());
                 }
                 return Ok(rows);
             }
             Local => return shortcuts::rows(),
-            Shortcut(link) => {
-                let rows = shortcuts::rows()?;
-                if !rows
-                    .iter()
-                    .any(|r| matches!(&r.intent.0, Shortcut(current) if current == &link))
-                {
-                    return Err(Error::Denied);
-                }
-                w.check()?;
-                open(&link)?;
-                return Ok(rows);
+            Record(record, operation) => {
+                let spec = if let Some(id) = record.grant_id() {
+                    let g = w.grant(id)?;
+                    Some((g, adapter(&g.feature)?.spec()))
+                } else {
+                    None
+                };
+                return record.execute(operation, spec, cancelled, open);
             }
             Meet(id, revision) => {
                 let mut g = w.grant(&id)?.clone();
@@ -1056,7 +1063,7 @@ impl Session {
             let section = format!("Choose what {title} shows · {}", p.grant.label);
             let save = (!p.grant.selected.is_empty()).then_some(("Save", Intent(Save)));
             let with_save = |mut r: Row| {
-                r.secondary = save.clone();
+                r.alternatives = save.clone().into_iter().collect();
                 r
             };
             let mut rows = vec![];

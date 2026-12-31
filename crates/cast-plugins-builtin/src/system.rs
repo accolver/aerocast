@@ -306,6 +306,180 @@ pub fn command(id: &str) -> Option<Command> {
         .map(|row| row.3.clone())
 }
 
+fn related(id: &str) -> &'static [&'static str] {
+    match id {
+        "lock" => &["settings-lock-screen", "settings-privacy"],
+        "sleep" => &["settings-battery", "settings-lock-screen"],
+        "battery-status" => &["copy-battery", "settings-battery"],
+        "sleep-display" => &["settings-displays", "settings-lock-screen"],
+        "log-out" => &["settings-users"],
+        "restart-computer" | "shut-down" => &["settings-software-update"],
+        "toggle-dock" | "toggle-desktop-icons" => &["settings-desktop-dock"],
+        "empty-trash" | "eject-disks" | "eject-all-disks" => &["settings-storage"],
+        "dark-mode" => &["settings-appearance", "settings-displays"],
+        "toggle-wifi" | "settings-bluetooth" => &["settings-wifi", "settings-network"],
+        "toggle-bluetooth" | "settings-wifi" => &["settings-bluetooth", "settings-network"],
+        "settings-network" => &["settings-wifi", "settings-bluetooth"],
+        "audio-input" | "toggle-microphone" => {
+            &["toggle-microphone", "settings-sound", "settings-privacy"]
+        }
+        id if matches!(
+            id,
+            "volume" | "toggle-mute" | "audio-output" | "settings-sound"
+        ) || matches!(command(id), Some(Perform(SystemAction::Volume(_)))) =>
+        {
+            &[
+                "toggle-mute",
+                "volume-25",
+                "volume-50",
+                "volume-75",
+                "settings-sound",
+            ]
+        }
+        "media-play" | "media-pause" | "media-play-pause" | "media-next" | "media-previous" => &[
+            "media-play-pause",
+            "media-next",
+            "media-previous",
+            "toggle-mute",
+            "settings-sound",
+        ],
+        "open-config" | "reload-config" => &["copy-config-path"],
+        "doctor" | "export-diagnostics" => &["copy-system-info", "copy-config-path"],
+        _ => &[],
+    }
+}
+
+fn related_actions(
+    id: &str,
+    profile: cast_platform::OsProfile,
+) -> impl Iterator<Item = ActionNode> + '_ {
+    related(id).iter().copied().filter_map(move |target| {
+        if target == id
+            || (id.starts_with("settings-") && profile != cast_platform::OsProfile::Macos)
+        {
+            return None;
+        }
+        let title = if target.starts_with("copy-") {
+            match target {
+                "copy-config-path" => "Copy Config Path",
+                "copy-battery" => "Copy Battery Status",
+                "copy-system-info" => "Copy AeroCast Version and Platform",
+                _ => return None,
+            }
+            .into()
+        } else if let Some(pane) = super::MACOS_SETTINGS_PANES.iter().find(|p| p.id == target) {
+            if profile != cast_platform::OsProfile::Macos {
+                return None;
+            }
+            format!("Open {} Settings", pane.title)
+        } else {
+            let (_, title, _, cmd @ Perform(_)) = COMMANDS.iter().find(|row| row.0 == target)?
+            else {
+                return None;
+            };
+            // Destructive commands must always go through the host confirmation flow.
+            if cmd.destructive() || unavailable(cmd, profile).is_some() {
+                return None;
+            }
+            (*title).into()
+        };
+        Some(ActionNode {
+            id: ActionId(target.into()),
+            title,
+            shortcut: None,
+            destructive: false,
+            section: Some("Related".into()),
+        })
+    })
+}
+
+pub(super) fn actions(id: &str, title: &str, profile: cast_platform::OsProfile) -> Vec<ActionNode> {
+    let pane = id.starts_with("settings-");
+    let label = match id {
+        "doctor" => "Show Diagnostics",
+        "plugins" => "View Installed Plugins",
+        "battery-status" => "Show Battery Status",
+        "eject-disks" => "Choose Disk to Eject",
+        "processes" => "Choose Process to Terminate",
+        "volume" => "Choose Output Volume",
+        "audio-input" => "Choose Input Device",
+        "audio-output" => "Choose Output Device",
+        "confetti" => "Launch Confetti",
+        _ => title,
+    };
+    let primary = ActionNode {
+        id: ActionId(if pane { "open" } else { "run" }.into()),
+        title: if pane {
+            format!("Open {title} Settings")
+        } else {
+            label.into()
+        },
+        shortcut: Some("Enter".into()),
+        destructive: command(id).is_some_and(|cmd| cmd.destructive()),
+        section: None,
+    };
+    std::iter::once(primary)
+        .chain(related_actions(id, profile))
+        .collect()
+}
+
+pub(super) fn execute_related(
+    backend: &dyn PlatformBackend,
+    id: &str,
+    action: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> PluginActionOutcome {
+    if cancelled()
+        || backend.is_session_locked()
+        || !related_actions(id, backend.profile()).any(|node| node.id.0 == action)
+    {
+        return PluginActionOutcome::Error("Unavailable system action".into());
+    }
+    if action.starts_with("copy-") {
+        let result = match action {
+            "copy-config-path" => {
+                super::config_edit::config_path().map(|p| p.display().to_string())
+            }
+            "copy-system-info" => Ok(format!(
+                "AeroCast {} · {:?}",
+                env!("CARGO_PKG_VERSION"),
+                backend.profile()
+            )),
+            "copy-battery" => backend
+                .system()
+                .ok_or_else(|| "System controls unavailable".to_owned())
+                .and_then(|system| system.battery_status(cancelled)),
+            _ => Err("Unknown system action".into()),
+        };
+        return match result {
+            Ok(text) => PluginActionOutcome::CopyToClipboard {
+                text,
+                concealed: false,
+                hud: Some("Copied".into()),
+                hide_overlay: true,
+            },
+            Err(message) => PluginActionOutcome::Error(message),
+        };
+    }
+    if let Some(pane) = super::MACOS_SETTINGS_PANES.iter().find(|p| p.id == action) {
+        return PluginActionOutcome::OpenTarget {
+            target: pane.url.into(),
+            hide_overlay: true,
+        };
+    }
+    let (Some(Perform(operation)), Some(system)) = (command(action), backend.system()) else {
+        return PluginActionOutcome::Error("System controls unavailable".into());
+    };
+    match system.perform(&operation, cancelled) {
+        Ok(()) => PluginActionOutcome::Done {
+            hide_overlay: false,
+            hud: None,
+            toast: None,
+        },
+        Err(message) => PluginActionOutcome::Error(message),
+    }
+}
+
 /// Query battery status from the platform system backend and format it as an in-place HUD outcome.
 pub fn battery_status_outcome(
     backend: &dyn PlatformBackend,
@@ -534,6 +708,48 @@ mod tests {
         fn is_session_locked(&self) -> bool {
             false
         }
+    }
+
+    #[test]
+    fn related_actions_respect_the_source_platform_and_confirmation_boundary() {
+        let backend = FakeSystemBackend {
+            disks: vec![],
+            battery: Ok(String::new()),
+            performed: Mutex::default(),
+        };
+        for (id, title, _, command) in COMMANDS {
+            let nodes = actions(id, title, backend.profile());
+            assert_ne!(nodes[0].title, "Run");
+            assert_eq!(nodes[0].destructive, command.destructive());
+            assert!(
+                nodes
+                    .iter()
+                    .skip(1)
+                    .all(|node| !node.destructive && node.id.0 != *id)
+            );
+        }
+        assert!(
+            matches!(execute_related(&backend, "toggle-wifi", "settings-wifi", &|| false),
+            PluginActionOutcome::OpenTarget { target, .. } if target.contains("wifi"))
+        );
+        assert_eq!(
+            actions("toggle-wifi", "Toggle Wi-Fi", OsProfile::LinuxX11).len(),
+            1
+        );
+        for target in ["shut-down", "restart", "empty-trash", "media-next"] {
+            assert!(matches!(
+                execute_related(&backend, "volume", target, &|| false),
+                PluginActionOutcome::Error(_)
+            ));
+        }
+        assert!(matches!(
+            execute_related(&backend, "volume", "volume-50", &|| false),
+            PluginActionOutcome::Done { .. }
+        ));
+        assert_eq!(
+            *backend.performed.lock().unwrap(),
+            [SystemAction::Volume(50)]
+        );
     }
 
     #[test]

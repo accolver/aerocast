@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 struct Backend {
     apps: Mutex<Vec<InstalledApp>>,
     runs: Mutex<Vec<(InstalledApp, AppCommand)>>,
+    notes: Mutex<Vec<(String, String)>>,
 }
 
 impl PlatformBackend for Backend {
@@ -20,9 +21,39 @@ impl PlatformBackend for Backend {
         matches!(
             (app.app_id.as_str(), command),
             ("md.obsidian", NewNote)
+                | (
+                    "notes.fixture",
+                    NewNote | CreateNamedNote | SearchVault | DailyNote
+                )
+                | ("editor.fixture", EditorSettings | EditorKeybindings)
+                | ("browser.fixture", BrowseExtensions)
+                | ("spotify.fixture", LikedSongs)
+                | ("chat.fixture", OpenFriends | AccountSettings)
+                | (
+                    "files.fixture",
+                    OpenDesktop
+                        | OpenDocuments
+                        | OpenPictures
+                        | OpenMusic
+                        | OpenVideos
+                        | OpenApplications
+                        | OpenLibrary
+                        | OpenUtilities
+                )
                 | ("com.apple.mail", ComposeEmail)
                 | ("com.apple.finder", OpenHome | OpenDownloads)
         )
+    }
+
+    fn run_named_note(&self, app: &InstalledApp, note: &NamedNote) -> Result<(), PlatformError> {
+        self.notes.lock().unwrap().push((
+            app.app_id.clone(),
+            AppCommand::CreateNamedNote
+                .obsidian_uri(Some(note))
+                .unwrap()
+                .into(),
+        ));
+        Ok(())
     }
 
     fn run_app_command(
@@ -90,6 +121,119 @@ fn setup(apps: Vec<InstalledApp>) -> (AppsPlugin, Arc<Backend>) {
         backend: backend.clone(),
     };
     (plugin, backend)
+}
+
+#[test]
+fn additional_connectors_dispatch_the_same_action_from_home_and_panel() {
+    let (plugin, backend) = setup(vec![
+        app("notes.fixture", "Notes"),
+        app("editor.fixture", "Editor"),
+        app("browser.fixture", "Browser"),
+        app("spotify.fixture", "Music"),
+        app("chat.fixture", "Chat"),
+        app("files.fixture", "Files"),
+    ]);
+    let rows = plugin.root_items();
+    let mut ids = HashSet::new();
+    for cmd in COMMANDS {
+        assert!(ids.insert(cmd.id));
+        if matches!(
+            cmd.operation,
+            AppCommand::CreateNamedNote
+                | AppCommand::ComposeEmail
+                | AppCommand::OpenDownloads
+                | AppCommand::OpenHome
+        ) {
+            continue;
+        }
+        let mirror = rows
+            .iter()
+            .find(|row| row.payload.get("app_command").is_some_and(|s| s == cmd.id))
+            .unwrap();
+        let id = &mirror.payload["app_id"];
+        let parent = rows
+            .iter()
+            .find(|r| r.stable_key == StableCommandKey::new("builtin.apps", id))
+            .unwrap();
+        assert!(
+            parent
+                .actions
+                .iter()
+                .filter(|a| a.shortcut.as_deref() == Some("Mod+Enter"))
+                .count()
+                <= 1
+        );
+        assert!(mirror.mirrors_app_action(parent, &ActionId(cmd.id.into())));
+        for row in [parent, mirror] {
+            assert!(matches!(
+                plugin.execute(&row.stable_key, cmd.id, &row.payload, None),
+                PluginActionOutcome::Done { .. }
+            ));
+            assert_eq!(
+                backend.runs.lock().unwrap().pop(),
+                Some((app(id, &parent.title), cmd.operation))
+            );
+        }
+    }
+}
+
+#[test]
+fn named_note_requires_explicit_fields_and_a_current_mirror() {
+    let (plugin, backend) = setup(vec![app("notes.fixture", "Notes")]);
+    let rows = plugin.root_items();
+    let action = "create_named_note";
+    let key = StableCommandKey::new("builtin.apps", "notes.fixture#create_named_note");
+    let mirror = rows.iter().find(|row| row.stable_key == key).unwrap();
+    for row in [&rows[0], mirror] {
+        let PluginActionOutcome::PushForm { fields, .. } =
+            plugin.execute(&row.stable_key, action, &row.payload, None)
+        else {
+            panic!("expected form")
+        };
+        assert_eq!(
+            fields
+                .iter()
+                .map(|f| (f.id.as_str(), f.label.as_str(), f.required))
+                .collect::<Vec<_>>(),
+            [("vault", "Vault", true), ("title", "Title", true)]
+        );
+    }
+    assert!(backend.runs.lock().unwrap().is_empty());
+    assert!(backend.notes.lock().unwrap().is_empty());
+    let values = BTreeMap::from([
+        ("vault".into(), "My Vault".into()),
+        ("title".into(), "Tea & Coffee".into()),
+    ]);
+    let submit = |k, id, fields, cancel| plugin.submit_action_form(k, id, fields, &|| cancel);
+    let mut extra = values.clone();
+    extra.insert("overwrite".into(), "true".into());
+    let mut invalid = values.clone();
+    invalid.insert("title".into(), "../file".into());
+    for result in [
+        submit(&rows[0].stable_key, action, &values, false),
+        submit(&key, "create_note", &values, false),
+        submit(&key, action, &extra, false),
+        submit(&key, action, &invalid, false),
+        submit(&key, action, &values, true),
+    ] {
+        assert!(matches!(result, PluginActionOutcome::Error(_)));
+    }
+    assert!(matches!(
+        submit(&key, action, &values, false),
+        PluginActionOutcome::Done { .. }
+    ));
+    backend.apps.lock().unwrap().clear();
+    assert!(matches!(
+        submit(&key, action, &values, false),
+        PluginActionOutcome::Error(_)
+    ));
+    assert_eq!(
+        *backend.notes.lock().unwrap(),
+        vec![(
+            "notes.fixture".to_string(),
+            "obsidian://new?vault=My%20Vault&name=Tea%20%26%20Coffee".to_string()
+        )]
+    );
 }
 
 #[test]

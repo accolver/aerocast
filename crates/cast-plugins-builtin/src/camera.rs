@@ -231,7 +231,38 @@ fn format_devices_markdown(devices: &[String], footer: Option<&str>) -> String {
     md
 }
 
-fn root_entry(id: &str, title: &str, subtitle: &str, keywords: Vec<String>) -> CatalogEntry {
+fn root_entry(
+    id: &str,
+    title: &str,
+    subtitle: &str,
+    keywords: Vec<String>,
+    profile: OsProfile,
+) -> CatalogEntry {
+    let mut actions = Vec::new();
+    let mut add = |id: &str, title: &str| {
+        actions.push(ActionNode {
+            id: ActionId(id.into()),
+            title: title.into(),
+            shortcut: (id == "run").then(|| "Enter".into()),
+            destructive: false,
+            section: None,
+        });
+    };
+    let preview = if profile == OsProfile::Windows {
+        "Show Camera Preview Instructions"
+    } else {
+        "Open Camera Preview"
+    };
+    if id == "mirror" {
+        add("run", preview);
+        add("list", "List Cameras");
+    } else {
+        add("run", "List Cameras");
+        add("mirror", preview);
+    }
+    if profile == OsProfile::Macos {
+        add("privacy", "Open Camera Privacy Settings");
+    }
     CatalogEntry {
         plugin_id: PluginId::new(ID),
         stable_key: StableCommandKey::new(ID, id),
@@ -241,13 +272,7 @@ fn root_entry(id: &str, title: &str, subtitle: &str, keywords: Vec<String>) -> C
         category: "Camera".into(),
         priority: 8,
         icon: IconSpec::Symbol("camera".into()),
-        actions: vec![ActionNode {
-            id: ActionId("run".into()),
-            title: title.into(),
-            shortcut: Some("Enter".into()),
-            destructive: false,
-            section: None,
-        }],
+        actions,
         payload: BTreeMap::new(),
     }
 }
@@ -316,6 +341,7 @@ impl BuiltinPlugin for Camera {
                     "video".into(),
                     "meeting".into(),
                 ],
+                self.backend.profile(),
             ),
             root_entry(
                 "list",
@@ -327,6 +353,7 @@ impl BuiltinPlugin for Camera {
                     "video".into(),
                     "devices".into(),
                 ],
+                self.backend.profile(),
             ),
         ]
     }
@@ -337,7 +364,10 @@ impl BuiltinPlugin for Camera {
         action: &str,
         _: &BTreeMap<String, String>,
     ) -> bool {
-        key.as_str() == "builtin.camera:mirror" && action == "run"
+        matches!(
+            (key.as_str(), action),
+            ("builtin.camera:mirror", "run") | ("builtin.camera:list", "mirror")
+        )
     }
 
     fn execute(
@@ -364,13 +394,25 @@ impl BuiltinPlugin for Camera {
         if cancelled() {
             return PluginActionOutcome::Error("Camera action cancelled".into());
         }
-        if key.plugin_id() != Some(ID) || action != "run" || !payload.is_empty() {
+        if key.plugin_id() != Some(ID) || !payload.is_empty() {
             return PluginActionOutcome::Error("Unknown camera action".into());
         }
         let profile = self.backend.profile();
-        match key.command_id() {
-            Some("mirror") => self.open_mirror(profile, cancelled),
-            Some("list") => self.list_cameras(profile, cancelled),
+        match (key.command_id(), action) {
+            (Some("mirror"), "run") | (Some("list"), "mirror") => {
+                self.open_mirror(profile, cancelled)
+            }
+            (Some("list"), "run") | (Some("mirror"), "list") => {
+                self.list_cameras(profile, cancelled)
+            }
+            (Some("list" | "mirror"), "privacy") if profile == OsProfile::Macos => {
+                PluginActionOutcome::OpenTarget {
+                    target:
+                        "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+                            .into(),
+                    hide_overlay: true,
+                }
+            }
             _ => PluginActionOutcome::Error("Unknown camera command".into()),
         }
     }
@@ -393,9 +435,7 @@ impl Camera {
                             hud: Some("Opened Photo Booth".into()),
                             toast: None,
                         },
-                        Err(_) => {
-                            PluginActionOutcome::Error("Could not launch Photo Booth".into())
-                        }
+                        Err(_) => PluginActionOutcome::Error("Could not launch Photo Booth".into()),
                     }
                 } else {
                     let devices = detect_cameras(profile, cancelled);
@@ -403,7 +443,9 @@ impl Camera {
                         title: "Camera Mirror Check".into(),
                         markdown: format_devices_markdown(
                             &devices,
-                            Some("Photo Booth was not found at `/System/Applications/Photo Booth.app`."),
+                            Some(
+                                "Photo Booth was not found at `/System/Applications/Photo Booth.app`.",
+                            ),
                         ),
                         metadata: vec![
                             ("Platform".into(), "macOS".into()),
@@ -528,6 +570,8 @@ Camera:
         assert!(p.dismiss_before_execute(&StableCommandKey::new(ID, "mirror"), "run", &empty));
         assert!(!p.dismiss_before_execute(&StableCommandKey::new(ID, "list"), "run", &empty));
         assert!(!p.dismiss_before_execute(&StableCommandKey::new(ID, "mirror"), "other", &empty));
+        assert!(p.dismiss_before_execute(&StableCommandKey::new(ID, "list"), "mirror", &empty));
+        assert!(!p.dismiss_before_execute(&StableCommandKey::new(ID, "mirror"), "list", &empty));
     }
 
     #[test]

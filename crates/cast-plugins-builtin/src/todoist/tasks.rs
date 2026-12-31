@@ -72,7 +72,11 @@ fn action_node(id: &str, title: &str) -> ActionNode {
     ActionNode {
         id: ActionId(id.into()),
         title: title.into(),
-        shortcut: (id == "open").then(|| "Enter".into()),
+        shortcut: match id {
+            "open" => Some("Enter".into()),
+            "preview" => Some("Mod+Enter".into()),
+            _ => None,
+        },
         destructive: id == "complete",
         section: None,
     }
@@ -88,9 +92,27 @@ struct Page {
 struct Task {
     id: String,
     content: String,
+    #[serde(default)]
+    description: String,
     due: Option<Due>,
     #[serde(default)]
     labels: Vec<String>,
+}
+
+fn task_actions(preview: bool, has_labels: bool, filtered: bool) -> Vec<ActionNode> {
+    let mut actions = vec![action_node("open", "Open in Todoist")];
+    if preview {
+        actions.push(action_node("preview", "View Task Details"));
+    }
+    actions.push(action_node("reschedule", "Reschedule Task"));
+    if has_labels {
+        actions.push(action_node("labels", "Filter by Label"));
+    }
+    if filtered {
+        actions.push(action_node("all-labels", "Show All Labels"));
+    }
+    actions.push(action_node("complete", "Complete Task"));
+    actions
 }
 
 #[derive(serde::Deserialize)]
@@ -170,6 +192,31 @@ impl Tasks {
             return PluginActionOutcome::Error(STALE.into());
         };
         match action {
+            "preview" => {
+                let mut metadata = Vec::new();
+                if let Some(due) = &task.due {
+                    metadata.push(("Due".into(), due.date.clone()));
+                }
+                if !task.labels.is_empty() {
+                    metadata.push(("Labels".into(), task.labels.join(", ")));
+                }
+                let body = if task.description.trim().is_empty() {
+                    &task.content
+                } else {
+                    &task.description
+                };
+                PluginActionOutcome::PushDetailWithActions {
+                    title: task.content.clone(),
+                    markdown: format!("    {}", body.replace('\n', "\n    ")),
+                    metadata,
+                    actions: task_actions(
+                        false,
+                        !snapshot.labels().is_empty(),
+                        snapshot.label.is_some(),
+                    ),
+                    payload: payload.clone(),
+                }
+            }
             "open" => PluginActionOutcome::OpenTarget {
                 target: format!("https://app.todoist.com/app/task/{}", task.id),
                 hide_overlay: true,
@@ -333,17 +380,7 @@ impl Tasks {
                 keywords: vec![],
                 priority: 0,
                 icon: IconSpec::Symbol("check-square".into()),
-                actions: {
-                    let mut actions = vec![
-                        action_node("open", "Open in Todoist"),
-                        action_node("complete", "Complete Task"),
-                        action_node("reschedule", "Reschedule Task"),
-                    ];
-                    if has_labels {
-                        actions.push(action_node("labels", "Filter by Label"));
-                    }
-                    actions
-                },
+                actions: task_actions(true, has_labels, snapshot.label.is_some()),
                 payload: BTreeMap::from([("task".into(), task.id.clone())]),
             })
             .collect())

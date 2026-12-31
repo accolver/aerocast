@@ -120,6 +120,11 @@ impl EmojiPlugin {
             row.actions.swap(0, 1);
         }
         row.actions[1].shortcut = Some("Mod+Enter".into());
+        row.actions.extend([
+            result_action("copy-name", "Copy Name"),
+            result_action("copy-unicode", "Copy Unicode Code Points"),
+            result_action("copy-html", "Copy HTML Entities"),
+        ]);
         row
     }
 }
@@ -499,13 +504,10 @@ impl BuiltinPlugin for EmojiPlugin {
         let glyph = payload.get("glyph").and_then(|value| {
             rows()
                 .filter_map(|row| row.split_once('\t'))
-                .map(|(g, _)| g)
-                .find(|g| g == value)
+                .find(|(g, _)| *g == value)
         });
         match glyph {
-            Some(g)
-                if matches!(action_id, "copy" | "paste")
-                    && *key == StableCommandKey::new(ID, &identity(g).0) =>
+            Some((g, fields)) if *key == StableCommandKey::new(ID, &identity(g).0) =>
             {
                 let g = self.output(g);
                 if action_id == "paste" {
@@ -515,8 +517,16 @@ impl BuiltinPlugin for EmojiPlugin {
                         hide_overlay: true,
                     };
                 }
+                let text = match action_id {
+                    "copy" => g.to_owned(),
+                    "copy-name" => fields.split('\t').next().unwrap_or_default().to_owned(),
+                    "copy-unicode" => g.chars().map(|c| format!("U+{:04X}", c as u32))
+                        .collect::<Vec<_>>().join(" "),
+                    "copy-html" => g.chars().map(|c| format!("&#x{:X};", c as u32)).collect(),
+                    _ => return PluginActionOutcome::Error("Invalid symbol action".into()),
+                };
                 PluginActionOutcome::CopyToClipboard {
-                    text: g.into(),
+                    text,
                     concealed: false,
                     hud: Some(format!("Copied {g}")),
                     hide_overlay: true,
@@ -586,6 +596,15 @@ mod tests {
             .unwrap();
         assert_eq!(row.actions[0].id.0, "paste");
         assert_eq!(row.actions[1].id.0, "copy");
+        for (action, expected) in [
+            ("copy-unicode", "U+1F44D U+1F3FD"),
+            ("copy-html", "&#x1F44D;&#x1F3FD;"),
+        ] {
+            assert!(matches!(
+                plugin.execute(&row.stable_key, action, &row.payload, None),
+                PluginActionOutcome::CopyToClipboard { text, .. } if text == expected
+            ));
+        }
         assert!(
             matches!(plugin.execute(&row.stable_key, "paste", &row.payload, None), PluginActionOutcome::PasteToOrigin { text, .. } if text == "👍🏽")
         );

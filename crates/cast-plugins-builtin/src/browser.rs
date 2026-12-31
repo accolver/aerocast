@@ -45,6 +45,29 @@ fn action(id: &str, title: &str) -> ActionNode {
     }
 }
 
+// Only accept capability names, never presentation strings or targets from the bridge.
+const SECONDARY: &[(&str, &str, &str)] = &[
+    ("copy_url", "Copy URL", "Copied URL"),
+    ("copy_markdown", "Copy as Markdown Link", "Copied Markdown link"),
+    ("copy_title", "Copy Title", "Copied title"),
+    ("bookmark", "Add Bookmark", "Bookmark added"),
+    ("reload", "Reload Tab", "Tab reloaded"),
+    ("pin", "Pin Tab", "Tab pinned"),
+    ("unpin", "Unpin Tab", "Tab unpinned"),
+    ("mute", "Mute Tab", "Tab muted"),
+    ("unmute", "Unmute Tab", "Tab unmuted"),
+];
+
+fn supports(source: &str, op: &str) -> bool {
+    match op {
+        "copy_url" | "copy_markdown" | "copy_title" => true,
+        "bookmark" => matches!(source, "history" | "tabs"),
+        "switch" | "reload" | "pin" | "unpin" | "mute" | "unmute" => source == "tabs",
+        "open" => matches!(source, "bookmarks" | "history"),
+        _ => false,
+    }
+}
+
 fn command() -> CatalogEntry {
     CatalogEntry {
         plugin_id: PluginId::new(ID),
@@ -131,16 +154,34 @@ impl Browser {
         if title.chars().count() > 200 || title.contains(char::is_control) {
             return None;
         }
+        let lower = title.to_ascii_lowercase();
+        let title = if title.is_empty() || title.contains("://") || lower.contains(&format!("{host}/")) {
+            host
+        } else {
+            title
+        };
         let (label, primary) = match source {
             "tabs" => ("Tab", action("switch", "Switch to Tab")),
             "bookmarks" => ("Bookmark", action("open", "Open Bookmark")),
             "history" => ("History", action("open", "Open in New Tab")),
             _ => return None,
         };
+        let mut actions = vec![primary];
+        if let Some(ops) = item["ops"].as_array() {
+            for &(id, title, _) in SECONDARY {
+                if supports(source, id) && ops.iter().any(|op| op == id) {
+                    actions.push(ActionNode {
+                        shortcut: (id == "copy_url").then(|| "Mod+Enter".into()),
+                        section: Some(if id.starts_with("copy_") { "Copy" } else { "Browser" }.into()),
+                        ..action(id, title)
+                    });
+                }
+            }
+        }
         Some(CatalogEntry {
-            title: if title.is_empty() { host } else { title }.into(),
+            title: title.into(),
             subtitle: Some(format!("{label} · {host}")),
-            actions: vec![primary],
+            actions,
             payload: BTreeMap::from([("source".into(), source.into()), ("id".into(), id.into())]),
             ..command()
         })
@@ -269,17 +310,20 @@ impl BuiltinPlugin for Browser {
             && let (Some(source), Some(id)) = (payload.get("source"), payload.get("id"))
             && self.sources.contains(&source.as_str())
             && valid_id(id)
-            && action == if source == "tabs" { "switch" } else { "open" }
+            && supports(source, action)
             && self
                 .request(json!({"op": action, "source":source, "id":id}), &stale)
                 .is_some_and(|r| r["ok"] == true)
         {
-            if self.backend.is_session_locked() {
-                return PluginActionOutcome::Error("Session locked".into());
+            if stale() {
+                return PluginActionOutcome::Error("Browser action interrupted".into());
             }
             return PluginActionOutcome::Done {
                 hide_overlay: true,
-                hud: None,
+                hud: SECONDARY
+                    .iter()
+                    .find(|(id, _, _)| *id == action)
+                    .map(|(_, _, message)| (*message).into()),
                 toast: None,
             };
         }
@@ -296,6 +340,31 @@ mod tests {
     use cast_platform::MockPlatformBackend;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+
+    #[test]
+    fn browser_actions_use_only_known_capabilities_and_keep_urls_out_of_rows() {
+        let browser = Browser {
+            sources: SOURCES.to_vec(),
+            directory: None,
+            backend: Arc::new(MockPlatformBackend::default()),
+        };
+        let id = "0123456789abcdef0123456789abcdef";
+        for (source, expected) in [
+            ("history", vec!["open", "copy_url", "copy_markdown", "bookmark"]),
+            ("bookmarks", vec!["open", "copy_url", "copy_markdown"]),
+            ("tabs", vec!["switch", "copy_url", "copy_markdown", "bookmark", "reload", "pin", "unmute"]),
+        ] {
+            let row = browser.row(&json!({
+                "source":source, "id":id, "host":"example.org",
+                "title":"https://example.org/private", "url":"https://example.org/private",
+                "ops":["reload","copy_url","pin","unmute","copy_markdown","bookmark","delete","private"]
+            })).unwrap();
+            assert_eq!(row.title, "example.org");
+            assert_eq!(row.payload, BTreeMap::from([("source".into(), source.into()), ("id".into(), id.into())]));
+            assert_eq!(row.actions.iter().map(|a| a.id.0.as_str()).collect::<Vec<_>>(), expected);
+            assert_eq!(row.actions[1].shortcut.as_deref(), Some("Mod+Enter"));
+        }
+    }
 
     #[test]
     fn opt_in_is_per_source_and_requires_enabled_plugin() {

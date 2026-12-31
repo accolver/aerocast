@@ -90,8 +90,43 @@ impl BuiltinPlugin for Raycast {
         _: Option<&str>,
     ) -> PluginActionOutcome {
         // Bind activation to the indexed snapshot; never take a target from the caller.
-        match self.catalog.get().and_then(|catalog| catalog.get(key)) {
-            Some(item) if item.entry.actions[0].id.0 == action => item.outcome.clone(),
+        let Some(item) = self.catalog.get().and_then(|catalog| catalog.get(key)) else {
+            return PluginActionOutcome::Error("Unknown Raycast command".into());
+        };
+        match (action, &item.outcome) {
+            ("copy-text", PluginActionOutcome::CopyToClipboard { .. }) => item.outcome.clone(),
+            ("copy-key", _) => settings::copy_text(key.as_str(), "Copied command key"),
+            ("copy-url", PluginActionOutcome::OpenTarget { target, .. }) => {
+                settings::copy_text(target, "Copied URL")
+            }
+            ("copy-markdown", PluginActionOutcome::PushDetail { markdown, .. })
+                if item.entry.actions[0].id.0 == "detail" =>
+            {
+                settings::copy_text(markdown, "Copied Markdown")
+            }
+            ("preview", PluginActionOutcome::OpenTarget { target: text, .. })
+            | ("preview", PluginActionOutcome::CopyToClipboard { text, .. }) => {
+                PluginActionOutcome::PushDetailWithActions {
+                    title: item.entry.title.clone(),
+                    markdown: text
+                        .lines()
+                        .map(|line| format!("    {line}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    metadata: vec![("Command".into(), key.as_str().into())],
+                    // "copy" on a detail frame copies rendered Markdown, not the source literal.
+                    actions: if item.entry.actions[0].id.0 == "copy" {
+                        vec![settings::action("copy-text", "Copy Text")]
+                    } else {
+                        vec![
+                            item.entry.actions[0].clone(),
+                            settings::action("copy-url", "Copy URL"),
+                        ]
+                    },
+                    payload: BTreeMap::new(),
+                }
+            }
+            _ if item.entry.actions[0].id.0 == action => item.outcome.clone(),
             _ => PluginActionOutcome::Error("Unknown Raycast command or action".into()),
         }
     }
@@ -221,7 +256,7 @@ fn import_package(
         ));
         let mut keywords = cmd.keywords;
         keywords.extend(["raycast".into(), name.into(), cmd.id]);
-        let entry = CatalogEntry {
+        let mut entry = CatalogEntry {
             stable_key: key.clone(),
             plugin_id: PluginId::new(ID),
             title: cmd.title,
@@ -239,6 +274,24 @@ fn import_package(
             }],
             payload: BTreeMap::new(),
         };
+        match action {
+            "open" => {
+                entry
+                    .actions
+                    .push(settings::action("preview", "Preview URL"));
+                entry.actions.push(settings::action("copy-url", "Copy URL"));
+            }
+            "copy" => entry
+                .actions
+                .push(settings::action("preview", "Preview Text")),
+            "detail" => entry
+                .actions
+                .push(settings::action("copy-markdown", "Copy Markdown")),
+            _ => {}
+        }
+        entry
+            .actions
+            .push(settings::action("copy-key", "Copy Command Key"));
         if items.insert(key, Import { entry, outcome }).is_some() {
             return None;
         }
@@ -551,6 +604,15 @@ mod tests {
         assert!(
             matches!(execute("docs", "open"), PluginActionOutcome::OpenTarget {target, ..} if target == "https://example.org/docs")
         );
+        assert!(matches!(execute("docs", "copy-url"),
+            PluginActionOutcome::CopyToClipboard { text, .. } if text == "https://example.org/docs"));
+        assert!(matches!(execute("copy", "preview"),
+            PluginActionOutcome::PushDetailWithActions { markdown, actions, .. }
+                if markdown.trim() == "Hello!" && actions[0].id.0 == "copy-text"));
+        assert!(matches!(
+            execute("dynamic", "copy-markdown"),
+            PluginActionOutcome::Error(_)
+        ));
         assert!(
             matches!(execute("copy", "copy"), PluginActionOutcome::CopyToClipboard {text, ..} if text == "Hello!")
         );

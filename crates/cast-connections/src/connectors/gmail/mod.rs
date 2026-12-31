@@ -206,6 +206,10 @@ impl Connector for Gmail {
         }
     }
 
+    fn copy_field(&self, record: &Envelope) -> Option<(&'static str, String)> {
+        Some(("Copy sender", record.sender.clone()))
+    }
+
     fn act(&self, _: &Envelope) -> Action {
         // A thread ID alone cannot select the verified account in the browser.
         Action::None

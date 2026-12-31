@@ -36,7 +36,12 @@ fn search_never_creates_directory_and_capture_saves_literal_text() {
     ));
     let rows = notes.search("EXAMPLE", 10, &|| false).unwrap();
     assert!(matches!(run(&*notes, &rows[0], "preview"),
-        PluginActionOutcome::PushDetail { markdown, .. } if markdown == "https://example.org/a?b=1\n"));
+        PluginActionOutcome::PushDetailWithActions { markdown, actions, .. }
+        if markdown == "https://example.org/a?b=1\n" && actions[0].id.0 == "open"
+            && actions.iter().any(|a| a.id.0 == "copy")
+            && !actions.iter().any(|a| a.id.0 == "obsidian")));
+    assert!(matches!(run(&*notes, &rows[0], "folder"),
+        PluginActionOutcome::OpenTarget { target, .. } if Path::new(&target) == root));
     assert_eq!(notes.root_items().len(), 1);
     assert!(notes.search("", 10, &|| true).unwrap().is_empty());
     assert!(notes.search("example", 0, &|| false).unwrap().is_empty());
@@ -117,15 +122,31 @@ fn strips_md_case_insensitively_and_rejects_windows_reserved_names() {
         run(&*notes, create, "create"),
         PluginActionOutcome::OpenTarget { target, .. } if Path::new(&target) == root.join("Project.md")
     ));
-    assert_eq!(fs::read_to_string(root.join("Project.md")).unwrap(), "# Project\n\n");
+    assert_eq!(
+        fs::read_to_string(root.join("Project.md")).unwrap(),
+        "# Project\n\n"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(root.metadata().unwrap().permissions().mode() & 0o777, 0o700);
     }
 
-    for reserved in ["CON", "prn", "Aux", "NUL", "COM1", "com9", "LPT1", "lpt9", "con.extra"] {
-        assert!(note_path(&root, &format!("{reserved}.md")).is_none(), "{reserved}");
+    for reserved in [
+        "CON",
+        "prn",
+        "Aux",
+        "NUL",
+        "COM1",
+        "com9",
+        "LPT1",
+        "lpt9",
+        "con.extra",
+    ] {
+        assert!(
+            note_path(&root, &format!("{reserved}.md")).is_none(),
+            "{reserved}"
+        );
         let mut forged = create.clone();
         forged.payload.insert("text".into(), reserved.into());
         assert!(matches!(
@@ -154,7 +175,12 @@ fn fails_closed_when_session_locked() {
         .expect("secret.md should be found when unlocked");
 
     *backend.locked.lock().unwrap() = true;
-    assert!(notes.search("top secret", 10, &|| false).unwrap().is_empty());
+    assert!(
+        notes
+            .search("top secret", 10, &|| false)
+            .unwrap()
+            .is_empty()
+    );
     assert!(matches!(
         run(&*notes, note_row, "preview"),
         PluginActionOutcome::Error(msg) if msg == "Session locked"

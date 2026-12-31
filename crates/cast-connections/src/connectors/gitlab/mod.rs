@@ -238,6 +238,10 @@ impl Connector for GitLab {
         }
     }
 
+    fn copy_field(&self, record: &Record) -> Option<(&'static str, String)> {
+        Some(("Copy project", record.project.clone()))
+    }
+
     fn act(&self, record: &Record) -> Action {
         Action::Open(record.link.clone())
     }
