@@ -13,7 +13,9 @@ fn audit_find_keeps_complete_matches_after_error() {
         [dir.path().to_str().unwrap()]
     );
 }
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 #[test]
 fn stalled_reap_does_not_block_search_and_finishes_after_return() {
@@ -37,6 +39,7 @@ fn stalled_reap_does_not_block_search_and_finishes_after_return() {
     reaped.recv_timeout(Duration::from_secs(1)).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn rejected_paths_do_not_consume_the_row_budget() {
     let mut cmd = Command::new("/usr/bin/printf");
@@ -175,6 +178,7 @@ fn spotlight_contents_share_one_scoped_literal_query() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn bounded_exact_paths_only() {
     let mut cmd = Command::new("/usr/bin/printf");
@@ -182,6 +186,7 @@ fn bounded_exact_paths_only() {
     assert_eq!(run(cmd, 2, &|| false).unwrap(), ["/tmp/one", "/tmp/二"]);
 }
 
+#[cfg(unix)]
 #[test]
 fn truncated_output_nonzero_exit_and_oversize_are_errors() {
     for (program, args) in [
@@ -195,6 +200,7 @@ fn truncated_output_nonzero_exit_and_oversize_are_errors() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn cancellation_interrupts_silent_child() {
     let start = Instant::now();
@@ -204,6 +210,7 @@ fn cancellation_interrupts_silent_child() {
     assert!(start.elapsed() < Duration::from_secs(2));
 }
 
+#[cfg(unix)]
 #[test]
 fn silent_process_hits_deadline_without_cancellation() {
     let start = Instant::now();
@@ -239,6 +246,7 @@ fn real_linux_search_matches_directory_and_literal_filename() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn path_filter_runs_before_limit_and_rejects_unrelated_directories() {
     let mut cmd = Command::new("/usr/bin/printf");
@@ -249,6 +257,7 @@ fn path_filter_runs_before_limit_and_rejects_unrelated_directories() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn spawned_command_is_not_required_to_finish_after_the_limit() {
     let mut cmd = Command::new("/bin/sh");
@@ -365,14 +374,22 @@ fn home_folder_survives_a_full_native_result_set() {
 
 #[test]
 fn rank_search_paths_prioritizes_user_files_over_library_and_system() {
-    let home = Path::new("/Users/alice");
+    let absolute = |path: &str| {
+        if cfg!(windows) {
+            format!("C:{path}")
+        } else {
+            path.to_owned()
+        }
+    };
+    let root = absolute("/Users/alice");
+    let home = Path::new(&root);
     let ranked = rank_search_paths(
         vec![
-            "/System/Library/Speech/voice.plist".into(),
-            "/Library/Audio/voice.aiff".into(),
-            "/Users/alice/Library/Caches/voice.db".into(),
-            "/Users/alice/dev/app/target/debug/voice.d".into(),
-            "/Users/alice/dev/nullclaw/src/voice.zig".into(),
+            absolute("/System/Library/Speech/voice.plist"),
+            absolute("/Library/Audio/voice.aiff"),
+            absolute("/Users/alice/Library/Caches/voice.db"),
+            absolute("/Users/alice/dev/app/target/debug/voice.d"),
+            absolute("/Users/alice/dev/nullclaw/src/voice.zig"),
         ],
         "voice",
         Some(home),
@@ -381,11 +398,11 @@ fn rank_search_paths_prioritizes_user_files_over_library_and_system() {
     assert_eq!(
         ranked,
         vec![
-            "/Users/alice/dev/nullclaw/src/voice.zig",
-            "/Users/alice/dev/app/target/debug/voice.d",
-            "/Users/alice/Library/Caches/voice.db",
-            "/Library/Audio/voice.aiff",
-            "/System/Library/Speech/voice.plist",
+            absolute("/Users/alice/dev/nullclaw/src/voice.zig"),
+            absolute("/Users/alice/dev/app/target/debug/voice.d"),
+            absolute("/Users/alice/Library/Caches/voice.db"),
+            absolute("/Library/Audio/voice.aiff"),
+            absolute("/System/Library/Speech/voice.plist"),
         ]
     );
 
@@ -400,7 +417,7 @@ fn rank_search_paths_prioritizes_user_files_over_library_and_system() {
         args,
         [
             "-onlyin",
-            "/Users/alice",
+            root.as_str(),
             "-0",
             r#"kMDItemFSName == "*voice*"cd"#
         ]
@@ -408,9 +425,9 @@ fn rank_search_paths_prioritizes_user_files_over_library_and_system() {
 
     let name_ordered = rank_search_paths(
         vec![
-            "/Users/alice/my_voice_note.txt".into(),
-            "/Users/alice/voice_memo.txt".into(),
-            "/Users/alice/voice".into(),
+            absolute("/Users/alice/my_voice_note.txt"),
+            absolute("/Users/alice/voice_memo.txt"),
+            absolute("/Users/alice/voice"),
         ],
         "voice",
         Some(home),
@@ -418,6 +435,6 @@ fn rank_search_paths_prioritizes_user_files_over_library_and_system() {
     );
     assert_eq!(
         name_ordered,
-        vec!["/Users/alice/voice", "/Users/alice/voice_memo.txt"]
+        vec![absolute("/Users/alice/voice"), absolute("/Users/alice/voice_memo.txt")]
     );
 }

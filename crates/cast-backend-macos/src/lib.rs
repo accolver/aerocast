@@ -1193,6 +1193,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn named_application_uses_bundle_path_and_terminates_options() {
         use std::path::Path;

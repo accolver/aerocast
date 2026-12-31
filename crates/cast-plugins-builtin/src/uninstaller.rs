@@ -682,12 +682,12 @@ mod tests {
     #[test]
     fn preview_detail_and_safe_uninstall_trash_paths() {
         let tmp = tempfile::tempdir().unwrap();
-        let app_dir = tmp.path().join("apps/Demo.app");
+        let app_dir = tmp.path().join("apps").join("Demo.app");
         std::fs::create_dir_all(&app_dir).unwrap();
         std::fs::write(app_dir.join("binary"), vec![0u8; 2048]).unwrap();
 
         let home = tmp.path().join("home");
-        let leftover = home.join(".config/com.example.Demo");
+        let leftover = home.join(".config").join("com.example.Demo");
         std::fs::create_dir_all(&leftover).unwrap();
         std::fs::write(leftover.join("prefs.toml"), vec![b'x'; 512]).unwrap();
 

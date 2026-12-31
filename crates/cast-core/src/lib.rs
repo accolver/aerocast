@@ -325,7 +325,12 @@ fn format_dir_autocomplete(path: &str, subtitle: Option<&str>) -> String {
     if display.ends_with(std::path::is_separator) {
         display.to_string()
     } else {
-        format!("{display}{}", std::path::MAIN_SEPARATOR)
+        let separator = display
+            .chars()
+            .rev()
+            .find(|c| std::path::is_separator(*c))
+            .unwrap_or(std::path::MAIN_SEPARATOR);
+        format!("{display}{separator}")
     }
 }
 
@@ -339,6 +344,7 @@ fn windows_root_browsing_recognizes_drive_and_home_completions() {
         assert!(!is_path_query(q));
     }
     assert_eq!(format_dir_autocomplete(r"D:\Work", None), r"D:\Work\");
+    assert_eq!(format_dir_autocomplete("D:/Work", None), "D:/Work/");
     assert!(can_complete_dir(r"D:\Work\project.app"));
     assert_eq!(
         format_dir_autocomplete(r"C:\Users\me\Docs", Some(r"~\Docs")),
@@ -4723,6 +4729,11 @@ mod tests {
 
     #[test]
     fn word_and_line_delete_and_root_file_tail_append_and_autocomplete() {
+        let samples = if cfg!(windows) {
+            r"C:\tmp\samples"
+        } else {
+            "/tmp/samples"
+        };
         use cast_protocol::{IconSpec, QueryDeleteUnit};
         let mut state = LauncherState::new(
             AeroCastConfig::default_for_profile(OsProfile::Macos),
@@ -4857,7 +4868,7 @@ mod tests {
                 category: "File".into(),
                 priority: 10,
                 icon: IconSpec::FilePath {
-                    path: "/tmp/samples".into(),
+                    path: samples.into(),
                     is_dir: true,
                 },
                 actions: vec![ActionNode {
@@ -4867,7 +4878,7 @@ mod tests {
                     destructive: false,
                     section: None,
                 }],
-                payload: BTreeMap::from([("path".into(), "/tmp/samples".into())]),
+                payload: BTreeMap::from([("path".into(), samples.into())]),
             }],
         ));
         let after = state.snapshot();
@@ -4913,7 +4924,7 @@ mod tests {
         );
         assert!(fx_file.iter().any(|e| matches!(
             e,
-            CoreEffect::ExecutePluginAction { payload, .. } if payload.get("path").map(String::as_str) == Some("/tmp/samples")
+            CoreEffect::ExecutePluginAction { payload, .. } if payload.get("path").map(String::as_str) == Some(samples)
         )));
 
         // AutocompleteSelection on directory completes query with trailing `/`
@@ -5592,6 +5603,11 @@ mod tests {
 
     #[test]
     fn folder_name_or_path_enter_autocompletes_then_second_enter_opens_folder() {
+        let downloads = if cfg!(windows) {
+            "C:/tmp/Downloads"
+        } else {
+            "/tmp/Downloads"
+        };
         let mut state = LauncherState::new(
             AeroCastConfig::default_for_profile(OsProfile::Macos),
             BackendCapabilities::GLOBAL_HOTKEYS,
@@ -5665,7 +5681,7 @@ mod tests {
         let (ticket, _) = state.active_root_query().unwrap();
         assert!(state.set_root_file_results(
             ticket,
-            vec![dir_row("Downloads", "~/Downloads", "/tmp/Downloads")],
+            vec![dir_row("Downloads", "~/Downloads", downloads)],
         ));
         let (vgen, item_id) = match state.snapshot().active_view.unwrap() {
             ViewNode::List {
@@ -5696,7 +5712,7 @@ mod tests {
             vec![file_row(
                 "report.pdf",
                 "~/Downloads/report.pdf",
-                "/tmp/Downloads/report.pdf"
+                &format!("{downloads}/report.pdf")
             )],
         ));
         let (vgen2, child_id) = match state.snapshot().active_view.unwrap() {
@@ -5721,7 +5737,7 @@ mod tests {
             CoreEffect::ExecutePluginAction { plugin_id, action_id, payload, .. }
                 if plugin_id.as_str() == "builtin.files"
                     && action_id.0 == "open"
-                    && payload.get("path").map(String::as_str) == Some("/tmp/Downloads")
+                    && payload.get("path").map(String::as_str) == Some(downloads)
         )));
 
         // 3b. Empty dir: SubmitCurrentPath opens /tmp/Downloads
@@ -5737,7 +5753,7 @@ mod tests {
         let (ticket3, _) = state.active_root_query().unwrap();
         assert!(state.set_root_file_results(
             ticket3,
-            vec![dir_row("Downloads", "~/Downloads", "/tmp/Downloads")],
+            vec![dir_row("Downloads", "~/Downloads", downloads)],
         ));
         let (vgen3, item_id3) = match state.snapshot().active_view.unwrap() {
             ViewNode::List {
@@ -5781,7 +5797,7 @@ mod tests {
             CoreEffect::ExecutePluginAction { plugin_id, action_id, payload, .. }
                 if plugin_id.as_str() == "builtin.files"
                     && action_id.0 == "open"
-                    && payload.get("path").map(String::as_str) == Some("/tmp/Downloads")
+                    && payload.get("path").map(String::as_str) == Some(downloads)
         )));
 
         // 4. Moving selection clears completed_dir_path so Enter opens the selected file instead
@@ -5797,7 +5813,7 @@ mod tests {
         let (ticket4, _) = state.active_root_query().unwrap();
         assert!(state.set_root_file_results(
             ticket4,
-            vec![dir_row("Downloads", "~/Downloads", "/tmp/Downloads")],
+            vec![dir_row("Downloads", "~/Downloads", downloads)],
         ));
         let (vgen4, item_id4) = match state.snapshot().active_view.unwrap() {
             ViewNode::List {
@@ -5820,8 +5836,8 @@ mod tests {
         assert!(state.set_root_file_results(
             ticket5,
             vec![
-                file_row("a.txt", "~/Downloads/a.txt", "/tmp/Downloads/a.txt"),
-                file_row("b.txt", "~/Downloads/b.txt", "/tmp/Downloads/b.txt"),
+                file_row("a.txt", "~/Downloads/a.txt", &format!("{downloads}/a.txt")),
+                file_row("b.txt", "~/Downloads/b.txt", &format!("{downloads}/b.txt")),
             ],
         ));
         let (vgen5, second_id) = match state.snapshot().active_view.unwrap() {
@@ -5854,7 +5870,7 @@ mod tests {
         assert!(fx_moved.iter().any(|e| matches!(
             e,
             CoreEffect::ExecutePluginAction { payload, .. }
-                if payload.get("path").map(String::as_str) == Some("/tmp/Downloads/b.txt")
+                if payload.get("path") == Some(&format!("{downloads}/b.txt"))
         )));
         assert!(state.assert_invariants().is_ok());
     }

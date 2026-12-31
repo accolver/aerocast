@@ -317,11 +317,10 @@ mod native {
     #[test]
     fn native_delivery_conflict_and_shutdown() {
         use std::time::Duration;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            MOD_ALT, MOD_CONTROL, MOD_SHIFT, VK_8, VK_9,
+        };
 
-        // Only acquire real system-wide shortcuts on an explicit test desktop.
-        if std::env::var_os("AEROCAST_TEST_WIN32_HOTKEYS").is_none() {
-            return;
-        }
         let (tx, rx) = mpsc::channel();
         let (press, presses) = mpsc::channel();
         let start = || {
@@ -346,9 +345,19 @@ mod native {
         };
         let first = start();
         let second = start();
-        assert_eq!(register(&first).registered, 2);
-        for (chord, command) in [("meh-9", None), ("meh-8", Some("picker"))] {
-            let key = Key::parse(chord).unwrap().0;
+        let initial = register(&first);
+        assert_eq!(initial.registered, 2, "{initial:?}");
+        assert_eq!(initial.launcher.as_deref(), Some("ctrl-alt-shift-9"));
+        // Post virtual keys directly, independent of the desktop's keyboard layout.
+        // `meh` is config shorthand; callbacks carry the canonical chord.
+        for (vk, chord, command) in [
+            (VK_9, "ctrl-alt-shift-9", None),
+            (VK_8, "ctrl-alt-shift-8", Some("picker")),
+        ] {
+            let key = Key {
+                modifiers: MOD_CONTROL | MOD_ALT | MOD_SHIFT,
+                vk: vk.into(),
+            };
             let data = ((key.vk << 16) | key.modifiers) as isize;
             // SAFETY: exercise only this test's queue, without injecting keyboard input.
             let sent = unsafe { PostThreadMessageW(first.id, WM_HOTKEY, key.id() as usize, data) };
@@ -357,9 +366,15 @@ mod native {
             assert_eq!(binding.chord, chord);
             assert_eq!(binding.command.as_deref(), command);
         }
-        assert!(register(&second).errors[0].contains("already registered"));
+        let conflict = register(&second);
+        assert_eq!(conflict.registered, 0, "{conflict:?}");
+        assert_eq!(conflict.errors.len(), 2, "{conflict:?}");
+        for error in &conflict.errors {
+            assert!(error.contains("already registered"), "{error}");
+        }
         drop(first);
-        assert_eq!(register(&second).registered, 2);
+        let retry = register(&second);
+        assert_eq!(retry.registered, 2, "{retry:?}");
     }
 }
 
@@ -400,6 +415,24 @@ mod tests {
                 .contains("non-modifier")
         );
         assert!(Key::parse("alt-f12").is_err());
+    }
+
+    #[test]
+    fn meh_bindings_deliver_canonical_chords_and_match_the_original_config() {
+        let mut registry = Registry::default();
+        let config = || plan("meh-9", &[("picker", "meh-8")]);
+        let report = registry.replace(config(), |_| Ok(()), |_| unreachable!());
+        assert_eq!(report.launcher.as_deref(), Some("ctrl-alt-shift-9"));
+        let live = config();
+        for (chord, command) in [
+            ("ctrl-alt-shift-9", None),
+            ("ctrl-alt-shift-8", Some("picker")),
+        ] {
+            let binding = &registry.0[&id(chord)];
+            assert_eq!(binding.chord, chord);
+            assert_eq!(binding.command.as_deref(), command);
+            assert!(binding.matches(&live.launcher, &live.commands));
+        }
     }
 
     #[test]

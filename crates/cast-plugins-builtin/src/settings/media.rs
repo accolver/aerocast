@@ -287,25 +287,33 @@ mod tests {
 
     #[test]
     fn edits_preserve_case_and_effective_layer_and_reject_unknown_preferences() {
-        let profile = cast_platform::OsProfile::Macos;
+        let profile = cast_platform::OsProfile::current_default();
+        let family = profile.family();
         let prefs = Preferences::new(&AeroCastConfig::default_for_profile(profile), profile);
-        let mut doc = r#"[os.macos.plugins."builtin.files"]
-preferences = { scopes = "/Old", ignores = "*.tmp" }
+        let mut doc = format!(
+            r#"[os.{family}.plugins."builtin.files"]
+preferences = {{ scopes = "~/Old", ignores = "*.tmp" }}
 "#
+        )
         .parse::<DocumentMut>()
         .unwrap();
+        let scopes = if cfg!(windows) {
+            r"C:\Docs\Work Files;D:\External"
+        } else {
+            "/Docs/Work Files;/External"
+        };
         let row = prefs
-            .rows("file search scopes /Docs/Work Files;/External")
+            .rows(&format!("file search scopes {scopes}"))
             .next()
             .unwrap();
-        write(&mut doc, "macos", &row.payload, &row.actions[0].id.0).unwrap();
-        let table = &doc["os"]["macos"]["plugins"]["builtin.files"]["preferences"];
-        assert_eq!(table["scopes"].as_str(), Some("/Docs/Work Files;/External"));
+        write(&mut doc, family, &row.payload, &row.actions[0].id.0).unwrap();
+        let table = &doc["os"][family]["plugins"]["builtin.files"]["preferences"];
+        assert_eq!(table["scopes"].as_str(), Some(scopes));
         assert_eq!(table["ignores"].as_str(), Some("*.tmp"));
         assert!(prefs.rows("file search scopes ../escape").next().is_none());
         let row = prefs.rows("emoji grid columns 4").next().unwrap();
-        assert!(write(&mut doc, "macos", &row.payload, "set-media:9").is_err());
-        write(&mut doc, "macos", &row.payload, &row.actions[0].id.0).unwrap();
+        assert!(write(&mut doc, family, &row.payload, "set-media:9").is_err());
+        write(&mut doc, family, &row.payload, &row.actions[0].id.0).unwrap();
         assert_eq!(
             doc["plugins"]["builtin.emoji"]["preferences"]["grid-columns"].as_str(),
             Some("4")

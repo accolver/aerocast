@@ -1796,9 +1796,9 @@ mode = "view"
         for selector in ["Document Viewer", "org.example.viewer", "document viewer"] {
             bridge.open_target(url, Some(selector)).unwrap();
         }
-        bridge
-            .open_target("/tmp/a --flag", Some("Document Viewer"))
-            .unwrap();
+        let file = std::env::temp_dir().join("a --flag");
+        let path = file.to_str().unwrap();
+        bridge.open_target(path, Some("Document Viewer")).unwrap();
         for selector in [
             "",
             "--args",
@@ -1832,7 +1832,7 @@ mode = "view"
         assert!(backend.opened.lock().unwrap().is_empty());
         assert_eq!(
             *backend.opened_with.lock().unwrap(),
-            [url, url, url, "/tmp/a --flag"]
+            [url, url, url, path]
                 .map(|target| { (target.to_string(), "org.example.viewer".to_string()) })
         );
     }

@@ -622,7 +622,11 @@ mod tests {
 
     #[test]
     fn dismiss_only_for_valid_screen_actions_and_respect_disabled_providers() {
-        let backend = Arc::new(MockPlatformBackend::default());
+        // Match config()'s OCR-capable profile regardless of installed Windows tools.
+        let backend = Arc::new(MockPlatformBackend {
+            profile: Some(OsProfile::Macos),
+            ..Default::default()
+        });
         let mut cfg = config();
         cfg.plugin_overrides
             .get_mut(ID)

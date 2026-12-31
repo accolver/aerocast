@@ -907,6 +907,28 @@ fn audit_trash_dot_components() {
 
 #[cfg(windows)]
 #[test]
+fn windows_zip_keeps_literal_names_and_existing_archives() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("-report & notes.txt");
+    std::fs::write(&source, "only the named file").unwrap();
+    let existing = dir.path().join("-report & notes.txt.zip");
+    std::fs::write(&existing, "unchanged").unwrap();
+    let result = compress_to_zip(&source, &|| false, &|| false);
+    assert!(matches!(result, PluginActionOutcome::Done { .. }));
+    assert_eq!(std::fs::read(existing).unwrap(), b"unchanged");
+    let archive = dir.path().join("-report & notes.txt 2.zip");
+    assert!(std::fs::read(&archive).unwrap().starts_with(b"PK\x03\x04"));
+    let unpack = Command::new(WINDOWS_TAR)
+        .arg("-xOf")
+        .arg(archive)
+        .output()
+        .unwrap();
+    assert!(unpack.status.success());
+    assert_eq!(unpack.stdout, b"only the named file");
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_file_results_open_literal_existing_paths_within_settings() {
     let temp = tempfile::tempdir().unwrap();
     let folder = temp.path().join("Work");

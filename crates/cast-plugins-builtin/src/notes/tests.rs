@@ -65,9 +65,14 @@ fn create_is_exclusive_and_obsidian_is_opt_in() {
     ));
     assert_eq!(fs::read_to_string(&path).unwrap(), "edited");
     let rows = notes.search("", 1, &|| false).unwrap();
-    assert!(
-        matches!(run(&*notes, &rows[0], "obsidian"), PluginActionOutcome::OpenTarget { target, .. }
-        if target.starts_with("obsidian://open?path=%2F") && target.ends_with("A%20%26%20%23%CE%B2.md"))
+    let PluginActionOutcome::OpenTarget { target, .. } = run(&*notes, &rows[0], "obsidian") else {
+        panic!("expected an Obsidian URL");
+    };
+    let directory = cast_script::percent_encode_rfc3986(tmp.path().to_str().unwrap());
+    let separator = if cfg!(windows) { "%5C" } else { "%2F" };
+    assert_eq!(
+        target,
+        format!("obsidian://open?path={directory}{separator}A%20%26%20%23%CE%B2.md")
     );
     assert!(matches!(
         run(&*configured(tmp.path(), false), &rows[0], "obsidian"),

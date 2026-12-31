@@ -54,13 +54,15 @@ fn files_actions_refuse_nonlocal_ambiguous_or_spoofed_targets() {
             PluginActionOutcome::Error(_)
         ));
     }
-    let payload = BTreeMap::from([("path".into(), "/tmp/notes ' $".into())]);
-    assert!(
-        matches!(files.execute(&key, "copy-path", &payload, None), PluginActionOutcome::CopyToClipboard{text,..} if text=="/tmp/notes ' $")
-    );
-    assert!(
-        matches!(files.execute(&key, "copy_path", &payload, None), PluginActionOutcome::CopyToClipboard{text,..} if text=="/tmp/notes ' $")
-    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes ' $");
+    std::fs::write(&path, "").unwrap();
+    let payload = BTreeMap::from([("path".into(), path.display().to_string())]);
+    for action in ["copy-path", "copy_path"] {
+        assert!(
+            matches!(files.execute(&key, action, &payload, None), PluginActionOutcome::CopyToClipboard{text,..} if text == payload["path"])
+        );
+    }
     assert!(
         matches!(files.execute(&key, "copy-name", &payload, None), PluginActionOutcome::CopyToClipboard{text,..} if text=="notes ' $")
     );

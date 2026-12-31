@@ -5,6 +5,24 @@ use std::time::Duration;
 
 type Updates = std::sync::mpsc::Receiver<Box<dyn FnOnce(&mut BrainHost) + Send>>;
 
+fn fixture_files(mock: &MockPlatformBackend, names: &[&str]) -> tempfile::TempDir {
+    // Search excludes hidden components such as tempfile's default `.tmp…`.
+    let dir = tempfile::Builder::new()
+        .prefix("aerocast-files-")
+        .tempdir()
+        .unwrap();
+    *mock.files.lock().unwrap() = names
+        .iter()
+        .map(|name| {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+            path.to_str().unwrap().to_owned()
+        })
+        .collect();
+    dir
+}
+
 fn setup(enabled: bool) -> (BrainHost, Updates, Arc<MockPlatformBackend>) {
     let mock = Arc::new(MockPlatformBackend::default());
     let backend: Arc<dyn PlatformBackend> = mock.clone();
@@ -761,7 +779,7 @@ fn files_oversized_edit_never_enters_snapshot_or_pending_work() {
 fn files_queued_open_is_cancelled_on_lock_and_reload() {
     for lock in [true, false] {
         let (mut b, updates, mock) = setup(true);
-        *mock.files.lock().unwrap() = vec!["/tmp/secret".into()];
+        let _dir = fixture_files(&mock, &["secret"]);
         enter(&mut b, &updates);
         query(&mut b, "secret");
         updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut b);
@@ -796,7 +814,7 @@ fn files_disabled_removes_command() {
 #[test]
 fn files_select_duplicate_basename_and_copy_exact_path_via_action_panel() {
     let (mut b, updates, mock) = setup(true);
-    *mock.files.lock().unwrap() = vec!["/tmp/a/name".into(), "/tmp/二/name".into()];
+    let dir = fixture_files(&mock, &["a/name", "二/name"]);
     enter(&mut b, &updates);
     query(&mut b, "name");
     updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut b);
@@ -841,7 +859,7 @@ fn files_select_duplicate_basename_and_copy_exact_path_via_action_panel() {
     }
     assert_eq!(
         mock.clipboard.lock().unwrap().as_deref(),
-        Some("/tmp/二/name")
+        dir.path().join("二/name").to_str()
     );
 }
 
@@ -867,7 +885,7 @@ fn files_reject_double_completion_and_foreign_or_destructive_rows() {
 #[test]
 fn files_ipc_hide_invalidates_even_a_queued_completion() {
     let (mut b, updates, mock) = setup(true);
-    *mock.files.lock().unwrap() = vec!["/tmp/secret".into()];
+    let _dir = fixture_files(&mock, &["secret"]);
     enter(&mut b, &updates);
     query(&mut b, "secret");
     let late = updates.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -882,7 +900,7 @@ fn files_ipc_hide_invalidates_even_a_queued_completion() {
 #[test]
 fn files_pending_result_dropped_on_catalog_reload() {
     let (mut b, updates, mock) = setup(true);
-    *mock.files.lock().unwrap() = vec!["/private/secret".into()];
+    let _dir = fixture_files(&mock, &["secret"]);
     enter(&mut b, &updates);
     query(&mut b, "secret");
     let late = updates.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -918,7 +936,7 @@ fn files_blank_and_invalid_query_leave_no_actionable_rows() {
 #[test]
 fn files_latest_only_stale_activation_rejected_and_opens_exact_path() {
     let (mut b, updates, mock) = setup(true);
-    *mock.files.lock().unwrap() = vec!["/tmp/old".into(), "/tmp/new file".into()];
+    let dir = fixture_files(&mock, &["old", "new file"]);
     enter(&mut b, &updates);
     query(&mut b, "old");
     assert!(list(&b).2);
@@ -942,7 +960,10 @@ fn files_latest_only_stale_activation_rejected_and_opens_exact_path() {
     activate(&mut b, &item, ActionId("forged".into()));
     activate(&mut b, &item, item.actions[0].id.clone());
     updates.recv_timeout(Duration::from_secs(2)).unwrap()(&mut b);
-    assert_eq!(*mock.opened.lock().unwrap(), ["/tmp/old"]);
+    assert_eq!(
+        *mock.opened.lock().unwrap(),
+        [dir.path().join("old").to_str().unwrap()]
+    );
     assert!(!b.state.is_visible());
 }
 
