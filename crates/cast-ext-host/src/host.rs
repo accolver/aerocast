@@ -451,20 +451,26 @@ impl ExtensionHost {
         self.prepare_cache()?;
         let (workspace, staged) = package.stage(&self.config.runtime_cache_dir)?;
         let worker_root = if isolated {
-            Path::new(isolation::PACKAGE)
+            PathBuf::from(isolation::PACKAGE)
         } else {
-            &staged.root_dir
+            runtime_path(staged.root_dir.clone())?
         };
         let worker_path = |path: PathBuf| -> Result<PathBuf, HostError> {
             let relative = path
                 .strip_prefix(&staged.root_dir)
                 .map_err(|_| HostError::InvalidPolicy)?;
-            Ok(worker_root.join(relative))
+            if isolated {
+                Ok(worker_root.join(relative))
+            } else {
+                runtime_path(path)
+            }
         };
-        let support_dir = if isolated {
-            PathBuf::from(isolation::SUPPORT)
-        } else {
-            self.ensure_support_dir(&plugin_id)?
+        let reader_support = (!isolated)
+            .then(|| self.ensure_support_dir(&plugin_id))
+            .transpose()?;
+        let support_dir = match &reader_support {
+            Some(dir) => runtime_path(dir.clone())?,
+            None => PathBuf::from(isolation::SUPPORT),
         };
         let assets_dir = staged
             .resolve_assets_dir()
@@ -515,9 +521,13 @@ impl ExtensionHost {
                     )?;
                     (c, Some(PathBuf::from(isolation::RUNTIME)), false)
                 } else {
-                    let mut c = Command::new(bin);
+                    let mut c = Command::new(runtime_path(bin)?);
                     c.args(args);
-                    (c, Some(runtime_paths.dir), monitor_rss)
+                    (
+                        c,
+                        Some(runtime_path(runtime_paths.dir.canonicalize()?)?),
+                        monitor_rss,
+                    )
                 }
             }
             PluginRuntimeKind::Stdio => {
@@ -540,7 +550,7 @@ impl ExtensionHost {
         apply_sanitized_env(
             &mut cmd,
             &plugin_id,
-            worker_root,
+            &worker_root,
             runtime_dir.as_deref(),
             &support_dir,
             &assets_dir,
@@ -556,27 +566,38 @@ impl ExtensionHost {
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::null());
-        cmd.kill_on_drop(true);
-
         #[cfg(unix)]
         cmd.process_group(0);
 
         if !approvals.current(&approval) {
             return Err(denied("Execution approval changed".into()));
         }
-        let mut child = cmd.spawn()?;
+        #[cfg(not(windows))]
+        let mut child = cmd.kill_on_drop(true).spawn()?;
+        #[cfg(windows)]
+        let mut child = {
+            use process_wrap::tokio::{CommandWrap, CreationFlags, JobObject, KillOnDrop};
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            // Assign the suspended worker before it can spawn descendants.
+            // Cancelling the waiter closes the job and terminates the tree.
+            CommandWrap::from(cmd)
+                .wrap(CreationFlags(CREATE_NO_WINDOW))
+                .wrap(KillOnDrop)
+                .wrap(JobObject)
+                .spawn()?
+        };
         let pid = child.id();
         #[cfg(unix)]
         let pgid = pid.and_then(|id| rustix::process::Pid::from_raw(id as i32));
 
-        let mut child_stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| HostError::Io(std::io::Error::other("missing child stdin")))?;
-        let child_stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| HostError::Io(std::io::Error::other("missing child stdout")))?;
+        #[cfg(windows)]
+        let (stdin, stdout) = (child.stdin().take(), child.stdout().take());
+        #[cfg(not(windows))]
+        let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
+        let mut child_stdin =
+            stdin.ok_or_else(|| HostError::Io(std::io::Error::other("missing child stdin")))?;
+        let child_stdout =
+            stdout.ok_or_else(|| HostError::Io(std::io::Error::other("missing child stdout")))?;
 
         let (stdin_tx, mut stdin_rx) = mpsc::channel::<PluginRpcToGuest>(STDIN_CHANNEL_CAP);
         let last_activity = Arc::new(Mutex::new(Instant::now()));
@@ -615,7 +636,6 @@ impl ExtensionHost {
         let reader_stdin_tx = stdin_tx.clone();
         let reader_bridge = Arc::clone(&self.bridge);
         let reader_caps = granted_capabilities.clone();
-        let reader_support = (!isolated).then(|| support_dir.clone());
         let reader_approvals = approvals.clone();
         let reader_approval = approval.clone();
         #[cfg(unix)]
@@ -785,8 +805,13 @@ impl ExtensionHost {
                     }
                 }
             };
+            // Wait for the leader, not for any children it left behind.
+            #[cfg(windows)]
+            let leader = child.inner_mut();
+            #[cfg(not(windows))]
+            let leader = &mut child;
             let code = tokio::select! {
-                status = child.wait() => {
+                status = leader.wait() => {
                     if isolated && !status.as_ref().is_ok_and(|s| s.success()) {
                         let _ = waiter_event_tx.try_send(ExtensionEvent::Error {
                             plugin_id: waiter_plugin.clone(),
@@ -798,7 +823,9 @@ impl ExtensionHost {
                 reason = deadline => {
                     stop_reader.abort();
                     stop_writer.abort();
-                    let _ = child.kill().await;
+                    if leader.start_kill().is_ok() {
+                        let _ = leader.wait().await;
+                    }
                     let _ = waiter_event_tx.try_send(ExtensionEvent::Error {
                         plugin_id: waiter_plugin.clone(),
                         message: reason.into(),
@@ -806,6 +833,8 @@ impl ExtensionHost {
                     None
                 }
             };
+            #[cfg(windows)]
+            drop(child);
             #[cfg(unix)]
             if let Some(group) = waiter_pgid {
                 let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
@@ -1144,7 +1173,7 @@ impl ExtensionHost {
         &self,
         loader_path: &Path,
     ) -> Result<(PathBuf, Vec<String>, bool), HostError> {
-        let loader_str = fs::canonicalize(loader_path)?
+        let loader_str = runtime_path(fs::canonicalize(loader_path)?)?
             .to_string_lossy()
             .into_owned();
         let heap = format!("--max-old-space-size={}", self.config.memory_limit_mb);
@@ -1942,9 +1971,11 @@ fn apply_sanitized_env(
             .env("HOME", support_dir)
             .env("TMPDIR", "/tmp");
     } else {
-        let path_env =
-            std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string());
-        cmd.env("PATH", path_env);
+        if let Some(path) = std::env::var_os("PATH") {
+            cmd.env("PATH", path);
+        } else if cfg!(unix) {
+            cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+        }
         if let Ok(home) = std::env::var("HOME") {
             cmd.env("HOME", home);
         }
@@ -1952,6 +1983,17 @@ fn apply_sanitized_env(
         fs::create_dir_all(&tmp_dir)?;
         set_private_dir_perms(&tmp_dir);
         cmd.env("TMPDIR", &tmp_dir);
+        #[cfg(windows)]
+        {
+            // Windows needs the system directory to initialize Node's native
+            // dependencies. Keep the allowlist explicit after env_clear().
+            for key in ["SystemRoot", "WINDIR", "SystemDrive"] {
+                if let Some(value) = std::env::var_os(key) {
+                    cmd.env(key, value);
+                }
+            }
+            cmd.env("TEMP", &tmp_dir).env("TMP", &tmp_dir);
+        }
         for safe_locale in ["LANG", "LC_ALL", "TZ"] {
             if let Ok(val) = std::env::var(safe_locale) {
                 cmd.env(safe_locale, val);
@@ -1976,22 +2018,36 @@ fn apply_sanitized_env(
     Ok(())
 }
 
+// Node's loader converts native paths to file: URLs. A Windows verbatim
+// prefix can instead be interpreted as a UNC host. Only change the spelling
+// at the process boundary, and only if it still names the same canonical file.
+fn runtime_path(path: PathBuf) -> Result<PathBuf, HostError> {
+    #[cfg(windows)]
+    if let Some(rest) = path
+        .to_str()
+        .ok_or(HostError::InvalidPolicy)?
+        .strip_prefix(r"\\?\")
+    {
+        let native = match rest.strip_prefix(r"UNC\") {
+            Some(share) => PathBuf::from(format!(r"\\{share}")),
+            None => PathBuf::from(rest),
+        };
+        if !native.is_absolute() || native.canonicalize()? != path {
+            return Err(HostError::InvalidPolicy);
+        }
+        return Ok(native);
+    }
+    Ok(path)
+}
+
 fn find_binary_on_path(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        #[cfg(windows)]
-        {
-            let exe = dir.join(format!("{name}.exe"));
-            if exe.is_file() {
-                return Some(exe);
-            }
-        }
-    }
-    None
+    #[cfg(windows)]
+    let name = &format!("{name}.exe");
+    std::env::split_paths(&path_var)
+        .filter(|dir| !cfg!(windows) || dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
 }
 
 fn set_private_dir_perms(path: &Path) {

@@ -45,6 +45,13 @@ aerocast plugin dev hello
 aerocast plugin review ext.hello
 ```
 
+On Windows, install Node.js 20+ and make `node.exe` available on the daemon's
+`PATH` or set `[extensions].node-path` to its full path. The CLI installs to
+`%APPDATA%\aerocast\plugins` and stores local approvals under
+`%LOCALAPPDATA%\aerocast`. After reviewing the files, use
+`aerocast plugin approve ext.hello DIGEST --unsandboxed` only for trusted code;
+the Linux isolation profile is unavailable on Windows.
+
 `review` lists the installed directory, entrypoints, requested broker
 capabilities, file inventory, execution status and a **local execution digest**.
 Read the files in that directory, including dependencies. A digest identifies
@@ -210,7 +217,7 @@ aerocast plugin dev <path>
 ```
 
 - **`init <name>`** creates a new directory with `plugin.toml` and a `no-view` command that displays “Hello from AeroCast!”. The default `stdio` template writes an executable Python 3 worker at `bin/main`. Use `--template js` for a `node-compat` command at `src/main.js` (Node.js or Bun). `ts` is an alias for the same JavaScript starter. WASM, QuickJS, and theme-only runtimes are unsupported. For example, run `aerocast plugin init hello --template js`, then `aerocast plugin verify hello` and `aerocast plugin install hello`.
-- **`install <path>`** stages a copy without symlinks (max 64 MiB, max depth 32), checks the manifest again, then renames it into `~/.config/aerocast/plugins/<name>` and reloads the daemon. An existing directory is upgraded only if its manifest declares the exact same plugin ID. Both `install` and `dev` preserve grants and stored data on upgrades, and clear stale grants and credentials before a fresh install. If publishing an upgrade fails, AeroCast restores the previous directory or reports where to recover it.
+- **`install <path>`** stages a copy without symlinks (max 64 MiB, max depth 32), checks the manifest again, then renames it into the plugins directory (`~/.config/aerocast/plugins` on Unix or `%APPDATA%\aerocast\plugins` on Windows) and reloads the daemon. An existing directory is upgraded only if its manifest declares the exact same plugin ID. Both `install` and `dev` preserve grants and stored data on upgrades, and clear stale grants and credentials before a fresh install. If publishing an upgrade fails, AeroCast restores the previous directory or reports where to recover it.
 - **`remove <id>`** deletes the installed external plugin, revokes its capability grant, and reloads the daemon.
 - **`grant <id>` / `revoke <id>`** manages the extension's declared capability set in `ext_grants`. The CLI also withdraws execution approval on revoke.
 - **`dev <path>`** installs a snapshot using the same checks as `install`. Discovery skips symlinks, so rerun `aerocast plugin dev <path>` after each edit. Keep the source outside its installation directory. If an older `dev` command left a symlink at the destination, verify where it points and remove only the link before retrying.

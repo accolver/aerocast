@@ -212,8 +212,30 @@ fn notify_reload_config() {
 }
 
 fn plugins_dir() -> Result<PathBuf, String> {
-    let home = dirs::home_dir().ok_or_else(|| "cannot determine home directory".to_string())?;
-    Ok(home.join(".config/aerocast/plugins"))
+    #[cfg(windows)]
+    let config = app_data("APPDATA").or_else(dirs::config_dir);
+    #[cfg(not(windows))]
+    let config = dirs::home_dir().map(|home| home.join(".config"));
+    config
+        .map(|dir| dir.join("aerocast").join("plugins"))
+        .ok_or_else(|| "cannot locate plugin directory".into())
+}
+
+// Windows' known-folder APIs ignore a process-local profile (e.g. a CLI
+// running with its own APPDATA and LOCALAPPDATA). Never use relative roots.
+#[cfg(windows)]
+fn app_data(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+fn plugin_data_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(dir) = app_data("LOCALAPPDATA") {
+        return Some(dir);
+    }
+    dirs::data_local_dir()
 }
 
 fn config_path(cli_override: Option<&str>) -> Result<PathBuf, String> {
@@ -325,7 +347,7 @@ fn copy_dir_no_symlinks(
         let meta = fs::symlink_metadata(&src_path)
             .map_err(|e| format!("stat {}: {e}", src_path.display()))?;
         let ft = meta.file_type();
-        if ft.is_symlink() {
+        if is_link(&meta) {
             return Err(format!(
                 "refusing to copy symlink inside plugin package: {}",
                 src_path.display()
@@ -354,12 +376,25 @@ fn copy_dir_no_symlinks(
     Ok(())
 }
 
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Also reject junctions and other reparse points.
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.is_symlink()
+    }
+}
+
 fn plugin_database_path() -> Result<PathBuf, String> {
     #[cfg(target_os = "macos")]
     let path =
         dirs::home_dir().map(|dir| dir.join("Library/Application Support/io.aerocast/store.db"));
     #[cfg(not(target_os = "macos"))]
-    let path = dirs::data_local_dir().map(|dir| dir.join("aerocast/store.db"));
+    let path = plugin_data_dir().map(|dir| dir.join("aerocast").join("store.db"));
     path.ok_or_else(|| "cannot locate plugin database".into())
 }
 

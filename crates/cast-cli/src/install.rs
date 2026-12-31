@@ -1,6 +1,6 @@
 //! Install and dev publish snapshots: extension discovery skips directory links.
 use super::{
-    ExitCode, PluginManifest, copy_dir_no_symlinks, forget_plugin, notify_reload_config,
+    ExitCode, PluginManifest, copy_dir_no_symlinks, forget_plugin, is_link, notify_reload_config,
     parse_external_manifest_in_dir, plugins_dir, safe_install_dir_name,
 };
 use std::fs;
@@ -32,7 +32,7 @@ fn checked_manifest(dir: &Path) -> Result<PluginManifest, String> {
     for name in ["plugin.toml", "package.json"] {
         let path = dir.join(name);
         match path.symlink_metadata() {
-            Ok(meta) if meta.is_file() && meta.len() <= 512 * 1024 => break,
+            Ok(meta) if !is_link(&meta) && meta.is_file() && meta.len() <= 512 * 1024 => break,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             _ => return Err(format!("unsafe or oversized manifest: {}", path.display())),
         }
@@ -40,8 +40,13 @@ fn checked_manifest(dir: &Path) -> Result<PluginManifest, String> {
     parse_external_manifest_in_dir(dir)
 }
 
+fn regular_directory(dir: &Path) -> bool {
+    dir.symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !is_link(&m))
+}
+
 fn require_owner(dir: &Path, id: &str) -> Result<(), String> {
-    if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+    if !regular_directory(dir) {
         return Err(format!("not a regular plugin directory: {}", dir.display()));
     }
     let manifest = checked_manifest(dir)?;
@@ -63,7 +68,7 @@ fn deploy(source: &Path) -> Result<(String, PathBuf), String> {
     let name = safe_install_dir_name(id)?;
     let root = plugins_dir()?;
     fs::create_dir_all(&root).map_err(|e| format!("create plugin directory: {e}"))?;
-    if !root.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+    if !regular_directory(&root) {
         return Err("refusing a symlinked plugin directory".into());
     }
     let root = root.canonicalize().map_err(|e| e.to_string())?;
@@ -89,6 +94,17 @@ fn deploy(source: &Path) -> Result<(String, PathBuf), String> {
     #[cfg(unix)]
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
         .map_err(|e| format!("cannot lock plugin directory: {e}"))?;
+    #[cfg(windows)]
+    let _lock = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(root.join(".install.lock"))
+            .map_err(|e| format!("cannot lock plugin directory: {e}"))?
+    };
     match target.symlink_metadata() {
         Ok(_) => {
             require_owner(&target, id)?;

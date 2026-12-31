@@ -1,3 +1,6 @@
+mod common;
+
+use common::{plugin_command, plugins};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -5,15 +8,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 fn plugin(root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_aerocast"))
-        .current_dir(root)
-        .env("HOME", root)
-        .env("XDG_DATA_HOME", root.join("data"))
-        .env("AEROCAST_SOCKET", root.join("offline.sock"))
-        .arg("plugin")
-        .args(args)
-        .output()
-        .unwrap()
+    plugin_command(root).args(args).output().unwrap()
 }
 
 fn success(out: Output) {
@@ -58,12 +53,11 @@ fn unsupported_runtimes_are_rejected_before_install_or_dev_link() {
                     && error.contains("node-compat"),
                 "{error}"
             );
-            assert!(!root.join(".config/aerocast/plugins/demo").exists());
+            assert!(!plugins(root).join("demo").exists());
         }
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn execution_approval_requires_a_fresh_review_and_can_be_withdrawn_offline() {
     let dir = tempfile::tempdir().unwrap();
@@ -84,15 +78,23 @@ fn execution_approval_requires_a_fresh_review_and_can_be_withdrawn_offline() {
     assert_eq!(digest.len(), 64);
     assert!(initial.contains("not approved"));
     let approve = || plugin(root, &["approve", "ext.hello", digest, "--unsandboxed"]);
-    let source = root.join(".config/aerocast/plugins/hello/src/main.js");
+    let source = plugins(root).join("hello/src/main.js");
     let original = fs::read(&source).unwrap();
     fs::write(&source, "changed").unwrap();
     assert!(!approve().status.success());
     fs::write(&source, original).unwrap();
     success(approve());
     assert!(review().contains("Execution: UNSANDBOXED"));
+    let found = cast_ext_host::discover_extensions(
+        &[plugins(root)],
+        cast_platform::OsProfile::current_default(),
+    );
+    assert_eq!(found.len(), 1);
+    let store = cast_ext_host::approval::ApprovalStore::in_data_dir(common::data(root));
+    store.verify_execution(&found[0]).unwrap();
     success(plugin(root, &["unapprove", "ext.hello"]));
     assert!(review().contains("not approved"));
+    assert!(store.verify_execution(&found[0]).is_err());
 }
 
 #[cfg(unix)]
@@ -119,7 +121,7 @@ fn exercise_template(template: &str) {
     success(plugin(root, &args));
     success(plugin(root, &["verify", "hello"]));
     success(plugin(root, &["install", "hello"]));
-    let installed = root.join(".config/aerocast/plugins/hello");
+    let installed = plugins(root).join("hello");
     let manifest = cast_plugin_api::PluginManifest::from_toml_str(
         &fs::read_to_string(installed.join("plugin.toml")).unwrap(),
     )
@@ -138,9 +140,6 @@ fn exercise_template(template: &str) {
             cast_plugin_api::PluginRuntimeKind::NodeCompat
         );
         assert!(installed.join("src/main.js").is_file());
-        if Command::new("node").arg("--version").output().is_err() {
-            return;
-        }
         let mut node = Command::new("node");
         node.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../cast-ext-host/runtime/loader.mjs"))
             .env("AEROCAST_EXT_ROOT", &installed)

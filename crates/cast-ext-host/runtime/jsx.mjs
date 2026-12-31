@@ -4,7 +4,7 @@
 import { readFile } from "node:fs/promises";
 import { existsSync, statSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { dirname, extname, resolve as resolvePath } from "node:path";
+import { dirname, extname, resolve as resolvePath, sep } from "node:path";
 import * as nodeModule from "node:module";
 
 const SHIM_URL = new URL("./shim.mjs", import.meta.url).href;
@@ -777,7 +777,7 @@ export async function load(url, context, nextLoad) {
         shortCircuit: true,
       };
     }
-    if (ext === ".js" && !pathname.includes("/node_modules/")) {
+    if (ext === ".js" && !pathname.includes(`${sep}node_modules${sep}`)) {
       const raw = await readFile(pathname, "utf8");
       if (/^\s*(?:import|export)\b/m.test(raw)) {
         return {

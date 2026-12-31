@@ -376,9 +376,10 @@ async fn execution_approval_is_per_package_and_rechecked_on_reuse_and_revocation
         Err(cast_ext_host::HostError::ExecutionDenied(..))
     ));
     fs::remove_file(&dependency).unwrap();
-    if !NodeCompatRuntimeHost::default().is_available() {
-        return;
-    }
+    assert!(
+        NodeCompatRuntimeHost::default().is_available(),
+        "install Node.js on PATH"
+    );
     host.spawn_extension(&ext, BTreeMap::new(), caps.clone())
         .await
         .unwrap();
@@ -489,8 +490,10 @@ fn make_host(
     Arc<MockBridge>,
 ) {
     let bridge = Arc::new(MockBridge::default());
-    let mut cfg =
-        ExtensionHostConfig::new(tmp.path().join("runtime-cache"), tmp.path().join("support"));
+    let mut cfg = ExtensionHostConfig::new(
+        tmp.path().join("runtime cache #1"),
+        tmp.path().join("support"),
+    );
     cfg.approvals = Some(approve(tmp, ext, ExecutionMode::Unsandboxed));
     let (host, rx) = ExtensionHost::new(cfg, Arc::clone(&bridge) as Arc<dyn HostBridge>);
     (host, rx, bridge)
@@ -498,9 +501,6 @@ fn make_host(
 
 #[tokio::test]
 async fn list_filtering_detail_and_copy_to_clipboard() {
-    if !NodeCompatRuntimeHost::default().is_available() {
-        return;
-    }
     let tmp = TempDir::new().unwrap();
     let ext = write_raycast_ext(
         &tmp.path().join("exts"),
@@ -643,9 +643,6 @@ async fn list_filtering_detail_and_copy_to_clipboard() {
 
 #[tokio::test]
 async fn grid_renders_columns_and_items() {
-    if !NodeCompatRuntimeHost::default().is_available() {
-        return;
-    }
     let tmp = TempDir::new().unwrap();
     let ext = write_raycast_ext(
         &tmp.path().join("exts"),
@@ -701,9 +698,6 @@ async fn grid_renders_columns_and_items() {
 
 #[tokio::test]
 async fn form_renders_and_submits_values() {
-    if !NodeCompatRuntimeHost::default().is_available() {
-        return;
-    }
     let tmp = TempDir::new().unwrap();
     let ext = write_raycast_ext(
         &tmp.path().join("exts"),
@@ -798,9 +792,6 @@ async fn form_renders_and_submits_values() {
 
 #[tokio::test]
 async fn no_view_command_clipboard_hud_storage_and_cache() {
-    if !NodeCompatRuntimeHost::default().is_available() {
-        return;
-    }
     let tmp = TempDir::new().unwrap();
     let ext = write_raycast_ext(
         &tmp.path().join("exts"),
@@ -864,9 +855,6 @@ async fn no_view_command_clipboard_hud_storage_and_cache() {
 
 #[tokio::test]
 async fn use_navigation_push_and_pop_stack() {
-    if !NodeCompatRuntimeHost::default().is_available() {
-        return;
-    }
     let tmp = TempDir::new().unwrap();
     let ext = write_raycast_ext(
         &tmp.path().join("exts"),
@@ -993,12 +981,12 @@ async fn use_navigation_push_and_pop_stack() {
 
 #[tokio::test]
 async fn named_application_preserves_target_grants_and_reserved_reveal() {
-    if !NodeCompatRuntimeHost::default().is_available() {
-        return;
-    }
     let tmp = TempDir::new().unwrap();
     let ext = write_raycast_ext(
-        &tmp.path().join("exts"), "open-with", "viewer", "no-view",
+        &tmp.path().join("exts"),
+        "open-with",
+        "viewer",
+        "no-view",
         r#"
         import { open } from "@raycast/api";
         export default async function Command({ arguments: args }) {
@@ -1020,7 +1008,11 @@ async fn named_application_preserves_target_grants_and_reserved_reveal() {
     let (mut host, mut rx, bridge) = make_host(&tmp, &ext);
     let allowed = tmp.path().join("granted");
     std::fs::create_dir(&allowed).unwrap();
-    let allowed = allowed.canonicalize().unwrap().to_string_lossy().into_owned();
+    let allowed = allowed
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     let args = BTreeMap::from([
         ("allowed".into(), allowed.clone()),
         ("denied".into(), tmp.path().to_string_lossy().into_owned()),
@@ -1030,20 +1022,36 @@ async fn named_application_preserves_target_grants_and_reserved_reveal() {
         filesystem_read: vec![allowed.clone()],
         ..Default::default()
     };
-    host.invoke_command(&ext, SessionId(6), "viewer", args, None, None, BTreeMap::new(), caps)
-        .await.unwrap();
-    recv_matching(&mut rx, |e| matches!(e, ExtensionEvent::CommandComplete { .. })).await;
-    assert_eq!(bridge.state.lock().unwrap().opened, vec![
-        (allowed, Some("Viewer".into())),
-        ("https://example.org/".into(), Some("org.example.viewer".into())),
-    ]);
+    host.invoke_command(
+        &ext,
+        SessionId(6),
+        "viewer",
+        args,
+        None,
+        None,
+        BTreeMap::new(),
+        caps,
+    )
+    .await
+    .unwrap();
+    recv_matching(&mut rx, |e| {
+        matches!(e, ExtensionEvent::CommandComplete { .. })
+    })
+    .await;
+    assert_eq!(
+        bridge.state.lock().unwrap().opened,
+        vec![
+            (allowed, Some("Viewer".into())),
+            (
+                "https://example.org/".into(),
+                Some("org.example.viewer".into())
+            ),
+        ]
+    );
 }
 
 #[tokio::test]
 async fn capability_denial_blocks_clipboard_read() {
-    if !NodeCompatRuntimeHost::default().is_available() {
-        return;
-    }
     let tmp = TempDir::new().unwrap();
     let ext = write_raycast_ext(
         &tmp.path().join("exts"),
@@ -1100,9 +1108,6 @@ async fn capability_denial_blocks_clipboard_read() {
 
 #[tokio::test]
 async fn terminate_all_kills_child_process_group_cleanly() {
-    if !NodeCompatRuntimeHost::default().is_available() {
-        return;
-    }
     let tmp = TempDir::new().unwrap();
     let ext = write_raycast_ext(
         &tmp.path().join("exts"),
@@ -1115,7 +1120,7 @@ async fn terminate_all_kills_child_process_group_cleanly() {
 
         export default function Command() {
           useEffect(() => {
-            const sub = spawn(process.execPath, ["-e", "setInterval(() => {}, 30000)"], {
+            const sub = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], {
               stdio: "ignore",
             });
             if (sub.pid) {
@@ -1187,15 +1192,38 @@ async fn terminate_all_kills_child_process_group_cleanly() {
             "worker process group {worker_pid} should be cleanly terminated"
         );
     }
-    #[cfg(not(unix))]
-    let _ = (worker_pid, grandchild_pid);
+    #[cfg(windows)]
+    {
+        // Signal zero only checks for existence. Give the aborted waiter time
+        // to close the job and Windows time to terminate both processes.
+        let status = tokio::process::Command::new("node.exe")
+            .args([
+                "-e",
+                r#"
+                const pids = process.argv.slice(1).map(Number);
+                setInterval(() => {
+                    if (pids.every(pid => {
+                        try { process.kill(pid, 0); return false; }
+                        catch (e) { return e.code === "ESRCH"; }
+                    })) process.exit(0);
+                }, 25);
+                setTimeout(() => process.exit(1), 5000);
+            "#,
+            ])
+            .arg(worker_pid.to_string())
+            .arg(grandchild_pid.to_string())
+            .status()
+            .await
+            .unwrap();
+        assert!(
+            status.success(),
+            "worker or grandchild survived job cleanup"
+        );
+    }
 }
 
 #[tokio::test]
 async fn sanitized_env_strips_parent_vars_and_reap_idle_cleans_workers() {
-    if !NodeCompatRuntimeHost::default().is_available() {
-        return;
-    }
     let tmp = TempDir::new().unwrap();
     let ext = write_raycast_ext(
         &tmp.path().join("exts"),
@@ -1204,10 +1232,13 @@ async fn sanitized_env_strips_parent_vars_and_reap_idle_cleans_workers() {
         "no-view",
         r#"
         import { LocalStorage } from "@raycast/api";
+        import { tmpdir } from "node:os";
         export default async function Command() {
           await LocalStorage.setItem("ext_id", process.env.AEROCAST_EXT_ID || "");
           await LocalStorage.setItem("has_rt_dir", process.env.AEROCAST_RUNTIME_DIR ? "yes" : "no");
           await LocalStorage.setItem("leaked_cargo", process.env.CARGO_MANIFEST_DIR || "");
+          await LocalStorage.setItem("worker_root", process.env.AEROCAST_EXT_ROOT);
+          await LocalStorage.setItem("temp", tmpdir());
         }
         "#,
     );
@@ -1247,6 +1278,22 @@ async fn sanitized_env_strips_parent_vars_and_reap_idle_cleans_workers() {
             .storage_value(ext.manifest.id.as_str(), "leaked_cargo")
             .as_deref(),
         Some("")
+    );
+    let worker_path = |key| {
+        let path = bridge.storage_value(ext.manifest.id.as_str(), key).unwrap();
+        assert!(!path.starts_with(r"\\?\"), "{path}");
+        PathBuf::from(path).canonicalize().unwrap()
+    };
+    assert!(
+        worker_path("worker_root")
+            .starts_with(tmp.path().join("runtime cache #1").canonicalize().unwrap())
+    );
+    assert_eq!(
+        worker_path("temp"),
+        tmp.path()
+            .join("support/ext.env-check/tmp")
+            .canonicalize()
+            .unwrap()
     );
 
     let reaped = host.reap_idle(Duration::ZERO);

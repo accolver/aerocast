@@ -8,7 +8,7 @@ use cast_ext_host::approval::{ApprovalStore, ExecutionMode, PackageReview};
 use std::path::PathBuf;
 
 fn store() -> Result<ApprovalStore, String> {
-    dirs::data_local_dir()
+    super::plugin_data_dir()
         .map(ApprovalStore::in_data_dir)
         .ok_or_else(|| "cannot locate local data directory for execution approvals".into())
 }
