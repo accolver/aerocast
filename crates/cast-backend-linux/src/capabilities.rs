@@ -1062,6 +1062,7 @@ sr0 1 /run/media/user/DVD
         assert!(removable_volumes("../bad 1 /media/usb\nsda 0 /media/fixed").is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn decodes_file_uri_list_safely() {
         let raw = "\
@@ -1109,6 +1110,7 @@ file:///tmp/bad%0Anewline.txt\n
         assert!(parse_color_output("").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_unsafe_trash_targets_and_moves_to_xdg_trash() {
         let home = Path::new("/home/alice");

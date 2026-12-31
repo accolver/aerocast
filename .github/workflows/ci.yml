@@ -57,14 +57,15 @@ jobs:
         run: bash packaging/linux/dependencies.sh
       - run: rustup update stable --no-self-update
       - run: cargo +stable build --locked --workspace
-      - run: cargo +stable test --locked --workspace
+        id: build
+      - run: cargo +stable test --locked --workspace --no-fail-fast
         env:
           AEROCAST_TEST_WIN32_HOTKEYS: "1"
       - name: X11 desktop smoke (Mesa Vulkan)
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os == 'Linux' }}
         run: dbus-run-session -- xvfb-run -a /usr/bin/python3 packaging/linux/desktop.py target/debug
       - name: Native desktop smoke
-        if: runner.os != 'Linux'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os != 'Linux' }}
         run: ${{ runner.os == 'macOS' && 'python3' || 'python' }} packaging/smoke.py target/debug
       - name: Build release executables
         if: inputs.distribution

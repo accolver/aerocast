@@ -1315,6 +1315,7 @@ fn parse_os_release_field(content: &str, key: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn named_application_passes_desktop_and_target_as_separate_arguments() {
         let path = Path::new("/usr/share/applications/Example Viewer.desktop");
