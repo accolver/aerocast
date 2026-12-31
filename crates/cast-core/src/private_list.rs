@@ -332,9 +332,12 @@ impl ViewFrame {
     }
 }
 
+const MAX_CACHED_IMAGE_DETAILS: usize = 24;
+
 impl LauncherState {
-    /// Only the active image owns a strong request token. Moving away invalidates
-    /// outstanding work and drops any expanded preview, including on lock/pop.
+    /// Only the active image owns a strong request token. Moving away cancels
+    /// in-flight work while retaining a bounded LRU cache of loaded previews
+    /// within the active frame (dropped and zeroized on hide, pop, or lock).
     pub fn request_clipboard_image(&mut self) -> Option<([u8; 16], std::sync::Weak<()>)> {
         let OverlayState::Visible { stack, .. } = &mut self.overlay else {
             return None;
@@ -346,16 +349,22 @@ impl LauncherState {
         };
         let selected = frame.selected_index.and_then(|i| rendered_items.get(i));
         let mut request = None;
+        let mut hit_id = None;
         for row in rows {
             if !selected.is_some_and(|item| item.id == row.item.id) {
                 row.image_request = None;
-                row.image_detail = None;
+            } else if row.image_detail.is_some() {
+                hit_id = Some(row.item.id.clone());
             } else if row.image_request.is_none() && row.preview.starts_with("\0PNG ") {
                 let uid = u128::from_str_radix(&row.item.id.0, 16).ok()?.to_be_bytes();
                 let token = std::sync::Arc::new(());
                 request = Some((uid, std::sync::Arc::downgrade(&token)));
                 row.image_request = Some(token);
             }
+        }
+        if let Some(id) = hit_id {
+            frame.image_detail_lru.retain(|cached| cached != &id);
+            frame.image_detail_lru.push(id);
         }
         request
     }
@@ -368,14 +377,29 @@ impl LauncherState {
         let OverlayState::Visible { stack, .. } = &mut self.overlay else {
             return;
         };
-        if let Some(rows) = stack.last_mut().and_then(|f| f.private.as_mut())
-            && let Some(row) = rows.iter_mut().find(|r| {
-                r.image_request
-                    .as_ref()
-                    .is_some_and(|t| std::sync::Arc::downgrade(t).ptr_eq(&token))
-            })
-        {
-            row.image_detail = Some(detail);
+        let Some(frame) = stack.last_mut() else {
+            return;
+        };
+        let Some(rows) = frame.private.as_mut() else {
+            return;
+        };
+        let Some(row) = rows.iter_mut().find(|r| {
+            r.image_request
+                .as_ref()
+                .is_some_and(|t| std::sync::Arc::downgrade(t).ptr_eq(&token))
+        }) else {
+            return;
+        };
+        let id = row.item.id.clone();
+        row.image_request = None;
+        row.image_detail = Some(detail);
+        frame.image_detail_lru.retain(|cached| cached != &id);
+        frame.image_detail_lru.push(id);
+        while frame.image_detail_lru.len() > MAX_CACHED_IMAGE_DETAILS {
+            let evicted = frame.image_detail_lru.remove(0);
+            if let Some(old) = rows.iter_mut().find(|r| r.item.id == evicted) {
+                old.image_detail = None;
+            }
         }
     }
 
@@ -492,12 +516,14 @@ impl LauncherState {
                 frame.query_gen = allocate_query(&mut self.next_query_gen);
             }
             frame.private = Some(rows);
+            frame.image_detail_lru.clear();
         } else {
             let filter = (owner.as_str() == "builtin.clipboard").then_some(ClipboardFilter::All);
             stack.push(ViewFrame {
                 is_extension: false,
                 search: None,
                 private: Some(rows),
+                image_detail_lru: Vec::new(),
                 filter,
                 frame_id: FrameId(self.next_frame_id),
                 view_gen: ViewGen(0),

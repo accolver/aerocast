@@ -1218,10 +1218,11 @@ impl LauncherView {
         if reset_frame {
             self.form_scroll = gpui::ScrollHandle::new();
             self.form_focus = None;
+            self.preview_image.purge(window);
         }
         self.clipboard_icons.retain(&next_snap, window);
-        if !clipboard_preview::same_selection(&self.snapshot, &next_snap) {
-            self.preview_image.purge(window);
+        if !reset_frame && !clipboard_preview::same_selection(&self.snapshot, &next_snap) {
+            self.preview_image.reset_selection(window);
         }
         let dismiss_menus =
             reset_frame || next_snap.action_panel.is_some() || next_snap.confirmation.is_some();

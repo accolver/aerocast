@@ -218,6 +218,7 @@ impl LauncherState {
             selected_index: None,
             completed_dir_path: None,
             private: None,
+            image_detail_lru: Vec::new(),
             filter: None,
             search: Some(Search {
                 placeholder,

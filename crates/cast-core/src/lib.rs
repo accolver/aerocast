@@ -194,6 +194,7 @@ struct ViewFrame {
     is_extension: bool,
     search: Option<search_view::Search>,
     private: Option<Vec<PrivateRow>>,
+    image_detail_lru: Vec<ItemId>,
     filter: Option<private_list::ClipboardFilter>,
     frame_id: FrameId,
     view_gen: ViewGen,
@@ -514,6 +515,7 @@ impl LauncherState {
             is_extension: false,
             search: None,
             private: None,
+            image_detail_lru: Vec::new(),
             filter: None,
             frame_id,
             view_gen,
@@ -1160,6 +1162,7 @@ impl LauncherState {
                 is_extension: false,
                 search: None,
                 private: None,
+                image_detail_lru: Vec::new(),
                 filter: None,
                 frame_id,
                 view_gen,
@@ -1247,6 +1250,7 @@ impl LauncherState {
             is_extension: false,
             search: None,
             private: None,
+            image_detail_lru: Vec::new(),
             filter: None,
             frame_id,
             view_gen,
@@ -1429,6 +1433,7 @@ impl LauncherState {
             is_extension: false,
             search: None,
             private: None,
+            image_detail_lru: Vec::new(),
             filter: None,
             frame_id,
             view_gen,
@@ -1501,6 +1506,7 @@ impl LauncherState {
             is_extension: true,
             search: None,
             private: None,
+            image_detail_lru: Vec::new(),
             filter: None,
             frame_id,
             view_gen,
@@ -5484,6 +5490,7 @@ mod tests {
             other => panic!("expected detail pane, got {other:?}"),
         };
         assert_eq!(before_meta, after_meta);
+        // Navigating away and back reuses cached image_detail without refetching.
         state.handle_intent(
             UiIntent::QueryChanged {
                 session_id: sid,
@@ -5498,6 +5505,24 @@ mod tests {
         state.apply_clipboard_image(token, (Zeroizing::new("stale".into()), 1024));
         assert!(matches!(state.snapshot().active_view,
             Some(ViewNode::List { detail_pane: Some(pane), .. }) if pane.markdown == "note"));
+        state.handle_intent(
+            UiIntent::QueryChanged {
+                session_id: sid,
+                frame_id: fid,
+                query: String::new(),
+            },
+            SimInstant(9),
+            SimWallTime(1000),
+        );
+        assert!(
+            state.request_clipboard_image().is_none(),
+            "cached image_detail should be reused without re-requesting"
+        );
+        assert!(matches!(
+            state.snapshot().active_view,
+            Some(ViewNode::List { detail_pane: Some(pane), .. })
+                if pane.markdown == "\0PNG 20×20\nJ:20:20:BBBB"
+        ));
     }
 
     #[test]

@@ -149,6 +149,7 @@ fn stalled_read_stops_waiting_even_after_metadata_arrives() {
     };
     assert!(cache.finish(PreviewResult {
         generation: job.generation,
+        cache_key: None,
         file: Some(file.clone()),
         image: None,
     }));
@@ -163,6 +164,7 @@ fn stalled_read_stops_waiting_even_after_metadata_arrives() {
     assert!(job.current.upgrade().is_none());
     assert!(!cache.finish(PreviewResult {
         generation: job.generation,
+        cache_key: None,
         file: None,
         image: None,
     }));
@@ -253,4 +255,40 @@ fn rapid_selection_replaces_pending_work_and_purge_rejects_late_pixels() {
     assert!(cache.image.is_none());
     assert!(cache.take_job().is_none());
     assert!(cache.request(&value));
+}
+
+#[test]
+fn revisiting_clipboard_image_hits_cache_synchronously_until_purged() {
+    let img_a = format!("\0PNG 1×1\nP:{PNG}");
+    let img_b = format!("\0PNG 2×2\nP:{PNG}");
+    let mut cache = PreviewImageCache::default();
+
+    // First visit decodes asynchronously and populates the decoded cache.
+    assert!(cache.request(&img_a));
+    let result_a = cache.take_job().unwrap().load(|_| unreachable!());
+    assert!(cache.finish(result_a));
+    assert!(cache.image.is_some());
+
+    // Navigating away clears the active selection without dropping the cached RenderImage.
+    cache.clear_active(|_| panic!("cached RenderImage must not be dropped on selection change"));
+    assert!(cache.image.is_none());
+
+    // Visit a different image.
+    assert!(cache.request(&img_b));
+    let result_b = cache.take_job().unwrap().load(|_| unreachable!());
+    assert!(cache.finish(result_b));
+    assert!(cache.image.is_some());
+
+    // Navigate back to img_a: cache hit is synchronous, no background job needed.
+    cache.clear_active(|_| panic!("cached RenderImage must not be dropped on selection change"));
+    assert!(!cache.request(&img_a));
+    assert!(cache.take_job().is_none());
+    assert!(cache.image.is_some());
+
+    // Full purge (hide/lock/frame change) releases all cached RenderImages and forces re-decode.
+    let mut dropped = 0;
+    cache.clear(|_| dropped += 1);
+    assert_eq!(dropped, 2);
+    assert!(cache.image.is_none());
+    assert!(cache.request(&img_a));
 }

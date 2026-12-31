@@ -38,7 +38,20 @@ impl RowImages {
 mod loading_tests;
 
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_CACHED_PREVIEWS: usize = 16;
 type Thumbnail = (u32, u32, Arc<RenderImage>);
+type PreviewKey = (usize, u64, u64);
+
+fn preview_key(value: &str) -> PreviewKey {
+    use std::hash::{Hash, Hasher};
+    let mut h1 = std::collections::hash_map::DefaultHasher::new();
+    0x9e37_79b9_7f4a_7c15u64.hash(&mut h1);
+    value.hash(&mut h1);
+    let mut h2 = std::collections::hash_map::DefaultHasher::new();
+    0xbf58_476d_1ce4_e5b9u64.hash(&mut h2);
+    value.hash(&mut h2);
+    (value.len(), h1.finish(), h2.finish())
+}
 
 pub(super) fn same_selection(a: &UiSnapshot, b: &UiSnapshot) -> bool {
     fn selection(snapshot: &UiSnapshot) -> Option<(FrameId, Option<usize>, Option<&str>, &str)> {
@@ -68,12 +81,14 @@ pub(super) fn same_selection(a: &UiSnapshot, b: &UiSnapshot) -> bool {
 #[derive(Default)]
 struct PreviewJob {
     generation: u64,
+    cache_key: Option<PreviewKey>,
     value: Zeroizing<String>,
     current: Weak<()>,
 }
 
 struct PreviewResult {
     generation: u64,
+    cache_key: Option<PreviewKey>,
     file: Option<ClipboardPreviewKind>,
     image: Option<Thumbnail>,
 }
@@ -98,6 +113,7 @@ impl PreviewJob {
                 }) if self.current.strong_count() != 0 => {
                     classified(PreviewResult {
                         generation: self.generation,
+                        cache_key: None,
                         file: file.clone(),
                         image: None,
                     });
@@ -108,6 +124,7 @@ impl PreviewJob {
         };
         PreviewResult {
             generation: self.generation,
+            cache_key: self.cache_key,
             file,
             image,
         }
@@ -202,6 +219,8 @@ pub(super) struct PreviewImageCache {
     pending: Option<PreviewJob>,
     file: Option<ClipboardPreviewKind>,
     image: Option<Thumbnail>,
+    decoded: Vec<(PreviewKey, Thumbnail)>,
+    evicted: Vec<Arc<RenderImage>>,
 }
 
 impl PreviewImageCache {
@@ -211,12 +230,37 @@ impl PreviewImageCache {
         });
     }
 
-    fn clear(&mut self, release: impl FnOnce(Arc<RenderImage>)) {
+    pub(super) fn reset_selection(&mut self, window: &mut Window) {
+        self.release_evicted(window);
+        self.clear_active(|render| {
+            let _ = window.drop_image(render);
+        });
+    }
+
+    fn release_evicted(&mut self, window: &mut Window) {
+        for render in self.evicted.drain(..) {
+            let _ = window.drop_image(render);
+        }
+    }
+
+    fn clear_active(&mut self, mut release: impl FnMut(Arc<RenderImage>)) {
         self.generation = self.generation.wrapping_add(1);
         self.current = None;
         self.pending = None;
         self.file = None;
-        if let Some((_, _, render)) = self.image.take() {
+        if let Some((_, _, render)) = self.image.take()
+            && !self.decoded.iter().any(|(_, (_, _, r))| Arc::ptr_eq(r, &render))
+        {
+            release(render);
+        }
+    }
+
+    fn clear(&mut self, mut release: impl FnMut(Arc<RenderImage>)) {
+        self.clear_active(&mut release);
+        for render in self.evicted.drain(..) {
+            release(render);
+        }
+        for (_, (_, _, render)) in self.decoded.drain(..) {
             release(render);
         }
     }
@@ -225,12 +269,24 @@ impl PreviewImageCache {
         if self.current.is_some() {
             return false;
         }
+        let is_clipboard_image = value.starts_with("\0PNG ");
+        let cache_key = is_clipboard_image.then(|| preview_key(value));
+        if let Some(key) = cache_key
+            && let Some(pos) = self.decoded.iter().position(|(k, _)| *k == key)
+        {
+            let entry = self.decoded.remove(pos);
+            self.image = Some(entry.1.clone());
+            self.decoded.push(entry);
+            self.current = Some(Arc::new(()));
+            return false;
+        }
         let current = self.current.insert(Arc::new(()));
-        if !value.starts_with("\0PNG ") {
+        if !is_clipboard_image {
             self.file = Some(ClipboardPreviewKind::PendingFile);
         }
         self.pending = Some(PreviewJob {
             generation: self.generation,
+            cache_key,
             value: Zeroizing::new(value.to_owned()),
             current: Arc::downgrade(current),
         });
@@ -247,6 +303,14 @@ impl PreviewImageCache {
             return false;
         }
         self.file = result.file;
+        if let (Some(key), Some(thumb)) = (result.cache_key, result.image.as_ref()) {
+            self.decoded.retain(|(k, _)| *k != key);
+            self.decoded.push((key, thumb.clone()));
+            while self.decoded.len() > MAX_CACHED_PREVIEWS {
+                let (_, (_, _, old)) = self.decoded.remove(0);
+                self.evicted.push(old);
+            }
+        }
         self.image = result.image;
         true
     }
@@ -935,6 +999,7 @@ pub(super) fn pane(
     let panel_fg = rgb(theme::readable(theme.text, theme.panel));
     let panel_muted = rgb(theme::readable(theme.muted, theme.panel));
 
+    cache.release_evicted(window);
     let col = pane_column();
     let mut preview = preview_region();
     let kind = if pane.plain_text {
@@ -1018,7 +1083,7 @@ pub(super) fn pane(
             }
         }
         ClipboardPreviewKind::Color(color) => {
-            cache.purge(window);
+            cache.reset_selection(window);
             let swatch_rgb = color.rgb_u32();
             let swatch_fg = rgb(theme::readable(0xffffff, swatch_rgb));
             let hex = color.hex_string();
@@ -1092,7 +1157,7 @@ pub(super) fn pane(
                 );
         }
         ClipboardPreviewKind::Url { scheme, host } => {
-            cache.purge(window);
+            cache.reset_selection(window);
             preview = preview
                 .child(
                     div()

@@ -5,7 +5,7 @@
 ### December 30, 2026
 
 - Calendar events now default to **Join Meeting** only when a meeting is ongoing or starting within 15 minutes; otherwise pressing Enter opens the event in its main calendar app (such as Google Calendar in your browser, Outlook Calendar, or Apple Calendar) or shows its details in AeroCast, with View Event, Join Meeting, Open Link, Open in Maps, Duplicate Event, and Copy options in the Actions (`⌘K`) menu.
-- Clipboard History metadata now stays anchored to the bottom of the preview pane (with image size shown immediately) so loading image previews no longer shifts the metadata panel.
+- Clipboard History metadata now stays anchored to the bottom of the preview pane (with image size shown immediately), and previously viewed clipboard images stay cached while browsing so returning to them renders instantaneously without refetching.
 - The Cmd+K Actions menu no longer shrinks and hides earlier actions as you move down the list.
 - Top-left navigation breadcrumbs now always display human-readable names (such as "Themes") instead of internal dot-separated plugin IDs, and navigating through options in the Theme Editor live-previews each option while pressing Escape cancels and restores your previous theme.
 - Keyboard focus and the selected result are easier to see across themes.
