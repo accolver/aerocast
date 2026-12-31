@@ -401,8 +401,12 @@ impl BrainHost {
                 .show_toast(ToastStyle::Failure, "Clipboard unavailable", None);
             return;
         }
-        self.state
-            .arm_paste_echo(nonce, &text, self.now_monotonic());
+        // Suppress echoes only for pastes and concealed copies; explicit
+        // Copy actions (like "Copy App Name") should appear in Clipboard History.
+        if concealed || origin.is_some() {
+            self.state
+                .arm_paste_echo(nonce, &text, self.now_monotonic());
+        }
         let backend = self.backend.clone();
         let mailbox = self.mailbox.clone();
         let lock_epoch = self.state.lock_epoch();
