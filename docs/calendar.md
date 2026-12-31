@@ -62,8 +62,9 @@ Lists ongoing and upcoming events ordered by start time in your system time zone
 with relative time badges (`Now`, `In Xm`, `In Xh`, `Tomorrow`, `In Xd`). Type words
 to match title, location, or description (case-insensitive):
 
-- Press **Enter** on a row with a verified meeting link to **Join Meeting** in your selected browser. An unavailable or ambiguous browser prompts you to change the setting.
-- Press **Enter** on other rows to **Copy Event** (title, time, and location).
+- Press **Enter** on a meeting starting within 15 minutes (or already in progress) to **Join Meeting** in your selected browser. An unavailable or ambiguous browser prompts you to change the setting.
+- Press **Enter** on other events (including meetings more than 15 minutes away) to open them in their main calendar app (**Google Calendar** at `calendar.google.com`, **Outlook Calendar**, or macOS **Calendar.app**), or **View Event** in AeroCast for local `.ics` files and generic feeds.
+- Open **Actions (`⌘K` / `Ctrl+K`)** for secondary actions: **Join Meeting** (for later calls), **Open in Calendar**, **View Event** (full notes and metadata), **Open Link** (non-meeting HTTPS links in notes/URL), **Open in Maps** (physical locations), **Duplicate Event**, and **Copy Event / Meeting Link / Location / Notes**.
 
 In **Settings → Calendar**, switch individual files or feeds on and off, pause
 all remote feeds, hide local files, change the

@@ -67,6 +67,7 @@ fn discovery_is_account_scoped_and_uses_only_the_page_token() {
 #[test]
 fn calendar_agenda_projects_video_and_skips_declined_invites() {
     let mut event = json!({"status":"confirmed","summary":"Review",
+        "htmlLink":"https://www.google.com/calendar/event?eid=YWJjMTIz",
         "start":{"dateTime":"1970-01-01T00:30:00Z"}, "end":{"dateTime":"1970-01-01T01:00:00Z"},
         "conferenceData":{"entryPoints":[{"entryPointType":"phone","uri":"tel:123"},
             {"entryPointType":"video","uri":"https://zoom.us/j/123"}]}});
@@ -80,6 +81,25 @@ fn calendar_agenda_projects_video_and_skips_declined_invites() {
     let occurrence = page.items.pop().unwrap().occurrence().unwrap();
     assert_eq!(occurrence.video, ["https://zoom.us/j/123"]);
     assert_eq!(occurrence.start.timestamp().as_second(), 1800);
+    assert_eq!(
+        occurrence.open_url.as_deref(),
+        Some("https://calendar.google.com/calendar/event?eid=YWJjMTIz")
+    );
+    assert_eq!(occurrence.source_app.as_deref(), Some("Google Calendar"));
+
+    // Hostile or account-indexed htmlLink falls back to a clean day URL.
+    let hostile = json!({"status":"confirmed","summary":"Hostile",
+        "htmlLink":"https://calendar.google.com/calendar/u/1/r",
+        "start":{"date":"2026-12-31"}, "end":{"date":"2027-01-01"}});
+    let mut client = fixture(json!({"items":[hostile]}));
+    let mut page = GoogleCalendar
+        .fetch(&mut client, "selected", bounds(), None)
+        .unwrap();
+    let occurrence = page.items.pop().unwrap().occurrence().unwrap();
+    assert_eq!(
+        occurrence.open_url.as_deref(),
+        Some("https://calendar.google.com/calendar/r/day/2026/12/31")
+    );
 }
 
 #[test]

@@ -513,7 +513,10 @@ impl BrainHost {
                     // The queued job owns this guard through result delivery.
                     // Cancellation and queue rejection release it on drop.
                     let calendar = plugin_id.as_str() == "builtin.calendar"
-                        && stable_key.as_str() == "builtin.calendar:create";
+                        && matches!(
+                            stable_key.as_str(),
+                            "builtin.calendar:create" | "builtin.calendar:search"
+                        );
                     let connected = calendar && values.0.get("destination").is_some_and(|v| v.starts_with("connected:"));
                     let active = self.state.plugins().is_active(&PluginId::new(cast_plugins_builtin::connections::ID));
                     if connected && !active {
@@ -836,8 +839,10 @@ impl BrainHost {
                     self.workers.sync_ticket(if recorder { active } else { ticket });
                     let cancelled = self.action_cancellation(ticket.is_some());
                     let stale = (!dismissed).then(|| self.workers.search.cancellation());
-                    let add_calendars = stable_key.as_str() == "builtin.calendar:create"
-                        && plugin_id.as_str() == "builtin.calendar"
+                    let add_calendars = plugin_id.as_str() == "builtin.calendar"
+                        && (stable_key.as_str() == "builtin.calendar:create"
+                            || (stable_key.as_str() == "builtin.calendar:search"
+                                && action_id.0 == "duplicate"))
                         && self.state.plugins().is_active(&PluginId::new(cast_plugins_builtin::connections::ID));
                     let cancelled = move || cancelled() || stale.as_ref().is_some_and(|f| f());
                     let sender = self.sender.clone();

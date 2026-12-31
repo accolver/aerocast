@@ -47,7 +47,7 @@ fn calendar_home_limits_to_verified_calls_and_search_merges_sources() {
         search("room design", false)[0].payload["meeting"],
         "https://meet.google.com/abc-defg-hij"
     );
-    assert_eq!(search("fake", false)[0].actions[0].id.0, "copy");
+    assert_eq!(search("fake", false)[0].actions[0].id.0, "detail");
 }
 
 #[test]
@@ -878,4 +878,260 @@ fn calendar_event_form_accepts_12h_am_pm_and_all_day() {
     assert!(import.contains("SUMMARY:Company Offsite"));
     assert!(!import.contains("Design Review"));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+}
+
+#[test]
+fn join_is_default_only_within_15_minutes_otherwise_open_in_app_with_secondary_actions() {
+    let (_dir, calendar) = fixture("");
+    let now: Timestamp = "2026-12-30T17:00:00Z".parse().unwrap();
+    let at = |minutes: i64| {
+        now.checked_add(minutes.minutes())
+            .unwrap()
+            .to_zoned(TimeZone::UTC)
+    };
+    let mut events = ConnectedEvents::default();
+    // Ongoing meeting (-5m): Join Meeting is primary, Open in Google Calendar is Mod+Enter.
+    events.add_with_app(
+        "Ongoing Standup".into(),
+        (at(-5), at(25)),
+        false,
+        "Room A".into(),
+        "Check https://docs.example.com/agenda".into(),
+        vec!["https://meet.google.com/abc-defg-hij".into()],
+        Some("https://calendar.google.com/calendar/event?eid=b25nb2luZw".into()),
+        Some("Google Calendar".into()),
+    );
+    // Starting in exactly 15m: Join Meeting is primary.
+    events.add_with_app(
+        "Imminent Sync".into(),
+        (at(15), at(45)),
+        false,
+        String::new(),
+        String::new(),
+        vec!["https://zoom.us/j/123456".into()],
+        Some("https://calendar.google.com/calendar/event?eid=aW1taW5lbnQ".into()),
+        Some("Google Calendar".into()),
+    );
+    // Starting in 16m: Open in Google Calendar is primary, Join Meeting is secondary (Mod+Enter).
+    events.add_with_app(
+        "Later Sync".into(),
+        (at(16), at(46)),
+        false,
+        "123 Main St".into(),
+        "Pay at https://venmo.com/pay".into(),
+        vec!["https://teams.microsoft.com/meet/123".into()],
+        Some("https://calendar.google.com/calendar/event?eid=bGF0ZXI".into()),
+        Some("Google Calendar".into()),
+    );
+    // All-day non-meeting event: Open in Google Calendar is primary, View Event is Mod+Enter.
+    events.add_with_app(
+        "Pay Bills (inc Venmo)".into(),
+        (at(24 * 60), at(48 * 60)),
+        true,
+        String::new(),
+        "Pay rent and utilities at https://venmo.com".into(),
+        vec![],
+        Some("https://calendar.google.com/calendar/r/day/2026/12/31".into()),
+        Some("Google Calendar".into()),
+    );
+
+    let rows = calendar
+        .agenda_with("", 10, &|| false, now, TimeZone::UTC, &events, false)
+        .unwrap();
+    assert_eq!(rows.len(), 4);
+
+    // 1. Ongoing meeting -> join primary, open secondary
+    assert_eq!(rows[0].title, "Ongoing Standup");
+    assert_eq!(rows[0].actions[0].id.0, "join");
+    assert_eq!(rows[0].actions[0].shortcut.as_deref(), Some("Enter"));
+    assert_eq!(rows[0].actions[1].id.0, "open");
+    assert_eq!(rows[0].actions[1].title, "Open in Google Calendar");
+    assert_eq!(rows[0].actions[1].shortcut.as_deref(), Some("Mod+Enter"));
+
+    // 2. Starting in 15m -> join primary
+    assert_eq!(rows[1].title, "Imminent Sync");
+    assert_eq!(rows[1].actions[0].id.0, "join");
+    assert_eq!(rows[1].actions[1].id.0, "open");
+
+    // 3. Starting in 16m -> open primary, join secondary, plus detail/open-link/open-maps/duplicate/copy*
+    assert_eq!(rows[2].title, "Later Sync");
+    let ids: Vec<_> = rows[2].actions.iter().map(|a| a.id.0.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "open",
+            "join",
+            "detail",
+            "open-link",
+            "open-maps",
+            "duplicate",
+            "copy",
+            "copy-meeting",
+            "copy-location",
+            "copy-notes",
+        ]
+    );
+    assert_eq!(rows[2].actions[0].title, "Open in Google Calendar");
+    assert_eq!(rows[2].actions[0].shortcut.as_deref(), Some("Enter"));
+    assert_eq!(rows[2].actions[1].shortcut.as_deref(), Some("Mod+Enter"));
+    assert!(matches!(
+        calendar.execute(&rows[2].stable_key, "open", &rows[2].payload, None),
+        PluginActionOutcome::OpenTarget { target, .. }
+            if target == "https://calendar.google.com/calendar/event?eid=bGF0ZXI"
+    ));
+    assert!(matches!(
+        calendar.execute(&rows[2].stable_key, "open-link", &rows[2].payload, None),
+        PluginActionOutcome::OpenTarget { target, .. }
+            if target == "https://venmo.com/pay"
+    ));
+    assert!(matches!(
+        calendar.execute(&rows[2].stable_key, "open-maps", &rows[2].payload, None),
+        PluginActionOutcome::OpenTarget { target, .. }
+            if target.contains("123+Main+St")
+    ));
+    assert!(matches!(
+        calendar.execute(&rows[2].stable_key, "copy-meeting", &rows[2].payload, None),
+        PluginActionOutcome::CopyToClipboard { text, .. }
+            if text == "https://teams.microsoft.com/meet/123"
+    ));
+    assert!(matches!(
+        calendar.execute(&rows[2].stable_key, "copy-location", &rows[2].payload, None),
+        PluginActionOutcome::CopyToClipboard { text, .. }
+            if text == "123 Main St"
+    ));
+    assert!(matches!(
+        calendar.execute(&rows[2].stable_key, "copy-notes", &rows[2].payload, None),
+        PluginActionOutcome::CopyToClipboard { text, .. }
+            if text == "Pay at https://venmo.com/pay"
+    ));
+
+    // Detail view omits "detail" itself and uses "copy-event" to avoid DetailCopy interception.
+    let PluginActionOutcome::PushDetailWithActions {
+        title,
+        markdown,
+        metadata,
+        actions,
+        ..
+    } = calendar.execute(&rows[2].stable_key, "detail", &rows[2].payload, None)
+    else {
+        panic!("expected PushDetailWithActions");
+    };
+    assert_eq!(title, "Later Sync");
+    assert_eq!(markdown, "Pay at https://venmo.com/pay");
+    assert!(metadata.iter().any(|(k, v)| k == "Calendar" && v == "Google Calendar"));
+    assert!(metadata.iter().any(|(k, v)| k == "Location" && v == "123 Main St"));
+    assert!(metadata.iter().any(|(k, v)| k == "Meeting" && v == "teams.microsoft.com"));
+    assert!(metadata.iter().any(|(k, v)| k == "Link" && v == "venmo.com"));
+    assert!(!actions.iter().any(|a| a.id.0 == "detail" || a.id.0 == "copy"));
+    assert!(actions.iter().any(|a| a.id.0 == "copy-event"));
+    assert_eq!(actions[0].id.0, "open");
+    assert!(matches!(
+        calendar.execute(&rows[2].stable_key, "copy-event", &rows[2].payload, None),
+        PluginActionOutcome::CopyToClipboard { .. }
+    ));
+
+    // Duplicate Event returns a pre-filled form and submits via builtin.calendar:search.
+    let PluginActionOutcome::PushForm { fields, .. } =
+        calendar.execute(&rows[2].stable_key, "duplicate", &rows[2].payload, None)
+    else {
+        panic!("expected PushForm for duplicate");
+    };
+    assert_eq!(
+        fields.iter().find(|f| f.id == "title").unwrap().value,
+        "Later Sync"
+    );
+    assert_eq!(
+        fields.iter().find(|f| f.id == "location").unwrap().value,
+        "123 Main St"
+    );
+    assert_eq!(
+        fields.iter().find(|f| f.id == "notes").unwrap().value,
+        "Pay at https://venmo.com/pay"
+    );
+    let submit_vals = BTreeMap::from([
+        ("title".into(), "Later Sync Copy".into()),
+        ("destination".into(), "local".into()),
+        ("date".into(), "2026-12-31".into()),
+        ("time".into(), "5:16 PM".into()),
+        ("duration".into(), "30".into()),
+    ]);
+    assert!(matches!(
+        calendar.submit_form(&rows[2].stable_key, &submit_vals, &|| false),
+        PluginActionOutcome::Done { .. }
+    ));
+
+    // 4. All-day Google event -> Open in Google Calendar primary, View Event Mod+Enter
+    assert_eq!(rows[3].title, "Pay Bills (inc Venmo)");
+    assert_eq!(rows[3].actions[0].id.0, "open");
+    assert_eq!(rows[3].actions[1].id.0, "detail");
+    assert!(matches!(
+        calendar.execute(&rows[3].stable_key, "open", &rows[3].payload, None),
+        PluginActionOutcome::OpenTarget { target, .. }
+            if target == "https://calendar.google.com/calendar/r/day/2026/12/31"
+    ));
+}
+
+#[test]
+fn open_and_link_actions_reject_untrusted_payloads_and_parse_eventkit_fields() {
+    let (_dir, calendar) = fixture("");
+    let key = command().stable_key;
+    for bad in [
+        "https://evil.example/calendar/event?eid=123",
+        "https://calendar.google.com/calendar/u/1/r",
+        "https://calendar.google.com/calendar/event?eid=../bad",
+        "https://outlook.office365.com/calendar/item/../other",
+        "javascript:alert(1)",
+    ] {
+        let payload = BTreeMap::from([
+            ("open_app".into(), "Google Calendar".into()),
+            ("open_url".into(), bad.into()),
+        ]);
+        assert!(
+            matches!(
+                calendar.execute(&key, "open", &payload, None),
+                PluginActionOutcome::Error(_)
+            ),
+            "expected rejection for {bad}"
+        );
+    }
+
+    for bad_link in [
+        "http://venmo.com",
+        "https://user:pass@venmo.com",
+        "https://localhost/admin",
+        "file:///etc/passwd",
+    ] {
+        let payload = BTreeMap::from([("web_link".into(), bad_link.into())]);
+        assert!(
+            matches!(
+                calendar.execute(&key, "open-link", &payload, None),
+                PluginActionOutcome::Error(_)
+            ),
+            "expected rejection for {bad_link}"
+        );
+    }
+
+    let raw = r#"[{
+        "title":"Dentist",
+        "start":1767114000000,
+        "end":1767117600000,
+        "all_day":false,
+        "location":"500 Pine St",
+        "description":"Bring insurance card",
+        "uid":"ek-uid-42",
+        "url":"https://clinic.example.com/portal",
+        "calendar":"Personal"
+    }]"#;
+    let parsed = parse_eventkit_json(raw, &TimeZone::UTC).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].uid.as_deref(), Some("ek-uid-42"));
+    assert_eq!(parsed[0].calendar_name.as_deref(), Some("Personal"));
+    assert_eq!(parsed[0].open_app, Some(ics::OpenApp::AppleCalendar));
+    assert_eq!(
+        parsed[0].web_link.as_ref().map(Url::as_str),
+        Some("https://clinic.example.com/portal")
+    );
+    assert!(feed_open_app("https://calendar.google.com/calendar/ical/abc/basic.ics").is_some());
+    assert!(feed_open_app("https://outlook.office365.com/owa/calendar/a/b.ics").is_some());
+    assert!(feed_open_app("https://calendar.example.com/private/basic.ics").is_none());
 }

@@ -561,7 +561,9 @@ impl LauncherState {
                     !is_path_query(query.trim())
                         && row.stable_key.as_str() == "builtin.calendar:search"
                         && row.actions.first().is_some_and(|a| {
-                            a.id.0 == "join" || (!query.trim().is_empty() && a.id.0 == "copy")
+                            a.id.0 == "join"
+                                || (!query.trim().is_empty()
+                                    && matches!(a.id.0.as_str(), "open" | "detail" | "copy"))
                         })
                 }
                 "builtin.files" => self.config.search.include_files,

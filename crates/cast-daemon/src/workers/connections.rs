@@ -134,13 +134,15 @@ impl Lane {
                 Err(e) => cast_plugins_builtin::ConnectedEvents::selected(Some(message(*e))),
             };
             for event in result.ok().flatten().unwrap_or_default() {
-                events.add(
+                events.add_with_app(
                     event.title,
                     (event.start, event.end),
                     event.all_day,
                     event.location,
                     event.description,
                     event.video,
+                    event.open_url,
+                    event.source_app,
                 );
             }
             let _ = sender.tx.send(Box::new(move |brain| {

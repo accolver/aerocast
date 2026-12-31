@@ -107,6 +107,7 @@ pub(crate) struct Meeting {
 impl Meeting {
     pub(crate) fn occurrence(self) -> Option<Occurrence> {
         let zone = TimeZone::system();
+        let id = url::form_urlencoded::byte_serialize(self.id.as_bytes()).collect::<String>();
         Some(Occurrence {
             title: self.title,
             start: self.start.to_zoned(zone.clone()),
@@ -115,6 +116,8 @@ impl Meeting {
             video: self.video.into_iter().collect(),
             location: self.location,
             description: String::new(),
+            open_url: Some(format!("{OUTLOOK}/calendar/item/{id}")),
+            source_app: Some("Outlook Calendar".into()),
         })
     }
 }

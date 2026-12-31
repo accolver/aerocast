@@ -665,7 +665,19 @@ impl BuiltinPlugin for Widgets {
                 }
                 return PluginActionOutcome::Error("Unknown task".into());
             }
-            "copy" | "join" | "confirm-join" if self.has_calendar() => {}
+            "copy"
+            | "copy-event"
+            | "copy-meeting"
+            | "copy-location"
+            | "copy-notes"
+            | "join"
+            | "confirm-join"
+            | "open"
+            | "detail"
+            | "open-link"
+            | "open-maps"
+            | "duplicate"
+                if self.has_calendar() => {}
             _ => return PluginActionOutcome::Error("Unknown widget action".into()),
         }
         self.calendar.execute_cancellable(

@@ -205,6 +205,26 @@ fn action(id: &str, title: &str) -> ActionNode {
     }
 }
 
+fn secondary_action(id: &str, title: impl Into<String>, section: Option<&str>) -> ActionNode {
+    ActionNode {
+        id: ActionId(id.into()),
+        title: title.into(),
+        shortcut: None,
+        destructive: false,
+        section: section.map(str::to_owned),
+    }
+}
+
+fn assign_action_shortcuts(actions: &mut [ActionNode]) {
+    for (idx, item) in actions.iter_mut().enumerate() {
+        item.shortcut = match idx {
+            0 => Some("Enter".into()),
+            1 => Some("Mod+Enter".into()),
+            _ => None,
+        };
+    }
+}
+
 fn command() -> CatalogEntry {
     CatalogEntry {
         plugin_id: PluginId::new(ID),
@@ -273,9 +293,36 @@ fn default_event_date_time(now: &Zoned) -> (String, String) {
     )
 }
 
+fn nearest_duration_option(minutes: i64) -> &'static str {
+    const OPTIONS: [(i64, &str); 6] = [
+        (15, "15"),
+        (30, "30"),
+        (45, "45"),
+        (60, "60"),
+        (90, "90"),
+        (120, "120"),
+    ];
+    OPTIONS
+        .iter()
+        .min_by_key(|(m, _)| (minutes - m).abs())
+        .map_or("30", |(_, label)| *label)
+}
+
 fn create_event_form(default_date: &str, default_time: &str) -> PluginActionOutcome {
+    event_form(CREATE_TITLE, "", default_date, default_time, "30", "", "")
+}
+
+fn event_form(
+    form_title: &str,
+    title: &str,
+    default_date: &str,
+    default_time: &str,
+    duration: &str,
+    location: &str,
+    notes: &str,
+) -> PluginActionOutcome {
     PluginActionOutcome::PushForm {
-        title: CREATE_TITLE.into(),
+        title: form_title.into(),
         submit_label: "Create Event".into(),
         fields: vec![
             FormField {
@@ -283,7 +330,7 @@ fn create_event_form(default_date: &str, default_time: &str) -> PluginActionOutc
                 label: "Title".into(),
                 placeholder: "Event title".into(),
                 kind: FormFieldKind::Text,
-                value: String::new(),
+                value: title.to_string(),
                 required: true,
             },
             FormField {
@@ -330,7 +377,7 @@ fn create_event_form(default_date: &str, default_time: &str) -> PluginActionOutc
                         ("120".into(), "2 hours".into()),
                     ],
                 },
-                value: "30".into(),
+                value: duration.to_string(),
                 required: true,
             },
             FormField {
@@ -346,7 +393,7 @@ fn create_event_form(default_date: &str, default_time: &str) -> PluginActionOutc
                 label: "Location".into(),
                 placeholder: "Add location or meeting link".into(),
                 kind: FormFieldKind::Text,
-                value: String::new(),
+                value: location.to_string(),
                 required: false,
             },
             FormField {
@@ -354,11 +401,219 @@ fn create_event_form(default_date: &str, default_time: &str) -> PluginActionOutc
                 label: "Notes".into(),
                 placeholder: "Agenda or notes".into(),
                 kind: FormFieldKind::TextArea,
-                value: String::new(),
+                value: notes.to_string(),
                 required: false,
             },
         ],
     }
+}
+
+pub(super) fn safe_https_url(raw: &str) -> Option<Url> {
+    if raw.is_empty()
+        || raw.len() > 4096
+        || raw.contains('\\')
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let (scheme, rest) = raw.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if !scheme.eq_ignore_ascii_case("https") || authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return None;
+    }
+    let host = url.domain()?;
+    if !host.contains('.') {
+        return None;
+    }
+    Some(url)
+}
+
+fn validate_open_calendar_url(raw: &str) -> Option<Url> {
+    let url = safe_https_url(raw)?;
+    let host = url.domain()?;
+    let path = url.path();
+    let allowed = match host {
+        "calendar.google.com" => {
+            if path == "/calendar/event" {
+                url.query_pairs().any(|(k, v)| {
+                    k == "eid"
+                        && !v.is_empty()
+                        && v.len() <= 1024
+                        && v.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_+=/".contains(&b))
+                })
+            } else if let Some(rest) = path.strip_prefix("/calendar/r/day/") {
+                let mut parts = rest.split('/');
+                matches!(
+                    (parts.next(), parts.next(), parts.next(), parts.next()),
+                    (Some(y), Some(m), Some(d), None)
+                        if y.len() == 4
+                            && (1..=2).contains(&m.len())
+                            && (1..=2).contains(&d.len())
+                            && y.bytes().all(|b| b.is_ascii_digit())
+                            && m.bytes().all(|b| b.is_ascii_digit())
+                            && d.bytes().all(|b| b.is_ascii_digit())
+                )
+            } else {
+                false
+            }
+        }
+        "outlook.office365.com" | "outlook.office.com" | "outlook.live.com" => {
+            path == "/calendar/view/day"
+                || path.strip_prefix("/calendar/item/").is_some_and(|rest| {
+                    !rest.is_empty()
+                        && rest.len() <= 2048
+                        && !rest.contains('/')
+                        && !matches!(rest, "." | "..")
+                })
+        }
+        _ => false,
+    };
+    allowed.then_some(url)
+}
+
+fn feed_open_app(feed_url: &str) -> Option<ics::OpenApp> {
+    let url = validate_feed_url(feed_url).ok()?;
+    match url.domain()? {
+        "calendar.google.com" => Some(ics::OpenApp::Web {
+            app_name: "Google Calendar".into(),
+            url: None,
+            kind: Some(ics::WebCalendarKind::Google),
+        }),
+        "outlook.office365.com" | "outlook.office.com" | "outlook.live.com" => {
+            Some(ics::OpenApp::Web {
+                app_name: "Outlook Calendar".into(),
+                url: None,
+                kind: Some(ics::WebCalendarKind::Outlook),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn maps_url(location: &str, profile: OsProfile) -> Option<String> {
+    let trimmed = location.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 4096
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains("://")
+    {
+        return None;
+    }
+    let encoded = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect::<String>();
+    Some(match profile {
+        OsProfile::Macos => format!("https://maps.apple.com/?q={encoded}"),
+        _ => format!("https://www.google.com/maps/search/?api=1&query={encoded}"),
+    })
+}
+
+fn build_event_actions(
+    payload: &BTreeMap<String, String>,
+    imminent_meeting: bool,
+    include_detail: bool,
+) -> Vec<ActionNode> {
+    let has_meeting = payload
+        .get("meeting")
+        .and_then(|s| meeting(s))
+        .is_some();
+    let open_title = payload
+        .get("open_app")
+        .filter(|s| !s.is_empty())
+        .map(|app| {
+            if app == "apple-calendar" {
+                "Open in Calendar".to_string()
+            } else {
+                format!("Open in {app}")
+            }
+        });
+    let web_link_host = payload
+        .get("web_link")
+        .and_then(|s| safe_https_url(s))
+        .and_then(|u| u.domain().map(str::to_owned));
+    let location = payload.get("location").map(String::as_str).unwrap_or("");
+    let has_physical_location = !location.is_empty() && !location.contains("://");
+    let has_copyable_location =
+        !location.is_empty() && payload.get("meeting").map(String::as_str) != Some(location);
+    let has_notes = payload.get("notes").is_some_and(|s| !s.trim().is_empty());
+
+    let mut actions = Vec::new();
+    if imminent_meeting && has_meeting {
+        actions.push(secondary_action("join", "Join Meeting", None));
+        if let Some(title) = open_title {
+            actions.push(secondary_action("open", title, None));
+        }
+        if include_detail {
+            actions.push(secondary_action("detail", "View Event", None));
+        }
+    } else if let Some(title) = open_title {
+        actions.push(secondary_action("open", title, None));
+        if has_meeting {
+            actions.push(secondary_action("join", "Join Meeting", None));
+        }
+        if include_detail {
+            actions.push(secondary_action("detail", "View Event", None));
+        }
+    } else {
+        if include_detail {
+            actions.push(secondary_action("detail", "View Event", None));
+        }
+        if has_meeting {
+            actions.push(secondary_action("join", "Join Meeting", None));
+        }
+    }
+
+    if let Some(host) = web_link_host {
+        actions.push(secondary_action(
+            "open-link",
+            format!("Open Link ({host})"),
+            Some("Links & Location"),
+        ));
+    }
+    if has_physical_location {
+        actions.push(secondary_action(
+            "open-maps",
+            "Open in Maps",
+            Some("Links & Location"),
+        ));
+    }
+
+    actions.push(secondary_action(
+        "duplicate",
+        "Duplicate Event",
+        Some("Event"),
+    ));
+
+    // In Detail views, cast-core intercepts action_id "copy" to copy raw markdown.
+    let copy_id = if include_detail { "copy" } else { "copy-event" };
+    actions.push(secondary_action(copy_id, "Copy Event", Some("Copy")));
+    if has_meeting {
+        actions.push(secondary_action(
+            "copy-meeting",
+            "Copy Meeting Link",
+            Some("Copy"),
+        ));
+    }
+    if has_copyable_location {
+        actions.push(secondary_action(
+            "copy-location",
+            "Copy Location",
+            Some("Copy"),
+        ));
+    }
+    if has_notes {
+        actions.push(secondary_action("copy-notes", "Copy Notes", Some("Copy")));
+    }
+
+    assign_action_shortcuts(&mut actions);
+    actions
 }
 
 // Invitations can contain arbitrary links, including unrelated links to provider sites.
@@ -582,6 +837,8 @@ function run(argv) {
   var cals = app.calendars();
   for (var i = 0; i < cals.length && out.length < 500; i++) {
     try {
+      var calName = "";
+      try { calName = String(cals[i].name() || ""); } catch (_) {}
       var evs = cals[i].events.whose({
         _and: [
           { endDate: { _greaterThan: startDate } },
@@ -594,18 +851,51 @@ function run(argv) {
         var s = e.startDate();
         var d = e.endDate();
         if (!s || !d) continue;
+        var uid = "";
+        var evUrl = "";
+        try { uid = String(e.uid() || ""); } catch (_) {}
+        try { evUrl = String(e.url() || ""); } catch (_) {}
         out.push({
           title: String(e.summary() || ""),
           start: s.getTime(),
           end: d.getTime(),
           all_day: Boolean(e.alldayEvent()),
           location: String(e.location() || ""),
-          description: String(e.description() || "")
+          description: String(e.description() || ""),
+          uid: uid,
+          url: evUrl,
+          calendar: calName
         });
       }
     } catch (_) {}
   }
   return JSON.stringify(out);
+}
+"#;
+
+#[cfg(target_os = "macos")]
+const OPEN_EVENTKIT_JXA: &str = r#"
+function run(argv) {
+  var startMs = Number(argv[0]);
+  var uid = String(argv[1] || "");
+  var app = Application("Calendar");
+  app.activate();
+  if (uid) {
+    var cals = app.calendars();
+    for (var i = 0; i < cals.length; i++) {
+      try {
+        var evs = cals[i].events.whose({ uid: uid })();
+        if (evs.length > 0) {
+          app.show(evs[0]);
+          return "ok";
+        }
+      } catch (_) {}
+    }
+  }
+  if (isFinite(startMs)) {
+    app.viewCalendar({ at: new Date(startMs) });
+  }
+  return "ok";
 }
 "#;
 
@@ -622,6 +912,12 @@ struct RawEventKitEvent {
     location: String,
     #[serde(default)]
     description: String,
+    #[serde(default)]
+    uid: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    calendar: String,
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -638,7 +934,7 @@ fn parse_eventkit_json(raw: &str, local: &TimeZone) -> Result<Vec<ics::Event>, S
         };
         let start = start_ts.to_zoned(local.clone());
         let end = end_ts.to_zoned(local.clone());
-        if let Some(event) = ics::Event::from_external(
+        if let Some(mut event) = ics::Event::from_external(
             item.title,
             item.location,
             item.description,
@@ -646,10 +942,107 @@ fn parse_eventkit_json(raw: &str, local: &TimeZone) -> Result<Vec<ics::Event>, S
             start,
             end,
         ) {
+            if let Some(link) = meeting(&item.url) {
+                event.link = Some(link);
+            } else if let Some(web) = safe_https_url(&item.url)
+                && event.link.as_ref() != Some(&web)
+            {
+                event.web_link = Some(web);
+            }
+            let uid = cast_core::sanitize_bidi_and_controls(&item.uid)
+                .trim()
+                .chars()
+                .take(512)
+                .collect::<String>();
+            if !uid.is_empty() {
+                event.uid = Some(uid);
+            }
+            let cal = cast_core::sanitize_bidi_and_controls(&item.calendar)
+                .trim()
+                .chars()
+                .take(256)
+                .collect::<String>();
+            if !cal.is_empty() {
+                event.calendar_name = Some(cal);
+            }
+            event.open_app = Some(ics::OpenApp::AppleCalendar);
             events.push(event);
         }
     }
     Ok(events)
+}
+
+#[cfg(target_os = "macos")]
+fn open_eventkit_event(
+    start_ms: i64,
+    uid: Option<&str>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    if cancelled() {
+        return Err("Cancelled".into());
+    }
+    let start_arg = start_ms.to_string();
+    let uid_arg = uid.unwrap_or("");
+    let mut cmd = Command::new("/usr/bin/osascript");
+    cmd.args([
+        "-l",
+        "JavaScript",
+        "-e",
+        OPEN_EVENTKIT_JXA,
+        "--",
+        &start_arg,
+        uid_arg,
+    ])
+    .stdin(Stdio::null())
+    .stderr(Stdio::null())
+    .stdout(Stdio::null());
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|_| "Cannot open macOS Calendar.app".to_string())?;
+    let group = rustix::process::Pid::from_raw(child.id() as i32);
+    let start = Instant::now();
+    let failure = "Could not open event in macOS Calendar.app";
+    let wait_result = loop {
+        if cancelled() {
+            break Err("Cancelled".to_string());
+        }
+        if start.elapsed() > Duration::from_secs(3) {
+            break Err(failure.to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => break Err(failure.to_string()),
+        }
+    };
+    let status = match wait_result {
+        Ok(status) => status,
+        Err(error) => {
+            if let Some(group) = group {
+                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
+    if !status.success() {
+        return Err(failure.into());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn open_eventkit_event(
+    _start_ms: i64,
+    _uid: Option<&str>,
+    _cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    Err("Apple Calendar requires macOS".into())
 }
 
 #[cfg(target_os = "macos")]
@@ -1034,12 +1427,187 @@ impl BuiltinPlugin for Calendar {
                         };
                     }
                 }
-                "copy" => {
+                "open" => {
+                    if let Some(app) = payload.get("open_app") {
+                        if app == "apple-calendar" {
+                            if self.backend.profile() != OsProfile::Macos {
+                                return PluginActionOutcome::Error(
+                                    "Apple Calendar requires macOS".into(),
+                                );
+                            }
+                            let Ok(start_ms) = payload
+                                .get("start_ms")
+                                .ok_or(())
+                                .and_then(|s| s.parse::<i64>().map_err(|_| ()))
+                            else {
+                                return PluginActionOutcome::Error(
+                                    "Invalid calendar event timestamp".into(),
+                                );
+                            };
+                            let uid = payload
+                                .get("event_uid")
+                                .map(String::as_str)
+                                .filter(|s| {
+                                    !s.is_empty()
+                                        && s.len() <= 512
+                                        && !s.chars().any(char::is_control)
+                                });
+                            if cancelled() || self.backend.is_session_locked() {
+                                return PluginActionOutcome::Error("Cancelled".into());
+                            }
+                            return match open_eventkit_event(start_ms, uid, cancelled) {
+                                Ok(()) => PluginActionOutcome::Done {
+                                    hide_overlay: true,
+                                    hud: None,
+                                    toast: None,
+                                },
+                                Err(e) => PluginActionOutcome::Error(e),
+                            };
+                        }
+                        if let Some(url) = payload
+                            .get("open_url")
+                            .and_then(|s| validate_open_calendar_url(s))
+                        {
+                            return PluginActionOutcome::OpenTarget {
+                                target: url.to_string(),
+                                hide_overlay: true,
+                            };
+                        }
+                    }
+                }
+                "detail" => {
+                    let title = payload
+                        .get("title")
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| "Calendar Event".into());
+                    let notes = payload.get("notes").map(String::as_str).unwrap_or("").trim();
+                    let markdown = if notes.is_empty() {
+                        "No description or notes for this event.".into()
+                    } else {
+                        notes.to_string()
+                    };
+                    let mut metadata = Vec::new();
+                    if let Some(when) = payload.get("when").filter(|s| !s.is_empty()) {
+                        metadata.push(("When".into(), when.clone()));
+                    }
+                    if let Some(cal) = payload.get("calendar").filter(|s| !s.is_empty()) {
+                        metadata.push(("Calendar".into(), cal.clone()));
+                    }
+                    if let Some(loc) = payload.get("location").filter(|s| !s.is_empty())
+                        && payload.get("meeting").map(String::as_str) != Some(loc.as_str())
+                    {
+                        metadata.push(("Location".into(), loc.clone()));
+                    }
+                    if let Some(host) = payload
+                        .get("meeting")
+                        .and_then(|s| meeting(s))
+                        .and_then(|u| u.domain().map(str::to_owned))
+                    {
+                        metadata.push(("Meeting".into(), host));
+                    }
+                    if let Some(host) = payload
+                        .get("web_link")
+                        .and_then(|s| safe_https_url(s))
+                        .and_then(|u| u.domain().map(str::to_owned))
+                    {
+                        metadata.push(("Link".into(), host));
+                    }
+                    let imminent = payload
+                        .get("imminent")
+                        .is_some_and(|v| v == "true");
+                    let actions = build_event_actions(payload, imminent, false);
+                    return PluginActionOutcome::PushDetailWithActions {
+                        title,
+                        markdown,
+                        metadata,
+                        actions,
+                        payload: payload.clone(),
+                    };
+                }
+                "open-link" => {
+                    if let Some(url) = payload.get("web_link").and_then(|s| safe_https_url(s)) {
+                        return PluginActionOutcome::OpenTarget {
+                            target: url.to_string(),
+                            hide_overlay: true,
+                        };
+                    }
+                }
+                "open-maps" => {
+                    if let Some(url) = payload
+                        .get("location")
+                        .and_then(|loc| maps_url(loc, self.backend.profile()))
+                    {
+                        return PluginActionOutcome::OpenTarget {
+                            target: url,
+                            hide_overlay: true,
+                        };
+                    }
+                }
+                "duplicate" => {
+                    let now = Zoned::now();
+                    let (fallback_date, fallback_time) = default_event_date_time(&now);
+                    let title = payload.get("title").map(String::as_str).unwrap_or("");
+                    let date = payload
+                        .get("date")
+                        .filter(|s| !s.is_empty())
+                        .map_or(fallback_date.as_str(), String::as_str);
+                    let time = payload
+                        .get("time")
+                        .filter(|s| !s.is_empty())
+                        .map_or(fallback_time.as_str(), String::as_str);
+                    let duration = payload
+                        .get("duration")
+                        .filter(|s| !s.is_empty())
+                        .map_or("30", String::as_str);
+                    let location = payload.get("location").map(String::as_str).unwrap_or("");
+                    let notes = payload.get("notes").map(String::as_str).unwrap_or("");
+                    return event_form(
+                        "Duplicate Calendar Event",
+                        title,
+                        date,
+                        time,
+                        duration,
+                        location,
+                        notes,
+                    );
+                }
+                "copy" | "copy-event" => {
                     if let Some(text) = payload.get("event") {
                         return PluginActionOutcome::CopyToClipboard {
                             text: text.clone(),
                             concealed: false,
                             hud: Some("Copied event".into()),
+                            hide_overlay: true,
+                        };
+                    }
+                }
+                "copy-meeting" => {
+                    if let Some(url) = payload.get("meeting").and_then(|s| meeting(s)) {
+                        return PluginActionOutcome::CopyToClipboard {
+                            text: url.to_string(),
+                            concealed: false,
+                            hud: Some("Copied meeting link".into()),
+                            hide_overlay: true,
+                        };
+                    }
+                }
+                "copy-location" => {
+                    if let Some(location) = payload.get("location").filter(|s| !s.is_empty()) {
+                        return PluginActionOutcome::CopyToClipboard {
+                            text: location.clone(),
+                            concealed: false,
+                            hud: Some("Copied location".into()),
+                            hide_overlay: true,
+                        };
+                    }
+                }
+                "copy-notes" => {
+                    if let Some(notes) = payload.get("notes").filter(|s| !s.trim().is_empty()) {
+                        return PluginActionOutcome::CopyToClipboard {
+                            text: notes.clone(),
+                            concealed: false,
+                            hud: Some("Copied notes".into()),
                             hide_overlay: true,
                         };
                     }
@@ -1063,7 +1631,10 @@ impl BuiltinPlugin for Calendar {
         if cancelled() {
             return PluginActionOutcome::Error("Cancelled".into());
         }
-        if stable_key.as_str() != "builtin.calendar:create" {
+        if !matches!(
+            stable_key.as_str(),
+            "builtin.calendar:create" | "builtin.calendar:search"
+        ) {
             return PluginActionOutcome::Error("Unknown calendar form".into());
         }
         let validated = match validate_event_form(values) {
@@ -1380,10 +1951,38 @@ impl ConnectedEvents {
         description: String,
         video: Vec<String>,
     ) {
+        self.add_with_app(title, times, all_day, location, description, video, None, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_with_app(
+        &mut self,
+        title: String,
+        times: (Zoned, Zoned),
+        all_day: bool,
+        location: String,
+        description: String,
+        video: Vec<String>,
+        open_url: Option<String>,
+        source_app: Option<String>,
+    ) {
         if let Some(mut event) =
             ics::Event::from_external(title, location, description, all_day, times.0, times.1)
         {
             event.link = video.iter().find_map(|url| meeting(url)).or(event.link);
+            if event.web_link.as_ref() == event.link.as_ref() {
+                event.web_link = None;
+            }
+            if let (Some(app_name), Some(url)) = (source_app, open_url)
+                && validate_open_calendar_url(&url).is_some()
+            {
+                event.calendar_name = Some(app_name.clone());
+                event.open_app = Some(ics::OpenApp::Web {
+                    app_name,
+                    url: Some(url),
+                    kind: None,
+                });
+            }
             self.selected = true;
             self.events.push(event);
         }
@@ -1521,7 +2120,17 @@ impl Calendar {
         if cancelled() {
             return Ok(Arc::new(vec![]));
         }
-        let parsed = Arc::new(ics::parse(&text, local, cancelled)?);
+        let mut events = ics::parse(&text, local, cancelled)?;
+        if let Some(open_app) = feed_open_app(feed_url) {
+            let cal_name = open_app.app_name().to_string();
+            for event in &mut events {
+                event.open_app = Some(open_app.clone());
+                if event.calendar_name.is_none() {
+                    event.calendar_name = Some(cal_name.clone());
+                }
+            }
+        }
+        let parsed = Arc::new(events);
         if cancelled() || self.backend.is_session_locked() {
             self.clear_session();
             return Ok(Arc::new(vec![]));
@@ -1820,43 +2429,32 @@ impl Calendar {
                     }
                     let date = start.to_zoned(local.clone());
                     let badge = relative_time_badge(now, start, &local);
-                    let mut label = if self.display.desktop {
+                    let when_label = if self.display.desktop {
                         widgets::desktop_time(now, &date, end, event.all_day, &badge)
                     } else if event.all_day {
                         format!("{badge} · {} · All day", date.strftime("%a %Y-%m-%d"))
                     } else {
-                        let end = end.to_zoned(local.clone());
+                        let end_zoned = end.to_zoned(local.clone());
                         let mut label = date.strftime("%a %Y-%m-%d %H:%M").to_string();
-                        if end.timestamp() > start {
-                            let fmt = if date.date() == end.date() {
+                        if end_zoned.timestamp() > start {
+                            let fmt = if date.date() == end_zoned.date() {
                                 "%H:%M"
                             } else {
                                 "%Y-%m-%d %H:%M"
                             };
-                            label.push_str(&format!("–{}", end.strftime(fmt)));
+                            label.push_str(&format!("–{}", end_zoned.strftime(fmt)));
                         }
                         format!("{badge} · {label}")
                     };
-                    let (action, payload) = if let Some(url) = &event.link {
-                        if !self.display.desktop {
-                            label.push_str(&format!(
-                                " · Join {}",
-                                url.host_str().unwrap_or_default()
-                            ));
-                        }
-                        (
-                            action("join", "Join Meeting"),
-                            ("meeting".into(), url.to_string()),
-                        )
-                    } else {
-                        (
-                            action("copy", "Copy Event"),
-                            (
-                                "event".into(),
-                                format!("{}\n{label}\n{}", event.title, event.location),
-                            ),
-                        )
-                    };
+                    let mut label = when_label.clone();
+                    if let Some(url) = &event.link
+                        && !self.display.desktop
+                    {
+                        label.push_str(&format!(
+                            " · Join {}",
+                            url.host_str().unwrap_or_default()
+                        ));
+                    }
                     let mut title = event.title.clone();
                     if self.display.desktop {
                         title = widgets::desktop_text(&title);
@@ -1870,18 +2468,103 @@ impl Calendar {
                     } else if !event.location.is_empty() && !event.location.contains("://") {
                         label.push_str(&format!(" · {}", event.location));
                     }
-                    let mut payload = BTreeMap::from([payload]);
+                    let imminent_meeting =
+                        event.link.is_some() && delta <= 15 * 60 && (end > now || delta == 0);
+                    let mut payload = BTreeMap::new();
                     if self.display.auto_lead.is_some() {
+                        if let Some(url) = &event.link {
+                            payload.insert("meeting".into(), url.to_string());
+                        }
                         payload.insert("start".into(), start.as_second().to_string());
                         payload.insert("end".into(), end.as_second().to_string());
+                    } else {
+                        payload.insert("title".into(), event.title.clone());
+                        payload.insert("when".into(), when_label.clone());
+                        let copy_text = if event.location.is_empty() {
+                            format!("{}\n{when_label}", event.title)
+                        } else {
+                            format!("{}\n{when_label}\n{}", event.title, event.location)
+                        };
+                        payload.insert("event".into(), copy_text);
+                        payload.insert("date".into(), date.strftime("%Y-%m-%d").to_string());
+                        payload.insert(
+                            "time".into(),
+                            if event.all_day {
+                                "All Day".into()
+                            } else {
+                                format_time_12h(date.hour(), date.minute())
+                            },
+                        );
+                        let duration_mins = if event.all_day {
+                            30
+                        } else {
+                            ((end.as_second() - start.as_second()) / 60).max(15)
+                        };
+                        payload.insert(
+                            "duration".into(),
+                            nearest_duration_option(duration_mins).into(),
+                        );
+                        if imminent_meeting {
+                            payload.insert("imminent".into(), "true".into());
+                        }
+                        if let Some(url) = &event.link {
+                            payload.insert("meeting".into(), url.to_string());
+                        }
+                        if let Some(web) = &event.web_link
+                            && event.link.as_ref() != Some(web)
+                        {
+                            payload.insert("web_link".into(), web.to_string());
+                        }
+                        if !event.location.is_empty() {
+                            payload.insert("location".into(), event.location.clone());
+                        }
+                        if !event.description.is_empty() {
+                            payload.insert("notes".into(), event.description.clone());
+                        }
+                        if let Some(cal) = &event.calendar_name {
+                            payload.insert("calendar".into(), cal.clone());
+                        }
+                        if let Some(open_app) = &event.open_app {
+                            match open_app {
+                                ics::OpenApp::AppleCalendar => {
+                                    payload.insert("open_app".into(), "apple-calendar".into());
+                                    payload.insert(
+                                        "start_ms".into(),
+                                        start.as_millisecond().to_string(),
+                                    );
+                                    if let Some(uid) = &event.uid {
+                                        payload.insert("event_uid".into(), uid.clone());
+                                    }
+                                    if !payload.contains_key("calendar") {
+                                        payload.insert("calendar".into(), "Apple Calendar".into());
+                                    }
+                                }
+                                ics::OpenApp::Web { app_name, .. } => {
+                                    if let Some(url) = open_app.resolve_url(&date)
+                                        && validate_open_calendar_url(&url).is_some()
+                                    {
+                                        payload.insert("open_app".into(), app_name.clone());
+                                        payload.insert("open_url".into(), url);
+                                        if !payload.contains_key("calendar") {
+                                            payload.insert("calendar".into(), app_name.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
+                    let actions = if self.display.auto_lead.is_some() {
+                        vec![action("join", "Join Meeting")]
+                    } else {
+                        build_event_actions(&payload, imminent_meeting, true)
+                    };
                     rows.insert(
                         key,
                         CatalogEntry {
                             title,
                             subtitle: Some(label),
                             category: badge,
-                            actions: vec![action],
+                            actions,
                             payload,
                             ..command()
                         },

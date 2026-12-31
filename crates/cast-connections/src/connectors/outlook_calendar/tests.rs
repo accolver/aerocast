@@ -67,6 +67,11 @@ fn calendar_projects_teams_link_but_not_body_or_declines() {
     let occurrence = page.items.pop().unwrap().occurrence().unwrap();
     assert_eq!(occurrence.video, ["https://teams.microsoft.com/meet/123"]);
     assert!(occurrence.description.is_empty());
+    assert_eq!(
+        occurrence.open_url.as_deref(),
+        Some("https://outlook.office365.com/calendar/item/Accepted")
+    );
+    assert_eq!(occurrence.source_app.as_deref(), Some("Outlook Calendar"));
 }
 
 #[test]

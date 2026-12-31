@@ -39,6 +39,7 @@ struct Calendar {
 struct Event {
     location: Option<String>,
     description: Option<String>,
+    html_link: Option<String>,
     hangout_link: Option<String>,
     conference_data: Option<Conference>,
     #[serde(default)]
@@ -85,9 +86,44 @@ enum Schedule {
 pub(crate) struct Appointment {
     location: String,
     description: String,
+    html_link: Option<String>,
     video: Vec<String>,
     title: String,
     schedule: Schedule,
+}
+
+fn google_open_url(html_link: Option<&str>, start: &jiff::Zoned) -> String {
+    if let Some(raw) = html_link
+        && raw.len() <= 2048
+        && !raw.chars().any(|c| c.is_control() || c.is_whitespace())
+        && let Ok(url) = url::Url::parse(raw)
+        && url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && matches!(
+            url.domain(),
+            Some("calendar.google.com" | "www.google.com")
+        )
+        && url.path() == "/calendar/event"
+        && let Some((_, eid)) = url.query_pairs().find(|(k, _)| k == "eid")
+        && !eid.is_empty()
+        && eid.len() <= 1024
+        && eid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_+=/".contains(&b))
+    {
+        let encoded =
+            url::form_urlencoded::byte_serialize(eid.as_bytes()).collect::<String>();
+        return format!("https://calendar.google.com/calendar/event?eid={encoded}");
+    }
+    let day = start.date();
+    format!(
+        "https://calendar.google.com/calendar/r/day/{}/{}/{}",
+        day.year(),
+        day.month(),
+        day.day()
+    )
 }
 
 impl Appointment {
@@ -101,6 +137,7 @@ impl Appointment {
                 true,
             ),
         };
+        let open_url = google_open_url(self.html_link.as_deref(), &start);
         Some(Occurrence {
             title: self.title,
             start,
@@ -109,6 +146,8 @@ impl Appointment {
             location: self.location,
             description: self.description,
             video: self.video,
+            open_url: Some(open_url),
+            source_app: Some("Google Calendar".into()),
         })
     }
 }
@@ -136,7 +175,7 @@ pub(crate) fn agenda_spec() -> Definition {
                 "singleEvents=true",
                 "orderBy=startTime",
                 "timeZone=UTC",
-                "fields=nextPageToken,items(status,summary,start(date,dateTime),end(date,dateTime),attendees(self,responseStatus),location,description,hangoutLink,conferenceData(entryPoints(entryPointType,uri)))",
+                "fields=nextPageToken,items(status,summary,start(date,dateTime),end(date,dateTime),attendees(self,responseStatus),location,description,htmlLink,hangoutLink,conferenceData(entryPoints(entryPointType,uri)))",
                 "timeMin",
                 "timeMax",
                 "maxResults",
@@ -392,6 +431,7 @@ impl Connector for GoogleCalendar {
             items.push(Appointment {
                 title,
                 schedule,
+                html_link: event.html_link,
                 video,
                 location: event.location.unwrap_or_default(),
                 description: event.description.unwrap_or_default(),

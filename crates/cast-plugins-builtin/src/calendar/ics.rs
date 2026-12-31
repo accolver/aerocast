@@ -1,4 +1,4 @@
-use super::{TimeZone, Timestamp, ToSpan, Url, meeting};
+use super::{TimeZone, Timestamp, ToSpan, Url, meeting, safe_https_url};
 use jiff::{
     Span, Zoned,
     civil::{Date, DateTime, Time},
@@ -6,11 +6,67 @@ use jiff::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WebCalendarKind {
+    Google,
+    Outlook,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum OpenApp {
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    AppleCalendar,
+    Web {
+        app_name: String,
+        url: Option<String>,
+        kind: Option<WebCalendarKind>,
+    },
+}
+
+impl OpenApp {
+    pub(super) fn app_name(&self) -> &str {
+        match self {
+            Self::AppleCalendar => "Apple Calendar",
+            Self::Web { app_name, .. } => app_name.as_str(),
+        }
+    }
+
+    pub(super) fn resolve_url(&self, start: &Zoned) -> Option<String> {
+        match self {
+            Self::AppleCalendar => None,
+            Self::Web { url, kind, .. } => {
+                if let Some(url) = url {
+                    return Some(url.clone());
+                }
+                match kind {
+                    Some(WebCalendarKind::Google) => {
+                        let day = start.date();
+                        Some(format!(
+                            "https://calendar.google.com/calendar/r/day/{}/{}/{}",
+                            day.year(),
+                            day.month(),
+                            day.day()
+                        ))
+                    }
+                    Some(WebCalendarKind::Outlook) => {
+                        Some("https://outlook.office365.com/calendar/view/day".into())
+                    }
+                    None => None,
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct Event {
     pub title: String,
     pub location: String,
     pub description: String,
     pub link: Option<Url>,
+    pub web_link: Option<Url>,
+    pub uid: Option<String>,
+    pub calendar_name: Option<String>,
+    pub open_app: Option<OpenApp>,
     pub all_day: bool,
     start: Zoned,
     duration: Span,
@@ -361,12 +417,33 @@ impl Event {
                         meeting(s.trim_matches(['<', '>', '(', ')', '[', ']', ',', '.', '"']))
                     })
             });
+        let web_link = get("URL")
+            .and_then(|p| safe_https_url(&text(p.value)))
+            .filter(|u| link.as_ref() != Some(u))
+            .or_else(|| {
+                [location.as_str(), description.as_str()]
+                    .into_iter()
+                    .flat_map(str::split_whitespace)
+                    .find_map(|s| {
+                        safe_https_url(
+                            s.trim_matches(['<', '>', '(', ')', '[', ']', ',', '.', '"']),
+                        )
+                        .filter(|u| link.as_ref() != Some(u))
+                    })
+            });
+        let uid = get("UID")
+            .map(|p| text(p.value).trim().chars().take(512).collect::<String>())
+            .filter(|s| !s.is_empty());
         let rule = get("RRULE").and_then(|p| Rule::parse(p.value, zone));
         Some(Self {
             title,
             location,
             description,
             link,
+            web_link,
+            uid,
+            calendar_name: None,
+            open_app: None,
             all_day,
             start,
             duration,
@@ -417,6 +494,18 @@ impl Event {
                         .replace("&amp;", "&"),
                 )
             });
+        let web_link = [location.as_str(), description.as_str()]
+            .into_iter()
+            .flat_map(|s| {
+                s.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
+            })
+            .find_map(|s| {
+                safe_https_url(
+                    &s.trim_matches(['(', ')', '[', ']', ',', '.'])
+                        .replace("&amp;", "&"),
+                )
+                .filter(|u| link.as_ref() != Some(u))
+            });
         let location = clean(&location, 4096);
         let description = clean(&description, 16384);
         Some(Self {
@@ -424,6 +513,10 @@ impl Event {
             location,
             description,
             link,
+            web_link,
+            uid: None,
+            calendar_name: None,
+            open_app: None,
             all_day,
             start,
             duration,
