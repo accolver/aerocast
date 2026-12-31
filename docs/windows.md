@@ -47,4 +47,6 @@ The system commands support lock, sleep, display sleep, restart, shutdown,
 log out, Show Desktop and Restore Windows, Empty Trash (Recycle Bin), battery
 status, volume, speaker and microphone mute, and media controls. Power
 requests depend on account permissions and hardware. Media controls depend
-on the active app and Windows media handling.
+on the active app and Windows media handling. [Process Killer](system-commands.md#windows)
+offers Quit and Force Quit for eligible apps on this desktop. The audio device
+commands open Windows Sound settings.

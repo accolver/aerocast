@@ -492,7 +492,7 @@ pub fn macos_with_options(
     rank_name_matches(collected, name, home.as_deref(), limit, cancelled, options)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn run(cmd: Command, limit: usize, cancelled: &dyn Fn() -> bool) -> Results {
     collect(cmd, limit, cancelled, None)
 }
@@ -517,7 +517,7 @@ async fn reap(wait: impl Future<Output = ()> + Send + 'static) {
     let _ = tokio::time::timeout(Duration::from_millis(100), tokio::spawn(wait)).await;
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn collect(
     cmd: Command,
     limit: usize,
