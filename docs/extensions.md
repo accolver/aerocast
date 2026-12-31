@@ -60,7 +60,7 @@ pass `--path /absolute/path/to/package` to **both** `review` and `approve`.
 Use the exact manifest plugin ID, including `ext.` where applicable.
 
 On Linux with a trusted Node installation, system Bubblewrap at `/usr/bin/bwrap`
-and unprivileged user namespaces enabled, replace `DIGEST` with all 64 hex
+and permission for Bubblewrap to create user namespaces, replace `DIGEST` with all 64 hex
 characters from the review:
 
 ```sh
@@ -76,6 +76,11 @@ the launcher for startup errors. Run `aerocast reload-config` if a live
 reload did not reach the daemon.
 
 ### Execution modes
+
+Some distributions restrict user namespaces with AppArmor. If isolated
+startup fails, check whether your system permits `/usr/bin/bwrap` to create
+them. Installing the binary alone may not be sufficient. AeroCast does not
+change system policy or fall back to unrestricted execution.
 
 - **Isolated** (`approve`, default): Linux `node-compat` with Node only.
   This is a host-dependent profile; verify it on your system before relying on it.

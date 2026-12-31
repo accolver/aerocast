@@ -13,7 +13,9 @@ resolve different dependency versions. Keep the release run's lockfile.
   Ubuntu 24.04 x64, macOS 15 arm64 and Windows Server 2025 x64. This includes
   tests gated on the actual target OS. Linux also runs a Node extension
   inside Bubblewrap and verifies that it cannot read a host test file,
-  modify its package or connect to a host loopback server.
+  modify its package or connect to a host loopback server. When Ubuntu's
+  AppArmor policy blocks user namespaces, this step temporarily grants that
+  permission to `/usr/bin/bwrap` on the disposable runner only.
 - `packaging/smoke.py` starts the compiled daemon hidden, waits for the CLI
   to connect over a private Unix socket or Windows named pipe, checks the
   version and hidden state, runs diagnostics, and exercises show, hide and
