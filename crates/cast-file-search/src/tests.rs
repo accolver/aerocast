@@ -276,7 +276,11 @@ fn browse_path_expands_tilde_lists_exact_dir_and_handles_dotfiles() {
         prefix,
         vec![
             downloads.to_str().unwrap().to_string(),
-            home.path().join("down_notes.txt").to_str().unwrap().to_string(),
+            home.path()
+                .join("down_notes.txt")
+                .to_str()
+                .unwrap()
+                .to_string(),
         ]
     );
 
@@ -292,13 +296,47 @@ fn browse_path_expands_tilde_lists_exact_dir_and_handles_dotfiles() {
 
     // Trailing `/.` lists dotfiles with clean paths (no `/./`)
     let hidden = browse_path("~/Downloads/.", Some(home.path()), 10, &|| false).unwrap();
-    assert_eq!(hidden, vec![downloads.join(".hidden").to_str().unwrap().to_string()]);
+    assert_eq!(
+        hidden,
+        vec![downloads.join(".hidden").to_str().unwrap().to_string()]
+    );
 
     // `~foo` is NOT a tilde path query
     assert!(!is_path_query("~foo"));
     assert!(is_path_query("~"));
     assert!(is_path_query("~/Downloads"));
     assert!(is_path_query("/tmp"));
+}
+
+#[test]
+fn home_folder_survives_a_full_native_result_set() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path();
+    let docs = home.join("Documents");
+    std::fs::create_dir(&docs).unwrap();
+    let mut options = FileSearchOptions {
+        scopes: vec![home.into()],
+        ..Default::default()
+    };
+    let search = |query, paths, limit, options: &FileSearchOptions| {
+        rank_name_matches(paths, query, Some(home), limit, &|| false, options).unwrap()
+    };
+    let deep = home
+        .join("dev/node_modules/Documents")
+        .display()
+        .to_string();
+    let file = home.join("doc.txt").display().to_string();
+    let folder = docs.display().to_string();
+    assert_eq!(
+        search("documents", vec![deep], 1, &options),
+        [folder.clone()]
+    );
+    assert_eq!(
+        search("doc", vec![file.clone(), folder.clone()], 3, &options),
+        [folder, file]
+    );
+    options.ignores.push("Documents".into());
+    assert!(search("documents", vec![], 1, &options).is_empty());
 }
 
 #[test]

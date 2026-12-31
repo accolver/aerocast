@@ -212,18 +212,18 @@ pub fn linux_with_options(
     {
         return Err(failed());
     }
-    for binary in ["/usr/bin/fd", "/usr/bin/fdfind"] {
-        if Path::new(binary).is_file() {
-            return collect_filtered(
-                fd(binary, query, &options),
-                limit,
-                cancelled,
-                None,
-                &options,
-            );
-        }
+    let cmd = ["/usr/bin/fd", "/usr/bin/fdfind"]
+        .into_iter()
+        .find(|binary| Path::new(binary).is_file())
+        .map_or_else(
+            || find(query, &options),
+            |binary| fd(binary, query, &options),
+        );
+    let paths = collect_filtered(cmd, limit, cancelled, None, &options)?;
+    if query.contains('/') {
+        return Ok(paths);
     }
-    collect_filtered(find(query, &options), limit, cancelled, None, &options)
+    rank_name_matches(paths, query, Some(home), limit, cancelled, &options)
 }
 
 fn find(query: &str, options: &FileSearchOptions) -> Command {
@@ -288,6 +288,45 @@ fn path_priority_tier(path: &str, home: Option<&Path>) -> u8 {
     if has_hidden_or_build { 1 } else { 0 }
 }
 
+// Native searches can fill their candidate budget entirely inside a single
+// dependency tree. Include matching home folders independently of that budget.
+fn rank_name_matches(
+    mut paths: Vec<String>,
+    query: &str,
+    home: Option<&Path>,
+    limit: usize,
+    cancelled: &dyn Fn() -> bool,
+    options: &FileSearchOptions,
+) -> Results {
+    if let Some(root) = home.filter(|root| options.allows(root, false))
+        && let Ok(entries) = std::fs::read_dir(root)
+    {
+        let needle = query.to_lowercase();
+        for entry in entries.take(2000).flatten() {
+            if cancelled() {
+                return Err(failed());
+            }
+            if !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.to_lowercase().contains(&needle))
+            {
+                continue;
+            }
+            let path = entry.path();
+            if let Some(text) = path.to_str()
+                && valid_file_search_path(text)
+                && options.allows(&path, false)
+                && path.is_dir()
+                && !paths.iter().any(|p| Path::new(p) == path)
+            {
+                paths.push(text.to_owned());
+            }
+        }
+    }
+    Ok(rank_search_paths(paths, query, home, limit))
+}
+
 pub(crate) fn rank_search_paths(
     paths: Vec<String>,
     query_name: &str,
@@ -295,7 +334,7 @@ pub(crate) fn rank_search_paths(
     limit: usize,
 ) -> Vec<String> {
     let needle = query_name.to_lowercase();
-    let mut ranked: Vec<(u8, u8, usize, String, String)> = paths
+    let mut ranked: Vec<_> = paths
         .into_iter()
         .map(|path| {
             let tier = path_priority_tier(&path, home);
@@ -313,13 +352,14 @@ pub(crate) fn rank_search_paths(
             } else {
                 3
             };
-            let depth = path.bytes().filter(|&b| b == b'/').count();
+            let depth = Path::new(&path).components().count();
+            let directory = name_rank < 3 && Path::new(&path).is_dir();
             let lower = path.to_lowercase();
-            (tier, name_rank, depth, lower, path)
+            (tier, name_rank, !directory, depth, lower, path)
         })
         .collect();
-    ranked.sort_by(|a, b| (a.0, a.1, a.2, &a.3, &a.4).cmp(&(b.0, b.1, b.2, &b.3, &b.4)));
-    ranked.into_iter().take(limit).map(|r| r.4).collect()
+    ranked.sort_unstable();
+    ranked.into_iter().take(limit).map(|r| r.5).collect()
 }
 
 pub fn macos(query: &str, limit: usize, cancelled: &dyn Fn() -> bool) -> Results {
@@ -406,7 +446,10 @@ pub fn macos_with_options(
     if cancelled() {
         return Err(failed());
     }
-    Ok(rank_search_paths(collected, name, home.as_deref(), limit))
+    if path_filter.is_some() {
+        return Ok(rank_search_paths(collected, name, home.as_deref(), limit));
+    }
+    rank_name_matches(collected, name, home.as_deref(), limit, cancelled, options)
 }
 
 #[cfg(test)]
