@@ -1,0 +1,5 @@
+#!/bin/sh
+if /usr/bin/aerocast status --json >/dev/null 2>&1; then
+    exec /usr/bin/aerocast show
+fi
+exec /usr/bin/aerocast-daemon

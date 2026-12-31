@@ -4,6 +4,13 @@
 
 ### December 30, 2026
 
+- On Windows, launch packaged apps, set global shortcuts, search files and windows, restore layouts, and use tray and startup settings.
+- Windows now supports opt-in encrypted clipboard history, verified paste, screenshots, OCR, a screen color picker, media widgets and confirmed Script Commands.
+- Search matches accented letters regardless of case and stays responsive while inline answers load.
+- Change the macOS launcher shortcut without restarting. If a replacement is taken, check the active shortcut in Settings.
+- Review and approve each extension version before running it. Linux Node extensions can run in isolation; trusted unsandboxed execution requires separate approval.
+- Check your setup in Settings, see shortcut conflicts, and find more commands in the offline Store.
+- Added installation and update instructions for Windows, macOS and Linux.
 - Copy an event’s title, start date or time, calendar name, or web link from its action menu.
 - Find more installed-app commands from Home, assign hotkeys and aliases in ⌘K, and use new actions tailored to browser tabs, files, clipboard items, contacts, tasks, and connected records.
 - File search favors folders even when you type only part of their name. Press Enter on a folder to complete its path and browse its contents.

@@ -6,31 +6,42 @@
 
 **A fast, open-source, keyboard-driven command palette and launcher for macOS, Linux, and Windows.**
 
-Windows support is experimental: the backend discovers and opens Start Menu
-shortcuts, monitors session locks, and supports local CLI commands. Native
-clipboard history, synthetic paste, and system keychain integration are not
-available there. See [extension setup](docs/extensions.md#configuration) before
-running external commands on any platform.
+AeroCast uses Rust and [GPUI](https://github.com/zed-industries/gpui). Use it
+on its own or alongside [AeroGrid](https://github.com/accolver/aerogrid) for tiling.
 
-AeroCast is a native Rust + [GPUI](https://github.com/zed-industries/gpui) launcher built on a **pluggable microkernel architecture** inspired by Raycast and designed as the sibling project to [AeroGrid](https://github.com/accolver/aerogrid): AeroGrid tiles your windows; AeroCast launches your apps, commands, extensions, clipboard history, snippets, scripts, and desktop utilities using one declarative config across every machine.
+## Get started
+
+1. [Install AeroCast or build from source](docs/install.md). Until there is a
+   release for your platform, follow the [source instructions](docs/install.md#build-from-source).
+2. Start **AeroCast** (`aerocast-daemon`). Press **Alt+Space**, type an app name
+   or `20% off 150`, and press **Enter**. Try **Search Files** or **Search Windows**.
+3. Open **AeroCast Settings → General → Setup & Diagnostics** to check desktop integration
+   and enable optional features. If your desktop already uses Alt+Space, run
+   `aerocast toggle` and choose another shortcut. `aerocast doctor` reports
+   configuration and desktop problems.
+
+On Windows, AeroCast finds both Start Menu shortcuts and packaged apps.
+Use [Windows Search or browse a drive](docs/FILE_SEARCH.md), focus a
+[window](docs/windows.md) or [restore a workspace](docs/workspaces.md).
+See [Windows setup and checks](docs/windows-setup.md) for platform differences.
 
 ---
 
 ## What AeroCast Does
 
 - **Launcher, Fuzzy Search & Multi-Fallback Commands** — Launch apps and commands with persisted frecency, and run any ordered list of fallback commands (`search.fallback-commands`) on non-empty queries.
-- **[Extension Runtime (`@raycast/api` & `@aerocast/api`)](docs/extensions.md)** — Run out-of-process TypeScript/React extensions on Node.js (v20+) or Bun plus native `stdio` plugins via `cast-ext-host` with `List`, `Grid`, `Detail`, `Form`, `ActionPanel`, `Clipboard`, `LocalStorage`, `Cache`, `OAuth.PKCEClient`, `useNavigation`, `launchCommand`, `aerocast plugin` CLI, `aerocast://` & `raycast://` deeplinks, capability pinning in `ext_grants`, and instant process-group termination on session lock.
-- **[Encrypted Clipboard History](docs/CLIPBOARD.md)** — On macOS and Linux, opt in with `[clipboard] enabled = true`, type `cb`, and cycle type filters (`Cmd+P` on macOS, `Alt+P` on Linux). Inspect previews and search macOS Vision OCR text inside screenshots. If AeroCast cannot verify the paste target, it copies the item for manual paste.
+- **[Extension Runtime (`@raycast/api` & `@aerocast/api`)](docs/extensions.md)** — Review each package and approve its exact contents before running it. The default isolation profile requires Linux, Node and Bubblewrap. On Windows and macOS, only approve trusted Node extensions: `--unsandboxed` gives them your account's permissions. [Review and approval instructions](docs/extensions.md#review-approve-and-test-a-package).
+- **[Encrypted Clipboard History](docs/CLIPBOARD.md)** — Opt in with `[clipboard] enabled = true`, type `cb`, and cycle type filters (`Cmd+P` on macOS, `Alt+P` on Linux and Windows). If AeroCast cannot verify the paste target, it copies the item for manual paste.
 - **[Text Snippets](docs/snippets.md)** — File-backed templates with optional `keyword` triggers, opt-in `[snippets] auto-expand = true`, and dynamic placeholders (`{cursor}`, `{clipboard}`, `{selection}`, `{date ±N}`, `{date format="..."}`, `{time}`, `{uuid}`, `{argument}`).
 - **Inline Answers & [Dictionary](docs/dictionary.md)** — Type `20% off 150`, `days until Christmas`, `5pm NYC in London`, `6'2" in cm`, `1 TB at 100 Mbps`, `#ff5733 to rgb`, or `define ephemeral` / `synonyms concise` directly in search. See [math](docs/math.md), [dates and time zones](docs/datetime.md), [units](docs/units.md), [calculator history](docs/calc_history.md), [number formatting](docs/numbers.md), and [dictionary & thesaurus](docs/dictionary.md).
 - **Desktop & OS Utilities**:
   - **[Search App Menu Items](docs/menu_items.md)** (`builtin.menu-items`) — Search and trigger frontmost application menu bar items (macOS Accessibility).
   - **[Rich File Search & Quick Look](docs/FILE_SEARCH.md)** (`builtin.files`) — Native file search with Open, Reveal, Quick Look preview, Copy Path/Name, Duplicate, Compress to ZIP, and Move to Trash.
-  - **[Uninstall Applications](docs/uninstaller.md)** (`builtin.uninstaller`) — Inspect app + user leftover sizes and safely move them to the OS Trash.
+  - **[Uninstall Applications](docs/uninstaller.md)** (`builtin.uninstaller`) — Inspect removable app files on supported Unix desktops or open Installed Apps on Windows.
   - **[Contacts](docs/contacts.md)** (`builtin.contacts`) — Search local vCard (`.vcf`) contacts, inspect contact cards, copy details, email, or call.
-  - **Camera / Mirror Check** (`builtin.camera`) — Run **Check Camera** to open a mirror preview before meetings (Photo Booth on macOS; `snapshot`/`cheese`/`guvcview`/`kamoso` on Linux) or **List Cameras** to inspect detected devices.
+  - **Camera / Mirror Check** (`builtin.camera`) — Run **Open Windows Camera** or **Check Camera** on macOS or Linux to open a preview before meetings.
   - **[Emoji & Symbols + 2D Grid](docs/emoji.md)** (`builtin.emoji`) — Type `emoji ` in root search or open the 6-column **Browse Emoji Grid**.
-  - **[Developer Tools & Color Picker](docs/dev.md)** (`builtin.dev`) — **Pick Color from Screen** eyedropper (macOS native / Linux Portal, `hyprpicker`, `xcolor`, `grabc`), 5-column Grid **Color Picker** with recent picks, plus JSON, Base64, URL, Cron, and UUID tools.
+  - **[Developer Tools & Color Picker](docs/dev.md)** (`builtin.dev`) — Sample a screen color, revisit recent picks, and work with JSON, Base64, URLs, cron and UUIDs.
   - **[System Commands](docs/system-commands.md)** (`builtin.system`) — Lock Screen, Sleep, Sleep Display, Toggle Dark Mode, Toggle Hidden Files, Toggle Desktop Icons, Empty Trash, Eject Disks, Eject All Disks, Battery Status, Toggle Bluetooth, Toggle Wi-Fi, Switch Audio Input/Output, Volume Control, Process Killer, Confetti, and Diagnostics.
   - **[Screenshots & OCR](docs/screenshots.md)**, **[Focus Sessions](docs/focus.md)**, and **[Workspaces](docs/workspaces.md)**.
 - **Productivity** — **[Calendar](docs/calendar.md)** (macOS EventKit, local `.ics`, opt-in HTTPS `.ics` feeds, Create Calendar Event Form, and verified meeting links), **[Browser Search](docs/browser.md)**, **[Translate](docs/translate.md)**, **[Git Repositories](docs/repositories.md)**, and **[Pipelines](docs/pipelines.md)**.
@@ -45,7 +56,7 @@ AeroCast is a native Rust + [GPUI](https://github.com/zed-industries/gpui) launc
 
 | Action | Default Shortcut |
 |---|---|
-| Toggle AeroCast | `Alt + Space` (customizable; supports `hyper-<key>`, `meh-<key>`, `double-shift`, `double-mod`, `double-alt`, `double-ctrl`) |
+| Toggle AeroCast | `Alt + Space` (customizable) |
 | Run primary action | `Enter` |
 | Run secondary action | `Mod + Enter` |
 | Open selected result’s Actions menu (bottom right) | `Mod + K` |
@@ -58,7 +69,8 @@ AeroCast is a native Rust + [GPUI](https://github.com/zed-industries/gpui) launc
 | Open Clipboard History | Type `cb` and press Enter (when enabled) |
 | Edit settings / reload config | Search for `AeroCast Settings` or `Reload Config` |
 
-*(Where `Mod` is `Cmd` on macOS and `Ctrl` on Linux and Windows.)*
+Inside the launcher, `Mod` means `Cmd` on macOS and `Ctrl` on Linux and Windows.
+For **global** config bindings, `mod` means Command, Super or the Windows key.
 
 ### Hotkey Syntax (`~/.aerocast.toml`)
 
@@ -69,10 +81,10 @@ assign `⌃⌥⌘C` and `⌃⌥⌘T` for direct access. Choose **Both** in
 
 ```toml
 [general]
-hotkey = "double-shift" # or "alt-space", "double-mod", "double-alt", "double-ctrl"
+hotkey = "alt-space" # choose a chord with a non-modifier key, e.g. "ctrl-space"
 
 [hotkeys]
-"builtin.clipboard:history" = "mod-shift-v"
+"builtin.clipboard:history" = "ctrl-alt-v"
 "builtin.files:search" = "hyper-k"      # canonicalizes to mod-ctrl-alt-shift-k
 "builtin.dev:pick-color" = "meh-c"      # canonicalizes to ctrl-alt-shift-c
 ```
@@ -120,9 +132,9 @@ default-currency = "GBP"
 
 ## Architecture at a Glance
 
-- **Pure Deterministic Microkernel (`cast-core`, `cast-plugin-api`, `cast-config`, `cast-cli-args`, `cast-calc`, `cast-script`, `cast-protocol`, `cast-platform`):** `#![forbid(unsafe_code)]`, zero OS FFI, zero syscalls, and injected clocks owning `PluginRegistry`, query routing, ranking, navigation, clipboard privacy rules, and capability invariants (`I1`–`I11`).
+- **Core and contracts (`cast-core`, `cast-plugin-api`, `cast-config`, `cast-cli-args`, `cast-calc`, `cast-script`, `cast-protocol`, `cast-platform`):** Plugin registration, query routing, ranking, navigation, clipboard privacy rules and platform interfaces.
 - **Built-in Plugins (`cast-plugins-builtin`):** Tier-0 Rust providers implementing `cast-plugin-api` in-process.
-- **Out-of-Process Extension Runtime (`cast-ext-host`):** Sandboxed Node.js, Bun, and Stdio worker supervisor with `@raycast/api` + `@aerocast/api` shim, RFC 7636 OAuth PKCE loopback server, default-deny capability guard, sanitized environment, and process-group isolation.
+- **Extension Runtime (`cast-ext-host`):** Supervises out-of-process workers. Package approval controls execution. Capability grants control access through AeroCast's API; they cannot restrict direct OS access by unsandboxed code.
 - **Native GPUI Overlay (`cast-ui`):** GPU-rendered UI over Metal (macOS), Vulkan (Linux Wayland/X11), and DirectX (Windows), driven strictly by declarative `ViewNode` snapshots.
 - **Background Daemon + Thin CLI (`cast-daemon`, `cast-storage`, `cast-ipc`, `cast-cli`):** Background indexing, XChaCha20-Poly1305 encrypted SQLite storage (`store.db`), encrypted `.aerocast-backup` bundles, clipboard monitoring, and a `#![forbid(unsafe_code)]` CLI over local IPC.
 - **Thin OS Backends (`cast-backend-*`):** Isolated platform FFI for hotkeys, app discovery, synthetic paste, clipboard capture/Vision OCR, menu bar enumeration, screen eyedropper, screen-lock key zeroization, and OS keychain integration.
@@ -145,3 +157,12 @@ default-currency = "GBP"
 - [Uninstall Applications](./docs/uninstaller.md)
 - [File Search](./docs/FILE_SEARCH.md) · [Emoji](./docs/emoji.md) · [Developer Tools](./docs/dev.md) · [Shortcuts & Hotkeys](./docs/shortcuts.md)
 - [Product Requirements Document (PRD)](./PRD.md) & [Technical Design Document (TDD)](./TDD.md)
+
+## Contributing
+
+Run `cargo test --workspace` and `cargo run -p xtask -- verify-deps` before
+submitting changes. [Report a bug](https://github.com/accolver/aerocast/issues/new/choose)
+with your OS, AeroCast version and a minimal reproduction. Omit clipboard
+contents, credentials and personal paths. See [release checks](docs/releasing.md).
+
+Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

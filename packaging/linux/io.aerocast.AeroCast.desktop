@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=AeroCast
+Comment=Open the AeroCast command palette
+Exec=/usr/lib/aerocast/launch
+Icon=io.aerocast.AeroCast
+Terminal=false
+Categories=Utility;
+StartupWMClass=io.aerocast.AeroCast

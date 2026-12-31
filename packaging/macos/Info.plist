@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleName</key><string>AeroCast</string>
+    <key>CFBundleIdentifier</key><string>io.aerocast.AeroCast</string>
+    <key>CFBundleExecutable</key><string>aerocast-daemon</string>
+    <key>CFBundleIconFile</key><string>AeroCast.icns</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>AeroCast controls other apps when you run commands such as switching windows.</string>
+    <key>NSContactsUsageDescription</key>
+    <string>Find contacts when you use contact search.</string>
+    <key>NSCalendarsUsageDescription</key>
+    <string>Search your calendar and create events from AeroCast.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Search your calendar and create events from AeroCast.</string>
+    <key>NSCalendarsWriteOnlyAccessUsageDescription</key>
+    <string>Create calendar events from AeroCast.</string>
+</dict>
+</plist>
