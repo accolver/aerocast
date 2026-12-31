@@ -969,6 +969,11 @@ fn join_is_default_only_within_15_minutes_otherwise_open_in_app_with_secondary_a
             "copy-meeting",
             "copy-location",
             "copy-notes",
+            "copy-title",
+            "copy-date",
+            "copy-time",
+            "copy-calendar",
+            "copy-link",
         ]
     );
     assert_eq!(rows[2].actions[0].title, "Open in Google Calendar");
@@ -1024,6 +1029,29 @@ fn join_is_default_only_within_15_minutes_otherwise_open_in_app_with_secondary_a
     assert!(metadata.iter().any(|(k, v)| k == "Link" && v == "venmo.com"));
     assert!(!actions.iter().any(|a| a.id.0 == "detail" || a.id.0 == "copy"));
     assert!(actions.iter().any(|a| a.id.0 == "copy-event"));
+    for (id, expected) in [
+        ("copy-title", "Later Sync"),
+        ("copy-calendar", "Google Calendar"),
+        ("copy-link", "https://venmo.com/pay"),
+        ("copy-date", rows[2].payload["date"].as_str()),
+        ("copy-time", rows[2].payload["time"].as_str()),
+    ] {
+        assert!(actions.iter().any(|a| a.id.0 == id));
+        assert!(matches!(
+            calendar.execute(&rows[2].stable_key, id, &rows[2].payload, None),
+            PluginActionOutcome::CopyToClipboard { text, .. } if text == expected
+        ));
+    }
+    let mut all_day = rows[2].payload.clone();
+    all_day.insert("time".into(), "All Day".into());
+    all_day.insert("web_link".into(), "file:///private".into());
+    for id in ["copy-time", "copy-link"] {
+        assert!(!build_event_actions(&all_day, false, true).iter().any(|a| a.id.0 == id));
+        assert!(matches!(
+            calendar.execute(&rows[2].stable_key, id, &all_day, None),
+            PluginActionOutcome::Error(_)
+        ));
+    }
     assert_eq!(actions[0].id.0, "open");
     assert!(matches!(
         calendar.execute(&rows[2].stable_key, "copy-event", &rows[2].payload, None),

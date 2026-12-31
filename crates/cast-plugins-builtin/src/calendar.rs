@@ -515,6 +515,25 @@ fn maps_url(location: &str, profile: OsProfile) -> Option<String> {
     })
 }
 
+const EVENT_FIELDS: &[(&str, &str, &str)] = &[
+    ("copy-title", "title", "Event Title"),
+    ("copy-date", "date", "Start Date"),
+    ("copy-time", "time", "Start Time"),
+    ("copy-calendar", "calendar", "Calendar Name"),
+    ("copy-link", "web_link", "Web Link"),
+];
+
+fn copyable_field<'a>(payload: &'a BTreeMap<String, String>, field: &str) -> Option<&'a str> {
+    let value = payload.get(field)?.trim();
+    if value.is_empty() || (field == "time" && value == "All Day") {
+        return None;
+    }
+    if field == "web_link" {
+        safe_https_url(value)?.domain()?;
+    }
+    Some(value)
+}
+
 fn build_event_actions(
     payload: &BTreeMap<String, String>,
     imminent_meeting: bool,
@@ -610,6 +629,11 @@ fn build_event_actions(
     }
     if has_notes {
         actions.push(secondary_action("copy-notes", "Copy Notes", Some("Copy")));
+    }
+    for &(id, field, label) in EVENT_FIELDS {
+        if copyable_field(payload, field).is_some() {
+            actions.push(secondary_action(id, format!("Copy {label}"), Some("Copy")));
+        }
     }
 
     assign_action_shortcuts(&mut actions);
@@ -1378,6 +1402,16 @@ impl BuiltinPlugin for Calendar {
             };
         }
         if key.as_str() == "builtin.calendar:search" {
+            if let Some(&(_, field, label)) = EVENT_FIELDS.iter().find(|&&(id, _, _)| id == action)
+                && let Some(value) = copyable_field(payload, field)
+            {
+                return PluginActionOutcome::CopyToClipboard {
+                    text: value.to_owned(),
+                    concealed: false,
+                    hud: Some(format!("Copied {}", label.to_lowercase())),
+                    hide_overlay: true,
+                };
+            }
             match action {
                 "join" | "confirm-join" => {
                     if let Some(url) = payload.get("meeting").and_then(|s| meeting(s)) {
