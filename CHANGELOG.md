@@ -18,6 +18,7 @@
 - Change the macOS launcher shortcut without restarting. If a replacement is taken, check the active shortcut in Settings.
 - Review and approve each extension version before running it. Linux Node extensions can run in isolation; trusted unsandboxed execution requires separate approval.
 - Check your setup in Settings, see shortcut conflicts, and find more commands in the offline Store.
+- Windows now keeps your previous command shortcut if its replacement is taken. Setup & Diagnostics shows conflicts without repeating working shortcuts.
 - On Windows, install, update and remove five bundled Python commands from the Store after reviewing their source.
 - Added installation and update instructions for Windows, macOS and Linux.
 - Extracting text with OCR from a clipboard image or screenshot now also saves the recognized text into Clipboard History and refreshes the list.

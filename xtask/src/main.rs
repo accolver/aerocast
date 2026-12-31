@@ -104,18 +104,18 @@ fn check_edges(pkg: &Package, errors: &mut Vec<String>) {
                 dep.target.as_deref() != Some("cfg(windows)")
             }
             Some(edge) => !allowed.contains(&edge),
+            // Desktop registration belongs behind a backend. Check target-only
+            // dependencies too, even when running this on a different host.
+            None if matches!(
+                dep.name.as_str(),
+                "ashpd" | "x11rb" | "wayland-client" | "zbus" | "objc2" | "windows" | "windows-sys"
+            ) && (pure || matches!(name, "daemon" | "cli")) =>
+            {
+                true
+            }
             None if pure || name == "cli" => matches!(
                 dep.name.as_str(),
-                "tokio"
-                    | "gpui"
-                    | "gpui_platform"
-                    | "rusqlite"
-                    | "objc2"
-                    | "windows"
-                    | "windows-sys"
-                    | "zbus"
-                    | "reqwest"
-                    | "keyring"
+                "tokio" | "gpui" | "gpui_platform" | "rusqlite" | "reqwest" | "keyring"
             ),
             None => false,
         };
@@ -210,6 +210,32 @@ mod tests {
             [
                 "cast-core must not depend on cast-storage",
                 "cast-core must not depend on tokio"
+            ]
+        );
+    }
+
+    #[test]
+    fn daemon_uses_adapters_for_desktop_apis_on_all_targets() {
+        let pkg: Package = serde_json::from_str(
+            r#"{
+            "name":"cast-daemon", "manifest_path":"Cargo.toml",
+            "dependencies":[
+                {"name":"cast-backend-windows","target":"cfg(windows)","kind":null},
+                {"name":"windows-sys","target":"cfg(windows)","kind":null},
+                {"name":"ashpd","target":"cfg(target_os = \"linux\")","kind":null},
+                {"name":"objc2","target":"cfg(target_os = \"macos\")","kind":null}
+            ]
+        }"#,
+        )
+        .unwrap();
+        let mut errors = Vec::new();
+        check_edges(&pkg, &mut errors);
+        assert_eq!(
+            errors,
+            [
+                "cast-daemon must not depend on windows-sys",
+                "cast-daemon must not depend on ashpd",
+                "cast-daemon must not depend on objc2",
             ]
         );
     }

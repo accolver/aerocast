@@ -132,6 +132,13 @@ default-currency = "GBP"
 
 ## Architecture at a Glance
 
+Keep one launcher across desktops. Put behavior in `cast-core`, pass snapshots
+and intents through `cast-protocol`, and keep native handles in the backends.
+For example, the core chooses active shortcuts, resolves conflicts and rejects
+stale presses. The daemon applies that plan through Carbon, Win32, X11 or a
+desktop portal and returns registration results. Run `cargo run -p xtask -- verify-deps`
+to check the boundaries across all targets.
+
 - **Core and contracts (`cast-core`, `cast-plugin-api`, `cast-config`, `cast-cli-args`, `cast-calc`, `cast-script`, `cast-protocol`, `cast-platform`):** Plugin registration, query routing, ranking, navigation, clipboard privacy rules and platform interfaces.
 - **Built-in Plugins (`cast-plugins-builtin`):** Tier-0 Rust providers implementing `cast-plugin-api` in-process.
 - **Extension Runtime (`cast-ext-host`):** Supervises out-of-process workers. Package approval controls execution. Capability grants control access through AeroCast's API; they cannot restrict direct OS access by unsandboxed code.

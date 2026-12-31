@@ -1,5 +1,5 @@
 //! Apply the accepted Windows startup and notification-area preferences.
-use super::{BrainHost, IpcRequest, IpcResponse, OsProfile, hotkeys, load_config};
+use super::{BrainHost, IpcRequest, IpcResponse, OsProfile, load_config};
 use cast_backend_windows::integration::{Tray, set_login};
 use std::sync::{Mutex, OnceLock, mpsc};
 
@@ -7,11 +7,8 @@ static SETTINGS: OnceLock<mpsc::Sender<(bool, bool)>> = OnceLock::new();
 static STATUS: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
 
 pub(super) fn status() -> serde_json::Value {
-    let mut result = hotkeys::windows::status();
     let status = STATUS.lock().unwrap();
-    result["start_at_login"] = status.0.as_str().into();
-    result["tray"] = status.1.as_str().into();
-    result
+    serde_json::json!({ "start_at_login": status.0, "tray": status.1 })
 }
 
 pub(super) fn apply(brain: &BrainHost) {

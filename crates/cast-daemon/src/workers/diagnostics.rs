@@ -5,51 +5,6 @@ use std::collections::BTreeMap;
 
 type Payload = BTreeMap<String, String>;
 
-fn native_shortcuts(status: &serde_json::Value, payload: &mut Payload) {
-    use cast_platform::hotkey::canonical;
-    if let Some(summary) = status["hotkeys"].as_str()
-        && !status["hotkey_errors"].is_array()
-    {
-        payload.insert("hotkeys".into(), summary.into());
-        if let Some((_, failed)) = summary
-            .split_once("; unavailable: ")
-            .or_else(|| summary.split_once("no available X11 shortcuts: "))
-        {
-            let chords = failed
-                .split('.')
-                .next()
-                .unwrap_or_default()
-                .split(',')
-                .filter_map(|s| canonical(s).ok())
-                .take(5)
-                .collect::<Vec<_>>();
-            if !chords.is_empty() {
-                payload.insert("failed-hotkeys".into(), chords.join(", "));
-            }
-        }
-    }
-    if let Some(chord) = status["launcher_hotkey"]
-        .as_str()
-        .and_then(|s| canonical(s).ok())
-    {
-        payload.insert("active-launcher".into(), chord);
-    } else if status["launcher_hotkey_error"].is_string() || status["hotkey_errors"].is_array() {
-        payload.insert("launcher-failed".into(), "true".into());
-    }
-    if let Some(errors) = status["hotkey_errors"].as_array() {
-        let failed = errors
-            .iter()
-            // Windows uses "chord: reason"; Carbon may append "(kept …) — reason".
-            // Never include OS error strings or application names in the payload.
-            .filter_map(|value| canonical(value.as_str()?.split([':', ' ']).next()?).ok())
-            .take(5)
-            .collect::<Vec<_>>();
-        if !failed.is_empty() {
-            payload.insert("failed-hotkeys".into(), failed.join(", "));
-        }
-    }
-}
-
 // Snapshot live state on the brain, but defer all filesystem probes to the
 // action worker. Opening Settings or filtering its rows runs no probes.
 pub(super) fn prepare(
@@ -86,8 +41,8 @@ pub(super) fn prepare(
     #[cfg(target_os = "linux")]
     let profile = brain.backend.profile();
     move |payload| {
-        let desktop = desktop_status();
-        native_shortcuts(&desktop, payload);
+        let desktop = crate::desktop::status();
+        crate::hotkeys::status::setup(payload);
         if desktop["tray"]
             .as_str()
             .is_some_and(|s| s.contains("unavailable"))
@@ -124,41 +79,16 @@ pub(super) fn prepare(
 }
 
 #[test]
-fn diagnostics_keeps_fallback_launcher_but_not_private_errors() {
-    let mut payload = Payload::new();
-    let status = serde_json::json!({
-        "launcher_hotkey": "alt-space",
-        "hotkey_errors": ["ctrl-shift-x: private OS message", "other private error"],
-    });
-    native_shortcuts(&status, &mut payload);
-    assert_eq!(payload["active-launcher"], "alt-space");
-    assert_eq!(payload["failed-hotkeys"], "ctrl-shift-x");
-    assert!(!payload.contains_key("launcher-failed"));
-}
-
-#[test]
-fn diagnostics_extracts_only_valid_chords_from_x11_failures() {
-    let mut payload = Payload::new();
-    native_shortcuts(
-        &serde_json::json!({
-            "hotkeys": "X11: 1/3 registered; unavailable: ctrl-enter, alt-space. Bind a desktop shortcut",
-        }),
-        &mut payload,
-    );
-    assert_eq!(payload["failed-hotkeys"], "ctrl-enter, alt-space");
-}
-
-#[test]
 fn first_run_hint_survives_hidden_startup_and_never_replaces_a_query_or_result() {
     use cast_protocol::ViewNode;
-    let config = AeroCastConfig::default_for_profile(OsProfile::LinuxX11);
+    let mut config = AeroCastConfig::default_for_profile(OsProfile::LinuxX11);
+    config.general.hotkey = "ctrl-alt-z".into();
     let mut state = LauncherState::new(config, cast_platform::BackendCapabilities::empty());
-    let mailbox = UiMailbox::new(state.snapshot(), |_| {});
-    mailbox.show_first_run_hint("ctrl-alt-z");
-    mailbox.publish(BrainToUi::Snapshot(state.snapshot()));
+    state.enable_first_run_hint(OsProfile::LinuxX11);
+    let mailbox = UiMailbox::new(state.display_snapshot(), |_| {});
     state.show(None, SimInstant(0), SimWallTime(0));
     let root = state.snapshot();
-    mailbox.publish(BrainToUi::Snapshot(root.clone()));
+    mailbox.publish(BrainToUi::Snapshot(state.display_snapshot()));
     let mut painted = mailbox.read_latest().1;
     let Some(ViewNode::List {
         search_placeholder, ..
@@ -177,12 +107,20 @@ fn first_run_hint_survives_hidden_startup_and_never_replaces_a_query_or_result()
     };
     search_placeholder.clone_from(original);
     assert_eq!(painted, root);
-    let Some(ViewNode::List { query, .. }) = &mut painted.active_view else {
+    let Some(ViewNode::List { frame_id, .. }) = painted.active_view else {
         unreachable!()
     };
-    *query = "editor".into();
-    mailbox.publish(BrainToUi::Snapshot(painted.clone()));
-    assert_eq!(mailbox.read_latest().1, painted);
-    mailbox.publish(BrainToUi::Snapshot(root.clone()));
-    assert_eq!(mailbox.read_latest().1, root);
+    for text in ["editor", ""] {
+        state.handle_intent(
+            UiIntent::QueryChanged {
+                session_id: root.session_id.unwrap(),
+                frame_id,
+                query: text.into(),
+            },
+            SimInstant(1),
+            SimWallTime(1),
+        );
+        mailbox.publish(BrainToUi::Snapshot(state.display_snapshot()));
+        assert_eq!(mailbox.read_latest().1, state.snapshot());
+    }
 }

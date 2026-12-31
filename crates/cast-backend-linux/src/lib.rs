@@ -26,6 +26,8 @@ mod app_commands;
 
 #[cfg(target_os = "linux")]
 pub mod desktop;
+#[cfg(target_os = "linux")]
+pub mod hotkeys;
 
 #[cfg(target_os = "linux")]
 mod clipboard;

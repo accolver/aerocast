@@ -4,7 +4,7 @@ type Callback = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 struct Binding {
     reference: EventHotKeyRef,
-    command: Option<CommandHotkey>,
+    chord: Option<String>,
     callback: Callback,
 }
 
@@ -52,14 +52,43 @@ extern "C" fn hotkey_trampoline(
     .unwrap_or(UNHANDLED)
 }
 
-/// Reconcile launcher and commands in one main-thread operation. Acquire
-/// replacements before releasing obsolete handles and report even full success.
+struct Carbon(std::sync::Arc<dyn Fn(&str) + Send + Sync>);
+
+impl cast_platform::hotkey::Registrar for Carbon {
+    fn register(&mut self, chord: &str) -> Result<(), String> {
+        let send = self.0.clone();
+        let key = chord.to_owned();
+        install(
+            chord,
+            Some(key.clone()),
+            std::sync::Arc::new(move || send(&key)),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn unregister(&mut self, chord: &str) -> Result<(), String> {
+        BINDINGS.with(|map| {
+            let mut map = map.borrow_mut();
+            let Some((&id, binding)) = map.iter().find(|(_, b)| b.chord.as_deref() == Some(chord))
+            else {
+                return Ok(());
+            };
+            // SAFETY: handles are live and owned by the main thread.
+            let status = unsafe { UnregisterEventHotKey(binding.reference) };
+            map.remove(&id);
+            if status == 0 {
+                Ok(())
+            } else {
+                Err(format!("OSStatus {status}"))
+            }
+        })
+    }
+}
+
+/// Run the shared registration update on Carbon's owning thread.
 pub fn replace_command_hotkeys(
-    launcher: String,
-    configured: std::collections::BTreeMap<String, String>,
-    available: HashSet<String>,
-    trigger: impl Fn(CommandHotkey) + Send + Sync + 'static,
-    completed: impl Fn(HotkeyReport) + Send + Sync + 'static,
+    trigger: impl Fn(&str) + Send + Sync + 'static,
+    update: impl Fn(&mut dyn cast_platform::hotkey::Registrar) + Send + Sync + 'static,
 ) {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -71,55 +100,7 @@ pub fn replace_command_hotkeys(
         if LATEST.load(Ordering::Acquire) != revision {
             return;
         }
-        let previous = BINDINGS.with(|map| {
-            map.borrow()
-                .values()
-                .filter_map(|b| {
-                    let key = b.command.as_ref()?;
-                    Some((key.chord.clone(), key.clone()))
-                })
-                .collect()
-        });
-        let callback = |key: CommandHotkey| -> Callback {
-            let send = trigger.clone();
-            Arc::new(move || send(key.clone()))
-        };
-        let mut report = hotkey_policy::reconcile(
-            &previous,
-            &launcher,
-            &configured,
-            |key| available.contains(key),
-            |key| {
-                install(&key.chord, Some(key.clone()), callback(key.clone()))
-                    .map_err(|e| e.to_string())
-            },
-        );
-        let removed = BINDINGS.with(|map| {
-            let mut refs = Vec::new();
-            map.borrow_mut().retain(|_, binding| {
-                let Some(old) = &mut binding.command else {
-                    return true;
-                };
-                if let Some(key) = report.active.get(&old.chord) {
-                    if old != key {
-                        old.clone_from(key);
-                        binding.callback = callback(key.clone());
-                    }
-                    return true;
-                }
-                refs.push((old.chord.clone(), binding.reference));
-                false
-            });
-            refs
-        });
-        for (chord, reference) in removed {
-            // SAFETY: these handles are live and owned by the main thread.
-            let status = unsafe { UnregisterEventHotKey(reference) };
-            if status != 0 {
-                report.errors.push(format!("{chord}: unregister failed with OSStatus {status}"));
-            }
-        }
-        completed(report);
+        update(&mut Carbon(trigger.clone()));
     };
     if MainThreadMarker::new().is_some() {
         apply();

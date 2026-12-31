@@ -6,15 +6,18 @@ const TITLE: &str = "Setup & Diagnostics";
 
 pub(super) struct Setup {
     hotkey: String,
+    launcher_chord: String,
     history: bool,
     allow_unknown: bool,
     connections: bool,
 }
 
 impl Setup {
-    pub(super) fn new(config: &AeroCastConfig) -> Self {
+    pub(super) fn new(config: &AeroCastConfig, profile: OsProfile) -> Self {
+        let hotkey = cast_config::shortcut_label(&config.general.hotkey, config.general.show_hyper);
         Self {
-            hotkey: cast_config::shortcut_label(&config.general.hotkey, config.general.show_hyper),
+            hotkey: cast_platform::hotkey::display(&hotkey, profile),
+            launcher_chord: cast_platform::hotkey::canonical(&hotkey).unwrap_or(hotkey),
             history: config.clipboard.enabled,
             allow_unknown: config.clipboard.allow_unknown_source,
             connections: config.is_plugin_enabled(connections::ID),
@@ -49,55 +52,87 @@ impl Setup {
             OsProfile::LinuxWaylandLayerShell => "Linux (Wayland)",
             OsProfile::LinuxWaylandGnome => "GNOME (Wayland)",
         };
-        let mut lines = vec![
-            format!("## Launcher on {platform}"),
-            format!("Saved launcher shortcut: **{}**.", self.hotkey),
-        ];
+        let active = status.get("active-launcher");
+        let fallback = active.is_some_and(|chord| chord != &self.launcher_chord);
+        let mut lines = vec![format!("## Launcher on {platform}")];
+        match active {
+            Some(chord) if fallback => lines.push(format!(
+                "Use **{}** for now. The saved shortcut **{}** is unavailable.",
+                cast_platform::hotkey::display(chord, profile),
+                self.hotkey
+            )),
+            Some(_) => lines.push(format!("Launcher shortcut: **{}**.", self.hotkey)),
+            None => lines.push(format!("Saved launcher shortcut: **{}**.", self.hotkey)),
+        }
         if status.contains_key("config-changed") {
             lines.push("**Config invalid or changed.** Check **Open Config File**, then run **Reload Config**. Login settings were not applied.".into());
         }
-        if let Some(registration) = status.get("hotkeys") {
-            lines.push(registration_summary(registration));
-        }
-        if let Some(active) = status.get("active-launcher") {
-            lines.push(format!("Use **{active}** to show or hide AeroCast now."));
-        } else if status.contains_key("launcher-failed") {
+        if status.contains_key("launcher-failed") {
             lines.push("**Launcher shortcut unavailable.** Try `aerocast toggle` until you choose a free shortcut.".into());
         }
-        if let Some(chords) = status.get("failed-hotkeys") {
+        match status.get("hotkeys").map(String::as_str) {
+            Some("pending") => lines.push("Registering shortcuts. Check again in a moment.".into()),
+            Some("approval") => {
+                lines.push("Waiting for your desktop to approve the shortcuts.".into())
+            }
+            Some("registered") => {
+                if let (Some(active), Some(total)) = (
+                    status
+                        .get("hotkeys-active")
+                        .and_then(|n| n.parse::<usize>().ok()),
+                    status
+                        .get("hotkeys-total")
+                        .and_then(|n| n.parse::<usize>().ok()),
+                ) && active < total
+                {
+                    lines.push(format!("**{active} of {total} shortcuts active.**"));
+                }
+            }
+            _ => {}
+        }
+        let labels = |chords: &str| {
+            chords
+                .split(", ")
+                .filter(|chord| *chord != self.launcher_chord)
+                .map(|chord| cast_platform::hotkey::display(chord, profile))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if let Some(chords) = status.get("failed-hotkeys").map(|s| labels(s))
+            && !chords.is_empty()
+        {
             lines.push(format!(
                 "**Registration failed:** {chords}. Release the keys in other apps or reassign them under **Shortcuts → Manage Aliases & Hotkeys**."
             ));
         }
         if let Some(chords) = status.get("inactive-hotkeys") {
+            let chords = labels(chords);
             lines.push(format!(
                 "**Unavailable commands:** {chords}. Enable the command or plugin, or search for `repair` in **Manage Aliases & Hotkeys** to remove the binding."
             ));
         }
-        lines.push(match profile {
-            OsProfile::Macos => "Change **Launcher Hotkey** in General. If another app owns the shortcut, free it and reload or choose another chord. `mod` means Command, `alt` means Option.",
-            OsProfile::Windows => "If the shortcut is taken, change **Launcher Hotkey** in General. `mod` means the Windows key.",
-            OsProfile::LinuxX11 => "Change **Launcher Hotkey** in General or bind `aerocast toggle` in desktop shortcuts. `mod` means Super.",
-            _ => "Approve the desktop portal request. If it fails, bind `aerocast toggle` in desktop shortcuts. `mod` means Super.",
-        }.into());
+        if status.contains_key("launcher-failed") || fallback {
+            lines.push(match profile {
+                OsProfile::Macos | OsProfile::Windows => "Change **Launcher Hotkey** in General or free the shortcut and reload.",
+                _ => "Change **Launcher Hotkey** in General or bind `aerocast toggle` in desktop shortcuts.",
+            }.into());
+        }
         if status.contains_key("tray-unavailable") {
             lines.push(match profile {
                 OsProfile::Windows => "The tray icon is unavailable. Restart AeroCast after Windows Explorer starts.",
                 OsProfile::Macos => "The menu bar icon is unavailable. Turn **Show in Menu Bar** off and back on.",
-                _ => "The tray icon needs a StatusNotifier host. Enable tray support in your desktop or turn off **Show Tray Icon**.",
+                _ => "Enable tray support on your desktop or turn off **Show Tray Icon**.",
             }.into());
         }
         lines.push("## Clipboard History".into());
         let value = |key: &str| status.get(key).map_or("", String::as_str);
-        if profile == OsProfile::LinuxWaylandGnome {
-            let state = if self.history {
-                "Capture unavailable"
-            } else {
-                "Off"
-            };
-            lines.push(format!("**{state}.** GNOME Wayland needs a compatible Shell bridge for capture. Use an X11 session or keep history off."));
-        } else if !self.history {
-            lines.push("**Off.** To save copies locally, review **Excluded Apps** and **Retention Days** in Clipboard, then turn on history.".into());
+        if !self.history {
+            lines.push(
+                "**Off.** Review **Excluded Apps** and **Retention Days** before enabling history."
+                    .into(),
+            );
+        } else if profile == OsProfile::LinuxWaylandGnome {
+            lines.push("**Capture unavailable.** GNOME Wayland needs a compatible Shell bridge. Use an X11 session or turn history off.".into());
         } else if providers.get(clipboard::ID).is_some_and(|p| !p.enabled) {
             lines.push("**Paused.** Enable the Clipboard History plugin in **Plugins**.".into());
         } else {
@@ -114,13 +149,13 @@ impl Setup {
                 s if s.starts_with("memory only") => lines.push("**Memory only.** Unlock your system keychain and check that local storage is writable, then reload the config.".into()),
                 _ => {}
             }
-        }
-        match profile {
-            OsProfile::Macos => lines.push("For automatic paste, allow AeroCast in **System Settings → Privacy & Security → Accessibility**. Otherwise paste with ⌘V.".into()),
-            OsProfile::Windows => lines.push("If automatic paste falls back to copy, focus the destination and press Ctrl+V.".into()),
-            OsProfile::LinuxWaylandGnome => {}
-            OsProfile::LinuxWaylandLayerShell => lines.push("Capture needs Wayland data control. If your compositor lacks it, use an X11 session. Paste with Ctrl+V.".into()),
-            OsProfile::LinuxX11 => lines.push("Capture needs XFixes on your X11 display. Paste with Ctrl+V.".into()),
+            match profile {
+                OsProfile::Macos => lines.push("For automatic paste, allow AeroCast in **System Settings → Privacy & Security → Accessibility**. Otherwise paste with ⌘V.".into()),
+                OsProfile::Windows => lines.push("If automatic paste falls back to copy, focus the destination and press Ctrl+V.".into()),
+                OsProfile::LinuxWaylandGnome => {}
+                OsProfile::LinuxWaylandLayerShell => lines.push("Capture needs Wayland data control. If your compositor lacks it, use an X11 session. Paste with Ctrl+V.".into()),
+                OsProfile::LinuxX11 => lines.push("Capture needs XFixes on your X11 display. Paste with Ctrl+V.".into()),
+            }
         }
         match value("missing-copy") {
             "xclip" => lines.push("**Missing xclip.** Install `xclip` for X11 clipboard writes. `xsel` handles text only.".into()),
@@ -130,7 +165,7 @@ impl Setup {
         lines.push("## Integrations".into());
         let can_connect = self.connections && !status.contains_key("monitor-unavailable");
         lines.push(if can_connect {
-            "Choose **Actions → Manage Connections** for accounts and permissions. Enable optional tools in **Plugins**."
+            "Manage accounts and permissions in **Actions → Manage Connections**."
         } else if self.connections {
             "**Connections paused.** Resume your desktop session and restart AeroCast to reconnect session monitoring."
         } else {
@@ -159,31 +194,6 @@ impl Setup {
             payload: BTreeMap::new(),
         }
     }
-}
-
-// Keep portal descriptions and raw OS errors out of the rendered document.
-fn registration_summary(status: &str) -> String {
-    if status.starts_with("Waiting for desktop shortcut approval") {
-        return "Waiting for your desktop to approve the shortcuts.".into();
-    }
-    if status == "Not started" || status.contains(": registering ") {
-        return "Shortcut registration is pending. Check again in a moment.".into();
-    }
-    if let Some((_, message)) = status.split_once(": ")
-        && let Some((active, total)) = message
-            .split_whitespace()
-            .next()
-            .and_then(|s| s.split_once('/'))
-        && let (Ok(active), Ok(total)) = (active.parse::<usize>(), total.parse::<usize>())
-    {
-        if active == total {
-            return format!("Shortcuts active: {active} of {total}.");
-        }
-        return format!(
-            "**{active} of {total} shortcuts active.** Check for conflicts in **Shortcuts → Manage Aliases & Hotkeys**."
-        );
-    }
-    "**Shortcuts unavailable.** Check for conflicts in desktop keyboard settings.".into()
 }
 
 #[cfg(test)]
@@ -228,7 +238,7 @@ mod tests {
             }
         ));
         assert!(actions.iter().any(|a| a.id.0 == "connections"));
-        assert!(markdown.contains("ctrl-alt-space"));
+        assert!(markdown.contains(&cast_platform::hotkey::display("ctrl-alt-space", profile)));
         markdown
     }
 
@@ -238,10 +248,11 @@ mod tests {
             OsProfile::LinuxWaylandLayerShell,
             false,
             &[
-                (
-                    "hotkeys",
-                    "Desktop portal: 1/2 active (private portal description)",
-                ),
+                ("hotkeys", "registered"),
+                ("hotkeys-active", "1"),
+                ("hotkeys-total", "2"),
+                ("failed-hotkeys", "ctrl-alt-space"),
+                ("launcher-failed", "true"),
                 ("storage", "memory only (private error)"),
                 ("missing-copy", "wl-copy"),
                 ("missing-js", "true"),
@@ -259,6 +270,29 @@ mod tests {
         }
         assert!(!text.contains("private"));
         assert!(!text.contains("Memory only"));
+        assert!(!text.contains("Paste with"));
+    }
+
+    #[test]
+    fn launcher_guidance_only_shows_a_fix_when_needed() {
+        let normal = check(
+            OsProfile::Windows,
+            false,
+            &[("active-launcher", "ctrl-alt-space")],
+        );
+        assert_eq!(normal.matches("Ctrl+Alt+Space").count(), 1);
+        assert!(!normal.contains("free the shortcut"));
+        let conflict = check(
+            OsProfile::Windows,
+            false,
+            &[
+                ("active-launcher", "mod-k"),
+                ("failed-hotkeys", "ctrl-alt-space, ctrl-p"),
+            ],
+        );
+        assert!(conflict.contains("Use **Win+K**"));
+        assert_eq!(conflict.matches("Ctrl+Alt+Space").count(), 1);
+        assert!(conflict.contains("Ctrl+P"));
     }
 
     #[test]
@@ -280,7 +314,7 @@ mod tests {
             &[("storage", "encrypted"), ("inactive-hotkeys", "ctrl-alt-k")],
         );
         assert!(windows.contains("encrypted"));
-        assert!(windows.contains("ctrl-alt-k"));
+        assert!(windows.contains("Ctrl+Alt+K"));
         assert!(windows.contains("repair"));
         assert!(!windows.contains("Allow Unknown Sources"));
     }

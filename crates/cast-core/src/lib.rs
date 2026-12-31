@@ -26,6 +26,7 @@ mod catalog;
 mod clipboard;
 mod favorites;
 mod forms;
+pub mod hotkeys;
 mod private_list;
 mod quicklinks;
 pub use private_list::PrivateRow;
@@ -355,6 +356,7 @@ fn windows_root_browsing_recognizes_drive_and_home_completions() {
 #[derive(Debug, Clone)]
 pub struct LauncherState {
     config: AeroCastConfig,
+    first_run: Option<cast_platform::OsProfile>,
     search_history: Option<search_history::Recall>,
     pub capabilities: BackendCapabilities,
     plugins: PluginRegistry,
@@ -433,6 +435,7 @@ impl LauncherState {
     pub fn new(config: AeroCastConfig, capabilities: BackendCapabilities) -> Self {
         Self {
             config,
+            first_run: None,
             search_history: None,
             capabilities,
             plugins: PluginRegistry::default(),
@@ -777,6 +780,9 @@ impl LauncherState {
     }
 
     fn hide_inner(&mut self, blur_triggered: bool, preserve_state: bool, now: SimInstant) {
+        if self.is_visible() {
+            self.first_run = None;
+        }
         self.ranked.clear();
         self.root_suggestions.clear();
         let root_query = match &mut self.overlay {
@@ -895,6 +901,9 @@ impl LauncherState {
     }
 
     pub fn on_session_locked(&mut self) -> Vec<CoreEffect> {
+        if self.is_visible() {
+            self.first_run = None;
+        }
         self.search_history = None;
         if self.session_locked {
             return Vec::new();
@@ -3812,6 +3821,39 @@ impl LauncherState {
 
         debug_assert!(self.assert_invariants().is_ok());
         effects
+    }
+
+    pub fn enable_first_run_hint(&mut self, profile: cast_platform::OsProfile) {
+        self.first_run = Some(profile);
+    }
+
+    /// Only a published view consumes onboarding. Internal reads of launcher
+    /// state and a hidden startup must not dismiss it before the first search.
+    pub fn display_snapshot(&mut self) -> UiSnapshot {
+        let mut snapshot = self.snapshot();
+        if let Some(profile) = self.first_run
+            && snapshot.visible
+        {
+            if matches!(self.active_root_query(), Some((_, "")))
+                && let Some(ViewNode::List {
+                    search_placeholder, ..
+                }) = &mut snapshot.active_view
+            {
+                let general = &self.config.general;
+                let key = cast_config::shortcut_label(&general.hotkey, general.show_hyper);
+                let key = cast_platform::hotkey::display(&key, profile);
+                let settings = if profile == cast_platform::OsProfile::Macos {
+                    "⌘,"
+                } else {
+                    "Ctrl+,"
+                };
+                *search_placeholder =
+                    format!("Type an app name · {key} to toggle · {settings} for setup");
+            } else {
+                self.first_run = None;
+            }
+        }
+        snapshot
     }
 
     pub fn snapshot(&self) -> UiSnapshot {

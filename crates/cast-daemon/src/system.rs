@@ -133,12 +133,7 @@ impl BrainHost {
         );
         self.apply_theme();
         self.configure_desktop_services();
-        #[cfg(target_os = "macos")]
-        crate::hotkeys::mac::refresh(&self.state);
-        #[cfg(target_os = "linux")]
-        crate::hotkeys::linux::refresh(&self.state);
-        #[cfg(windows)]
-        crate::hotkeys::windows::refresh(&self.state, &self.sender);
+        crate::hotkeys::refresh(self);
         self.init_history();
         self.state.show_reload_toast(self.now_monotonic());
         self.publish_snapshot();

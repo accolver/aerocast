@@ -3,37 +3,6 @@ use cast_protocol::{ListSection, SessionId, ViewGen};
 use gpui::Div;
 use theme::{Theme, readable};
 
-impl UiMailbox {
-    pub fn show_first_run_hint(&self, hotkey: &str) {
-        let mac = cfg!(target_os = "macos");
-        let key = action_labels::shortcut(hotkey, mac);
-        let settings = if mac { "⌘," } else { "Ctrl+," };
-        let hint = format!("Type an app name · Hotkey: {key} · {settings} for setup");
-        let mut state = self.latest.lock().expect("mailbox lock");
-        if first_run_hint(&mut state.snapshot, false, &hint) {
-            state.first_run_hint = Some(hint);
-        }
-    }
-}
-
-// A hidden startup can precede the first search. Stop as soon as the user
-// types, navigates away or hides the launcher, even if they clear the query.
-pub(super) fn first_run_hint(snapshot: &mut UiSnapshot, was_visible: bool, hint: &str) -> bool {
-    if !snapshot.visible {
-        return !was_visible;
-    }
-    if snapshot.breadcrumbs == ["core.root"]
-        && let Some(ViewNode::List {
-            search_placeholder, query, ..
-        }) = &mut snapshot.active_view
-        && query.is_empty()
-    {
-        *search_placeholder = hint.into();
-        return true;
-    }
-    false
-}
-
 pub(super) fn detail(snapshot: &UiSnapshot) -> bool {
     matches!(snapshot.active_view, Some(ViewNode::Detail { .. }))
         && snapshot.breadcrumbs.last().is_some_and(|id| id == "builtin.settings")

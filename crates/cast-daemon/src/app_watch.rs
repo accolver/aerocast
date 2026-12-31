@@ -113,12 +113,7 @@ impl BrainHost {
                 }
             }
         }
-        #[cfg(target_os = "macos")]
-        crate::hotkeys::mac::refresh(&self.state);
-        #[cfg(target_os = "linux")]
-        crate::hotkeys::linux::refresh(&self.state);
-        #[cfg(windows)]
-        crate::hotkeys::windows::refresh(&self.state, &self.sender);
+        crate::hotkeys::refresh(self);
         IpcResponse::Ok {
             message: None,
             data: None,

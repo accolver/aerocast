@@ -27,6 +27,7 @@ mod extensions;
 #[cfg(test)]
 mod file_search_tests;
 mod hotkeys;
+use hotkeys::status::desktop_status;
 #[cfg(any(windows, test))]
 mod instance;
 mod workers;
@@ -125,7 +126,7 @@ impl BrainHost {
             self.state.clear_inline_results();
         }
         self.sync_clipboard_image();
-        let mut snapshot = self.state.snapshot();
+        let mut snapshot = self.state.display_snapshot();
         self.script_snapshot(&mut snapshot);
         self.mailbox.publish(BrainToUi::Snapshot(snapshot));
         // Local results are actionable immediately. An inline completion
@@ -857,24 +858,6 @@ fn staged_catalog_updates_quicklinks_and_removes_disabled_providers() {
     );
 }
 
-fn desktop_status() -> serde_json::Value {
-    #[cfg(target_os = "linux")]
-    {
-        let mut status = desktop::status();
-        status["hotkeys"] = hotkeys::linux::status().into();
-        status["hotkeys_active"] = hotkeys::linux::active().into();
-        status
-    }
-    #[cfg(target_os = "macos")]
-    {
-        hotkeys::mac::status()
-    }
-    #[cfg(windows)]
-    {
-        desktop::status()
-    }
-}
-
 // IPC runs on a blocking worker. Only the final policy swap touches live state.
 fn dispatch(
     sender: &BrainSender,
@@ -1033,7 +1016,10 @@ fn main() {
         // Start visible on interactive prototype launch so the user immediately sees the launcher.
         state.show(backend.frontmost_app(), SimInstant(0), wall_now);
     }
-    let initial_snap = state.snapshot();
+    if first_run {
+        state.enable_first_run_hint(backend.profile());
+    }
+    let initial_snap = state.display_snapshot();
 
     #[cfg(target_os = "linux")]
     {
@@ -1053,9 +1039,6 @@ fn main() {
     let edits = sender.clone();
     let mailbox = UiMailbox::new(initial_snap, move |intent| ui.ui(intent))
         .with_script_editor(move |session, token, edit| edits.script_edit(session, token, edit));
-    if first_run {
-        mailbox.show_first_run_hint(&config.general.hotkey);
-    }
     if state.is_locked() {
         mailbox.publish(BrainToUi::SessionLockedPurge {
             lock_epoch: state.lock_epoch(),

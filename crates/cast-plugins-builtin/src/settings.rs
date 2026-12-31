@@ -55,7 +55,7 @@ pub(super) fn plugin(
     providers: &[Box<dyn BuiltinPlugin>],
 ) -> Box<dyn BuiltinPlugin> {
     Box::new(Settings {
-        setup: diagnostics::Setup::new(config),
+        setup: diagnostics::Setup::new(config, backend.profile()),
         launcher: launcher::Controls::new(config),
         appearance: Appearance::new(config),
         backups: sync::Controls::new(config, backend.clone()),

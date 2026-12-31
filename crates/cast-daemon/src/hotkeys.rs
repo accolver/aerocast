@@ -1,23 +1,91 @@
 use super::*;
-use cast_platform::hotkey::canonical;
-use cast_protocol::StableCommandKey;
+use cast_core::hotkeys::{Activation, Plan, Registration};
+use status::{Phase, Status};
 
 #[cfg(target_os = "linux")]
 pub(super) mod linux;
+#[cfg(any(target_os = "macos", windows, test))]
+mod registration;
+pub(super) mod status;
 #[cfg(windows)]
 pub(super) mod windows;
 
+pub(super) fn refresh(brain: &BrainHost) {
+    let plan = brain.state.hotkey_plan();
+    #[cfg(target_os = "linux")]
+    linux::refresh(plan);
+    #[cfg(target_os = "macos")]
+    mac::refresh(plan);
+    #[cfg(windows)]
+    windows::refresh(plan, &brain.sender);
+}
+
+/// Pin a press to both its desktop registration and its lock epoch. A retry
+/// can change the active binding even when the config has not changed.
+struct Press {
+    status: Arc<Status>,
+    chord: String,
+    epoch: u64,
+}
+
+impl Press {
+    fn capture(sender: &BrainSender, chord: &str) -> Option<Self> {
+        let epoch = sender.epoch();
+        let status = status::current()?;
+        (epoch % 2 == 0 && status.registration.active.contains_key(chord)).then(|| Self {
+            status,
+            chord: chord.into(),
+            epoch,
+        })
+    }
+
+    fn dispatch(self, sender: &BrainSender, backend: &dyn PlatformBackend) {
+        if sender.epoch() != self.epoch || backend.is_session_locked() {
+            return;
+        }
+        let origin = backend.frontmost_app();
+        let profile = backend.profile();
+        let queued = sender.tx.try_send(Box::new(move |brain| {
+            if brain.sender.epoch() != self.epoch
+                || !status::current().is_some_and(|s| Arc::ptr_eq(&s, &self.status))
+            {
+                return;
+            }
+            let binding = &self.status.registration.active[&self.chord];
+            let request = match brain.state.activate_hotkey(self.epoch, binding) {
+                None => return,
+                Some(Activation::Recorded) => {
+                    brain.publish_snapshot();
+                    return;
+                }
+                Some(Activation::Toggle) => IpcRequest::Toggle,
+                Some(Activation::Command(stable_key)) => IpcRequest::RunCommand {
+                    stable_key,
+                    args: vec![],
+                },
+            };
+            if let IpcResponse::Error { message, .. } = brain.handle_ipc(request, origin, profile) {
+                tracing::warn!("Hotkey: {message}");
+            }
+        }));
+        if queued.is_err() {
+            tracing::warn!("Hotkey queue full");
+        }
+    }
+}
+
 #[cfg(any(target_os = "macos", windows))]
-fn registration_failure(brain: &mut BrainHost, reason: String) {
+fn registration_failure(brain: &mut BrainHost) {
+    let reason = "Check Setup & Diagnostics in Settings.";
     if brain.state.is_visible() {
         brain
             .state
-            .show_toast(ToastStyle::Warning, "Hotkey unavailable", Some(reason));
+            .show_toast(ToastStyle::Warning, "Shortcut unavailable", Some(reason.into()));
         brain.publish_snapshot();
     } else {
         brain.state.queue_hidden_feedback(
             None,
-            Some((ToastStyle::Warning, format!("Hotkey unavailable: {reason}"))),
+            Some((ToastStyle::Warning, format!("Shortcut unavailable. {reason}"))),
         );
     }
 }
@@ -25,55 +93,23 @@ fn registration_failure(brain: &mut BrainHost, reason: String) {
 #[cfg(target_os = "macos")]
 pub(super) mod mac {
     use super::*;
-    use cast_backend_macos::{CommandHotkey, HotkeyReport};
     use std::sync::{OnceLock, mpsc};
 
     enum Event {
-        MenuToggle,
-        Press(Arc<HotkeyReport>, CommandHotkey),
-        Failure(Arc<HotkeyReport>),
+        MenuToggle(u64),
+        Press(Press),
     }
 
     struct Events {
         sender: BrainSender,
-        tx: mpsc::SyncSender<(u64, Event)>,
-    }
-
-    impl Events {
-        fn send(&self, event: Event) {
-            // Capture before either queue: even a full lock/unlock invalidates a press.
-            let _ = self.tx.try_send((self.sender.epoch(), event));
-        }
+        tx: mpsc::SyncSender<Event>,
     }
 
     static EVENTS: OnceLock<Events> = OnceLock::new();
-    static REGISTRATION: Mutex<Option<Arc<HotkeyReport>>> = Mutex::new(None);
-
-    fn current(report: &Arc<HotkeyReport>) -> bool {
-        REGISTRATION
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|r| Arc::ptr_eq(r, report))
-    }
-
-    pub(crate) fn status() -> serde_json::Value {
-        let mut status = desktop::status();
-        let report = REGISTRATION.lock().unwrap().clone();
-        status["hotkeys_active"] = report.as_ref().is_some_and(|r| r.registered() > 0).into();
-        if let Some(report) = report {
-            status["launcher_hotkey"] = serde_json::json!(report.launcher());
-            status["hotkeys"] = format!("Carbon: {} registered", report.registered()).into();
-            status["hotkey_errors"] = serde_json::json!(report.errors);
-        } else {
-            status["hotkeys"] = "Not started".into();
-        }
-        status
-    }
 
     pub(crate) fn toggle() {
         if let Some(events) = EVENTS.get() {
-            events.send(Event::MenuToggle);
+            let _ = events.tx.try_send(Event::MenuToggle(events.sender.epoch()));
         }
     }
 
@@ -99,64 +135,34 @@ pub(super) mod mac {
     fn run(
         sender: BrainSender,
         backend: Arc<dyn PlatformBackend>,
-        rx: mpsc::Receiver<(u64, Event)>,
+        rx: mpsc::Receiver<Event>,
     ) {
         // Always register the latest catalog, even during a lock transition.
         // Wait only on this worker, never on the main queue.
         if sender
             .tx
-            .send(Box::new(|brain| refresh(&brain.state)))
+            .send(Box::new(|brain| super::refresh(brain)))
             .is_err()
         {
             return;
         }
-        for (epoch, event) in rx {
-            let pressed = matches!(event, Event::Press(..) | Event::MenuToggle);
-            if pressed && (epoch % 2 != 0 || sender.epoch() != epoch || backend.is_session_locked())
-            {
+        for event in rx {
+            let epoch = match event {
+                Event::Press(press) => {
+                    press.dispatch(&sender, backend.as_ref());
+                    continue;
+                }
+                Event::MenuToggle(epoch) => epoch,
+            };
+            if epoch % 2 != 0 || sender.epoch() != epoch || backend.is_session_locked() {
                 continue;
             }
-            let origin = pressed.then(|| backend.frontmost_app()).flatten();
+            let origin = backend.frontmost_app();
             let response = sender.request(move |brain| {
-                if pressed && brain.state.lock_epoch() != epoch {
+                if brain.state.lock_epoch() != epoch || brain.sender.epoch() != epoch {
                     return error("session_changed", "Session changed");
                 }
-                match event {
-                    Event::MenuToggle => {
-                        return brain.handle_ipc(IpcRequest::Toggle, origin, OsProfile::Macos);
-                    }
-                    Event::Press(report, key) => {
-                        let config = brain.state.config();
-                        if !current(&report)
-                            || !report.accepts(&key, &config.general.hotkey, &config.hotkeys)
-                        {
-                            return error("stale_hotkey", "Shortcut changed");
-                        }
-                        let req = match key.command {
-                            None => IpcRequest::Toggle,
-                            Some(stable_key) if brain.state.hotkey_available(&stable_key) => {
-                                IpcRequest::RunCommand {
-                                    stable_key,
-                                    args: vec![],
-                                }
-                            }
-                            Some(_) => return error("stale_hotkey", "Command unavailable"),
-                        };
-                        if !brain.state.capture_registered_shortcut(&key.chord) {
-                            return brain.handle_ipc(req, origin, OsProfile::Macos);
-                        }
-                        brain.publish_snapshot();
-                    }
-                    Event::Failure(report) => {
-                        if current(&report) {
-                            registration_failure(brain, report.errors.join("; "));
-                        }
-                    }
-                }
-                IpcResponse::Ok {
-                    message: None,
-                    data: None,
-                }
+                brain.handle_ipc(IpcRequest::Toggle, origin, OsProfile::Macos)
             });
             if let IpcResponse::Error { message, .. } = response {
                 tracing::warn!("Hotkey: {message}");
@@ -164,48 +170,17 @@ pub(super) mod mac {
         }
     }
 
-    pub(crate) fn refresh(state: &LauncherState) {
+    pub(super) fn refresh(plan: Plan) {
         let Some(events) = EVENTS.get() else { return };
-        let available = state
-            .config()
-            .hotkeys
-            .keys()
-            .filter(|key| state.hotkey_available(key))
-            .cloned()
-            .collect();
         cast_backend_macos::replace_command_hotkeys(
-            state.config().general.hotkey.clone(),
-            state.config().hotkeys.clone(),
-            available,
-            move |key| {
-                if let Some(report) = REGISTRATION.lock().unwrap().clone() {
-                    events.send(Event::Press(report, key));
+            move |chord| {
+                if let Some(press) = Press::capture(&events.sender, chord) {
+                    let _ = events.tx.try_send(Event::Press(press));
                 }
             },
-            move |report| {
-                let report = Arc::new(report);
-                *REGISTRATION.lock().unwrap() = Some(report.clone());
-                if !report.errors.is_empty() {
-                    tracing::warn!("Hotkey unavailable: {}", report.errors.join("; "));
-                    events.send(Event::Failure(report));
-                }
-            },
+            registration::update(plan, events.sender.clone(), "Carbon"),
         );
     }
-}
-
-pub(super) fn resolve(config: &AeroCastConfig, input: &str) -> Result<StableCommandKey, String> {
-    // Desktop environments can keep a single command per chord across reassignments.
-    let Some(spec) = input.strip_prefix("hotkey:") else {
-        return Ok(StableCommandKey(input.to_owned()));
-    };
-    let chord = canonical(spec)?;
-    config
-        .hotkeys
-        .iter()
-        .find(|(_, binding)| canonical(binding).as_ref() == Ok(&chord))
-        .map(|(key, _)| StableCommandKey(key.clone()))
-        .ok_or_else(|| format!("No command bound to {chord}"))
 }
 
 impl BrainHost {
@@ -224,7 +199,7 @@ impl BrainHost {
             self.publish_snapshot();
             return IpcResponse::Ok { message: None, data: None };
         }
-        let key = match resolve(self.state.config(), input) {
+        let key = match self.state.resolve_command(input) {
             Ok(key) => key,
             Err(e) => return error("invalid_hotkey", &e),
         };

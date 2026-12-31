@@ -202,7 +202,6 @@ struct MailboxState {
     launcher_display: cast_config::LauncherDisplay,
     revision: u64,
     snapshot: UiSnapshot,
-    first_run_hint: Option<String>,
     purged: bool,
     clipboard: VecDeque<String>,
     activated_copy: Option<ActivatedCopy>,
@@ -403,7 +402,6 @@ impl UiMailbox {
                 launcher_display: Default::default(),
                 revision: 0,
                 snapshot: initial,
-                first_run_hint: None,
                 purged: false,
                 clipboard: VecDeque::new(),
                 activated_copy: None,
@@ -429,11 +427,6 @@ impl UiMailbox {
                     return;
                 }
                 state.reconcile_edits(&mut snap);
-                if let Some(hint) = &state.first_run_hint
-                    && !settings::first_run_hint(&mut snap, state.snapshot.visible, hint)
-                {
-                    state.first_run_hint = None;
-                }
                 clear_private_text(&mut state.snapshot);
                 if snap.lock_epoch > epoch {
                     state.desktop_changed |= state.desktop_panel.take().is_some();
@@ -448,9 +441,6 @@ impl UiMailbox {
                     return;
                 }
                 state.purged = true;
-                if state.snapshot.visible {
-                    state.first_run_hint = None;
-                }
                 state.desktop_changed |= state.desktop_panel.take().is_some();
                 state.pending_edits.clear();
                 state.pending_focus.clear();
@@ -2230,9 +2220,11 @@ impl Render for LauncherView {
             }) => {
                 let fid = *frame_id;
                 let mb_back = self.mailbox.clone();
+                let settings_detail = settings::detail(&self.snapshot);
                 let header_cta = actions
                     .first()
-                    .filter(|a| a.id.0 != "copy")
+                    // Settings already exposes Back in the header and Enter in the footer.
+                    .filter(|a| !settings_detail && a.id.0 != "copy")
                     .map(|primary_action| {
                         let mb_act = self.mailbox.clone();
                         let act_id = primary_action.id.clone();
@@ -2326,7 +2318,7 @@ impl Render for LauncherView {
                     .overflow_y_scroll()
                     .px(px(16.0))
                     .py(px(14.0))
-                    .when(settings::detail(&self.snapshot), |d| {
+                    .when(settings_detail, |d| {
                         d.track_scroll(&self.form_scroll).pb(px(56.))
                     })
                     .flex()
@@ -3922,7 +3914,7 @@ fn render_action_panel(
                             )).child("Current")
                         })
                         .when_some(act.shortcut.as_deref().filter(|sc| *sc != "Enter" || selected), |d, sc| {
-                            d.child(action_labels::shortcut(sc, cfg!(target_os = "macos")))
+                            d.child(action_labels::shortcut(sc, cast_platform::OsProfile::current_default()))
                         })
                         .when(themes && selected, |d| d.child("Apply ↵")),
                 ),

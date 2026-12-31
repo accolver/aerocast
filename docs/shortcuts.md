@@ -83,17 +83,13 @@ All platforms reject modifier-only double taps such as `double-shift` or
 `Double+Command` for both the launcher and commands. Use a chord with a
 non-modifier key instead, such as `ctrl-space`.
 
-**macOS:** Carbon registers the launcher and active command shortcuts together.
-You can swap their chords in one reload. `mod` is Command; letter and digit
-positions use US physical key codes. If another app owns a replacement shortcut,
-AeroCast keeps the previous one unless you assigned it to another action.
+**On macOS and Windows**, you can swap launcher and command shortcuts in one
+reload. If another app owns a replacement shortcut, AeroCast keeps the
+previous one unless you assigned it elsewhere, even to an inactive command.
+`mod` means Command on macOS (Carbon, US physical letter and digit positions)
+and the Windows key on Windows (`RegisterHotKey`).
 
-**Windows:** `mod` is the Windows key. AeroCast uses `RegisterHotKey` for the
-launcher and available commands. If Windows or another app reserves a new
-launcher shortcut, AeroCast keeps the previous one unless you assigned it to
-a command.
-
-**On macOS and Windows**, check registration warnings in AeroCast or run
+Check **Setup & Diagnostics** in Settings or run
 `aerocast status --json` or `aerocast doctor`.
 `desktop.launcher_hotkey` shows the active launcher shortcut and
 `desktop.hotkey_errors` lists registration failures. Choose a different
