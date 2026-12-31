@@ -4,6 +4,7 @@
 
 ### December 30, 2026
 
+- The Cmd+K Actions menu no longer shrinks and hides earlier actions as you move down the list.
 - Top-left navigation breadcrumbs now always display human-readable names (such as "Themes") instead of internal dot-separated plugin IDs, and navigating through options in the Theme Editor live-previews each option while pressing Escape cancels and restores your previous theme.
 - Keyboard focus and the selected result are easier to see across themes.
 - Settings now shows the same primary action for Enter, the row and the footer.

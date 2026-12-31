@@ -4418,9 +4418,13 @@ fn render_action_panel(
         }));
     }
 
-    // Keep selection visible even for large, filtered system pickers.
+    // Center the selection without scrolling past the last full page.
     let visible = navigation::panel_rows(theme.size, height);
-    let start = ap.selected_index.unwrap_or(0).saturating_sub(visible / 2);
+    let start = ap
+        .selected_index
+        .unwrap_or(0)
+        .saturating_sub(visible / 2)
+        .min(ap.actions.len().saturating_sub(visible));
     for (i, act) in ap.actions.iter().enumerate().skip(start).take(visible) {
         if let Some(section) = &act.section
             && (i == start || ap.actions[i - 1].section != act.section)
