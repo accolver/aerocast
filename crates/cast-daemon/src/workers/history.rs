@@ -382,6 +382,7 @@ fn action(
                     group: Some(group),
                     image_request: None,
                     image_detail: None,
+                    image_bytes: r.image_bytes,
                     item,
                     preview: std::mem::take(&mut r.preview),
                     characters: r.characters,

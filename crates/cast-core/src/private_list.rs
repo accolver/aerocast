@@ -79,6 +79,7 @@ pub struct PrivateRow {
     pub group: Option<String>,
     pub image_request: Option<std::sync::Arc<()>>,
     pub image_detail: Option<(Zeroizing<String>, usize)>,
+    pub image_bytes: Option<usize>,
     pub characters: usize,
     pub words: usize,
     pub pinned: bool,
@@ -278,7 +279,12 @@ impl ViewFrame {
             label: "Source".into(),
             value: source.into(),
         }];
-        if let Some((_, bytes)) = &row.image_detail {
+        if let Some(bytes) = row
+            .image_detail
+            .as_ref()
+            .map(|(_, bytes)| *bytes)
+            .or(row.image_bytes)
+        {
             metadata.push(MetadataEntry {
                 label: "Size".into(),
                 value: format!("{} KB", bytes.div_ceil(1024)),

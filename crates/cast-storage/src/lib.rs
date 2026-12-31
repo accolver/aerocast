@@ -119,6 +119,7 @@ impl std::fmt::Debug for ClipboardPayloadRecord {
 pub struct StoredClipboardPreview {
     pub characters: usize,
     pub words: usize,
+    pub image_bytes: Option<usize>,
     pub item_uid: [u8; 16],
     pub kind: ClipboardItemKind,
     pub preview: Zeroizing<String>,
@@ -751,6 +752,7 @@ impl Store {
             out.push(StoredClipboardPreview {
                 characters: rec.payload.chars().count(),
                 words: rec.payload.split_whitespace().count(),
+                image_bytes: cast_platform::clipboard::png_byte_len(&rec.payload),
                 item_uid,
                 kind: ClipboardItemKind::from_i32(row_kind),
                 preview,

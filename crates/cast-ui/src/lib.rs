@@ -2476,6 +2476,7 @@ impl Render for LauncherView {
 
                 div()
                     .flex_1()
+                    .min_h_0()
                     .flex()
                     .flex_col()
                     .child(
@@ -2526,6 +2527,7 @@ impl Render for LauncherView {
                         div()
                             .flex()
                             .flex_1()
+                            .min_h_0()
                             .overflow_hidden()
                             .child(list_col.min_w_0().overflow_hidden())
                             .when_some(detail_pane.as_ref(), |d, pane| {

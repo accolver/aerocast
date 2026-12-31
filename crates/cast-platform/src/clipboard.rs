@@ -313,6 +313,30 @@ pub fn image_detail(value: &str) -> Option<(Zeroizing<String>, usize)> {
     Some((detail, png.len()))
 }
 
+pub fn png_byte_len(value: &str) -> Option<usize> {
+    let (_, png_b64) = split_full_png_envelope(value)?;
+    let bytes = png_b64.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let pad = bytes
+        .iter()
+        .rev()
+        .take(2)
+        .take_while(|&&b| b == b'=')
+        .count();
+    let body = &bytes[..bytes.len() - pad];
+    if body.is_empty()
+        || !body
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+    {
+        return None;
+    }
+    let decoded = (bytes.len() / 4) * 3 - pad;
+    (decoded > 0).then_some(decoded)
+}
+
 pub fn png_bytes(value: &str) -> Option<Zeroizing<Vec<u8>>> {
     let (_, png_b64) = split_full_png_envelope(value)?;
     let decoded = STANDARD.decode(png_b64).ok()?;

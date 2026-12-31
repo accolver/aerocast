@@ -50,8 +50,25 @@ fn selected_image_detail_is_bounded_and_preserves_ocr_without_original_png() {
     let (detail, size) = image_detail(&value).unwrap();
     assert!(detail.starts_with("\0PNG 1024×512\nJ:896:448:"));
     assert_eq!(size, png_bytes(&value).unwrap().len());
+    assert_eq!(png_byte_len(&value), Some(size));
     assert_eq!(ocr_text(&detail), Some("Agenda"));
     assert!(png_bytes(&detail).is_none());
+    assert!(png_byte_len(&detail).is_none());
+    // Verify all base64 padding cases (0, 1, 2 '=' chars) and invalid payloads.
+    for (b64, expected) in [
+        ("AAAA", Some(3)),
+        ("AAA=", Some(2)),
+        ("AA==", Some(1)),
+        ("====", None),
+        ("!!!=", None),
+        ("AAA", None),
+    ] {
+        assert_eq!(
+            png_byte_len(&format!("\0PNG 1×1\nJ:1:1:AA\n{b64}")),
+            expected,
+            "{b64}"
+        );
+    }
 }
 
 #[test]

@@ -857,6 +857,68 @@ pub(crate) fn format_file_size(bytes: u64) -> String {
     }
 }
 
+fn pane_column() -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w(gpui::relative(0.58))
+        .h_full()
+        .min_h_0()
+        .p(px(16.))
+        .gap(px(6.))
+        .overflow_hidden()
+        .text_sm()
+}
+
+fn preview_region() -> gpui::Div {
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .overflow_hidden()
+}
+
+fn information_section(
+    info: Vec<cast_protocol::MetadataEntry>,
+    muted: gpui::Rgba,
+    panel_bg: gpui::Rgba,
+    panel_muted: gpui::Rgba,
+    panel_fg: gpui::Rgba,
+) -> gpui::Div {
+    let mut information = div().flex().flex_col().flex_none().text_xs().child(
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .text_color(muted)
+            .child("Information"),
+    );
+    for (index, entry) in info.into_iter().enumerate() {
+        information = information.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(8.))
+                .py(px(4.))
+                .gap(px(10.))
+                .rounded(px(5.))
+                .when(index % 2 == 0, |d| d.bg(panel_bg))
+                .child(div().text_color(panel_muted).child(entry.label))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(panel_fg)
+                        .child(entry.value),
+                ),
+        );
+    }
+    information
+}
+
 pub(super) fn pane(
     pane: &cast_protocol::DetailPane,
     cache: &mut PreviewImageCache,
@@ -873,15 +935,8 @@ pub(super) fn pane(
     let panel_fg = rgb(theme::readable(theme.text, theme.panel));
     let panel_muted = rgb(theme::readable(theme.muted, theme.panel));
 
-    let mut col = div()
-        .flex()
-        .flex_col()
-        .flex_none()
-        .w(gpui::relative(0.58))
-        .p(px(16.))
-        .gap(px(6.))
-        .overflow_hidden()
-        .text_sm();
+    let col = pane_column();
+    let mut preview = preview_region();
     let kind = if pane.plain_text {
         ClipboardPreviewKind::PlainText
     } else {
@@ -931,20 +986,26 @@ pub(super) fn pane(
                 let scale = (max_w / w as f32).min(max_h / h as f32).min(1.0);
                 let disp_w = (w as f32 * scale).max(16.0);
                 let disp_h = (h as f32 * scale).max(16.0);
-                col = col.child(div().flex().justify_center().child(
-                    img(render)
-                        .w(px(disp_w))
-                        .h(px(disp_h))
-                        .rounded(px(6.0))
-                        .flex_shrink_0()),
+                preview = preview.child(
+                    div()
+                        .flex()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(
+                            img(render)
+                                .w(px(disp_w))
+                                .h(px(disp_h))
+                                .rounded(px(6.0))
+                                .flex_shrink_0(),
+                        ),
                 );
             } else if let Some(thumb_line) = value.split('\n').nth(1) {
                 if let Some(thumb) = legacy_thumbnail(thumb_line) {
-                    col = col.child(thumb);
+                    preview = preview.child(thumb);
                 }
             }
             if let Some(ocr) = ocr_snippet(value) {
-                col = col.child(
+                preview = preview.child(
                     div()
                         .id("clipboard-ocr-text")
                         .flex_1()
@@ -963,11 +1024,12 @@ pub(super) fn pane(
             let hex = color.hex_string();
             let rgb_str = color.rgb_string();
             let hsl_str = color.hsl_string();
-            col = col
+            preview = preview
                 .child(
                     div()
                         .w_full()
                         .h(px(76.0))
+                        .flex_shrink_0()
                         .rounded(px(8.0))
                         .bg(rgb(swatch_rgb))
                         .border_1()
@@ -981,6 +1043,7 @@ pub(super) fn pane(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .p(px(10.0))
                         .rounded(px(8.0))
                         .bg(panel_bg)
@@ -1030,9 +1093,10 @@ pub(super) fn pane(
         }
         ClipboardPreviewKind::Url { scheme, host } => {
             cache.purge(window);
-            col = col
+            preview = preview
                 .child(
                     div()
+                        .flex_shrink_0()
                         .p(px(10.0))
                         .rounded(px(8.0))
                         .bg(panel_bg)
@@ -1092,8 +1156,9 @@ pub(super) fn pane(
             } else {
                 format_file_size(size_bytes)
             };
-            col = col.child(
+            preview = preview.child(
                 div()
+                    .flex_shrink_0()
                     .p(px(10.0))
                     .rounded(px(8.0))
                     .bg(panel_bg)
@@ -1140,7 +1205,7 @@ pub(super) fn pane(
                     let scale = (max_w / w as f32).min(max_h / h as f32).min(1.0);
                     let disp_w = (w as f32 * scale).max(16.0);
                     let disp_h = (h as f32 * scale).max(16.0);
-                    col = col.child(
+                    preview = preview.child(
                         img(render)
                             .w(px(disp_w))
                             .h(px(disp_h))
@@ -1149,7 +1214,7 @@ pub(super) fn pane(
                     );
                 }
             }
-            col = col.child(
+            preview = preview.child(
                 div()
                     .font_family("monospace")
                     .text_xs()
@@ -1158,7 +1223,7 @@ pub(super) fn pane(
             );
         }
         ClipboardPreviewKind::PendingFile | ClipboardPreviewKind::PlainText => {
-            col = col.child(
+            preview = preview.child(
                 div()
                     .id("clipboard-text")
                     .flex_1()
@@ -1169,35 +1234,8 @@ pub(super) fn pane(
             );
         }
     }
-    let mut information = div().flex().flex_col().flex_none().text_xs().child(
-        div()
-            .px(px(8.))
-            .py(px(4.))
-            .text_color(muted)
-            .child("Information"),
-    );
-    for (index, entry) in info.into_iter().enumerate() {
-        information = information.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .px(px(8.))
-                .py(px(4.))
-                .gap(px(10.))
-                .rounded(px(5.))
-                .when(index % 2 == 0, |d| d.bg(panel_bg))
-                .child(div().text_color(panel_muted).child(entry.label))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(panel_fg)
-                        .child(entry.value),
-                ),
-        );
-    }
-    col.child(information)
+    let information = information_section(info, muted, panel_bg, panel_muted, panel_fg);
+    col.child(preview).child(information)
 }
 
 #[cfg(test)]
@@ -1280,5 +1318,34 @@ mod tests {
                 has_ocr: true,
             }
         );
+    }
+
+    #[test]
+    fn preview_region_absorbs_vertical_space_so_metadata_stays_anchored_to_bottom() {
+        let mut col = pane_column();
+        let col_style = col.style();
+        assert_eq!(col_style.flex_direction, Some(gpui::FlexDirection::Column));
+        assert_eq!(col_style.size.height, Some(gpui::relative(1.0).into()));
+        assert_eq!(col_style.min_size.height, Some(px(0.).into()));
+
+        let mut preview = preview_region();
+        let preview_style = preview.style();
+        assert_eq!(preview_style.flex_grow, Some(1.0));
+        assert_eq!(preview_style.flex_shrink, Some(1.0));
+        assert_eq!(preview_style.min_size.height, Some(px(0.).into()));
+
+        let mut info = information_section(
+            vec![cast_protocol::MetadataEntry {
+                label: "Source".into(),
+                value: "Shottr".into(),
+            }],
+            rgb(0x888888),
+            rgb(0x222222),
+            rgb(0x999999),
+            rgb(0xffffff),
+        );
+        let info_style = info.style();
+        assert_eq!(info_style.flex_grow, Some(0.0));
+        assert_eq!(info_style.flex_shrink, Some(0.0));
     }
 }

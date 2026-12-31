@@ -5225,6 +5225,7 @@ mod tests {
             checked,
             image_request: None,
             image_detail: None,
+            image_bytes: None,
             characters: 0,
             words: 0,
             pinned: false,
@@ -5316,6 +5317,7 @@ mod tests {
             checked: None,
             image_request: None,
             image_detail: None,
+            image_bytes: None,
             characters: preview.len(),
             words: 1,
             pinned,
@@ -5447,15 +5449,41 @@ mod tests {
         assert_eq!(ids(&state), vec!["txt1"]);
         assert!(state.assert_invariants().is_ok());
 
+        let mut img_row = mk("ab", "Image", "\0PNG 20×20\nJ:20:20:AAAA", true);
+        img_row.image_bytes = Some(255 * 1024);
         state.show_private_list(
             PluginId::new("builtin.clipboard"),
-            vec![
-                mk("ab", "Image", "\0PNG 20×20\nJ:20:20:AAAA", true),
-                mk("cd", "Note", "note", true),
-            ],
+            vec![img_row, mk("cd", "Note", "note", true)],
         );
+        // Size metadata must be present immediately before image_detail arrives
+        // so the anchored metadata block does not grow and shift rows later.
+        let before_meta = match state.snapshot().active_view {
+            Some(ViewNode::List {
+                detail_pane: Some(pane),
+                ..
+            }) => pane.metadata,
+            other => panic!("expected detail pane, got {other:?}"),
+        };
+        assert!(before_meta
+            .iter()
+            .any(|m| m.label == "Size" && m.value == "255 KB"));
         let (_, token) = state.request_clipboard_image().unwrap();
         assert!(state.request_clipboard_image().is_none());
+        state.apply_clipboard_image(
+            token.clone(),
+            (
+                Zeroizing::new("\0PNG 20×20\nJ:20:20:BBBB".into()),
+                255 * 1024,
+            ),
+        );
+        let after_meta = match state.snapshot().active_view {
+            Some(ViewNode::List {
+                detail_pane: Some(pane),
+                ..
+            }) => pane.metadata,
+            other => panic!("expected detail pane, got {other:?}"),
+        };
+        assert_eq!(before_meta, after_meta);
         state.handle_intent(
             UiIntent::QueryChanged {
                 session_id: sid,
