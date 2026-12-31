@@ -15,10 +15,14 @@ mod security;
 const MAX_BYTES: u64 = 32 * 1024 + 160;
 const PREFIX: &str = "aerocast-store-";
 
-fn denied() -> io::Error {
+fn denied(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, reason)
+}
+
+fn context(operation: &str, path: &Path, error: io::Error) -> io::Error {
     io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "Use a private, user-owned local NTFS scripts directory under your profile",
+        error.kind(),
+        format!("{operation} {}: {error}", path.display()),
     )
 }
 
@@ -29,7 +33,7 @@ fn filename(id: &str) -> io::Result<String> {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
-        return Err(denied());
+        return Err(denied("Invalid managed script ID"));
     }
     Ok(format!("{PREFIX}{id}.py"))
 }
@@ -42,7 +46,9 @@ fn pin(path: &Path) -> io::Result<File> {
         .open(path)?;
     let meta = file.metadata()?;
     if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-        return Err(denied());
+        return Err(denied(
+            "Expected a directory without a junction or reparse point",
+        ));
     }
     Ok(file)
 }
@@ -54,7 +60,9 @@ fn check_file(file: &File) -> io::Result<()> {
     if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
         || info.nNumberOfLinks != 1
     {
-        return Err(denied());
+        return Err(denied(
+            "Expected a regular file without hard links or reparse points",
+        ));
     }
     // Stamps cover only the default data stream. Replacing/removing a file
     // with a user-added stream would destroy bytes we never reviewed.
@@ -67,7 +75,8 @@ fn check_file(file: &File) -> io::Result<()> {
             FileStreamInfo,
             streams.as_mut_ptr().cast(),
             size_of_val(&streams) as u32,
-        )?;
+        )
+        .map_err(|e| io::Error::other(format!("Cannot inspect NTFS data streams: {e}")))?;
         let info = &*streams.as_ptr().cast::<FILE_STREAM_INFO>();
         let name = streams
             .as_ptr()
@@ -80,7 +89,7 @@ fn check_file(file: &File) -> io::Result<()> {
                 .copied()
                 .eq("::$DATA".encode_utf16())
         {
-            return Err(denied());
+            return Err(denied("Expected only the unnamed NTFS data stream"));
         }
     }
     security::private(file, false)
@@ -119,7 +128,7 @@ impl Directory {
     pub fn open(profile: &Path, root: &Path, create: bool) -> io::Result<Option<Self>> {
         let mut parts = root.components();
         let Some(Component::Prefix(prefix)) = parts.next() else {
-            return Err(denied());
+            return Err(denied("Use a local drive path for the scripts directory"));
         };
         if !matches!(prefix.kind(), Prefix::Disk(_)) || parts.next() != Some(Component::RootDir)
             || !profile.is_absolute() || profile.parent().is_none()
@@ -127,7 +136,7 @@ impl Directory {
             || !root.to_str().is_some_and(cast_platform::valid_file_search_path)
             || !parts.clone().all(|part| matches!(part, Component::Normal(s) if s.to_str().is_some_and(valid_component)))
         {
-            return Err(denied());
+            return Err(denied("Use a local scripts directory below your Windows profile"));
         }
         let mut current = PathBuf::from(prefix.as_os_str());
         current.push(r"\");
@@ -135,12 +144,12 @@ impl Directory {
         // SAFETY: drive is a NUL-terminated drive root, not a UNC/device path.
         if unsafe { GetDriveTypeW(PCWSTR(drive.as_ptr())) } != 3 {
             // DRIVE_FIXED
-            return Err(denied());
+            return Err(denied("The scripts directory requires a fixed local drive"));
         }
         let mut parents = Vec::new();
         for part in parts {
             let Component::Normal(name) = part else {
-                return Err(denied());
+                return Err(denied("Invalid script directory path component"));
             };
             current.push(name);
             let under_profile = current.starts_with(profile) && current != profile;
@@ -150,10 +159,15 @@ impl Directory {
                         return Ok(None);
                     }
                     // Create exactly one component below an already checked parent.
-                    std::fs::create_dir(&current)?;
-                    pin(&current)?
+                    if current == root {
+                        security::create_dir(&current)
+                    } else {
+                        std::fs::create_dir(&current)
+                    }
+                    .map_err(|e| context("Cannot create directory", &current, e))?;
+                    pin(&current).map_err(|e| context("Cannot reopen directory", &current, e))?
                 }
-                result => result?,
+                result => result.map_err(|e| context("Cannot open directory", &current, e))?,
             };
             if current == profile {
                 let mut fs = [0u16; 32];
@@ -170,16 +184,17 @@ impl Directory {
                 }?;
                 if !fs.starts_with(&[78, 84, 70, 83, 0]) {
                     // NTFS
-                    return Err(denied());
+                    return Err(denied("The scripts directory must be on NTFS"));
                 }
             }
             if current == profile || under_profile {
-                security::private(&dir, current != root)?;
+                security::private(&dir, current != root)
+                    .map_err(|e| context("Unsafe directory", &current, e))?;
             }
             parents.push(dir);
         }
         if current != root {
-            return Err(denied());
+            return Err(denied("Scripts directory path mismatch"));
         }
         Ok(Some(Self {
             root: current,
@@ -205,20 +220,21 @@ impl Directory {
     }
 
     fn existing(&self, id: &str, modify: bool) -> io::Result<Option<(File, Vec<u8>)>> {
+        let path = self.root.join(filename(id)?);
         let result = OpenOptions::new()
             .access_mode(FILE_GENERIC_READ.0 | if modify { DELETE.0 } else { 0 })
             .share_mode(FILE_SHARE_READ.0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-            .open(self.root.join(filename(id)?));
+            .open(&path);
         let file = match result {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            other => other?,
+            other => other.map_err(|e| context("Cannot open script", &path, e))?,
         };
-        check_file(&file)?;
+        check_file(&file).map_err(|e| context("Unsafe script", &path, e))?;
         let mut bytes = Vec::new();
         (&file).take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_BYTES {
-            return Err(denied());
+            return Err(denied("Managed script exceeds the size limit"));
         }
         Ok(Some((file, bytes)))
     }
@@ -243,35 +259,35 @@ impl Directory {
             return Err(io::Error::other("Script changed or action cancelled"));
         }
         let Some(bytes) = after else {
-            let (file, _) = old.ok_or_else(denied)?;
-            return delete(&file);
+            let (file, _) = old.ok_or_else(|| denied("Missing script to remove"))?;
+            return delete(&file).map_err(|e| context("Cannot remove script", &dest, e));
         };
         if bytes.is_empty() || bytes.len() as u64 > MAX_BYTES {
-            return Err(denied());
+            return Err(denied("Empty or oversized script"));
         }
         let tmp = self.root.join(format!(".aerocast-{nonce:032x}.tmp"));
-        let mut stage = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .access_mode(FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0 | DELETE.0)
-            .share_mode(0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-            .open(tmp)?;
+        let mut stage = security::create_file(&tmp)
+            .map_err(|e| context("Cannot create private staging file", &tmp, e))?;
         let publish = || -> io::Result<()> {
-            security::private(&stage, false)?;
-            stage.write_all(bytes)?;
-            stage.sync_all()?;
-            check_file(&stage)?;
+            security::private(&stage, false)
+                .map_err(|e| context("Unsafe staging permissions", &tmp, e))?;
+            stage
+                .write_all(bytes)
+                .and_then(|_| stage.sync_all())
+                .map_err(|e| context("Cannot write staged script", &tmp, e))?;
+            check_file(&stage).map_err(|e| context("Unsafe staged script", &tmp, e))?;
             if cancelled() {
                 return Err(io::Error::other("Action cancelled"));
             }
             let Some((original, _)) = old else {
-                return rename_new(&stage, &dest);
+                return rename_new(&stage, &dest)
+                    .map_err(|e| context("Cannot publish script", &dest, e));
             };
             // As for Unix extension updates, keep a same-directory rollback
             // copy. If another file wins the destination, preserve both.
             let backup = self.root.join(format!(".aerocast-{nonce:032x}.bak"));
-            rename_new(&original, &backup)?;
+            rename_new(&original, &backup)
+                .map_err(|e| context("Cannot stage previous script", &backup, e))?;
             if let Err(error) = rename_new(&stage, &dest) {
                 if rename_new(&original, &dest).is_err() {
                     return Err(io::Error::other(format!(
@@ -279,7 +295,7 @@ impl Directory {
                         backup.display()
                     )));
                 }
-                return Err(error);
+                return Err(context("Cannot publish script update", &dest, error));
             }
             let _ = delete(&original);
             Ok(())
@@ -364,9 +380,14 @@ mod tests {
         let profile = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
         let temp = tempfile::tempdir_in(&profile).unwrap();
         let root = temp.path().join("scripts");
-        let dir = Directory::open(&profile, &root, true).unwrap().unwrap();
+        let dir = Directory::open(&profile, &root, true)
+            .expect("create private scripts directory for ACL test")
+            .expect("scripts directory should exist");
         let dest = root.join(filename("demo").unwrap());
-        std::fs::write(&dest, "test").unwrap();
+        // Use the real creation path: an elevated token may default to the
+        // Administrators group as owner even when the inherited ACL is private.
+        dir.commit("demo", None, Some(b"test"), 0, &|| false)
+            .expect("publish user-owned ACL fixture");
         assert_eq!(dir.read("demo").unwrap().unwrap(), b"test");
         let icacls =
             PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\icacls.exe");
@@ -377,8 +398,15 @@ mod tests {
             .args(["/grant", "*S-1-1-0:W"])
             .output()
             .unwrap();
-        assert!(grant.status.success());
-        assert!(dir.read("demo").is_err());
+        assert!(
+            grant.status.success(),
+            "icacls: {}",
+            String::from_utf8_lossy(&grant.stderr)
+        );
+        let error = dir
+            .read("demo")
+            .expect_err("Everyone write must be refused");
+        assert!(error.to_string().contains("DACL grants write"), "{error}");
         let link = temp.path().join("redirect");
         // Creating a symlink requires developer mode or a privilege.
         if std::os::windows::fs::symlink_dir(&root, &link).is_ok() {
@@ -392,15 +420,23 @@ mod tests {
         let profile = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
         let temp = tempfile::tempdir_in(&profile).unwrap();
         let root = temp.path().join("scripts");
-        let dir = Directory::open(&profile, &root, true).unwrap().unwrap();
+        let dir = Directory::open(&profile, &root, true)
+            .expect("create private scripts directory for publication test")
+            .expect("scripts directory should exist");
         let dest = root.join(filename("demo").unwrap());
         let checks = std::cell::Cell::new(0);
         let cancel = || {
             checks.set(checks.get() + 1);
             checks.get() == 2
         };
-        assert!(dir.commit("demo", None, Some(b"v1"), 0, &cancel).is_err());
-        assert_eq!(checks.get(), 2);
+        let error = dir
+            .commit("demo", None, Some(b"v1"), 0, &cancel)
+            .unwrap_err();
+        assert_eq!(
+            checks.get(),
+            2,
+            "failed before staged cancellation: {error}"
+        );
         assert!(root.read_dir().unwrap().next().is_none());
         let stage = root.join(format!(".aerocast-{:032x}.tmp", 1));
         std::fs::write(&stage, "collision").unwrap();
@@ -410,22 +446,29 @@ mod tests {
         let race = || {
             calls.set(calls.get() + 1);
             if calls.get() == 2 {
-                std::fs::write(&dest, "competing").unwrap();
+                security::create_file(&dest)
+                    .unwrap()
+                    .write_all(b"competing")
+                    .unwrap();
             }
             false
         };
-        assert!(dir.commit("demo", None, Some(b"v1"), 2, &race).is_err());
+        let error = dir.commit("demo", None, Some(b"v1"), 2, &race).unwrap_err();
+        assert_eq!(calls.get(), 2, "failed before publication race: {error}");
+        assert_eq!(dir.read("demo").unwrap().unwrap(), b"competing");
         assert_eq!(std::fs::read(&dest).unwrap(), b"competing");
         assert!(dir.commit("demo", Some(b"v1"), None, 3, &|| false).is_err());
         let link = root.join("linked");
         std::fs::hard_link(&dest, &link).unwrap();
-        assert!(dir.read("demo").is_err());
+        let error = dir.read("demo").unwrap_err();
+        assert!(error.to_string().contains("hard links"), "{error}");
         std::fs::remove_file(link).unwrap();
+        assert_eq!(dir.read("demo").unwrap().unwrap(), b"competing");
         std::fs::write(format!("{}:notes", dest.display()), "extra").unwrap();
-        assert!(
-            dir.commit("demo", Some(b"competing"), None, 4, &|| false)
-                .is_err()
-        );
+        let error = dir
+            .commit("demo", Some(b"competing"), None, 4, &|| false)
+            .unwrap_err();
+        assert!(error.to_string().contains("NTFS data stream"), "{error}");
         assert_eq!(std::fs::read(&dest).unwrap(), b"competing");
     }
 }

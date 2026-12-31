@@ -60,6 +60,9 @@ a trusted `python.exe` on `PATH` (Python 3.7+).
   The scripts directory and files must be user-owned. Write grants to
   other users besides SYSTEM and Administrators, unknown ACL forms, alternate
   data streams and hard-linked files block changes. AeroCast never relaxes ACLs.
+  For a new scripts directory and staged scripts it explicitly sets the
+  signed-in process user's SID as owner and grants that user sole access,
+  even when Windows would default to the Administrators group.
 - Files are named `aerocast-store-<id>.py`. The Store checks the stamp and
   exact bytes before changes. It stages to an exclusive, non-script file
   and publishes by handle without replacing an existing name. Updates move
@@ -71,6 +74,16 @@ a trusted `python.exe` on `PATH` (Python 3.7+).
   copy, choose **Copy Reviewed Python Source** and save under a different name
   without the reserved `aerocast-store-` prefix. Copying consumes the review.
   See [Windows Script Commands](SCRIPT_COMMANDS.md#windows-script-commands).
+
+**If a Windows change is blocked:** Check the path and reason shown by the
+Store. For an ownership or access-list error, inspect **Properties → Security
+→ Advanced** on the named file or folder. If a previous elevated run left
+an Administrators-owned scripts directory, close AeroCast and choose a new,
+unused first scripts path under your profile (for example
+`~/AppData/Local/AeroCast/store-scripts`). Start AeroCast as your usual user
+and let the Store create that directory. Existing files are not migrated or
+re-permissioned. For a sharing violation, close editors holding the file open;
+for a link or extra stream, inspect the original separately before retrying.
 
 ## Configure Your Own Catalog
 

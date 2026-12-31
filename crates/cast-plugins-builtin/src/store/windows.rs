@@ -180,8 +180,22 @@ mod tests {
         store.enabled = true;
         store.pin = None;
         let activate = |query| {
-            let row = store.search(query, 1, &|| false).unwrap().remove(0);
+            let row = store
+                .search(query, 1, &|| false)
+                .unwrap_or_else(|e| panic!("search {query}: {e}"))
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("missing row for {query}"));
+            assert_ne!(
+                row.actions[0].id.0, "blocked",
+                "{query}: {:?}",
+                row.subtitle
+            );
             store.execute(&row.stable_key, &row.actions[0].id.0, &row.payload, None)
+        };
+        let confirm = |query| {
+            let outcome = activate(query);
+            assert!(matches!(outcome, ReloadConfig), "{query}: {outcome:?}");
         };
         for id in ["utc", "disk", "time-tools"] {
             assert!(matches!(activate(id), PushDetail { markdown, .. }
@@ -203,17 +217,25 @@ mod tests {
         assert!(store.act("copy-source", &payload, &|| false).is_err());
         assert!(!path.exists());
         activate("cidr");
-        let confirm = store
+        let stale_confirmation = store
             .search("install cidr", 1, &|| false)
             .unwrap()
             .remove(0);
         store.clear_session();
-        assert!(store.act("install", &confirm.payload, &|| false).is_err());
+        assert!(
+            store
+                .act("install", &stale_confirmation.payload, &|| false)
+                .is_err()
+        );
         assert!(!path.exists());
         activate("cidr");
-        assert!(matches!(activate("install cidr"), ReloadConfig));
+        confirm("install cidr");
         let scripts = ScriptsPlugin { config };
-        let row = scripts.root_items().remove(0);
+        let row = scripts
+            .root_items()
+            .into_iter()
+            .next()
+            .expect("installed cidr should pass script indexing and stamp checks");
         assert!(row.actions[0].destructive);
         let v1 = std::fs::read_to_string(&path).unwrap();
         let mut entries: serde_json::Value = serde_json::from_slice(EXAMPLES).unwrap();
@@ -232,7 +254,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), v1);
         std::fs::write(&catalog, v2).unwrap();
         activate("cidr");
-        assert!(matches!(activate("update cidr"), ReloadConfig));
+        confirm("update cidr");
         let updated = std::fs::read_to_string(&path).unwrap();
         assert!(updated.contains("# AeroCast Store cidr 2 "));
         std::fs::remove_file(&catalog).unwrap();
@@ -248,7 +270,7 @@ mod tests {
         assert!(scripts.root_items().is_empty());
         std::fs::write(&path, updated).unwrap();
         activate("installed");
-        assert!(matches!(activate("remove cidr"), ReloadConfig));
+        confirm("remove cidr");
         assert!(!path.exists());
     }
 }
