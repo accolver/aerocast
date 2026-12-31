@@ -4,7 +4,10 @@ use objc2_app_kit::{NSEvent, NSScreen, NSView, NSWindowCollectionBehavior as Beh
 use objc2_foundation::{MainThreadMarker, NSPoint};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-fn with_panel(window: &gpui::Window, f: impl FnOnce(&objc2_app_kit::NSWindow)) {
+pub(super) fn with_panel(
+    window: &gpui::Window,
+    f: impl FnOnce(objc2::rc::Retained<objc2_app_kit::NSWindow>),
+) {
     let Some(_) = MainThreadMarker::new() else {
         return;
     };
@@ -17,7 +20,7 @@ fn with_panel(window: &gpui::Window, f: impl FnOnce(&objc2_app_kit::NSWindow)) {
     // SAFETY: GPUI owns the NSView throughout this main-thread callback.
     let view = unsafe { appkit.ns_view.cast::<NSView>().as_ref() };
     if let Some(panel) = view.window() {
-        f(&panel);
+        f(panel);
     }
 }
 

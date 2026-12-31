@@ -28,6 +28,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 mod clipboard_preview;
+mod file_preview;
+#[cfg(target_os = "macos")]
+mod quick_look;
 mod brand_icons;
 mod calculator;
 mod shortcut_recorder;
@@ -730,6 +733,8 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
 
     app.run(move |cx: &mut App| {
         motion::sync_preference(cx);
+        #[cfg(target_os = "macos")]
+        quick_look::bind_keys(cx);
         if let Some(cb) = mailbox.on_ready.lock().expect("on_ready").take() {
             cb();
         }
@@ -1084,6 +1089,9 @@ fn build_launcher_view(
                 initially_visible && window.is_window_active() && mailbox.auto_switch_input_source(),
             ),
             requested_size: None,
+            file_preview: Default::default(),
+            #[cfg(target_os = "macos")]
+            preview_resize: Default::default(),
             background: None,
             #[cfg(target_os = "macos")]
             mac_blur: macos_blur::MacBlurState::Unapplied,
@@ -1122,6 +1130,9 @@ struct LauncherView {
     #[cfg(target_os = "macos")]
     input_source: cast_backend_macos::input_source::Session,
     requested_size: Option<gpui::Size<Pixels>>,
+    file_preview: file_preview::Preview,
+    #[cfg(target_os = "macos")]
+    preview_resize: quick_look::Resize,
     background: Option<gpui::WindowBackgroundAppearance>,
     #[cfg(target_os = "macos")]
     mac_blur: macos_blur::MacBlurState,
@@ -1216,6 +1227,12 @@ impl LauncherView {
             self.settings_group = None;
         }
         if reset_frame {
+            self.file_preview = Default::default();
+            #[cfg(target_os = "macos")]
+            if !next_snap.visible && self.preview_resize.active() {
+                self.preview_resize.restore(window);
+                self.requested_size = None;
+            }
             self.form_scroll = gpui::ScrollHandle::new();
             self.form_focus = None;
             self.preview_image.purge(window);
@@ -2169,12 +2186,22 @@ impl Render for LauncherView {
         self.sync_editor();
         motion::sync_preference(cx);
         let theme = self.mailbox.window_theme(_window.appearance());
+        let preview = file_preview::active(&self.snapshot);
         if self.snapshot.visible {
             let mut target = theme.overlay_size(&self.snapshot, self.app_menu.is_some());
             if let Some(display) = _window.display(cx) {
                 target = target.min(&display.visible_bounds().size);
             }
-            if self.requested_size != Some(target) {
+            #[cfg(target_os = "macos")]
+            let resizing = {
+                if !preview && self.preview_resize.expanding() {
+                    self.focus_handle.focus(_window, cx);
+                }
+                self.preview_resize.update(preview, _window, cx)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let resizing = false;
+            if !resizing && self.requested_size != Some(target) {
                 self.requested_size = Some(target);
                 if _window.viewport_size() != target {
                     _window.resize(target);
@@ -2922,6 +2949,11 @@ impl Render for LauncherView {
                     )
                     .when_some(header_cta, |d, btn| d.child(btn));
 
+                let preview_body = if preview {
+                    self.file_preview.render(title, markdown, metadata, &theme, _window, cx)
+                } else {
+                    None
+                };
                 let mut body = div()
                     .id("detail-content")
                     .flex_1()
@@ -2932,9 +2964,9 @@ impl Render for LauncherView {
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
-                    .child(markdown::render(markdown, &theme));
+                    .when(preview_body.is_none(), |d| d.child(markdown::render(markdown, &theme)));
 
-                if !metadata.is_empty() {
+                if preview_body.is_none() && !metadata.is_empty() {
                     let mut meta_card = div()
                         .rounded(px(8.0))
                         .bg(rgb(theme.panel))
@@ -2978,7 +3010,7 @@ impl Render for LauncherView {
                     .flex_col()
                     .overflow_hidden()
                     .child(header)
-                    .child(body)
+                    .child(preview_body.unwrap_or_else(|| body.into_any_element()))
             }
             Some(ViewNode::Form {
                 frame_id,

@@ -22,6 +22,8 @@ base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 jiff = "0.2"
 smallvec = "1"
+syntect = { version = "5.3", default-features = false, features = ["default-themes"] }
+two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
 unicode-segmentation = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -30,6 +32,7 @@ cast-backend-macos.workspace = true
 objc2.workspace = true
 objc2-app-kit.workspace = true
 objc2-foundation.workspace = true
+objc2-quick-look-ui = { version = "0.3.2", default-features = false, features = ["QLPreviewItem", "QLPreviewView", "objc2-app-kit"] }
 raw-window-handle = "0.6"
 
 [dev-dependencies]
