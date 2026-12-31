@@ -95,6 +95,10 @@ Default behavior:
   find them. The walk skips symlinks and junctions. UNC paths, device names,
   alternate data streams and drive-relative paths such as `C:notes` are unsupported.
   Opening uses the Windows shell with the selected path, without a command line.
+  **Compress to ZIP** uses the system `tar.exe` when available. **Move to
+  Recycle Bin** is restricted to local items inside the user profile on
+  fixed drives. AeroCast rejects hidden, system and reparse-point entries
+  and keeps the shell's warnings enabled.
 - Search Files shows up to 50 results. Root Search asks for up to 12 file
   results for ordinary queries and 50 for path browsing. Matching folders can
   appear ahead of files. The browser scans up to 500 entries, or 2,000 when

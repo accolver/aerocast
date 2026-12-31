@@ -46,15 +46,25 @@ platforms; missing helpers or denied permissions are reported when you run the c
 
 - **AeroCast Doctor** — displays platform profile, capabilities, and IPC socket diagnostics.
 - **Installed Plugins** — inspects loaded Tier 0–3 plugins and capabilities.
-- **Reload Config** — validates and atomically swaps `~/.aerocast.toml` (hotkey changes require **Restart AeroCast**).
+- **Reload Config** — validates and applies `~/.aerocast.toml`, including launcher and command shortcuts.
 - **Open Config in $EDITOR** — launches `$EDITOR` with the absolute config path as one argument.
-- **Restart AeroCast** *(destructive confirmation)* — Unix `exec` restart with original arguments.
-- **Export Diagnostics** — writes doctor JSON to an owner-only `~/aerocast-doctor-<random>.json`.
-- **macOS System Settings Panes** — on macOS, `builtin.system` also indexes direct System Settings panes.
+- **Restart AeroCast** *(destructive confirmation)* — replaces the daemon. On Windows the replacement waits for the old process to release its session lock.
+- **Export Diagnostics** — creates a new `~/aerocast-doctor-<random>.json` (mode `0600` on Unix, inherited profile permissions on Windows).
+- **System Settings Panes** — directly open common pages on macOS and Windows.
 
 *(Destructive confirmations open Cancel-first with a 500 ms dwell before **Enter** is accepted; **Esc** cancels.)*
 
 ## Native Requirements
+
+### Windows
+
+- **Desktop:** Show Desktop minimizes application windows. Restore Windows
+  reverses that operation. Empty Trash asks Windows to empty the Recycle Bin.
+- **Power:** Battery Status, Lock Screen, Sleep, Sleep Display, Log Out,
+  Restart Computer and Shut Down depend on hardware and local policy.
+- **Sound:** Adjust output volume, mute the default output or microphone and
+  control media playback. Use the Sound settings pane to switch devices.
+  Use Task Manager to end processes.
 
 ### Linux
 

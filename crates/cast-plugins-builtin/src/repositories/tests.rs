@@ -128,7 +128,6 @@ fn launcher_keeps_paths_literal() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn repository_metadata_is_local_and_commands_quote_paths() {
     let tmp = tempfile::tempdir().unwrap();
@@ -149,10 +148,17 @@ fn repository_metadata_is_local_and_commands_quote_paths() {
     assert!(
         matches!(run("open-origin"), PluginActionOutcome::OpenTarget { target, .. } if target == "https://example.org/org/repo")
     );
+    let expected = if cfg!(windows) {
+        "it''s mine"
+    } else {
+        "it'\\''s mine"
+    };
     assert!(
-        matches!(run("copy-status"), PluginActionOutcome::CopyToClipboard { text, .. } if text.ends_with("it'\\''s mine' status --short --branch"))
+        matches!(run("copy-status"), PluginActionOutcome::CopyToClipboard { text, .. }
+        if text.ends_with(&format!("{expected}' status --short --branch")))
     );
     fs::remove_file(git.join("HEAD")).unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink("config", git.join("HEAD")).unwrap();
     assert!(git_file(git.parent().unwrap(), "HEAD").is_none());
     for value in [
@@ -169,7 +175,7 @@ fn rejects_relative_and_backslash_programs_and_resolves_bare_names_from_path() {
     let tmp = tempfile::tempdir().unwrap();
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    let tool = bin_dir.join("my-editor");
+    let tool = bin_dir.join(format!("my-editor{}", std::env::consts::EXE_SUFFIX));
     fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
     #[cfg(unix)]
     {

@@ -236,12 +236,20 @@ mod foreground;
 mod media;
 mod notifications;
 mod packaged;
+mod recycle;
 
 pub(super) fn framed_app(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<FrontmostApp> {
     foreground::app(hwnd)
 }
 
 impl PlatformBackend for WindowsBackend {
+    fn trash_paths(&self, paths: &[PathBuf]) -> Result<(), PlatformError> {
+        if self.is_session_locked() {
+            return Err(PlatformError::Failed("Session is locked".into()));
+        }
+        recycle::send(paths)
+    }
+
     fn pick_screen_color(&self) -> Result<String, PlatformError> {
         eyedropper::pick()
     }
@@ -344,8 +352,12 @@ impl PlatformBackend for WindowsBackend {
             let home = known_folder(&FOLDERID_Profile)
                 .ok_or_else(|| PlatformError::Failed("User profile unavailable".into()))?;
             if std::path::Path::new(relative).components().any(|part| {
-                !matches!(part, std::path::Component::Normal(_) | std::path::Component::CurDir)
-            }) || relative.chars().any(char::is_control) {
+                !matches!(
+                    part,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )
+            }) || relative.chars().any(char::is_control)
+            {
                 return Err(PlatformError::Failed("invalid home path".into()));
             }
             return open(home.join(relative).as_os_str());

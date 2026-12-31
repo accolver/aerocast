@@ -1,15 +1,15 @@
 #![cfg(any(windows, test))]
 
 mod app_commands;
-pub mod hotkeys;
 #[cfg(windows)]
 pub mod desktop;
+pub mod hotkeys;
 #[cfg(windows)]
 pub mod integration;
 #[cfg(windows)]
-mod native;
-#[cfg(windows)]
 pub mod managed_scripts;
+#[cfg(windows)]
+mod native;
 #[cfg(windows)]
 mod system;
 #[cfg(windows)]
@@ -76,12 +76,14 @@ fn package_id(id: &str) -> bool {
     };
     id.len() <= 130
         && family.split_once('_').is_some_and(|(name, publisher)| {
-            !name.is_empty() && publisher.len() == 13
+            !name.is_empty()
+                && publisher.len() == 13
                 && publisher.bytes().all(|b| b.is_ascii_alphanumeric())
         })
         && !application.is_empty()
         && [family, application].iter().all(|part| {
-            part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            part.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         })
 }
 
@@ -102,7 +104,13 @@ mod tests {
     #[test]
     fn packaged_ids_exclude_shortcuts_and_shell_paths() {
         assert!(package_id("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
-        for id in ["Calculator.lnk", "shell:AppsFolder", "Foo!App", "X_8wekyb3d8bbwe!", "X_8wekyb3d8bbwe!../App"] {
+        for id in [
+            "Calculator.lnk",
+            "shell:AppsFolder",
+            "Foo!App",
+            "X_8wekyb3d8bbwe!",
+            "X_8wekyb3d8bbwe!../App",
+        ] {
             assert!(!package_id(id));
         }
     }

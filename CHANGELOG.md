@@ -6,10 +6,12 @@
 
 - On Windows, launch packaged apps, set global shortcuts, search files and windows, restore layouts, and use tray and startup settings.
 - Windows now supports opt-in encrypted clipboard history, verified paste, screenshots, OCR, a screen color picker, media widgets and confirmed Script Commands.
+- On Windows, compress files to ZIP, send local files to the Recycle Bin, and open Git projects in PowerShell.
 - Search matches accented letters regardless of case and stays responsive while inline answers load.
 - Change the macOS launcher shortcut without restarting. If a replacement is taken, check the active shortcut in Settings.
 - Review and approve each extension version before running it. Linux Node extensions can run in isolation; trusted unsandboxed execution requires separate approval.
 - Check your setup in Settings, see shortcut conflicts, and find more commands in the offline Store.
+- On Windows, install, update and remove five bundled Python commands from the Store after reviewing their source.
 - Added installation and update instructions for Windows, macOS and Linux.
 - Extracting text with OCR from a clipboard image or screenshot now also saves the recognized text into Clipboard History and refreshes the list.
 - Copy an event’s title, start date or time, calendar name, or web link from its action menu.

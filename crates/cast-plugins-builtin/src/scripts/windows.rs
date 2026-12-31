@@ -86,27 +86,15 @@ fn valid_name(name: &str) -> bool {
 #[cfg(windows)]
 pub(crate) fn open_file(path: &Path) -> std::io::Result<std::fs::File> {
     use std::io::Error;
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     if !local_path(path) {
         return Err(Error::other("Expected a local, non-reparse path"));
     }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(1) // FILE_SHARE_READ only
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
-        return Err(Error::other("Expected a regular file"));
-    }
-    Ok(file)
+    crate::win_files::read_file(path)
 }
 
 #[cfg(windows)]
 pub(super) fn editor() -> Option<String> {
-    // The generic repository launcher resolves PATHEXT, which can select
-    // code.cmd. Don't start a batch file even for the Edit action.
+    // Editing a script must never invoke its file association.
     let path = PathBuf::from(std::env::var_os("SystemRoot")?).join(r"System32\notepad.exe");
     (local_path(&path) && path.is_file()).then(|| path.display().to_string())
 }

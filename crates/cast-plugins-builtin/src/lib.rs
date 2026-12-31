@@ -98,6 +98,8 @@ mod todoist;
 pub use todoist::quick_add_form as todoist_quick_add_form;
 mod translate;
 mod uninstaller;
+#[cfg(windows)]
+mod win_files;
 mod windows;
 mod workspaces;
 

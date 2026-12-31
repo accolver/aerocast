@@ -54,6 +54,25 @@ pub(super) struct Launchers {
     terminal: Option<String>,
 }
 
+const WINDOWS_TERMINAL: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+
+fn default_editor() -> String {
+    #[cfg(windows)]
+    {
+        // VS Code's PATH entry is typically a batch file. Prefer the actual
+        // executable so shell metacharacters in a project path remain literal.
+        let local = dirs::data_local_dir().map(|p| p.join(r"Programs\Microsoft VS Code\Code.exe"));
+        for path in local.into_iter().chain([PathBuf::from(
+            r"C:\Program Files\Microsoft VS Code\Code.exe",
+        )]) {
+            if path.is_file() {
+                return path.display().to_string();
+            }
+        }
+    }
+    "code".into()
+}
+
 fn action(id: &str, title: &str, shortcut: Option<&str>) -> ActionNode {
     ActionNode {
         id: ActionId(id.into()),
@@ -149,7 +168,9 @@ impl Launchers {
         let prefs = config.plugin_overrides.get(ID).map(|p| &p.preferences);
         let get = |name: &str| prefs?.get(name).map(String::as_str);
         Self {
-            editor: get("editor").unwrap_or("code").into(),
+            editor: get("editor")
+                .map(str::to_owned)
+                .unwrap_or_else(default_editor),
             terminal: get("terminal").map(str::to_owned),
         }
     }
@@ -157,6 +178,8 @@ impl Launchers {
     pub(super) fn programs(&self) -> [String; 2] {
         let terminal = if cfg!(target_os = "macos") {
             "/usr/bin/open"
+        } else if cfg!(windows) {
+            WINDOWS_TERMINAL
         } else {
             "x-terminal-emulator"
         };
@@ -171,6 +194,8 @@ impl Launchers {
     }
 
     fn launcher(&self, action: &str, path: &str) -> Command {
+        #[cfg(windows)]
+        let path = local_display_path(path);
         if action == "editor" {
             let mut cmd = Command::new(&self.editor);
             cmd.arg(path);
@@ -179,6 +204,11 @@ impl Launchers {
         if cfg!(target_os = "macos") && self.terminal.is_none() {
             let mut cmd = Command::new("/usr/bin/open");
             cmd.args(["-a", "Terminal", "--", path]);
+            return cmd;
+        }
+        if cfg!(windows) && self.terminal.is_none() {
+            let mut cmd = Command::new(WINDOWS_TERMINAL);
+            cmd.args(["-NoLogo", "-NoProfile"]).current_dir(path);
             return cmd;
         }
         let mut cmd = Command::new(self.terminal.as_deref().unwrap_or("x-terminal-emulator"));
@@ -239,6 +269,8 @@ impl BuiltinPlugin for Repositories {
             return Err("Enter a shorter name or path without control characters".into());
         }
         let query = query.trim().to_lowercase();
+        #[cfg(windows)]
+        let query = query.replace('/', "\\");
         let deadline = Instant::now() + Duration::from_millis(400);
         let mut queue = VecDeque::new();
         let mut seen = BTreeSet::new();
@@ -370,10 +402,11 @@ impl BuiltinPlugin for Repositories {
                     "copy-log" => "log --oneline -10",
                     _ => "diff --stat",
                 };
-                copied(
-                    format!("git -C '{}' {args}", path.replace('\'', "'\\''")),
-                    "Git command",
-                )
+                #[cfg(windows)]
+                let escaped = local_display_path(path).replace('\'', "''");
+                #[cfg(not(windows))]
+                let escaped = path.replace('\'', "'\\''");
+                copied(format!("git -C '{escaped}' {args}"), "Git command")
             }
             "copy-branch" => match git_file(Path::new(path), "HEAD")
                 .as_deref()
@@ -431,7 +464,28 @@ fn git_file(repo: &Path, name: &str) -> Option<String> {
     (text.len() <= 65536).then_some(text)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn local_display_path(path: &str) -> &str {
+    path.strip_prefix(r"\\?\")
+        .filter(|p| matches!(p.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\', ..]))
+        .unwrap_or(path)
+}
+
+#[cfg(windows)]
+fn git_file(repo: &Path, name: &str) -> Option<String> {
+    use std::io::Read;
+    if !matches!(name, "HEAD" | "config") {
+        return None;
+    }
+    let dir = repo.join(".git");
+    let _pinned = win_files::pin_directory(&dir).ok()?;
+    let file = win_files::read_file(&dir.join(name)).ok()?;
+    let mut text = String::new();
+    file.take(65537).read_to_string(&mut text).ok()?;
+    (text.len() <= 65536).then_some(text)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn git_file(_: &Path, _: &str) -> Option<String> {
     None
 }
@@ -505,6 +559,13 @@ fn resolve_program(program: &str, safe_path: &OsStr) -> Result<PathBuf, String> 
         return Err("Use an executable name or absolute path".into());
     }
     let path = Path::new(program);
+    #[cfg(windows)]
+    if path
+        .extension()
+        .is_some_and(|ext| !ext.eq_ignore_ascii_case("exe"))
+    {
+        return Err("Choose an .exe program rather than a shell script".into());
+    }
     if path.is_absolute() {
         return Ok(path.to_path_buf());
     }
@@ -516,22 +577,14 @@ fn resolve_program(program: &str, safe_path: &OsStr) -> Result<PathBuf, String> 
     }
     for dir in std::env::split_paths(safe_path).filter(|p| p.is_absolute()) {
         let candidate = dir.join(program);
+        #[cfg(windows)]
+        let candidate = if path.extension().is_none() {
+            candidate.with_extension("exe")
+        } else {
+            candidate
+        };
         if is_executable_file(&candidate) {
             return Ok(candidate);
-        }
-        #[cfg(windows)]
-        if path.extension().is_none() {
-            let pathext = std::env::var_os("PATHEXT")
-                .unwrap_or_else(|| OsString::from(".COM;.EXE;.BAT;.CMD"));
-            for ext in pathext.to_string_lossy().split(';') {
-                let ext = ext.trim();
-                if ext.starts_with('.') {
-                    let candidate = dir.join(format!("{program}{ext}"));
-                    if is_executable_file(&candidate) {
-                        return Ok(candidate);
-                    }
-                }
-            }
         }
     }
     Err(format!(
@@ -565,13 +618,20 @@ pub(super) fn launch(cmd: Command) -> PluginActionOutcome {
     if let Some(dir) = cmd.get_current_dir() {
         spawn_cmd.current_dir(dir);
     }
-    match spawn_cmd
-        .env("PATH", safe_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
+    let interactive = cfg!(windows) && program == WINDOWS_TERMINAL;
+    if interactive {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            spawn_cmd.creation_flags(0x10); // CREATE_NEW_CONSOLE
+        }
+    } else {
+        spawn_cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+    }
+    match spawn_cmd.env("PATH", safe_path).spawn() {
         Ok(mut child) => {
             std::thread::spawn(move || {
                 let _slot = slot;
