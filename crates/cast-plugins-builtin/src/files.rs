@@ -133,21 +133,31 @@ fn command() -> CatalogEntry {
     }
 }
 
-fn file_actions() -> Vec<ActionNode> {
+fn preview_actions() -> Vec<ActionNode> {
     vec![
         action("open", "Open", Some("Enter"), false, None),
         action("copy-path", "Copy Path", Some("Mod+Enter"), false, None),
         action("reveal", "Reveal in Finder / File Manager", None, false, None),
-        action("quicklook", "Quick Look Preview", None, false, Some("Preview")),
+    ]
+}
+
+fn file_actions() -> Vec<ActionNode> {
+    let mut actions = preview_actions();
+    actions.extend([
+        action("quicklook", "Preview File", None, false, Some("Preview")),
         action("copy-name", "Copy File Name", None, false, Some("Copy")),
         action("duplicate", "Duplicate", None, false, Some("File")),
         action("compress", "Compress to ZIP", None, false, Some("File")),
         action("trash", "Move to Trash", None, true, Some("Danger")),
-    ]
+    ]);
+    actions
 }
 
 fn is_text_preview_path(path: &Path) -> bool {
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if ext.eq_ignore_ascii_case("svg") {
+            return !cfg!(target_os = "macos");
+        }
         return matches!(
             ext.to_ascii_lowercase().as_str(),
             "txt"
@@ -167,7 +177,6 @@ fn is_text_preview_path(path: &Path) -> bool {
                 | "css"
                 | "scss"
                 | "less"
-                | "svg"
                 | "csv"
                 | "tsv"
                 | "ini"
@@ -191,6 +200,19 @@ fn is_text_preview_path(path: &Path) -> bool {
                 | "h"
                 | "cc"
                 | "cpp"
+                | "cs"
+                | "fs"
+                | "ex"
+                | "exs"
+                | "dart"
+                | "scala"
+                | "r"
+                | "pl"
+                | "ps1"
+                | "m"
+                | "mm"
+                | "diff"
+                | "patch"
                 | "hpp"
                 | "java"
                 | "kt"
@@ -308,8 +330,7 @@ fn open_nofollow_readonly(path: &Path) -> Result<std::fs::File, String> {
     std::fs::File::open(path).map_err(|e| format!("Cannot open file: {e}"))
 }
 
-fn quicklook_preview(profile: OsProfile, path_str: &str) -> PluginActionOutcome {
-    let _ = profile;
+fn quicklook_preview(path_str: &str) -> PluginActionOutcome {
     let path = Path::new(path_str);
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -415,29 +436,12 @@ fn quicklook_preview(profile: OsProfile, path_str: &str) -> PluginActionOutcome 
         };
     }
 
-    #[cfg(target_os = "macos")]
-    if profile == OsProfile::Macos {
-        use std::process::Stdio;
-        return match Command::new("/usr/bin/qlmanage")
-            .args(["-p", "--", path_str])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(_) => PluginActionOutcome::Done {
-                hide_overlay: true,
-                hud: Some("Opened Quick Look".into()),
-                toast: None,
-            },
-            Err(e) => PluginActionOutcome::Error(format!("Failed to launch Quick Look: {e}")),
-        };
-    }
-
-    PluginActionOutcome::PushDetail {
+    PluginActionOutcome::PushDetailWithActions {
         title,
-        markdown: format!("Metadata preview for `{path_str}`."),
+        markdown: String::new(),
         metadata,
+        actions: preview_actions(),
+        payload: BTreeMap::from([("path".into(), path_str.to_owned())]),
     }
 }
 
@@ -668,7 +672,6 @@ fn audit_file_manifest() {
     .manifest()
     .capabilities;
     assert!(caps.exec_binaries.contains(&"ditto".into()));
-    assert!(caps.exec_binaries.contains(&"qlmanage".into()));
 }
 
 #[test]
@@ -708,24 +711,6 @@ impl BuiltinPlugin for FilesPlugin {
         )
     }
 
-    fn dismiss_before_execute(
-        &self,
-        key: &StableCommandKey,
-        action: &str,
-        payload: &BTreeMap<String, String>,
-    ) -> bool {
-        if key.as_str() != "builtin.files:search" || action != "quicklook" {
-            return false;
-        }
-        if self.backend.profile() != OsProfile::Macos {
-            return false;
-        }
-        payload
-            .get("path")
-            .filter(|p| valid(p))
-            .is_some_and(|p| !is_text_preview_path(Path::new(p)))
-    }
-
     fn manifest(&self) -> PluginManifest {
         let mut manifest = builtin_manifest(
             ID,
@@ -747,7 +732,7 @@ impl BuiltinPlugin for FilesPlugin {
         manifest.preferences =
             settings::media::specs_for(ID, self.backend.profile() == OsProfile::Macos);
         let tools: &[&str] = match self.backend.profile() {
-            OsProfile::Macos => &["mdfind", "qlmanage", "ditto"],
+            OsProfile::Macos => &["mdfind", "ditto"],
             OsProfile::Windows => &[],
             _ => &["fd", "fdfind", "find", "zip"],
         };
@@ -860,7 +845,7 @@ impl BuiltinPlugin for FilesPlugin {
                     hide_overlay: true,
                 }
             }
-            "quicklook" => quicklook_preview(self.backend.profile(), path),
+            "quicklook" => quicklook_preview(path),
             "duplicate" => duplicate_file(Path::new(path)),
             "compress" => compress_to_zip(Path::new(path), cancelled, &|| {
                 self.backend.is_session_locked()

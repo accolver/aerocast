@@ -105,16 +105,21 @@ fn search_exposes_rich_file_actions_and_quicklook_dismiss_behavior() {
     assert_eq!(rows[0].actions[1].shortcut.as_deref(), Some("Mod+Enter"));
     assert!(rows[0].actions.last().unwrap().destructive);
 
-    // On macOS profile, binary quicklook requests dismiss while text quicklook stays in overlay.
+    // Binary and text previews both stay in the launcher.
     assert!(!files.dismiss_before_execute(&rows[0].stable_key, "quicklook", &rows[0].payload));
-    assert!(files.dismiss_before_execute(&rows[1].stable_key, "quicklook", &rows[1].payload));
+    assert!(!files.dismiss_before_execute(&rows[1].stable_key, "quicklook", &rows[1].payload));
+    assert!(matches!(
+        files.execute(&rows[1].stable_key, "quicklook", &rows[1].payload, None),
+        PluginActionOutcome::PushDetailWithActions { markdown, metadata, .. }
+            if markdown.is_empty() && metadata.iter().any(|(k, v)| k == "Path" && v == &png.to_string_lossy())
+    ));
 
-    // On Linux profile, binary quicklook stays in overlay and returns metadata PushDetail.
+    // Platforms without Quick Look can still show metadata and file actions.
     let (_linux_backend, linux_files) = provider_with_profile(OsProfile::LinuxWaylandLayerShell);
     assert!(!linux_files.dismiss_before_execute(&rows[1].stable_key, "quicklook", &rows[1].payload));
     assert!(matches!(
         linux_files.execute(&rows[1].stable_key, "quicklook", &rows[1].payload, None),
-        PluginActionOutcome::PushDetail { .. }
+        PluginActionOutcome::PushDetailWithActions { .. }
     ));
 }
 
