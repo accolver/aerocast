@@ -276,7 +276,8 @@ fn calendar_dismisses_on_tab_and_outside_click() {
 #[test]
 fn linux_and_persistent_windows_share_snapshot_resets() {
     let watcher = between("let mut last_gen", "async fn open_overlay_window");
-    assert_eq!(watcher.matches("view.apply_snapshot(").count(), 2);
+    assert_eq!(watcher.matches("view.receive_snapshot(").count(), 2);
+    assert!(between("fn receive_snapshot(", "fn apply_snapshot(").contains("self.apply_snapshot("));
 }
 
 #[test]

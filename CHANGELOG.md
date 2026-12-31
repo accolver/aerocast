@@ -14,6 +14,7 @@
 - Fixed Windows installation and startup for trusted Node extensions.
 - Removing an extension now checks its manifest and refuses ambiguous matches, protecting unrelated files.
 - Search matches accented letters regardless of case and stays responsive while inline answers load.
+- AeroCast prepares search results before the next display refresh. Optional timing logs record paint delays without recording what you typed.
 - Change the macOS launcher shortcut without restarting. If a replacement is taken, check the active shortcut in Settings.
 - Review and approve each extension version before running it. Linux Node extensions can run in isolation; trusted unsandboxed execution requires separate approval.
 - Check your setup in Settings, see shortcut conflicts, and find more commands in the offline Store.

@@ -31,6 +31,37 @@ resolve different dependency versions. Keep the release run's lockfile.
   target. Compare the median/p95/p99 measurements in the Actions summary
   before changing it. Build failures and unrelated test failures fail CI.
 
+### Measure interactive search
+
+Start a release build of the daemon from a terminal with
+`RUST_LOG=aerocast_latency=trace` (PowerShell: `$env:RUST_LOG = 'aerocast_latency=trace'`).
+Type and erase a mix of ASCII and accented queries in the launcher. Each
+`search edit to paint: … us` sample starts when the editor submits a search
+and ends when GPUI paints the frame with the acknowledged results. Only
+the elapsed time is recorded. If several edits share one frame, only the
+latest counts. This includes frame scheduling, but excludes GPU presentation
+and later updates from asynchronous providers.
+
+The Linux release job uses the installed binaries on a **private Xvfb
+display**. It adds 10,000 temporary desktop entries, checks discovery,
+types and erases a search over 240 edits, and reports median, p95 and p99.
+On a dedicated runner, use `CAST_PAINT_P95_US=8000` to enforce the 8 ms
+target. Shared release runners report timings without a hardware-dependent
+cutoff. To repeat this check locally with the CI dependencies:
+
+```sh
+dbus-run-session -- xvfb-run -a /usr/bin/python3 packaging/linux/desktop.py target/release --measure-paint
+```
+
+To separate UI scheduling from search work, run the headless dispatch test:
+
+```sh
+cargo test --release -p cast-daemon keystroke_latency -- --ignored --nocapture
+```
+
+It measures the UI mailbox round trip through the daemon on 600 edits.
+Set `CAST_KEYSTROKE_P99_US` on a dedicated runner to enforce a local budget.
+
 ## Rehearse without publishing
 
 In **Actions → Desktop release → Run workflow**, choose the branch or tag and

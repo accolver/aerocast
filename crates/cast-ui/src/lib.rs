@@ -845,12 +845,11 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                         if let Some(handle) = open_win {
                             let updated = cx.update(|cx| {
                                 handle.update(cx, |view, window, cx| {
-                                    view.apply_snapshot(next_snap.clone(), window, confetti_seq, confetti_epoch);
+                                    view.receive_snapshot(next_snap.clone(), window, confetti_seq, confetti_epoch, cx);
                                     if !was_visible {
                                         window.activate_window();
                                         view.focus_handle.focus(window, cx);
                                     }
-                                    cx.notify();
                                 })
                             });
                             if updated.is_err() {
@@ -890,8 +889,7 @@ pub fn run_overlay_app_with_options(mailbox: UiMailbox, overlay_opts: OverlayOpt
                     if let Some(handle) = open_win {
                         cx.update(|cx| {
                             let _ = handle.update(cx, |view, window, cx| {
-                                view.apply_snapshot(next_snap, window, confetti_seq, confetti_epoch);
-                                cx.notify();
+                                view.receive_snapshot(next_snap, window, confetti_seq, confetti_epoch, cx);
                                 #[cfg(windows)]
                                 if was_visible != now_visible {
                                     windows_display::set_visible(window, now_visible);
@@ -1144,6 +1142,7 @@ fn build_launcher_view(
             cursor_visible: true,
             result_status: accessibility::Results::default(),
             editor: Default::default(),
+            query_frame_pending: false,
         }
     })
 }
@@ -1185,12 +1184,36 @@ struct LauncherView {
     cursor_visible: bool,
     result_status: accessibility::Results,
     editor: editor::Editor,
+    query_frame_pending: bool,
 }
 
 impl LauncherView {
     #[cfg(target_os = "macos")]
     fn update_input_source(&mut self, active: bool) {
         self.input_source.update(active && self.mailbox.auto_switch_input_source());
+    }
+
+    fn receive_snapshot(
+        &mut self,
+        next: UiSnapshot,
+        window: &mut Window,
+        confetti_seq: u64,
+        confetti_epoch: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let prepare = !self.query_frame_pending
+            && next.edit_ack > self.snapshot.edit_ack
+            && self.editor.acknowledges_search(&next);
+        self.apply_snapshot(next, window, confetti_seq, confetti_epoch);
+        cx.notify();
+        if prepare {
+            // Prepare the search scene as soon as local results arrive, once
+            // per display frame. Defer until the view borrow has ended. GPUI
+            // presents on its normal clock and coalesces subsequent updates.
+            self.query_frame_pending = true;
+            cx.on_next_frame(window, |view, _, _| view.query_frame_pending = false);
+            window.defer(cx, |window, cx| window.draw(cx).clear(cx));
+        }
     }
 
     fn apply_snapshot(
@@ -3645,6 +3668,23 @@ impl Render for LauncherView {
             }
         }
 
+        if let Some(start) = self.editor.take_query_start(self.snapshot.edit_ack) {
+            // Last child: the result list has reached paint, before GPU presentation.
+            root = root.child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |_, _, _, _| {
+                        tracing::trace!(
+                            target: "aerocast_latency",
+                            "search edit to paint: {} us",
+                            start.elapsed().as_micros()
+                        );
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
         root
     }
 }
