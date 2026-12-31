@@ -85,7 +85,7 @@ pub(super) fn execute(
     run_silent(command.arg(&png), cancelled, CANCELLED)?;
     check(backend, cancelled)?;
     let meta = fs::symlink_metadata(&png).map_err(|_| CANCELLED)?;
-    if !meta.is_file() || !(24..=64 * 1024 * 1024).contains(&meta.len()) {
+    if !meta.is_file() || !(24..=MAX_PNG as u64).contains(&meta.len()) {
         return Err("Missing or oversized screenshot");
     }
     let mut signature = [0; 8];
@@ -139,7 +139,7 @@ pub(super) fn ocr_png_bytes(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<String> {
     check(backend, cancelled)?;
-    if !(24..=64 * 1024 * 1024).contains(&png_bytes.len()) || !png_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+    if !(24..=MAX_PNG).contains(&png_bytes.len()) || !png_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err("Invalid PNG image");
     }
     let profile = backend.profile();
@@ -381,7 +381,7 @@ fn run_inner(
                         }
                     }
                     Ok(n) => {
-                        if bytes.len() + n > 256 * 1024 {
+                        if bytes.len() + n > MAX_TEXT {
                             return Err("Screenshot tool output too large");
                         }
                         bytes.extend_from_slice(&buf[..n]);

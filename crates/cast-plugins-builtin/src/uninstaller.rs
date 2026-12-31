@@ -286,7 +286,12 @@ impl BuiltinPlugin for UninstallerPlugin {
     }
 
     fn root_items(&self) -> Vec<CatalogEntry> {
-        vec![command()]
+        let mut root = command();
+        if self.backend.profile() == OsProfile::Windows {
+            root.subtitle = Some("Manage installed apps in Windows Settings".into());
+            root.actions = vec![action("installed-apps", "Open Installed Apps", Some("Enter"), false, None)];
+        }
+        vec![root]
     }
 
     fn search_on_empty(&self) -> bool {
@@ -294,7 +299,9 @@ impl BuiltinPlugin for UninstallerPlugin {
     }
 
     fn search_placeholder(&self, key: &StableCommandKey, action: &str) -> Option<&'static str> {
-        (key.as_str() == "builtin.uninstaller:search" && action == "search").then_some(PLACEHOLDER)
+        (self.backend.profile() != OsProfile::Windows
+            && key.as_str() == "builtin.uninstaller:search"
+            && action == "search").then_some(PLACEHOLDER)
     }
 
     fn search(
@@ -303,7 +310,8 @@ impl BuiltinPlugin for UninstallerPlugin {
         limit: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<CatalogEntry>, String> {
-        if limit == 0 || cancelled() || self.backend.is_session_locked() {
+        if self.backend.profile() == OsProfile::Windows
+            || limit == 0 || cancelled() || self.backend.is_session_locked() {
             return Ok(vec![]);
         }
         if query.len() > MAX_SEARCH_QUERY_BYTES || query.chars().any(char::is_control) {
@@ -390,6 +398,18 @@ impl BuiltinPlugin for UninstallerPlugin {
         }
         if key.as_str() != "builtin.uninstaller:search" {
             return PluginActionOutcome::Error("Unknown uninstaller command".into());
+        }
+        if self.backend.profile() == OsProfile::Windows {
+            // The Windows catalogue contains Start Menu shortcuts. Removing a
+            // shortcut does not uninstall its target; let Windows own removal.
+            return if action == "installed-apps" && payload.is_empty() {
+                PluginActionOutcome::OpenTarget {
+                    target: cast_platform::settings::INSTALLED_APPS.into(),
+                    hide_overlay: true,
+                }
+            } else {
+                PluginActionOutcome::Error("Use Installed Apps in Windows Settings".into())
+            };
         }
         let app = match self.resolve_app(payload) {
             Ok(app) => app,
@@ -551,6 +571,24 @@ mod tests {
     use super::*;
     use cast_platform::MockPlatformBackend;
 
+    #[test]
+    fn windows_hands_off_removal_without_trashing_shortcuts() {
+        let backend = Arc::new(MockPlatformBackend {
+            profile: Some(OsProfile::Windows),
+            ..Default::default()
+        });
+        let plugin = UninstallerPlugin { backend, home_override: None };
+        let row = plugin.root_items().pop().unwrap();
+        assert!(matches!(
+            plugin.execute(&row.stable_key, &row.actions[0].id.0, &row.payload, None),
+            PluginActionOutcome::OpenTarget { target, .. } if target == "ms-settings:appsfeatures"
+        ));
+        assert!(matches!(
+            plugin.execute(&row.stable_key, "uninstall", &row.payload, None),
+            PluginActionOutcome::Error(_)
+        ));
+    }
+
     fn make_app(id: &str, name: &str, path: PathBuf) -> InstalledApp {
         InstalledApp {
             app_id: id.into(),
@@ -574,6 +612,7 @@ mod tests {
         let mac_cache = home.path().join("Library/Caches/com.example.Demo");
         let mac_prefs = home.path().join("Library/Preferences/com.example.Demo.plist");
         let mac_logs_parent = home.path().join("Library/Logs");
+        #[cfg(unix)]
         let outside = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(&mac_support).unwrap();
         std::fs::write(mac_support.join("state.db"), vec![b'a'; 128]).unwrap();

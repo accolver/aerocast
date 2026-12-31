@@ -23,11 +23,13 @@ An error stops the pipeline before copying.
 Both screenshot recipes above copy the final translation. Press **Enter** to
 hide the launcher, then select a region. The [Screenshots](screenshots.md)
 provider recognizes text locally and removes its temporary image. Only the
-translation goes to the clipboard. macOS requests concealment; Linux uses the
+translation goes to the clipboard. macOS and Windows request concealment; Linux uses the
 ordinary system clipboard. This recipe does not read or require clipboard history.
 
 Enable `builtin.screenshots` and `builtin.translate`, grant screen access and
 install the [platform capture and OCR tools](screenshots.md#platform-setup).
+On Windows the recipe requires the **Copy Text from Screen** command to be
+available. Disabling this command or Translate also disables the recipe.
 Install Apertium and the language pair selected in
 `[plugins."builtin.translate".preferences]` (`source = "en"` and `target = "es"`
 by default). Recognized text must fit in 16 KiB. Pipelines always use offline

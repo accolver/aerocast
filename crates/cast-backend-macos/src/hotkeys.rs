@@ -52,17 +52,25 @@ extern "C" fn hotkey_trampoline(
     .unwrap_or(UNHANDLED)
 }
 
-/// Acquire replacements before releasing obsolete handles. Callbacks carry
-/// both the physical chord and its owner across the main-thread/daemon hop.
+/// Reconcile launcher and commands in one main-thread operation. Acquire
+/// replacements before releasing obsolete handles and report even full success.
 pub fn replace_command_hotkeys(
+    launcher: String,
     configured: std::collections::BTreeMap<String, String>,
     available: HashSet<String>,
     trigger: impl Fn(CommandHotkey) + Send + Sync + 'static,
-    failed: impl Fn(String) + Send + Sync + 'static,
+    completed: impl Fn(HotkeyReport) + Send + Sync + 'static,
 ) {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LATEST: AtomicU64 = AtomicU64::new(0);
+    let revision = LATEST.fetch_add(1, Ordering::AcqRel) + 1;
     let trigger = Arc::new(trigger);
     let apply = move || {
+        // An older queued reload must not overwrite a newer set of registrations.
+        if LATEST.load(Ordering::Acquire) != revision {
+            return;
+        }
         let previous = BINDINGS.with(|map| {
             map.borrow()
                 .values()
@@ -76,8 +84,9 @@ pub fn replace_command_hotkeys(
             let send = trigger.clone();
             Arc::new(move || send(key.clone()))
         };
-        let (active, mut failures) = hotkey_policy::reconcile(
+        let mut report = hotkey_policy::reconcile(
             &previous,
+            &launcher,
             &configured,
             |key| available.contains(key),
             |key| {
@@ -91,7 +100,7 @@ pub fn replace_command_hotkeys(
                 let Some(old) = &mut binding.command else {
                     return true;
                 };
-                if let Some(key) = active.get(&old.chord) {
+                if let Some(key) = report.active.get(&old.chord) {
                     if old != key {
                         old.clone_from(key);
                         binding.callback = callback(key.clone());
@@ -107,12 +116,10 @@ pub fn replace_command_hotkeys(
             // SAFETY: these handles are live and owned by the main thread.
             let status = unsafe { UnregisterEventHotKey(reference) };
             if status != 0 {
-                failures.push(format!("{chord}: unregister failed with OSStatus {status}"));
+                report.errors.push(format!("{chord}: unregister failed with OSStatus {status}"));
             }
         }
-        if !failures.is_empty() {
-            failed(failures.join("; "));
-        }
+        completed(report);
     };
     if MainThreadMarker::new().is_some() {
         apply();

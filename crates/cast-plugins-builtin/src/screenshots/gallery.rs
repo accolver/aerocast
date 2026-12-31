@@ -12,6 +12,22 @@ pub(super) struct Gallery {
 mod tests {
     use super::*;
     #[test]
+    fn explicit_png_copy_returns_pixels_and_rejects_renamed_or_malformed_images() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Screenshot.PNG");
+        std::fs::write(&path, &png).unwrap();
+        let text = copy_png(&path).unwrap();
+        assert!(cast_platform::clipboard::png_bytes(&text).is_some());
+        let other = dir.path().join("Screenshot.jpg");
+        std::fs::write(&other, png).unwrap();
+        assert!(copy_png(&other).is_none());
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\nbroken").unwrap();
+        assert!(copy_png(&path).is_none());
+    }
+
+    #[test]
     fn configured_grid_and_keyboard_filter_share_scopes_without_reading_media() {
         let dir = tempfile::tempdir().unwrap();
         for file in [
@@ -156,9 +172,7 @@ pub(super) fn root() -> CatalogEntry {
         icon: IconSpec::Symbol("scan".into()),
         category: "Screenshots".into(),
         priority: 8,
-        actions: std::iter::once(action("gallery", "Browse Screenshots", "Enter"))
-            .chain(super::capture_actions("gallery"))
-            .collect(),
+        actions: vec![action("gallery", "Browse Screenshots", "Enter")],
         payload: BTreeMap::new(),
     }
 }
@@ -168,7 +182,8 @@ fn media_type(path: &Path, all_media: bool) -> Option<String> {
         return None;
     }
     let name = path.file_name()?.to_str()?.to_lowercase();
-    if name.starts_with('.') {
+    // A colon in the final component can select an NTFS alternate data stream.
+    if name.starts_with('.') || (cfg!(windows) && name.contains(':')) {
         return None;
     }
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -194,6 +209,46 @@ fn media_type(path: &Path, all_media: bool) -> Option<String> {
         _ => return None,
     }
     Some(ext.to_ascii_uppercase())
+}
+
+fn visible(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Hidden, system and reparse point (including junctions and cloud placeholders).
+        meta.file_attributes() & (0x2 | 0x4 | 0x400) == 0
+    }
+    #[cfg(not(windows))]
+    {
+        !meta.is_symlink()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn copy_png(path: &Path) -> Option<String> {
+    use std::io::Read;
+    if !path.extension()?.eq_ignore_ascii_case("png") {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || !visible(&meta) || meta.len() > MAX_PNG as u64 {
+        return None;
+    }
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    file.take(MAX_PNG as u64 + 1).read_to_end(&mut bytes).ok()?;
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    // Share Clipboard History's decoder, image limits and binary envelope.
+    cast_platform::clipboard::decode("image/png", &bytes, MAX_PNG)
 }
 
 impl Gallery {
@@ -235,7 +290,7 @@ impl Gallery {
         let Ok(home_meta) = home.symlink_metadata() else {
             return false;
         };
-        if !home_meta.is_dir() {
+        if !home_meta.is_dir() || !visible(&home_meta) {
             return false;
         }
         [pictures, root].iter().all(|p| {
@@ -249,7 +304,7 @@ impl Gallery {
                     return false;
                 }
             }
-            meta.is_dir()
+            meta.is_dir() && visible(&meta)
         })
     }
 
@@ -309,6 +364,7 @@ impl Gallery {
                 }
                 if let Ok(meta) = entry.metadata()
                     && meta.is_file()
+                    && visible(&meta)
                     && seen.insert(path.clone())
                 {
                     hits.push((meta.modified().ok(), path, kind));
@@ -324,17 +380,21 @@ impl Gallery {
             .take(limit)
             .map(|(_, p, kind)| {
                 let path = p.display().to_string();
+                let mut actions = vec![
+                    action("open", "Open File", "Enter"),
+                    action("copy-path", "Copy Path", "Mod+Enter"),
+                    action("open-folder", "Open Containing Folder", "Mod+Shift+Enter"),
+                    action("copy-name", "Copy File Name", "Mod+Shift+C"),
+                ];
+                if cfg!(windows) && kind == "PNG" {
+                    actions.push(action("copy-image", "Copy Image", "Mod+C"));
+                }
                 CatalogEntry {
                     title: p.file_name().unwrap().to_string_lossy().into_owned(),
                     subtitle: Some(path.clone()),
                     // Avoid file icons, previews and thumbnails that may hydrate cloud files.
                     icon: IconSpec::Symbol(if kind == "VID" { "play" } else { "image" }.into()),
-                    actions: vec![
-                        action("open", "Open File", "Enter"),
-                        action("copy-path", "Copy Path", "Mod+Enter"),
-                        action("open-folder", "Open Containing Folder", "Mod+Shift+Enter"),
-                        action("copy-name", "Copy File Name", "Mod+Shift+C"),
-                    ],
+                    actions,
                     payload: BTreeMap::from([("path".into(), path)]),
                     ..root()
                 }
@@ -359,11 +419,23 @@ impl Gallery {
                 dirs.iter()
                     .any(|dir| path.parent() == Some(dir) && self.allowed_root(dir))
             }) && media_type(path, true).is_some()
-                && path.symlink_metadata().is_ok_and(|meta| meta.is_file())
+                && path
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.is_file() && visible(&meta))
         }) else {
             return PluginActionOutcome::Error("Screenshot unavailable".into());
         };
         match action {
+            #[cfg(windows)]
+            "copy-image" => match copy_png(Path::new(path)) {
+                Some(text) => PluginActionOutcome::CopyToClipboard {
+                    text,
+                    concealed: true,
+                    hide_overlay: true,
+                    hud: Some("Image sent to clipboard".into()),
+                },
+                None => PluginActionOutcome::Error("Cannot copy this PNG image".into()),
+            },
             "open" => PluginActionOutcome::OpenTarget {
                 target: path.clone(),
                 hide_overlay: true,

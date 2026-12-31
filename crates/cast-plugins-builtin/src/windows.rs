@@ -20,7 +20,7 @@ mod native {
 
 const ID: &str = "builtin.windows";
 const TITLE: &str = "Search Windows";
-const UNSUPPORTED: &str = "Window search requires macOS, X11, Sway or Hyprland";
+const UNSUPPORTED: &str = "Window search requires Windows, macOS, X11, Sway or Hyprland";
 const STALE: &str = "Window unavailable. Refresh the window list and try again.";
 const CACHE_TTL: Duration = Duration::from_millis(1500);
 
@@ -31,6 +31,8 @@ pub(super) fn plugin(
     Box::new(Windows::new(match backend.profile() {
         OsProfile::Macos => Desktop::Mac,
         OsProfile::LinuxX11 => Desktop::X11,
+        #[cfg(windows)]
+        OsProfile::Windows => Desktop::Windows,
         OsProfile::LinuxWaylandLayerShell if std::env::var_os("SWAYSOCK").is_some() => {
             Desktop::Sway
         }
@@ -67,6 +69,7 @@ impl Windows {
         runner: &dyn Runner,
         query: &str,
         limit: usize,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<CatalogEntry>, String> {
         if query.trim().is_empty() {
             self.invalidate();
@@ -76,7 +79,7 @@ impl Windows {
         {
             return Ok(filter_windows(windows, query, limit));
         }
-        let windows = self.desktop.list(runner)?;
+        let windows = self.desktop.list(runner, cancelled)?;
         let rows = filter_windows(&windows, query, limit);
         if let Ok(mut guard) = self.cache.lock() {
             *guard = Some((Instant::now(), windows));
@@ -87,6 +90,8 @@ impl Windows {
 
 #[derive(Clone, Copy)]
 enum Desktop {
+    #[cfg(windows)]
+    Windows,
     Mac,
     X11,
     Sway,
@@ -170,7 +175,7 @@ impl BuiltinPlugin for Windows {
         {
             return Err("Enter a shorter title or app name without control characters".into());
         }
-        self.search_with(&native::Native(cancelled), query, limit)
+        self.search_with(&native::Native(cancelled), query, limit, cancelled)
     }
 
     fn execute(
@@ -224,6 +229,18 @@ struct Window {
     id: String,
     app: String,
     title: String,
+}
+
+#[cfg(any(windows, test))]
+fn windows_target(id: &str) -> Result<(u64, u32), String> {
+    let (handle, pid) = id.split_once(':').ok_or(STALE)?;
+    let handle = handle
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n != 0)
+        .ok_or(STALE)?;
+    let pid = pid.parse::<u32>().ok().filter(|n| *n != 0).ok_or(STALE)?;
+    Ok((handle, pid))
 }
 
 fn json(output: &str) -> Result<Value, String> {
@@ -444,9 +461,27 @@ fn filter_windows(windows: &[Window], query: &str, limit: usize) -> Vec<CatalogE
 }
 
 impl Desktop {
-    fn list(self, runner: &dyn Runner) -> Result<Vec<Window>, String> {
+    fn list(
+        self,
+        runner: &dyn Runner,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<Window>, String> {
         Ok(match self {
             Self::Unsupported => return Err(UNSUPPORTED.into()),
+            #[cfg(windows)]
+            Self::Windows => cast_backend_windows::desktop::list(true, _cancelled)?
+                .into_iter()
+                .map(|w| Window {
+                    id: format!("{}:{}", w.id, w.pid),
+                    app: w
+                        .image
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into(),
+                    title: w.title,
+                })
+                .collect(),
             Self::X11 => parse_x11_with_host(
                 &runner.run("wmctrl", &["-u", "-l", "-x"])?,
                 local_hostname().as_deref(),
@@ -497,13 +532,18 @@ impl Desktop {
         query: &str,
         limit: usize,
     ) -> Result<Vec<CatalogEntry>, String> {
-        let windows = self.list(runner)?;
+        let windows = self.list(runner, &|| false)?;
         Ok(filter_windows(&windows, query, limit))
     }
 
     fn focus(self, runner: &dyn Runner, id: &str) -> Result<(), String> {
         match self {
             Self::Unsupported => return Err(UNSUPPORTED.into()),
+            #[cfg(windows)]
+            Self::Windows => {
+                let (handle, pid) = windows_target(id)?;
+                cast_backend_windows::desktop::focus(handle, pid)?;
+            }
             Self::X11 => {
                 let xid = u32::try_from(hex_id(id).ok_or(STALE)?).map_err(|_| STALE)?;
                 runner.run("wmctrl", &["-i", "-a", &format!("0x{xid:x}")])?;
@@ -650,15 +690,16 @@ mod tests {
         }
         let plugin = Windows::new(Desktop::X11);
         let runner = Counting(AtomicUsize::new(0));
-        assert_eq!(plugin.search_with(&runner, "", 10).unwrap().len(), 2);
+        let search = |query| plugin.search_with(&runner, query, 10, &|| false).unwrap();
+        assert_eq!(search("").len(), 2);
         assert_eq!(runner.0.load(Ordering::SeqCst), 1);
-        assert_eq!(plugin.search_with(&runner, "ed", 10).unwrap().len(), 1);
-        assert_eq!(plugin.search_with(&runner, "doc", 10).unwrap().len(), 1);
+        assert_eq!(search("ed").len(), 1);
+        assert_eq!(search("doc").len(), 1);
         assert_eq!(runner.0.load(Ordering::SeqCst), 1);
         plugin.clear_session();
-        assert_eq!(plugin.search_with(&runner, "doc", 10).unwrap().len(), 1);
+        assert_eq!(search("doc").len(), 1);
         assert_eq!(runner.0.load(Ordering::SeqCst), 2);
-        assert_eq!(plugin.search_with(&runner, "", 10).unwrap().len(), 2);
+        assert_eq!(search("").len(), 2);
         assert_eq!(runner.0.load(Ordering::SeqCst), 3);
     }
 
@@ -739,6 +780,14 @@ mod tests {
                 .unwrap_err(),
             STALE
         );
+    }
+
+    #[test]
+    fn windows_targets_require_both_handle_and_process() {
+        assert_eq!(windows_target("4294967300:47").unwrap(), (4294967300, 47));
+        for bad in ["", "0:12", "1:0", "42", "42:1:2", "-1:3", "4:4294967296"] {
+            assert_eq!(windows_target(bad).unwrap_err(), STALE);
+        }
     }
 
     #[test]

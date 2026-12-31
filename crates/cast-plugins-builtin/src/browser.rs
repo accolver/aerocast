@@ -10,6 +10,7 @@ const OFFLINE: &str = "Connect the AeroCast browser companion and grant the sele
 
 struct Browser {
     sources: Vec<&'static str>,
+    #[cfg(unix)]
     directory: Option<PathBuf>,
     backend: Arc<dyn PlatformBackend>,
 }
@@ -30,6 +31,7 @@ pub(super) fn plugin(
         .collect();
     Box::new(Browser {
         sources,
+        #[cfg(unix)]
         directory: dirs::home_dir().map(|h| h.join(".aerocast-browser")),
         backend,
     })

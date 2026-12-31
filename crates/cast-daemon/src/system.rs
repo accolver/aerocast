@@ -64,7 +64,7 @@ impl BrainSender {
 }
 
 impl BrainHost {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn commit_reload(
         &mut self,
         ticket: ReloadTicket,
@@ -97,12 +97,6 @@ impl BrainHost {
             || self.sender.reload_ticket() != ticket
         {
             return error("stale_reload", "Session or config changed");
-        }
-        #[cfg(not(target_os = "linux"))]
-        if cast_platform::hotkey::canonical(&staged.state.config().general.hotkey).ok()
-            != cast_platform::hotkey::canonical(&self.state.config().general.hotkey).ok()
-        {
-            return error("restart_required", "Hotkey changes require a restart");
         }
         self.workers.invalidate();
         self.workers.connections.purge();
@@ -143,6 +137,8 @@ impl BrainHost {
         crate::hotkeys::mac::refresh(&self.state);
         #[cfg(target_os = "linux")]
         crate::hotkeys::linux::refresh(&self.state);
+        #[cfg(windows)]
+        crate::hotkeys::windows::refresh(&self.state, &self.sender);
         self.init_history();
         self.state.show_reload_toast(self.now_monotonic());
         self.publish_snapshot();
@@ -213,14 +209,16 @@ pub(super) fn process_choices(mut rows: Vec<Process>) -> Choices {
         .collect()
 }
 
-#[cfg(unix)]
 pub(super) fn write_report(path: &Path, data: &serde_json::Value) -> Result<(), String> {
     use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new()
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options
         .write(true)
         .create_new(true)
-        .mode(0o600)
         .open(path)
         .map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec_pretty(data).map_err(|e| e.to_string())?;
@@ -300,7 +298,22 @@ fn execute(
                 .exec()
                 .to_string())
         }
-        #[cfg(unix)]
+        #[cfg(windows)]
+        Command::Restart => {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            if cancelled() {
+                return Err("Cancelled".into());
+            }
+            // The replacement waits for our per-session lock before touching
+            // the database. Keep the existing daemon if CreateProcess fails.
+            let mut child = Child::new(exe);
+            child.arg("--wait-for-exit");
+            if should_start_hidden() {
+                child.arg("--hidden");
+            }
+            child.spawn().map_err(|e| e.to_string())?;
+            std::process::exit(0);
+        }
         Command::Export => {
             let data = match dispatch(sender, backend, store, IpcRequest::Doctor) {
                 IpcResponse::Ok {
@@ -321,8 +334,6 @@ fn execute(
             write_report(&dest, &data)?;
             Ok(Completion::Done(format!("Saved {}", dest.display())))
         }
-        #[cfg(not(unix))]
-        _ => Err("Unsupported platform".into()),
     }
 }
 

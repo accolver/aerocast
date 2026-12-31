@@ -7,6 +7,7 @@ mod snippets;
 use super::*;
 mod search;
 mod connections;
+mod diagnostics;
 mod agenda;
 mod desktop_services;
 use cast_platform::FrontmostApp;
@@ -259,12 +260,12 @@ pub(super) struct Workers {
     actions: SyncSender<Job>,
     pending_submit: std::sync::Weak<(cast_protocol::SessionId, cast_protocol::FrameId)>,
     pending_app_command: std::sync::Weak<(cast_protocol::SessionId, cast_protocol::StableCommandKey)>,
-    inline: SyncSender<Job>,
+    inline: search::Lane,
     clipboard: SyncSender<Job>,
     storage: SyncSender<Job>,
     revision: Arc<AtomicU64>,
     activation: Arc<AtomicU64>,
-    active_ticket: Option<cast_core::QueryTicket>,
+    active_ticket: Option<Arc<cast_core::QueryTicket>>,
 }
 
 impl Workers {
@@ -299,7 +300,7 @@ impl Workers {
             actions: lane(),
             pending_submit: Default::default(),
             pending_app_command: Default::default(),
-            inline: bounded_lane(1),
+            inline: search::Lane::new(),
             clipboard: lane(),
             storage,
             revision: sender.revision.clone(),
@@ -321,34 +322,56 @@ impl Workers {
         self.activation.fetch_add(1, Ordering::AcqRel);
     }
 
-    pub fn sync_ticket(&mut self, ticket: Option<cast_core::QueryTicket>) {
-        if self.active_ticket != ticket {
-            self.revoke_activation();
-            self.active_ticket = ticket;
+    pub fn sync_ticket(&mut self, ticket: Option<cast_core::QueryTicket>) -> bool {
+        if self.active_ticket.as_deref() == ticket.as_ref() {
+            return false;
         }
+        self.revoke_activation();
+        // Only the Brain owns a strong reference. Even popping back to the
+        // same root ticket cannot revive a job from before navigation.
+        self.active_ticket = ticket.map(Arc::new);
+        self.inline.replace(None);
+        true
     }
 }
 
 impl BrainHost {
     pub(crate) fn inline_with_budget<T: Send + 'static>(
         &self,
-        evaluate: impl FnOnce(Instant) -> T + Send + 'static,
-    ) -> Option<T> {
-        let budget = std::time::Duration::from_millis(self.state.config().plugins_runtime.inline_timeout_ms);
-        let deadline = Instant::now() + budget;
-        let (tx, rx) = sync_channel(1);
-        let cancelled = self.cancellation();
-        self.workers.inline.try_send(Box::new(move || {
-            if !cancelled() && Instant::now() < deadline {
-                let _ = tx.send(evaluate(deadline));
+        evaluate: impl FnOnce(&dyn Fn() -> bool) -> Option<T> + Send + 'static,
+        complete: impl FnOnce(&mut Self, T) + Send + 'static,
+    ) {
+        let Some(active) = &self.workers.active_ticket else {
+            return;
+        };
+        let current = Arc::downgrade(active);
+        let budget = std::time::Duration::from_millis(
+            self.state.config().plugins_runtime.inline_timeout_ms,
+        );
+        let invalid = self.cancellation();
+        let cancelled = move || current.strong_count() == 0 || invalid();
+        let sender = self.sender.clone();
+        // One running call and one replaceable pending query. A slow old
+        // provider must not use up the newest query's evaluation budget.
+        self.workers.inline.replace(Some(Box::new(move || {
+            let deadline = Instant::now() + budget;
+            let stop = || cancelled() || Instant::now() >= deadline;
+            if !stop()
+                && let Some(results) = evaluate(&stop)
+                && !stop()
+            {
+                let _ = sender.tx.send(Box::new(move |brain| {
+                    if !cancelled() {
+                        complete(brain, results);
+                    }
+                }));
             }
-        })).ok()?;
-        rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()
-            .filter(|_| Instant::now() <= deadline)
+        })));
     }
 
     fn change_lock(&mut self, locked: bool) {
         if locked {
+            self.workers.sync_ticket(None);
             self.workers.connections.purge();
             self.workers.agenda.clear();
             self.workers.desktop.stop();
@@ -875,6 +898,8 @@ impl BrainHost {
                             || (stable_key.as_str() == "builtin.calendar:search"
                                 && action_id.0 == "duplicate"))
                         && self.state.plugins().is_active(&PluginId::new(cast_plugins_builtin::connections::ID));
+                    let checks = (plugin_id.as_str() == "builtin.settings" && action_id.0 == "diagnostics")
+                        .then(|| diagnostics::prepare(self, &mut payload));
                     let cancelled = move || cancelled() || stale.as_ref().is_some_and(|f| f());
                     let sender = self.sender.clone();
                     let backend = self.backend.clone();
@@ -883,6 +908,9 @@ impl BrainHost {
                     Self::schedule(&mut self.state, &self.workers.actions, move || {
                         if cancelled() {
                             return;
+                        }
+                        if let Some(check) = checks {
+                            check(&mut payload);
                         }
                         let mut outcome = plugin.execute_cancellable(
                             &stable_key,

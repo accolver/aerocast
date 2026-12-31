@@ -874,13 +874,21 @@ fn classify_local_file(input: &str) -> Option<ClipboardPreviewKind> {
         return None;
     }
     let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
-        let home = std::env::var_os("HOME")?;
-        PathBuf::from(home).join(rest)
-    } else if trimmed.starts_with('/') {
+        std::env::home_dir()?.join(rest)
+    } else if cast_platform::valid_file_search_path(trimmed) {
         PathBuf::from(trimmed)
     } else {
         return None;
     };
+    // Clipboard text can be untrusted. Do not probe a network share or a
+    // device when interpreting it as a local file name on Windows.
+    #[cfg(windows)]
+    if !matches!(
+        expanded.components().next(),
+        Some(std::path::Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_))
+    ) || !expanded.is_absolute() {
+        return None;
+    }
     let meta = std::fs::metadata(&expanded).ok()?;
     let is_dir = meta.is_dir();
     let size_bytes = if is_dir { 0 } else { meta.len() };

@@ -20,13 +20,14 @@ use slotmap::{new_key_type, Key, SlotMap};
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use thiserror::Error;
-use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
 mod catalog;
 mod clipboard;
 mod favorites;
+mod forms;
 mod private_list;
+mod quicklinks;
 pub use private_list::PrivateRow;
 mod registry;
 mod search_history;
@@ -37,6 +38,8 @@ mod suggestions;
 mod system;
 
 pub use catalog::{decay_frecency, fuzzy_score};
+use forms::{cycle_tags, validate_form_field, zeroize_form_frame};
+pub use quicklinks::{sanitize_quicklink_path, sanitize_quicklink_url};
 pub use registry::{PluginRegistry, RegisteredPlugin};
 
 new_key_type! {
@@ -297,20 +300,50 @@ fn delete_prev_word(query: &mut String) {
     }
 }
 
-pub(crate) fn is_path_query(query: &str) -> bool {
+/// The root search worker and result list must agree on directory browsing.
+pub fn is_path_query(query: &str) -> bool {
     let q = query.trim();
-    q == "~" || q.starts_with("~/") || q.starts_with('/')
+    q == "~"
+        || q.starts_with("~/")
+        || q.starts_with('/')
+        || cfg!(windows)
+            && (q.starts_with("~\\")
+                || matches!(
+                    q.as_bytes(),
+                    [b'a'..=b'z' | b'A'..=b'Z', b':']
+                        | [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..]
+                ))
+}
+
+fn can_complete_dir(path: &str) -> bool {
+    (cfg!(windows) || !path.to_ascii_lowercase().ends_with(".app"))
+        && cast_platform::valid_file_search_path(path)
 }
 
 fn format_dir_autocomplete(path: &str, subtitle: Option<&str>) -> String {
-    let display = subtitle
-        .filter(|s| *s == "~" || s.starts_with("~/") || s.starts_with('/'))
-        .unwrap_or(path);
-    if display.ends_with('/') {
+    let display = subtitle.filter(|s| is_path_query(s)).unwrap_or(path);
+    if display.ends_with(std::path::is_separator) {
         display.to_string()
     } else {
-        format!("{display}/")
+        format!("{display}{}", std::path::MAIN_SEPARATOR)
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_root_browsing_recognizes_drive_and_home_completions() {
+    for q in [r"C:", r"D:\", "c:/Users", r"~\Doc"] {
+        assert!(is_path_query(q));
+    }
+    for q in ["C:relative", "report", "http://example.com", "xylophone:"] {
+        assert!(!is_path_query(q));
+    }
+    assert_eq!(format_dir_autocomplete(r"D:\Work", None), r"D:\Work\");
+    assert!(can_complete_dir(r"D:\Work\project.app"));
+    assert_eq!(
+        format_dir_autocomplete(r"C:\Users\me\Docs", Some(r"~\Docs")),
+        r"~\Docs\"
+    );
 }
 
 #[derive(Debug, Clone)]
@@ -1825,9 +1858,7 @@ impl LauncherState {
                                                 if let cast_protocol::IconSpec::FilePath { path, is_dir: true } =
                                                     &item.icon
                                                 {
-                                                    if !path.to_ascii_lowercase().ends_with(".app")
-                                                        && cast_platform::valid_file_search_path(path)
-                                                    {
+                                                    if can_complete_dir(path) {
                                                         let completed = format_dir_autocomplete(
                                                             path,
                                                             item.subtitle.as_deref(),
@@ -2062,9 +2093,7 @@ impl LauncherState {
                     && item.stable_key.plugin_id() == Some("builtin.files")
                 {
                     if let cast_protocol::IconSpec::FilePath { path, is_dir: true } = &item.icon {
-                        if !path.to_ascii_lowercase().ends_with(".app")
-                            && cast_platform::valid_file_search_path(path)
-                        {
+                        if can_complete_dir(path) {
                             let query = format_dir_autocomplete(path, item.subtitle.as_deref());
                             let abs_path = path.clone();
                             let fx = self.handle_intent(
@@ -4135,259 +4164,6 @@ impl LauncherState {
     }
 }
 
-fn zeroize_form_frame(frame: &mut ViewFrame) {
-    if let FrameKind::Form {
-        title,
-        fields,
-        validation_errors,
-        ..
-    } = &mut frame.kind
-    {
-        title.zeroize();
-        for field in fields {
-            field.value.zeroize();
-        }
-        for err in validation_errors.values_mut() {
-            err.zeroize();
-        }
-        validation_errors.clear();
-    }
-}
-
-fn days_in_month(year: u32, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
-}
-
-fn is_valid_calendar_date(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.len() != 10
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || !b[0..4].iter().all(u8::is_ascii_digit)
-        || !b[5..7].iter().all(u8::is_ascii_digit)
-        || !b[8..10].iter().all(u8::is_ascii_digit)
-    {
-        return false;
-    }
-    let Ok(year) = s[0..4].parse::<u32>() else {
-        return false;
-    };
-    let Ok(month) = s[5..7].parse::<u32>() else {
-        return false;
-    };
-    let Ok(day) = s[8..10].parse::<u32>() else {
-        return false;
-    };
-    (1..=12).contains(&month) && (1..=days_in_month(year, month)).contains(&day)
-}
-
-fn is_valid_hh_mm(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.len() != 5
-        || b[2] != b':'
-        || !b[0].is_ascii_digit()
-        || !b[1].is_ascii_digit()
-        || !b[3].is_ascii_digit()
-        || !b[4].is_ascii_digit()
-    {
-        return false;
-    }
-    let hour = (b[0] - b'0') * 10 + (b[1] - b'0');
-    let minute = (b[3] - b'0') * 10 + (b[4] - b'0');
-    hour <= 23 && minute <= 59
-}
-
-fn is_valid_12h_time(s: &str) -> bool {
-    let s = s.trim();
-    if !s.is_ascii() || s.len() < 6 || s.len() > 8 {
-        return false;
-    }
-    let suffix = &s[s.len() - 2..];
-    if !suffix.eq_ignore_ascii_case("AM") && !suffix.eq_ignore_ascii_case("PM") {
-        return false;
-    }
-    let clock = s[..s.len() - 2].trim_end_matches(' ');
-    let Some((h_str, m_str)) = clock.split_once(':') else {
-        return false;
-    };
-    if !(1..=2).contains(&h_str.len())
-        || m_str.len() != 2
-        || !h_str.bytes().all(|b| b.is_ascii_digit())
-        || !m_str.bytes().all(|b| b.is_ascii_digit())
-    {
-        return false;
-    }
-    let Ok(hour) = h_str.parse::<u8>() else {
-        return false;
-    };
-    let Ok(minute) = m_str.parse::<u8>() else {
-        return false;
-    };
-    (1..=12).contains(&hour) && minute <= 59
-}
-
-fn is_valid_iso_datetime_suffix(rest: &str) -> bool {
-    if rest.is_empty() {
-        return true;
-    }
-    let mut s = rest;
-    if let Some(after_colon) = s.strip_prefix(':') {
-        let b = after_colon.as_bytes();
-        if b.len() < 2 || !b[0].is_ascii_digit() || !b[1].is_ascii_digit() {
-            return false;
-        }
-        let sec = (b[0] - b'0') * 10 + (b[1] - b'0');
-        if sec > 60 {
-            return false;
-        }
-        s = &after_colon[2..];
-        if let Some(after_dot) = s.strip_prefix('.') {
-            let digits = after_dot
-                .bytes()
-                .take_while(u8::is_ascii_digit)
-                .count();
-            if digits == 0 || digits > 9 {
-                return false;
-            }
-            s = &after_dot[digits..];
-        }
-    }
-    if s.is_empty() || s == "Z" || s == "z" {
-        return true;
-    }
-    if let Some(offset) = s.strip_prefix('+').or_else(|| s.strip_prefix('-')) {
-        return is_valid_hh_mm(offset);
-    }
-    false
-}
-
-// Reflected Gray code changes one tag per press and reaches every subset.
-// The last singleton wraps to the empty set without a separate cursor.
-fn cycle_tags(selected: &mut Vec<String>, options: &[(String, String)]) {
-    let next = if selected.len() % 2 == 0 {
-        0
-    } else {
-        options.iter().position(|(v, _)| selected.contains(v))
-            .map_or(0, |i| (i + 1).min(options.len() - 1))
-    };
-    let tag = &options[next].0;
-    if selected.contains(tag) {
-        selected.retain(|v| v != tag);
-    } else {
-        selected.push(tag.clone());
-    }
-}
-
-fn validate_form_field(field: &FormField) -> Option<String> {
-    if field.required {
-        let missing = match field.kind {
-            FormFieldKind::Checkbox => !field.value.eq_ignore_ascii_case("true"),
-            FormFieldKind::TagPicker { .. } => field
-                .value
-                .split(',')
-                .map(str::trim)
-                .all(str::is_empty),
-            _ => field.value.trim().is_empty(),
-        };
-        if missing {
-            return Some("This field is required".into());
-        }
-    }
-    if field.value.trim().is_empty() {
-        return None;
-    }
-    match &field.kind {
-        FormFieldKind::Checkbox => None,
-        FormFieldKind::DatePicker => {
-            if field.value.len() > 64 || field.value.chars().any(char::is_control) {
-                return Some("Enter a valid date (YYYY-MM-DD)".into());
-            }
-            let v = field.value.trim();
-            let valid_date = is_valid_calendar_date(v);
-            let valid_iso_datetime = v.len() >= 16
-                && v.len() <= 64
-                && v.is_ascii()
-                && is_valid_calendar_date(&v[0..10])
-                && matches!(v.as_bytes()[10], b'T' | b't')
-                && is_valid_hh_mm(&v[11..16])
-                && is_valid_iso_datetime_suffix(&v[16..]);
-            if valid_date || valid_iso_datetime {
-                None
-            } else {
-                Some("Enter a valid date (YYYY-MM-DD)".into())
-            }
-        }
-        FormFieldKind::TimePicker => {
-            if field.value.len() > 16 || field.value.chars().any(char::is_control) {
-                return Some("Enter a valid time (e.g. 9:30 AM) or All Day".into());
-            }
-            let v = field.value.trim();
-            if v.eq_ignore_ascii_case("all-day") || is_valid_hh_mm(v) || is_valid_12h_time(v) {
-                None
-            } else {
-                Some("Enter a valid time (e.g. 9:30 AM) or All Day".into())
-            }
-        }
-        FormFieldKind::Dropdown { options } => {
-            if field.value.len() > 4096 || field.value.chars().any(char::is_control) {
-                return Some("Select a valid option".into());
-            }
-            let trimmed = field.value.trim();
-            if !options.is_empty() && !options.iter().any(|(v, _)| v == trimmed) {
-                Some("Select a valid option".into())
-            } else {
-                None
-            }
-        }
-        FormFieldKind::TagPicker { options } => {
-            if field.value.len() > 4096 || field.value.chars().any(char::is_control) {
-                return Some("Select valid options".into());
-            }
-            if !options.is_empty() {
-                for token in field.value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    if !options.iter().any(|(v, _)| v.as_str() == token) {
-                        return Some("Select valid options".into());
-                    }
-                }
-            }
-            None
-        }
-        FormFieldKind::Text | FormFieldKind::Password => {
-            if field.value.len() > 4096 {
-                Some("Value is too long (max 4096 bytes)".into())
-            } else if field.value.chars().any(char::is_control) {
-                Some("Value contains invalid control characters".into())
-            } else {
-                None
-            }
-        }
-        FormFieldKind::TextArea => {
-            if field.value.len() > 16384 {
-                Some("Value is too long (max 16384 bytes)".into())
-            } else if field
-                .value
-                .chars()
-                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-            {
-                Some("Value contains invalid control characters".into())
-            } else {
-                None
-            }
-        }
-    }
-}
-
 fn move_bounded_index(current: Option<usize>, len: usize, delta: i32) -> Option<usize> {
     if len == 0 {
         return None;
@@ -4654,144 +4430,6 @@ pub fn sanitize_bidi_and_controls(s: &str) -> String {
             }
         })
         .collect()
-}
-
-/// Validates and expands a URL quicklink strictly against `[security] allowed-url-schemes`.
-pub fn sanitize_quicklink_url(
-    template: &str,
-    arg_value: &str,
-    allowed_schemes: &[String],
-) -> Result<String, String> {
-    if arg_value == "." || arg_value == ".." {
-        return Err("dot path segments are forbidden in quicklink arguments".into());
-    }
-    let encoded: String = arg_value
-        .bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-                (b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect();
-
-    // Forbid placeholder in scheme, host, or userinfo by validating with a safe sentinel first.
-    let probe = template.replace("{argument name=\"query\"}", "aerocast_probe");
-    let probe_url = Url::parse(&probe).map_err(|e| format!("invalid URL template: {e}"))?;
-    if !allowed_schemes
-        .iter()
-        .any(|s| s.eq_ignore_ascii_case(probe_url.scheme()))
-    {
-        return Err(format!("disallowed URL scheme '{}'", probe_url.scheme()));
-    }
-    if probe_url
-        .host_str()
-        .is_some_and(|h| h.contains("aerocast_probe"))
-        || probe_url.username().contains("aerocast_probe")
-        || probe_url
-            .password()
-            .is_some_and(|p| p.contains("aerocast_probe"))
-    {
-        return Err("placeholders are forbidden in URL host or credentials".into());
-    }
-
-    let final_url_str = template.replace("{argument name=\"query\"}", &encoded);
-    let final_url = Url::parse(&final_url_str).map_err(|e| format!("invalid expanded URL: {e}"))?;
-    if !allowed_schemes
-        .iter()
-        .any(|s| s.eq_ignore_ascii_case(final_url.scheme()))
-    {
-        return Err(format!("disallowed URL scheme '{}'", final_url.scheme()));
-    }
-    Ok(final_url.to_string())
-}
-
-/// 2-Stage Local Path Quicklink sanitizer (TDD §5.1):
-/// Rejects `..`, control bytes, UNC/NT-device prefixes (`\\`, `//`, `\??\`, `\\?\`, `\\.\`),
-/// drive-relative paths (`C:foo`), NTFS ADS colons, and Windows reserved device names.
-pub fn sanitize_quicklink_path(template: &str, arg_value: Option<&str>) -> Result<String, String> {
-    // Stage 1: Validate static base template
-    let base = template.replace("{argument name=\"query\"}", "placeholder");
-    if base.bytes().any(|b| b < 0x20 || b == 0x7F) {
-        return Err("path template contains control characters".into());
-    }
-    if base.starts_with("\\\\")
-        || base.starts_with("//")
-        || base.starts_with(r"\??\")
-        || base.starts_with(r"\\?\")
-        || base.starts_with(r"\\.\")
-    {
-        return Err("UNC and NT device paths are forbidden".into());
-    }
-    for (idx, ch) in base.char_indices() {
-        if ch == ':' {
-            // Only allow Windows drive letter at index 1 followed by `\` or `/`
-            let bytes = base.as_bytes();
-            let valid_drive = idx == 1
-                && bytes[0].is_ascii_alphabetic()
-                && bytes.get(2).is_some_and(|&b| b == b'\\' || b == b'/');
-            if !valid_drive {
-                return Err("drive-relative paths and NTFS ADS colons are forbidden".into());
-            }
-        }
-    }
-    for seg in base.split(['/', '\\']) {
-        if seg == ".." {
-            return Err("path traversal '..' is forbidden".into());
-        }
-    }
-
-    // Stage 2: Validate substituted placeholder value strictly
-    let val = arg_value.unwrap_or_default();
-    if val.bytes().any(|b| b < 0x20 || b == 0x7F) {
-        return Err("placeholder contains control characters".into());
-    }
-    if val.starts_with('/') || val.starts_with('\\') || val.contains(':') {
-        return Err("placeholder cannot start with path separator or contain ':'".into());
-    }
-    const RESERVED: &[&str] = &[
-        "CON", "NUL", "AUX", "PRN", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    ];
-    for seg in val.split(['/', '\\']) {
-        if seg == ".." {
-            return Err("placeholder path traversal '..' is forbidden".into());
-        }
-        let stem = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
-        if RESERVED.contains(&stem.as_str()) {
-            return Err(format!("Windows reserved device name '{seg}' is forbidden"));
-        }
-    }
-
-    let expanded = match arg_value {
-        Some(_) => template.replace("{argument name=\"query\"}", val),
-        None => template.to_owned(),
-    };
-    // Stage 3: Re-validate final substituted path to block post-substitution `..`, `//`, leading `-`, or reserved names!
-    if expanded.starts_with('-') {
-        return Err("expanded path cannot start with '-'".into());
-    }
-    if expanded.starts_with("\\\\")
-        || expanded.starts_with("//")
-        || expanded.starts_with(r"\??\")
-        || expanded.starts_with(r"\\?\")
-        || expanded.starts_with(r"\\.\")
-    {
-        return Err("expanded UNC/NT device paths are forbidden".into());
-    }
-    for seg in expanded.split(['/', '\\']) {
-        if seg.trim_end_matches(' ') == ".." {
-            return Err("expanded path traversal '..' is forbidden".into());
-        }
-        let trimmed = seg.trim_end_matches([' ', '.']);
-        let stem = trimmed.split('.').next().unwrap_or(trimmed).trim_end().to_ascii_uppercase();
-        if RESERVED.contains(&stem.as_str()) {
-            return Err(format!("Windows reserved device name '{seg}' is forbidden"));
-        }
-    }
-
-    Ok(expanded)
 }
 
 #[cfg(test)]

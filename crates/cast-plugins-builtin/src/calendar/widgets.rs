@@ -1,6 +1,8 @@
 //! On-demand previews. Never read private widget data in root search.
 use super::*;
-use cast_platform::system::{Runner, SystemAction};
+#[cfg(any(unix, test))]
+use cast_platform::system::Runner;
+use cast_platform::system::SystemAction;
 
 const WIDGETS: &str = "builtin.widgets";
 const TODOIST: &str = "builtin.todoist";
@@ -122,9 +124,7 @@ fn configured_widgets(config: &AeroCastConfig, backend: Arc<dyn PlatformBackend>
         Kind::Next | Kind::Schedule => enabled(ID, "search") && pref(kind.id()) != Some("false"),
         Kind::Today => enabled(TODOIST, "my-tasks") && pref(kind.id()) == Some("true"),
         Kind::Playing => {
-            cfg!(unix)
-                && backend.profile() != OsProfile::Windows
-                && backend.system().is_some()
+            backend.system().is_some()
                 && enabled("builtin.system", "media-play-pause")
                 && pref(kind.id()) == Some("true")
         }
@@ -315,6 +315,7 @@ fn preview() -> CatalogEntry {
     }
 }
 
+#[cfg(any(unix, test))]
 fn track(runner: &impl Runner, mac: bool) -> Option<(String, String)> {
     let raw = if mac {
         runner.run("nowplaying-cli", &["get", "title", "artist"])
@@ -387,14 +388,20 @@ impl Widgets {
                 _ => Some("Run Connect Todoist to view tasks".into()),
             };
         }
-        #[cfg(unix)]
         if self.order.contains(&Kind::Playing) && !cancelled() {
             let start = Instant::now();
             let stop = || cancelled() || start.elapsed() > Duration::from_secs(2);
-            snapshot.track = track(
-                &system_runner::Native(&stop),
-                self.calendar.backend.profile() == OsProfile::Macos,
-            );
+            #[cfg(unix)]
+            {
+                snapshot.track = track(
+                    &system_runner::Native(&stop),
+                    self.calendar.backend.profile() == OsProfile::Macos,
+                );
+            }
+            #[cfg(windows)]
+            {
+                snapshot.track = self.calendar.backend.now_playing(&stop);
+            }
         }
         let mut current = self.snapshot.lock().unwrap();
         if cancelled() || self.calendar.backend.is_session_locked() {
@@ -481,7 +488,7 @@ impl BuiltinPlugin for Widgets {
             manifest.capabilities.exec_binaries.sort();
             manifest.capabilities.exec_binaries.dedup();
         }
-        if self.order.contains(&Kind::Playing) {
+        if self.order.contains(&Kind::Playing) && self.calendar.backend.profile() != OsProfile::Windows {
             manifest.capabilities.exec_binaries.push(
                 if self.calendar.backend.profile() == OsProfile::Macos {
                     "nowplaying-cli".into()

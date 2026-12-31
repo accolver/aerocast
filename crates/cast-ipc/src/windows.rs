@@ -2,7 +2,13 @@ use super::*;
 use std::io;
 use tokio::net::windows::named_pipe::ClientOptions;
 
-pub(super) use security::user_sid;
+use security::user_sid;
+
+pub(super) fn endpoint() -> io::Result<PathBuf> {
+    let sid = user_sid()?;
+    let session = security::session_id()?;
+    Ok(PathBuf::from(format!(r"\\.\pipe\aerocast-{sid}-{session}")))
+}
 
 #[cfg(all(test, feature = "server"))]
 #[tokio::test]
@@ -45,6 +51,7 @@ pub fn send_request_sync(path: &Path, req: &IpcRequest) -> Result<IpcResponse, I
                         // connected object, not a PID or a name that can race.
                         let mut stream = ClientOptions::new().open(path)?;
                         pipe::verify_owner(&sid, &security::owner(&stream)?)?;
+                        security::prepare_request(&stream, req)?;
                         pipe::request(&mut stream, req, IO_TIMEOUT).await
                     })
             })?
@@ -88,6 +95,9 @@ where
             }
             return Err(e.into());
         }
+        if !security::local_client(&stream) {
+            continue;
+        }
         let handler = handler.clone();
         tokio::spawn(async move {
             let handler_permit = permit.clone();
@@ -121,8 +131,61 @@ mod security {
     use windows_sys::Win32::{
         Foundation::LocalFree,
         Security::{Authorization::*, *},
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
+        System::{
+            Pipes::{GetNamedPipeServerProcessId, GetNamedPipeServerSessionId},
+            RemoteDesktop::ProcessIdToSessionId,
+            Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcessToken},
+        },
+        UI::WindowsAndMessaging::AllowSetForegroundWindow,
     };
+
+    pub(super) fn session_id() -> io::Result<u32> {
+        let mut id = 0;
+        // SAFETY: The current process is alive and id is writable.
+        if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut id) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(id)
+    }
+
+    #[cfg(feature = "server")]
+    pub(super) fn local_client(server: &tokio::net::windows::named_pipe::NamedPipeServer) -> bool {
+        use windows_sys::Win32::System::Pipes::GetNamedPipeClientSessionId;
+        let mut client = 0;
+        // SAFETY: The connected pipe stays borrowed throughout the query.
+        (unsafe { GetNamedPipeClientSessionId(server.as_raw_handle(), &mut client) != 0 })
+            && session_id().is_ok_and(|ours| ours == client)
+    }
+
+    pub(super) fn prepare_request(stream: &NamedPipeClient, req: &IpcRequest) -> io::Result<()> {
+        let mut server = 0;
+        let handle = stream.as_raw_handle();
+        // SAFETY: This is the same live pipe handle whose owner we just verified.
+        if unsafe { GetNamedPipeServerSessionId(handle, &mut server) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if server != session_id()? {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if matches!(
+            req,
+            IpcRequest::Show
+                | IpcRequest::Toggle
+                | IpcRequest::OpenDeeplink { .. }
+                | IpcRequest::RunCommand { .. }
+        ) {
+            let mut pid = 0;
+            // SAFETY: Query the connected server, never a caller-supplied PID.
+            // Background clients may lack foreground rights; still deliver the request.
+            unsafe {
+                if GetNamedPipeServerProcessId(handle, &mut pid) != 0 && pid != 0 && pid != u32::MAX
+                {
+                    AllowSetForegroundWindow(pid);
+                }
+            }
+        }
+        Ok(())
+    }
 
     // SAFETY: caller must keep the backing token or descriptor alive.
     unsafe fn sid_string(sid: PSID) -> io::Result<String> {

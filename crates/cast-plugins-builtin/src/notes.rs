@@ -245,7 +245,7 @@ fn ensure_root_dir(root: &Path) -> Result<(), &'static str> {
     if let Some(parent) = root.parent() {
         fs::create_dir_all(parent).map_err(|_| "Cannot create the notes directory")?;
     }
-    let mut builder = fs::DirBuilder::new();
+    let builder = &mut fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;

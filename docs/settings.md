@@ -16,6 +16,36 @@ Where available, **Actions → Reset to Inherited Value** removes the
 OS-specific override first, or the shared preference if there is no local
 override. This restores the shared value or AeroCast's default.
 
+## Setup & Diagnostics
+
+The first time AeroCast creates its local store, the empty launcher shows
+your hotkey and the Settings shortcut. Type an app name and press **Enter**
+to launch it. The hint disappears as soon as you type or leave the launcher.
+If AeroCast starts hidden, the hint waits for the launcher to open.
+
+Open **Settings → General → Setup & Diagnostics** or search Settings for
+`doctor`. Scroll with **↑/↓**. Press **Enter** or **Esc** to go back, then reopen
+the page to check again. The checks run locally on demand. They don't read
+clipboard items, sign in to accounts, change permissions or send telemetry.
+
+- **Launcher:** check the configured hotkey. If it conflicts with another
+  app, record a different **Launcher Hotkey**. For unavailable commands,
+  enable the command or plugin, or search `repair` in **Manage Aliases &
+  Hotkeys**. On Wayland, approve the desktop portal request. If your desktop
+  declines it, assign `aerocast toggle` in desktop keyboard settings. On
+  Windows or macOS, check the active shortcut if it differs from the saved
+  one. Windows can keep the previous binding when the new one is taken.
+- **Clipboard:** history is off by default. Review **Excluded Apps** and
+  **Retention Days** under **Clipboard** before opting in. If capture is
+  paused or storage is memory-only, check the reported session, source
+  policy or keychain issue. See [Clipboard History](CLIPBOARD.md) for
+  platform permissions and limitations.
+- **Integrations:** use **Actions → Manage Connections** for account access and
+  **Plugins** to enable tools. Diagnostics flags missing system helpers
+  and checks for a JavaScript runtime when an enabled extension needs one.
+  For an inactive extension, review `aerocast plugin inspect <id>` before
+  [granting permissions](extensions.md).
+
 ## Shortcuts
 
 Open **Shortcuts → Manage Aliases & Hotkeys**. Search by command or action,
@@ -57,10 +87,13 @@ while the launcher is open. **Show Hyper** changes how shortcuts are displayed.
 
 ## General and Launcher
 
+- **Open at Login** and **Show Tray Icon** control startup and the tray on
+  Windows and Linux. On macOS, the second option is **Show in Menu Bar**.
 - **Launcher Hotkey**: press Return to record a chord, choose a preset from
   Actions, or type `launcher hotkey cmd+opt+space`. Clearing it restores the
   inherited launcher shortcut.
-  Restart AeroCast on macOS after changing the launcher toggle.
+  Changes take effect on reload. Check **Setup & Diagnostics** if the new
+  shortcut is already assigned to another app.
 - **Clear Search After Hiding**: choose how long the root query is remembered
   in seconds. Zero clears it immediately.
 - **Root Search Sensitivity**: Low also matches descriptions; Medium uses

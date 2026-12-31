@@ -1,7 +1,6 @@
-//! Shared by config validation, desktop shortcut dispatch and Carbon.
-//! Supports standard chords (`mod-shift-v`), Hyperkey (`hyper-k` -> `mod-ctrl-alt-shift-k`),
-//! Meh (`meh-k` -> `ctrl-alt-shift-k`), and double-tap modifier triggers (`double-shift`,
-//! `double-mod`, `double-alt`, `double-ctrl`).
+//! Shared by config validation and desktop shortcut dispatch.
+//! Normalize standard chords, Hyper (`mod-ctrl-alt-shift`) and Meh (`ctrl-alt-shift`).
+//! Recognize modifier-only double taps so validation can explain why they are unsupported.
 
 pub fn is_double_tap(canonical_spec: &str) -> bool {
     matches!(
@@ -24,7 +23,7 @@ pub fn canonical(spec: &str) -> Result<String, String> {
             "shift" => "shift",
             _ => {
                 return Err(format!(
-                    "Unsupported double-tap modifier in '{spec}'; use double-shift, double-mod, double-alt or double-ctrl"
+                    "Unsupported double-tap modifier in '{spec}'; use a chord such as ctrl-space"
                 ));
             }
         };
@@ -84,7 +83,7 @@ pub fn canonical(spec: &str) -> Result<String, String> {
     }
     if !modifiers.contains(&true) || key.is_none() {
         return Err(format!(
-            "Expected modifier and key, e.g. mod-shift-v, hyper-k or double-shift, got '{spec}'"
+            "Expected modifier and key, e.g. mod-shift-v or hyper-k, got '{spec}'"
         ));
     }
     Ok(["mod", "ctrl", "alt", "shift"]

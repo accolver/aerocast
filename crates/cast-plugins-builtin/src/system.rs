@@ -72,19 +72,19 @@ pub(super) const COMMANDS: &[(&str, &str, &str, Command)] = &[
     (
         "log-out",
         "Log Out",
-        "End the current macOS session",
+        "End the current session",
         Perform(SystemAction::LogOut),
     ),
     (
         "show-desktop",
         "Show Desktop",
-        "Reveal the desktop (macOS or X11)",
+        "Reveal the desktop",
         Perform(SystemAction::ShowDesktop),
     ),
     (
         "restore-windows",
         "Restore Windows",
-        "Leave Show Desktop mode (X11)",
+        "Leave Show Desktop mode",
         Perform(SystemAction::RestoreWindows),
     ),
     (
@@ -205,7 +205,7 @@ pub(super) const COMMANDS: &[(&str, &str, &str, Command)] = &[
     (
         "toggle-microphone",
         "Toggle Microphone Mute",
-        "Mute or unmute the default audio input (Linux)",
+        "Mute or unmute the default audio input",
         Perform(SystemAction::ToggleMicrophone),
     ),
     (
@@ -278,18 +278,28 @@ pub(super) fn unavailable(
     use cast_platform::OsProfile::*;
     match command {
         Perform(
-            LogOut | HideAllApps | UnhideAllApps | QuitAllApps | ToggleDock | EjectAllDisks,
-        ) if profile != Macos => Some("Unavailable: requires macOS"),
-        Perform(ShowDesktop) if !matches!(profile, Macos | LinuxX11) => {
-            Some("Unavailable: requires macOS or X11")
+            Lock | Sleep | SleepDisplay | RestartComputer | ShutDown | EmptyTrash | Volume(_)
+            | ToggleMute | MediaPlay | MediaPause | MediaPlayPause | MediaPrevious | MediaNext,
+        ) | Command::Volume if profile == Windows => None,
+        Perform(LogOut) if !matches!(profile, Macos | Windows) => {
+            Some("Unavailable: requires macOS or Windows")
         }
-        Perform(RestoreWindows) if profile != LinuxX11 => Some("Unavailable: requires X11"),
+        Perform(
+            HideAllApps | UnhideAllApps | QuitAllApps | ToggleDock | EjectAllDisks,
+        ) if profile != Macos => Some("Unavailable: requires macOS"),
+        Perform(ShowDesktop) if !matches!(profile, Macos | LinuxX11 | Windows) => {
+            Some("Unavailable: requires macOS, Windows or X11")
+        }
+        Perform(RestoreWindows) if !matches!(profile, LinuxX11 | Windows) => {
+            Some("Unavailable: requires Windows or X11")
+        }
         Perform(ToggleNotifications) if !matches!(profile, LinuxX11 | LinuxWaylandGnome) => {
             Some("Unavailable: requires GNOME")
         }
-        Perform(ToggleMicrophone) if matches!(profile, Macos | Windows) => {
-            Some("Unavailable: requires Linux audio controls")
+        Perform(ToggleMicrophone) if profile == Macos => {
+            Some("Unavailable: requires Windows or Linux audio controls")
         }
+        Perform(LogOut | ShowDesktop | RestoreWindows | ToggleMicrophone) => None,
         // Confetti is handled by the overlay, without a native system backend.
         Perform(Confetti) => None,
         Perform(_) | Devices(_) | Processes | Command::Volume if profile == Windows => {
@@ -355,7 +365,7 @@ fn related_actions(
 ) -> impl Iterator<Item = ActionNode> + '_ {
     related(id).iter().copied().filter_map(move |target| {
         if target == id
-            || (id.starts_with("settings-") && profile != cast_platform::OsProfile::Macos)
+            || (id.starts_with("settings-") && !super::settings_panes(profile).iter().any(|p| p.id == id))
         {
             return None;
         }
@@ -367,10 +377,7 @@ fn related_actions(
                 _ => return None,
             }
             .into()
-        } else if let Some(pane) = super::MACOS_SETTINGS_PANES.iter().find(|p| p.id == target) {
-            if profile != cast_platform::OsProfile::Macos {
-                return None;
-            }
+        } else if let Some(pane) = super::settings_panes(profile).iter().find(|p| p.id == target) {
             format!("Open {} Settings", pane.title)
         } else {
             let (_, title, _, cmd @ Perform(_)) = COMMANDS.iter().find(|row| row.0 == target)?
@@ -461,7 +468,7 @@ pub(super) fn execute_related(
             Err(message) => PluginActionOutcome::Error(message),
         };
     }
-    if let Some(pane) = super::MACOS_SETTINGS_PANES.iter().find(|p| p.id == action) {
+    if let Some(pane) = super::settings_panes(backend.profile()).iter().find(|p| p.id == action) {
         return PluginActionOutcome::OpenTarget {
             target: pane.url.into(),
             hide_overlay: true,
@@ -756,7 +763,17 @@ mod tests {
     fn system_requirements_distinguish_native_actions_from_overlay_commands() {
         for (id, profile, unsupported) in [
             ("confetti", OsProfile::Windows, false),
-            ("volume-50", OsProfile::Windows, true),
+            ("volume-50", OsProfile::Windows, false),
+            ("volume", OsProfile::Windows, false),
+            ("toggle-microphone", OsProfile::Windows, false),
+            ("show-desktop", OsProfile::Windows, false),
+            ("restore-windows", OsProfile::Windows, false),
+            ("media-pause", OsProfile::Windows, false),
+            ("log-out", OsProfile::Windows, false),
+            ("lock", OsProfile::Windows, false),
+            ("audio-output", OsProfile::Windows, true),
+            ("processes", OsProfile::Windows, true),
+            ("quit-all-apps", OsProfile::Windows, true),
             ("show-desktop", OsProfile::LinuxWaylandGnome, true),
             ("show-desktop", OsProfile::LinuxX11, false),
             ("quit-all-apps", OsProfile::LinuxX11, true),

@@ -46,7 +46,7 @@ fn known_folder(folder: &GUID) -> Option<PathBuf> {
     }
 }
 
-fn shortcut_target(path: &OsStr) -> Option<PathBuf> {
+pub(super) fn shortcut_target(path: &OsStr, require_plain: bool) -> Option<PathBuf> {
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
     };
@@ -72,6 +72,14 @@ fn shortcut_target(path: &OsStr) -> Option<PathBuf> {
             let file: IPersistFile = link.cast().ok()?;
             file.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
             let mut buf = vec![0u16; 32768];
+            // A document, action or URL shortcut is not an app launch target
+            // for automatic workspace capture, even if the .exe matches.
+            if require_plain {
+                link.GetArguments(&mut buf).ok()?;
+                if buf[0] != 0 {
+                    return None;
+                }
+            }
             link.GetPath(&mut buf, null_mut(), 0).ok()?;
             let end = buf.iter().position(|&c| c == 0)?;
             Some(PathBuf::from(OsString::from_wide(&buf[..end])))
@@ -118,7 +126,7 @@ fn app_command(
     {
         return None;
     }
-    let target = shortcut_target(app.path.as_os_str())?;
+    let target = shortcut_target(app.path.as_os_str(), false)?;
     let mut dirs = Vec::new();
     match launcher.root {
         Root::Programs => {
@@ -199,13 +207,73 @@ fn session_locked() -> Option<bool> {
     }
 }
 
+impl cast_platform::FileSearchBackend for WindowsBackend {
+    fn search_files(
+        &self,
+        query: &str,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<String>, PlatformError> {
+        self.search_files_with_options(query, limit, cancelled, &Default::default())
+    }
+
+    fn search_files_with_options(
+        &self,
+        query: &str,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+        options: &cast_platform::FileSearchOptions,
+    ) -> Result<Vec<String>, PlatformError> {
+        let home = known_folder(&FOLDERID_Profile)
+            .ok_or_else(|| PlatformError::Failed("No user profile folder".into()))?;
+        cast_file_search::windows_with_options(query, &home, limit, cancelled, options)
+    }
+}
+
+mod clipboard;
+mod eyedropper;
+mod foreground;
+mod media;
+mod notifications;
+mod packaged;
+
+pub(super) fn framed_app(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<FrontmostApp> {
+    foreground::app(hwnd)
+}
+
 impl PlatformBackend for WindowsBackend {
+    fn pick_screen_color(&self) -> Result<String, PlatformError> {
+        eyedropper::pick()
+    }
+
+    fn now_playing(&self, cancelled: &dyn Fn() -> bool) -> Option<(String, String)> {
+        if cancelled() || self.is_session_locked() {
+            return None;
+        }
+        media::track(cancelled).filter(|_| !cancelled() && !self.is_session_locked())
+    }
+
+    fn system(&self) -> Option<&dyn cast_platform::system::SystemActionsBackend> {
+        Some(self)
+    }
+
+    fn file_search(&self) -> Option<&dyn cast_platform::FileSearchBackend> {
+        Some(self)
+    }
+
     fn profile(&self) -> OsProfile {
         OsProfile::Windows
     }
 
     fn capabilities(&self) -> BackendCapabilities {
-        BackendCapabilities::empty()
+        BackendCapabilities::GLOBAL_HOTKEYS
+            | BackendCapabilities::FILE_SEARCH
+            | BackendCapabilities::CLIPBOARD_WATCH
+            | BackendCapabilities::CLIPBOARD_SOURCE_APP
+            | BackendCapabilities::FILTERED_CLIPBOARD_TEXT
+            | BackendCapabilities::CONCEALED_CLIPBOARD_WRITE
+            | BackendCapabilities::CLIPBOARD_ECHO_NONCE
+            | BackendCapabilities::SYNTHETIC_PASTE
     }
 
     fn discover_apps(&self) -> Result<Vec<InstalledApp>, PlatformError> {
@@ -213,10 +281,12 @@ impl PlatformBackend for WindowsBackend {
             .into_iter()
             .filter_map(known_folder)
             .collect();
-        if roots.is_empty() {
+        let mut apps = super::discover(&roots);
+        packaged::append(&mut apps);
+        if roots.is_empty() && apps.is_empty() {
             return Err(PlatformError::Failed("Start Menu unavailable".into()));
         }
-        Ok(super::discover(&roots))
+        Ok(apps)
     }
 
     fn supports_app_command(&self, app: &InstalledApp, command: AppCommand) -> bool {
@@ -250,6 +320,12 @@ impl PlatformBackend for WindowsBackend {
     }
 
     fn launch_app(&self, app: &InstalledApp) -> Result<(), PlatformError> {
+        if app.path.as_os_str().is_empty()
+            && let Some(id) = app.app_id.strip_prefix("uwp/")
+            && super::package_id(id)
+        {
+            return packaged::activate(id);
+        }
         if !app.path.is_absolute()
             || !app
                 .path
@@ -262,25 +338,57 @@ impl PlatformBackend for WindowsBackend {
     }
 
     fn open_url_or_path(&self, target: &str) -> Result<(), PlatformError> {
-        validate_open_with_target(target)?;
+        // Dotfiles use the same ~/ syntax on all platforms, including when
+        // the Start Menu launches the daemon without a HOME variable.
+        if let Some(relative) = target.strip_prefix("~/") {
+            let home = known_folder(&FOLDERID_Profile)
+                .ok_or_else(|| PlatformError::Failed("User profile unavailable".into()))?;
+            if std::path::Path::new(relative).components().any(|part| {
+                !matches!(part, std::path::Component::Normal(_) | std::path::Component::CurDir)
+            }) || relative.chars().any(char::is_control) {
+                return Err(PlatformError::Failed("invalid home path".into()));
+            }
+            return open(home.join(relative).as_os_str());
+        }
+        if !cast_platform::settings::is_windows_route(target) {
+            validate_open_with_target(target)?;
+        }
         open(OsStr::new(target))
     }
 
     fn frontmost_app(&self) -> Option<FrontmostApp> {
-        None
+        foreground::remember()
     }
 
-    fn write_clipboard(&self, _: &str, _: bool, _: [u8; 16]) -> Result<(), PlatformError> {
-        Err(PlatformError::Unsupported("clipboard write".into()))
+    fn watch_clipboard(&self, watch: &dyn cast_platform::clipboard::Watch) {
+        clipboard::watch(watch);
+    }
+
+    fn read_filtered_text(
+        &self,
+        policy: &cast_platform::ClipboardTextPolicy,
+    ) -> Option<cast_platform::ClipboardCapture> {
+        clipboard::filtered_text(policy)
+    }
+
+    fn write_clipboard(
+        &self,
+        text: &str,
+        concealed: bool,
+        nonce: [u8; 16],
+    ) -> Result<(), PlatformError> {
+        clipboard::write(text, concealed, nonce).map(|_| ())
     }
 
     fn paste_to_origin_app(
         &self,
-        _: &FrontmostApp,
-        _: &str,
-        _: [u8; 16],
+        expected: &FrontmostApp,
+        text: &str,
+        nonce: [u8; 16],
     ) -> Result<PasteOutcome, PlatformError> {
-        Err(PlatformError::Unsupported("synthetic paste".into()))
+        let target = foreground::paste_target(expected);
+        let sequence = clipboard::write(text, false, nonce)?;
+        Ok(foreground::paste(target, expected, sequence))
     }
 
     fn is_session_locked(&self) -> bool {
@@ -288,9 +396,10 @@ impl PlatformBackend for WindowsBackend {
     }
 
     fn watch_session_observations(&self, notify: &mut dyn FnMut(Option<bool>)) {
-        loop {
-            notify(session_locked());
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
+        notifications::session(notify);
+    }
+
+    fn watch_sleep(&self, notify: &mut dyn FnMut(cast_platform::SleepEvent)) {
+        notifications::sleep(notify);
     }
 }

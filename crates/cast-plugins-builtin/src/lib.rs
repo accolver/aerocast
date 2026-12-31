@@ -138,16 +138,7 @@ pub fn builtins_with_snippets(
         Box::new(EmojiPlugin::new(&config)),
         Box::new(AeroGridPlugin {
             config: config.clone(),
-            client: [
-                "/usr/bin/aerospace",
-                "/opt/homebrew/bin/aerospace",
-                "/usr/local/bin/aerospace",
-                "/run/current-system/sw/bin/aerospace",
-                "/Applications/AeroGrid.app/Contents/MacOS/aerospace",
-            ]
-            .into_iter()
-            .map(PathBuf::from)
-            .find(|p| p.is_file()),
+            client: aerogrid_client(),
         }),
         Box::new(SystemPlugin {
             backend: backend.clone(),
@@ -298,6 +289,11 @@ impl BuiltinPlugin for AppsPlugin {
                     ],
                     payload,
                 };
+                if app.path.as_os_str().is_empty() {
+                    // A packaged application may have only a shell identity.
+                    entry.icon = IconSpec::Symbol("app-window".into());
+                    entry.actions.retain(|a| !matches!(a.id.0.as_str(), "copy_path" | "reveal"));
+                }
                 let mirrors =
                     app_commands::attach(self.backend.as_ref(), &app, &mut entry, &mut reserved);
                 entry.keywords = app.keywords;
@@ -744,11 +740,47 @@ use scripts::run_script;
 
 fn expand_tilde(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
+        && let Some(home) = dirs::home_dir()
     {
-        return PathBuf::from(home).join(rest);
+        return home.join(rest);
     }
     PathBuf::from(raw)
+}
+
+// Both adapters entrust the client with the AeroGrid session. Never search PATH
+// (including the current directory) or pass an unqualified name to `env`.
+fn aerogrid_client() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        select_aerogrid_client(
+            [
+                "/usr/bin/aerospace",
+                "/opt/homebrew/bin/aerospace",
+                "/usr/local/bin/aerospace",
+                "/run/current-system/sw/bin/aerospace",
+                "/Applications/AeroGrid.app/Contents/MacOS/aerospace",
+            ]
+            .into_iter()
+            .map(PathBuf::from),
+        )
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+#[cfg(unix)]
+fn select_aerogrid_client(mut candidates: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let user = rustix::process::geteuid().as_raw();
+    candidates.find(|path| {
+        path.is_absolute()
+            && path.metadata().is_ok_and(|m| {
+                m.is_file()
+                    && (m.uid() == 0 || m.uid() == user)
+                    && m.mode() & 0o111 != 0
+                    && m.mode() & 0o022 == 0
+            })
+    })
 }
 
 /// Tier-0 Plugin: `builtin.aerogrid`
@@ -990,11 +1022,14 @@ impl BuiltinPlugin for AeroGridPlugin {
 
 pub mod system;
 
-struct SettingsPane {
-    id: &'static str,
-    title: &'static str,
-    keywords: &'static [&'static str],
-    url: &'static str,
+use cast_platform::settings::SettingsPane;
+
+fn settings_panes(profile: cast_platform::OsProfile) -> &'static [SettingsPane] {
+    match profile {
+        cast_platform::OsProfile::Macos => MACOS_SETTINGS_PANES,
+        cast_platform::OsProfile::Windows => cast_platform::settings::WINDOWS,
+        _ => &[],
+    }
 }
 
 const MACOS_SETTINGS_PANES: &[SettingsPane] = &[
@@ -1254,20 +1289,23 @@ impl BuiltinPlugin for SystemPlugin {
             })
             .collect();
 
-        if self.backend.profile() == cast_platform::OsProfile::Macos {
-            entries.extend(MACOS_SETTINGS_PANES.iter().map(|pane| CatalogEntry {
+        let profile = self.backend.profile();
+        entries.extend(settings_panes(profile).iter().map(|pane| CatalogEntry {
                 stable_key: StableCommandKey::new("builtin.system", pane.id),
                 plugin_id: PluginId::new("builtin.system"),
                 title: pane.title.into(),
                 subtitle: Some("System Settings".into()),
                 keywords: pane.keywords.iter().map(|k| (*k).into()).collect(),
-                icon: IconSpec::AppPath("/System/Applications/System Settings.app".into()),
+                icon: if profile == cast_platform::OsProfile::Macos {
+                    IconSpec::AppPath("/System/Applications/System Settings.app".into())
+                } else {
+                    IconSpec::Symbol("settings".into())
+                },
                 category: "System Settings".into(),
                 priority: 6,
-                actions: system::actions(pane.id, pane.title, self.backend.profile()),
+                actions: system::actions(pane.id, pane.title, profile),
                 payload: BTreeMap::new(),
-            }));
-        }
+        }));
 
         entries
     }
@@ -1351,11 +1389,8 @@ impl BuiltinPlugin for SystemPlugin {
                 placeholder: "Choose a removable disk to eject…".into(),
             },
             Some("confetti") => system::confetti_outcome(),
-            Some(id)
-                if self.backend.profile() == cast_platform::OsProfile::Macos
-                    && action_id == "open" =>
-            {
-                if let Some(pane) = MACOS_SETTINGS_PANES.iter().find(|p| p.id == id) {
+            Some(id) if action_id == "open" => {
+                if let Some(pane) = settings_panes(self.backend.profile()).iter().find(|p| p.id == id) {
                     PluginActionOutcome::OpenTarget {
                         target: pane.url.into(),
                         hide_overlay: true,
@@ -1379,11 +1414,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut config = AeroCastConfig::default_for_profile(OsProfile::Macos);
         config.scripts.directories.clear();
+        let script = if cfg!(windows) { "run.py" } else { "run.sh" };
         for name in ["alpha", "bravo"] {
             let dir = root.path().join(name);
             std::fs::create_dir(&dir).unwrap();
             std::fs::write(
-                dir.join("run.sh"),
+                dir.join(script),
                 format!(
                     "# @raycast.schemaVersion 1\n# @raycast.title {name}\n# @raycast.mode compact\n"
                 ),
@@ -1393,7 +1429,7 @@ mod tests {
             {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(
-                    dir.join("run.sh"),
+                    dir.join(script),
                     std::fs::Permissions::from_mode(0o700),
                 )
                 .unwrap();
@@ -1490,6 +1526,25 @@ mod tests {
                 PluginActionOutcome::Error(_)
             ));
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn grid_client_ignores_relative_and_unsafe_candidates() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut candidates = vec![PathBuf::from("aerospace"), dir.path().to_owned()];
+        for mode in [0o600, 0o777, 0o775, 0o755, 0o700] {
+            let path = dir.path().join(format!("{mode}"));
+            std::fs::write(&path, []).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            candidates.push(path);
+        }
+        assert_eq!(select_aerogrid_client(candidates[..5].iter().cloned()), None);
+        assert_eq!(
+            select_aerogrid_client(candidates.iter().cloned()),
+            Some(candidates[5].clone())
+        );
     }
 
     #[test]

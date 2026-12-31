@@ -24,10 +24,12 @@ fn rich_fallback_paths_and_binary_fail_closed() {
         choose(&["text/html".into(), "UTF8_STRING".into()]).unwrap(),
         "UTF8_STRING"
     );
-    assert_eq!(
-        decode("text/uri-list", b"#file\r\nfile:///tmp/a%20b\r\n", 128).unwrap(),
-        "/tmp/a b"
-    );
+    let (offer, path) = if cfg!(windows) {
+        ("#file\r\nfile:///C:/tmp/a%20b\r\n", r"C:\tmp\a b")
+    } else {
+        ("#file\r\nfile:///tmp/a%20b\r\n", "/tmp/a b")
+    };
+    assert_eq!(decode("text/uri-list", offer.as_bytes(), 128).unwrap(), path);
     assert!(decode("text/uri-list", b"file://remote/etc/passwd", 128).is_none());
     assert!(decode("text/plain", b"abc", 2).is_none());
     assert!(decode("text/plain", b"abc\0secret", 32).is_none());

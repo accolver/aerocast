@@ -77,16 +77,28 @@ Use one or more modifiers (`mod`/`cmd`/`super`, `ctrl`, `alt`/`option`, `shift`)
 and one letter A–Z, digit, Space, Return/Enter or Tab. Order, case and `+` vs
 `-` do not distinguish chords. Duplicate aliases (ASCII case-insensitive),
 duplicate hotkeys and conflicts with the launcher toggle are rejected.
-Changing `general.hotkey` requires a restart on macOS. Linux requests the
-updated binding on reload.
+Changes to `general.hotkey` and command shortcuts take effect on reload.
 
-Modifier-only double taps cannot be registered by Carbon, the desktop portal,
-or the X11 chord handler. Use a chord with a non-modifier key instead.
+All platforms reject modifier-only double taps such as `double-shift` or
+`Double+Command` for both the launcher and commands. Use a chord with a
+non-modifier key instead, such as `ctrl-space`.
 
-**macOS:** Carbon registers shortcuts for active catalog commands at startup and
-on reload. `mod` is Command; letter and digit positions use US physical key
-codes. If another app owns the combination, check daemon logs or the warning
-in the open launcher and choose another chord.
+**macOS:** Carbon registers the launcher and active command shortcuts together.
+You can swap their chords in one reload. `mod` is Command; letter and digit
+positions use US physical key codes. If another app owns a replacement shortcut,
+AeroCast keeps the previous one unless you assigned it to another action.
+
+**Windows:** `mod` is the Windows key. AeroCast uses `RegisterHotKey` for the
+launcher and available commands. If Windows or another app reserves a new
+launcher shortcut, AeroCast keeps the previous one unless you assigned it to
+a command.
+
+**On macOS and Windows**, check registration warnings in AeroCast or run
+`aerocast status --json` or `aerocast doctor`.
+`desktop.launcher_hotkey` shows the active launcher shortcut and
+`desktop.hotkey_errors` lists registration failures. Choose a different
+chord or free the shortcut, then run
+`aerocast reload-config` to retry.
 
 **Linux:** AeroCast requests shortcuts through the desktop portal on Wayland
 and registers passive key grabs on X11. Check `aerocast doctor` for registration

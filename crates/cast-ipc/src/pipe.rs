@@ -5,19 +5,21 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
 #[cfg(any(windows, test))]
-pub(super) fn validate_path(path: &Path) -> Result<(), IpcError> {
+pub fn local_pipe_name(path: &Path) -> Result<&str, IpcError> {
     let name = path.to_str().and_then(|s| s.strip_prefix(r"\\.\pipe\"));
-    if name.is_some_and(|s| {
+    name.filter(|&s| {
         (1..=240).contains(&s.len())
             && s != "."
             && s != ".."
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    }) {
-        Ok(())
-    } else {
-        Err(IpcError::Protocol("invalid local pipe name".into()))
-    }
+    })
+    .ok_or_else(|| IpcError::Protocol("invalid local pipe name".into()))
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn validate_path(path: &Path) -> Result<(), IpcError> {
+    local_pipe_name(path).map(|_| ())
 }
 
 #[cfg(any(windows, test))]

@@ -6,6 +6,12 @@ user-owned configuration, cache, and support leftovers to the OS Trash using
 
 ## Usage
 
+On Windows, **Uninstall Applications** opens **Settings → Installed apps**.
+Choose the app and confirm removal there. Start Menu shortcuts are not
+application bundles and are never sent to the Recycle Bin by this command.
+
+On macOS and Linux:
+
 1. Run **Uninstall Applications** (`builtin.uninstaller:search`).
 2. Filter installed applications by name, bundle/app ID, path, or keywords.
 3. Choose an action:

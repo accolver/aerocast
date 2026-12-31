@@ -4,6 +4,9 @@ use image::{ImageFormat, ImageReader, Limits};
 use std::io::Cursor;
 use zeroize::Zeroizing;
 
+#[cfg(any(windows, test))]
+pub mod windows;
+
 #[derive(Clone)]
 pub struct Policy {
     pub auto_ocr: bool,
@@ -23,7 +26,10 @@ impl Policy {
 
     pub fn allows(&self, source: Option<&str>) -> bool {
         match source.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(s) => !self.excluded.iter().any(|id| id.eq_ignore_ascii_case(s)),
+            Some(s) => !self
+                .excluded
+                .iter()
+                .any(|id| id.trim().eq_ignore_ascii_case(s)),
             None => self.unknown,
         }
     }
@@ -35,7 +41,7 @@ pub trait Watch {
     fn status(&self, description: &'static str);
 }
 
-pub fn choose(types: &[String]) -> Option<&str> {
+fn private_format(name: &str) -> bool {
     const PRIVATE: &[&str] = &[
         "org.nspasteboard.ConcealedType",
         "org.nspasteboard.TransientType",
@@ -45,15 +51,12 @@ pub fn choose(types: &[String]) -> Option<&str> {
         "CanIncludeInClipboardHistory",
         "io.aerocast.self-echo",
     ];
-    if types.iter().any(|t| {
-        PRIVATE.iter().any(|p| {
-            t.split([';', '='])
-                .next()
-                .unwrap_or("")
-                .trim()
-                .eq_ignore_ascii_case(p)
-        })
-    }) {
+    let name = name.split([';', '=']).next().unwrap_or("").trim();
+    PRIVATE.iter().any(|p| name.eq_ignore_ascii_case(p))
+}
+
+pub fn choose(types: &[String]) -> Option<&str> {
+    if types.iter().any(|t| private_format(t)) {
         return None;
     }
     [
@@ -163,6 +166,24 @@ fn encode_preview_thumb(img: &image::DynamicImage) -> String {
     )
 }
 
+fn image_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits
+}
+
+fn decode_image(data: &[u8]) -> Option<image::DynamicImage> {
+    let format = match image::guess_format(data).ok()? {
+        f @ (ImageFormat::Png | ImageFormat::Bmp | ImageFormat::Tiff) => f,
+        _ => return None,
+    };
+    let mut reader = ImageReader::with_format(Cursor::new(data), format);
+    reader.limits(image_limits());
+    reader.decode().ok()
+}
+
 pub fn decode_with_ocr(
     mime: &str,
     data: &[u8],
@@ -199,17 +220,7 @@ pub fn decode_with_ocr(
             std::str::from_utf8(data).ok()?.to_owned()
         }
         "image/png" | "public.png" | "image/bmp" | "public.tiff" => {
-            let format = match image::guess_format(data).ok()? {
-                f @ (ImageFormat::Png | ImageFormat::Bmp | ImageFormat::Tiff) => f,
-                _ => return None,
-            };
-            let mut reader = ImageReader::with_format(Cursor::new(data), format);
-            let mut limits = Limits::default();
-            limits.max_image_width = Some(8192);
-            limits.max_image_height = Some(8192);
-            limits.max_alloc = Some(64 * 1024 * 1024);
-            reader.limits(limits);
-            let img = reader.decode().ok()?;
+            let img = decode_image(data)?;
             let mut png = Cursor::new(Vec::new());
             img.write_to(&mut png, ImageFormat::Png).ok()?;
             let png = Zeroizing::new(png.into_inner());
@@ -280,11 +291,7 @@ fn split_full_png_envelope(value: &str) -> Option<(&str, &str)> {
 pub fn image_detail(value: &str) -> Option<(Zeroizing<String>, usize)> {
     let png = png_bytes(value)?;
     let mut reader = ImageReader::with_format(Cursor::new(&*png), ImageFormat::Png);
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(64 * 1024 * 1024);
-    reader.limits(limits);
+    reader.limits(image_limits());
     let image = reader.decode().ok()?;
     let thumb = image
         .thumbnail(image.width().min(896), image.height().min(512))

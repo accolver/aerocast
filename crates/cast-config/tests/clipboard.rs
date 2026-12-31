@@ -33,11 +33,35 @@ fn explicit_duplicate_exclusions_survive_defaults_off() {
 fn history_is_opt_in() {
     assert!(!AeroCastConfig::default_for_profile(Macos).clipboard.enabled);
     assert!(
+        !AeroCastConfig::default_for_profile(Windows)
+            .clipboard
+            .enabled
+    );
+    assert!(
         !AeroCastConfig::parse_for_profile("", LinuxX11)
             .unwrap()
             .clipboard
             .enabled
     );
+}
+
+#[test]
+fn windows_overlay_keeps_default_and_custom_exclusions_unless_explicitly_allowed() {
+    let cfg = AeroCastConfig::parse_for_profile(
+        "[clipboard]\nexcluded-apps=['Custom.exe']\n[os.windows.clipboard]\nenabled=true\nallow-apps=['KEEPASS.EXE']",
+        Windows,
+    )
+    .unwrap();
+    assert!(cfg.clipboard.enabled);
+    assert!(!cfg.clipboard.excluded_apps.contains(&"keepass.exe".into()));
+    for app in [
+        "custom.exe",
+        "keepassxc.exe",
+        "protonpass.exe",
+        "bitwarden.exe",
+    ] {
+        assert!(cfg.clipboard.excluded_apps.contains(&app.into()));
+    }
 }
 
 #[test]

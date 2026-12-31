@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 //! AeroCast Resident Daemon (`aerocast-daemon`):
 //! - Loads `~/.aerocast.toml` with 5-profile layering
 //! - Opens SQLite `store.db` (`frecency` + `ext_grants`)
@@ -8,11 +10,15 @@
 //! - On Linux (Wayland / Bazzite KDE & GNOME / X11): uses `LinuxBackend` (XDG + Flatpak + Distrobox
 //!   `.desktop` discovery, zero-shell launcher, `xdg-open`, `wl-copy`/GPUI UI-assisted clipboard)
 //!   and hosts the GPUI overlay (`LayerShell` with automatic `xdg_toplevel` fallback).
+//! - On Windows: reuses the resident launcher in the current desktop session.
 
 #[cfg(target_os = "linux")]
 mod desktop;
 #[cfg(target_os = "macos")]
 #[path = "mac_desktop.rs"]
+mod desktop;
+#[cfg(windows)]
+#[path = "windows_desktop.rs"]
 mod desktop;
 mod app_watch;
 mod expander;
@@ -21,9 +27,8 @@ mod extensions;
 #[cfg(test)]
 mod file_search_tests;
 mod hotkeys;
-#[allow(dead_code)]
-// Tier-2 stdio plugin host scaffold; wired when external stdio plugins are enabled.
-mod stdio_host;
+#[cfg(any(windows, test))]
+mod instance;
 mod workers;
 use workers::{BrainSender, Workers};
 
@@ -90,7 +95,7 @@ impl BrainHost {
     }
 
     fn apply_theme(&self) {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         desktop::apply(self);
         let config = self.state.config();
         self.mailbox
@@ -115,70 +120,107 @@ impl BrainHost {
         self.sync_extension_frames();
         self.sync_search();
         self.sync_theme_preview();
-        self.workers.sync_ticket(self.state.active_action_ticket());
+        let changed = self.workers.sync_ticket(self.state.active_action_ticket());
+        if changed {
+            self.state.clear_inline_results();
+        }
         self.sync_clipboard_image();
         let mut snapshot = self.state.snapshot();
         self.script_snapshot(&mut snapshot);
         self.mailbox.publish(BrainToUi::Snapshot(snapshot));
+        // Local results are actionable immediately. An inline completion
+        // republishes the same ticket, so it cannot schedule itself again.
+        if changed {
+            self.evaluate_inline_providers();
+        }
     }
 
     fn evaluate_inline_providers(&mut self) {
+        fn calculator(id: &PluginId) -> bool {
+            matches!(
+                id.as_str(),
+                "builtin.calc" | "builtin.math" | "builtin.calc-history"
+            )
+        }
+
         let Some((ticket, query)) = self.state.active_root_query() else {
             return;
         };
+        if query.trim().is_empty() || self.state.is_scoped_root_query() {
+            return;
+        }
         let wall = self.now_wall();
-        let providers: Vec<_> = self
-            .plugins
-            .iter()
-            .filter(|(id, _)| {
-                self.state.plugins().is_active(id)
-                    && self.state.plugins().get(id).is_some_and(|p| {
-                        p.manifest
-                            .commands
-                            .iter()
-                            .any(|cmd| cmd.mode == cast_plugin_api::CommandMode::InlineProvider)
-                    })
-            })
-            .map(|(id, plugin)| (id.clone(), plugin.clone()))
-            .collect();
-        let query = zeroize::Zeroizing::new(query.to_owned());
         let show_calculator = self.state.config().search.show_calculator;
+        let providers: Vec<_> = self
+            .state
+            .plugins()
+            .iter()
+            .filter_map(|p| {
+                let id = &p.manifest.id;
+                let cmd = p
+                    .manifest
+                    .commands
+                    .iter()
+                    .find(|cmd| cmd.mode == cast_plugin_api::CommandMode::InlineProvider)?;
+                let plugin = self.plugins.get(id)?;
+                // Both providers consult the OS lock state before reading
+                // session data. Only dispatch plausible intents to them.
+                let relevant = match id.as_str() {
+                    "builtin.dictionary" => query
+                        .trim()
+                        .split_once(char::is_whitespace)
+                        .is_some_and(|(verb, word)| {
+                            word.trim().len() >= 2
+                                && cmd.keywords.iter().any(|k| k.eq_ignore_ascii_case(verb))
+                        }),
+                    "builtin.calc-history" => query
+                        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
+                        .any(|token| token.eq_ignore_ascii_case("ans")),
+                    _ => true,
+                };
+                (relevant
+                    && (!calculator(id) || show_calculator)
+                    && self.state.plugins().is_active(id))
+                    .then(|| (id.clone(), plugin.clone()))
+            })
+            .collect();
+        if providers.is_empty() {
+            return;
+        }
+        let query = zeroize::Zeroizing::new(query.to_owned());
         let format_numbers = self
             .state
             .plugins()
             .is_active(&PluginId::new("builtin.numbers"));
-        let Some(mut results) = self.inline_with_budget(move |deadline| {
-            providers
-                .into_iter()
-                .map(|(id, plugin)| {
-                    let calculator = matches!(
-                        id.as_str(),
-                        "builtin.calc" | "builtin.math" | "builtin.calc-history"
-                    );
-                    let answer = if Instant::now() >= deadline || (calculator && !show_calculator) {
-                        None
-                    } else {
-                        plugin.inline_query(&query, wall)
-                    };
-                    (id, answer)
-                })
-                .collect::<Vec<_>>()
-        }) else {
-            return;
-        };
-        for (id, answer) in &mut results {
-            if matches!(
-                id.as_str(),
-                "builtin.calc" | "builtin.math" | "builtin.calc-history"
-            ) && let Some(answer) = answer
-            {
-                cast_plugins_builtin::style_calculation(self.state.config(), answer);
-                if format_numbers {
-                    cast_plugins_builtin::format_answer(self.state.config(), answer);
+        self.inline_with_budget(
+            move |stop| {
+                let mut results = Vec::new();
+                for (id, plugin) in providers {
+                    if stop() {
+                        return None;
+                    }
+                    if let Some(answer) = plugin.inline_query(&query, wall) {
+                        results.push((id, answer));
+                    }
                 }
-            }
-        }
-        self.state.set_inline_results(ticket, results);
+                (!results.is_empty()).then_some(results)
+            },
+            move |brain, mut results| {
+                let config = brain.state.config();
+                for (id, answer) in &mut results {
+                    if calculator(id) {
+                        cast_plugins_builtin::style_calculation(config, answer);
+                        if format_numbers {
+                            cast_plugins_builtin::format_answer(config, answer);
+                        }
+                    }
+                }
+                let answers = results.into_iter().map(|(id, r)| (id, Some(r)));
+                if brain.state.set_inline_results(ticket, answers) {
+                    brain.publish_snapshot();
+                }
+            },
+        );
     }
 
     fn handle_intent(&mut self, intent: UiIntent) {
@@ -204,23 +246,22 @@ impl BrainHost {
         let expand = typed.is_some_and(|text| text.chars().count() == 1
             && (text == " " || self.state.config().snippets.expand_trigger == "immediate"));
         let effects = self.state.handle_intent(intent, now, wall);
-        if self.state.active_root_query().map(|(t, _)| t) != previous {
-            if expand
-                && self
-                    .state
-                    .plugins()
-                    .is_active(&PluginId::new("builtin.snippets"))
-                && let Some((_, query)) = self.state.active_root_query()
-                && let Some(body) = self
-                    .workers
-                    .expander
-                    .launcher_match(query, self.state.snippet_origin(), &self.state.config().snippets)
-            {
-                self.workers.sync_ticket(self.state.active_action_ticket());
-                self.expand_keyword(body);
-            } else {
-                self.evaluate_inline_providers();
-            }
+        if expand
+            && let Some((ticket, query)) = self.state.active_root_query()
+            && Some(ticket) != previous
+            && self
+                .state
+                .plugins()
+                .is_active(&PluginId::new("builtin.snippets"))
+            && let Some(body) = self.workers.expander.launcher_match(
+                query,
+                self.state.snippet_origin(),
+                &self.state.config().snippets,
+            )
+        {
+            // An expansion consumes this edit instead of invoking providers.
+            self.workers.sync_ticket(Some(ticket));
+            self.expand_keyword(body);
         }
         self.apply_effects(effects);
         self.publish_snapshot();
@@ -278,6 +319,7 @@ impl BrainHost {
                     "visible": self.state.is_visible(),
                     "session_locked": self.state.is_locked(),
                     "plugins_loaded": self.plugins.len(),
+                    "desktop": desktop_status(),
                     "socket": default_socket_path().display().to_string(),
                 })),
             },
@@ -815,6 +857,24 @@ fn staged_catalog_updates_quicklinks_and_removes_disabled_providers() {
     );
 }
 
+fn desktop_status() -> serde_json::Value {
+    #[cfg(target_os = "linux")]
+    {
+        let mut status = desktop::status();
+        status["hotkeys"] = hotkeys::linux::status().into();
+        status["hotkeys_active"] = hotkeys::linux::active().into();
+        status
+    }
+    #[cfg(target_os = "macos")]
+    {
+        hotkeys::mac::status()
+    }
+    #[cfg(windows)]
+    {
+        desktop::status()
+    }
+}
+
 // IPC runs on a blocking worker. Only the final policy swap touches live state.
 fn dispatch(
     sender: &BrainSender,
@@ -831,17 +891,7 @@ fn dispatch(
             #[cfg(not(target_os = "linux"))]
             let linux: Option<serde_json::Value> = None;
             let app_count = backend.discover_apps().map(|apps| apps.len()).unwrap_or(0);
-            #[cfg(target_os = "linux")]
-            let desktop = {
-                let mut status = desktop::status();
-                status["hotkeys"] = hotkeys::linux::status().into();
-                status["hotkeys_active"] = hotkeys::linux::active().into();
-                status
-            };
-            #[cfg(target_os = "macos")]
-            let desktop = desktop::status();
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            let desktop = serde_json::Value::Null;
+            let desktop = desktop_status();
             let capabilities = backend.capabilities();
             sender.request(move |brain| IpcResponse::Ok {
                 message: None,
@@ -893,6 +943,18 @@ fn main() {
         )
         .init();
 
+    // Opening a Start Menu shortcut a second time should focus the resident
+    // popup, not start another clipboard watcher and compete for the hotkey.
+    #[cfg(windows)]
+    let _instance = match instance::start() {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::error!("Cannot start AeroCast: {error}");
+            return;
+        }
+    };
+
     let backend: Arc<dyn PlatformBackend> = {
         #[cfg(target_os = "macos")]
         {
@@ -917,7 +979,11 @@ fn main() {
         fallback
     });
 
-    let store = Arc::new(Mutex::new(Store::open(&store_path()).ok()));
+    let path = store_path();
+    let new_store = matches!(path.try_exists(), Ok(false));
+    let store = Store::open(&path).ok();
+    let first_run = new_store && store.is_some();
+    let store = Arc::new(Mutex::new(store));
     let staged = match stage(config.clone(), &backend, &store, CatalogLoad::Startup) {
         Ok(staged) => staged,
         Err(err) => {
@@ -987,6 +1053,9 @@ fn main() {
     let edits = sender.clone();
     let mailbox = UiMailbox::new(initial_snap, move |intent| ui.ui(intent))
         .with_script_editor(move |session, token, edit| edits.script_edit(session, token, edit));
+    if first_run {
+        mailbox.show_first_run_hint(&config.general.hotkey);
+    }
     if state.is_locked() {
         mailbox.publish(BrainToUi::SessionLockedPurge {
             lock_epoch: state.lock_epoch(),
@@ -1013,6 +1082,8 @@ fn main() {
     brain.configure_desktop_services();
     #[cfg(target_os = "linux")]
     hotkeys::linux::start(&brain.state, sender.clone(), backend.clone());
+    #[cfg(windows)]
+    let _hotkeys = hotkeys::windows::start(&brain);
     std::thread::spawn(move || {
         loop {
             let script_wait = brain.script_tick();
@@ -1039,12 +1110,7 @@ fn main() {
     });
     sender.watch(backend.clone(), mailbox.clone());
     #[cfg(target_os = "macos")]
-    hotkeys::mac::start(
-        &mailbox,
-        sender.clone(),
-        backend.clone(),
-        config.general.hotkey.clone(),
-    );
+    hotkeys::mac::start(&mailbox, sender.clone(), backend.clone());
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()

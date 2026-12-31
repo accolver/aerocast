@@ -283,7 +283,7 @@ impl AeroCastConfig {
                 hotkey: "alt-space".into(),
                 theme: "dark".into(),
                 show_tray_icon: true,
-                start_at_login: !matches!(profile.family(), "linux" | "macos"),
+                start_at_login: false,
                 display: LauncherDisplay::Primary,
                 auto_switch_input_source: false,
                 show_hyper: false,
@@ -1106,8 +1106,10 @@ pub fn default_excluded_apps(profile: OsProfile) -> Vec<String> {
         OsProfile::Windows => vec![
             "1password.exe",
             "bitwarden.exe",
+            "keepass.exe",
             "keepassxc.exe",
             "proton pass.exe",
+            "protonpass.exe",
             "passwords.exe",
             "icloudpasswords.exe",
             "dashlane.exe",
@@ -1281,17 +1283,17 @@ include = ["config", "favorites", "workspaces"]
     }
 
     #[test]
-    fn hyper_and_double_shift_hotkeys_validate_and_detect_conflicts() {
+    fn hyper_hotkeys_validate_and_detect_conflicts() {
         let ok = r#"
 [general]
-hotkey = "double-shift"
+hotkey = "meh-space"
 
 [hotkeys]
 "builtin.files:search" = "hyper-k"
 "builtin.clipboard:history" = "mod-shift-v"
 "#;
         let cfg = AeroCastConfig::parse_for_profile(ok, OsProfile::Macos).unwrap();
-        assert_eq!(cfg.general.hotkey, "double-shift");
+        assert_eq!(cfg.general.hotkey, "meh-space");
         assert_eq!(cfg.hotkeys["builtin.files:search"], "hyper-k");
 
         // Conflict: hyper-k == mod-ctrl-alt-shift-k
@@ -1301,14 +1303,21 @@ hotkey = "double-shift"
 "builtin.quicklinks:web-search" = "mod-ctrl-alt-shift-k"
 "#;
         assert!(AeroCastConfig::parse_for_profile(conflict, OsProfile::Macos).is_err());
+    }
 
-        // Conflict: double-shift bound both globally and to a command
-        let double_conflict = r#"
-[general]
-hotkey = "double-shift"
-[hotkeys]
-"builtin.files:search" = "Double+Shift"
-"#;
-        assert!(AeroCastConfig::parse_for_profile(double_conflict, OsProfile::Macos).is_err());
+    #[test]
+    fn rejects_modifier_only_double_taps_for_each_effective_binding() {
+        for profile in OsProfile::ALL {
+            let raw = "[general]\nhotkey='Double+Shift'\n[hotkeys]\n'files:search'='double-cmd'";
+            let err = AeroCastConfig::parse_for_profile(raw, profile).unwrap_err().to_string();
+            for key in ["general.hotkey", "files:search"] {
+                assert!(err.contains(&format!("{key}: modifier-only double taps")), "{err}");
+            }
+            let overridden = format!(
+                "{raw}\n[os.{0}.general]\nhotkey='ctrl-space'\n[os.{0}.hotkeys]\n'files:search'=''",
+                profile.family()
+            );
+            AeroCastConfig::parse_for_profile(&overridden, profile).unwrap();
+        }
     }
 }

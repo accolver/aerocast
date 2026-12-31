@@ -17,7 +17,7 @@ pub mod capabilities;
 #[cfg(any(target_os = "macos", test))]
 mod hotkey_policy;
 #[cfg(target_os = "macos")]
-pub use hotkey_policy::CommandHotkey;
+pub use hotkey_policy::{CommandHotkey, HotkeyReport};
 #[cfg(any(target_os = "macos", test))]
 pub mod input_source;
 #[cfg(target_os = "macos")]

@@ -27,6 +27,7 @@ fn fixture(profile: OsProfile) -> (tempfile::TempDir, Workspaces, Arc<MockPlatfo
         backend: backend.clone(),
         directory: Some(dir.path().into()),
         grid: config.aerogrid,
+        client: Some("/usr/local/bin/aerospace".into()),
         schemes: vec!["https".into()],
     };
     (dir, plugin, backend)
@@ -43,10 +44,10 @@ fn first(plugin: &Workspaces, query: &str) -> BTreeMap<String, String> {
 #[test]
 fn grid_capture_and_restore_use_live_ids_and_exclude_other_desktops() {
     let (_dir, p, backend) = fixture(OsProfile::Macos);
-    let windows = "aerospace list-windows --all --format %{workspace} %{window-id} %{app-bundle-id} %{window-layout} --json";
+    let windows = "/usr/local/bin/aerospace list-windows --all --format %{workspace} %{window-id} %{app-bundle-id} %{window-layout} --json";
     let runner = Commands(RefCell::new(vec![
         (
-            "aerospace list-workspaces --all --format %{workspace} %{workspace-is-focused} --json",
+            "/usr/local/bin/aerospace list-workspaces --all --format %{workspace} %{workspace-is-focused} --json",
             r#"[{"workspace":"B","workspace-is-focused":true}]"#,
         ),
         (
@@ -58,7 +59,7 @@ fn grid_capture_and_restore_use_live_ids_and_exclude_other_desktops() {
             {"workspace":"A","window-id":4,"app-bundle-id":"other","window-layout":"floating"}
         ]"#,
         ),
-        ("aerospace workspace -- B", ""),
+        ("/usr/local/bin/aerospace workspace -- B", ""),
         (
             windows,
             r#"[
@@ -66,8 +67,8 @@ fn grid_capture_and_restore_use_live_ids_and_exclude_other_desktops() {
             {"workspace":"B","window-id":8,"app-bundle-id":"org.editor","window-layout":"h_tiles"}
         ]"#,
         ),
-        ("aerospace layout --window-id 2 floating", ""),
-        ("aerospace layout --window-id 8 v_tiles", ""),
+        ("/usr/local/bin/aerospace layout --window-id 2 floating", ""),
+        ("/usr/local/bin/aerospace layout --window-id 8 v_tiles", ""),
     ]));
     p.run("capture", &first(&p, "Work"), &runner, &|| false)
         .unwrap();
@@ -78,6 +79,22 @@ fn grid_capture_and_restore_use_live_ids_and_exclude_other_desktops() {
         .unwrap();
     assert!(backend.launched.lock().unwrap().is_empty());
     assert!(runner.0.borrow().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn grid_socket_override_preserves_absolute_client_and_missing_client_does_not_run() {
+    let (_dir, mut p, _) = fixture(OsProfile::Macos);
+    p.grid.socket_path = Some("/tmp/test socket".into());
+    let runner = Commands(RefCell::new(vec![(
+        "/usr/bin/env AEROSPACE_SOCKET=/tmp/test socket /usr/local/bin/aerospace workspace -- Dev",
+        "",
+    )]));
+    let desktop = Desktop::AeroGrid("Dev".into());
+    p.switch(&runner, &desktop).unwrap();
+    assert!(runner.0.borrow().is_empty());
+    p.client = None;
+    assert!(p.switch(&runner, &desktop).is_err());
 }
 
 #[test]
@@ -139,6 +156,79 @@ fn launch_sets_revalidate_storage_and_do_not_require_desktop_access() {
     assert!(p.search("", 10, &|| true).unwrap().is_empty());
 }
 
+fn windows_fixture(ids: &[(u64, char, bool)]) -> Workspace {
+    let windows = ids
+        .iter()
+        .map(|(id, app, minimized)| {
+            serde_json::json!({
+                "id": id,
+                "app": app.to_string().repeat(64),
+                "layout": { "windows": {
+                    "rect": [-1920, 0, 1920, 1080],
+                    "minimized": minimized,
+                    "maximized": true
+                }}
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::from_value(serde_json::json!({"desktop":"windows","windows":windows})).unwrap()
+}
+
+#[test]
+fn windows_snapshot_reserves_live_handles_scopes_images_and_focuses_in_capture_order() {
+    let (_dir, p, _) = fixture(OsProfile::Windows);
+    let saved = windows_fixture(&[(1, 'a', true), (2, 'b', false), (3, 'b', false)]);
+    p.save("Dev", &saved).unwrap();
+    let (saved, _) = p.load("Dev").unwrap();
+    let live = windows_fixture(&[
+        (2, 'c', false),
+        (3, 'b', false),
+        (4, 'b', false),
+        (1, 'a', true),
+    ]);
+    let pairs = desktop::matches(&saved.windows, &live.windows);
+    assert_eq!(pairs.len(), 3);
+    let target = desktop::focus_target(&saved.windows, &pairs).unwrap();
+    assert!(std::ptr::eq(target, &live.windows[2]));
+    let row = p.search("Dev", 1, &|| false).unwrap().remove(0);
+    assert_eq!(row.actions[1].id.0, "focus");
+    assert!(
+        p.switch(&Commands(RefCell::default()), &Desktop::Windows)
+            .is_err()
+    );
+}
+
+#[test]
+fn windows_snapshots_reject_invalid_geometry_identity_and_mixed_adapters() {
+    let (_dir, p, _) = fixture(OsProfile::Windows);
+    let mut ws = windows_fixture(&[(1, 'b', false)]);
+    ws.desktop = Some(Desktop::X11(0));
+    assert!(p.validate(&ws).is_err());
+    assert!(p.validate(&windows_fixture(&[(0, 'a', false)])).is_err());
+    assert!(p.validate(&windows_fixture(&[(1, 'x', false)])).is_err());
+    let mut json = serde_json::to_value(windows_fixture(&[(2, 'c', false)])).unwrap();
+    json["windows"][0]["layout"]["windows"]["rect"][3] = 0.into();
+    assert!(p.validate(&serde_json::from_value(json).unwrap()).is_err());
+}
+
+#[test]
+fn shortcut_matches_must_be_unique_and_cancellable() {
+    let apps: Vec<_> = ["Code", "Browser", "Browser Private"]
+        .into_iter()
+        .map(|name| InstalledApp {
+            app_id: format!("{name}.lnk"),
+            name: name.into(),
+            path: name.into(),
+            keywords: vec![],
+        })
+        .collect();
+    let identify = |app: &InstalledApp| Some(app.name.split(' ').next().unwrap().to_owned());
+    let index = shortcut_index(&apps, identify, &|| false).unwrap();
+    assert_eq!(index["Code"], Some(&apps[0]));
+    assert!(index["Browser"].is_none());
+    assert!(shortcut_index(&apps, identify, &|| true).is_err());
+}
+
 #[test]
 fn x11_reverse_dns_spaced_class_zero_size_and_over_32_windows_capture_cleanly() {
     let dir = tempfile::tempdir().unwrap();
@@ -170,6 +260,7 @@ fn x11_reverse_dns_spaced_class_zero_size_and_over_32_windows_capture_cleanly() 
         backend,
         directory: Some(dir.path().into()),
         grid: config.aerogrid,
+        client: None,
         schemes: vec!["https".into()],
     };
     let mut lines = vec![
@@ -257,6 +348,7 @@ fn capture_stops_adding_window_apps_at_32_combined_apps_and_urls() {
         backend,
         directory: Some(dir.path().into()),
         grid: config.aerogrid,
+        client: Some("/usr/local/bin/aerospace".into()),
         schemes: vec!["https".into()],
     };
     let grid_windows: String = serde_json::to_string(
@@ -275,11 +367,11 @@ fn capture_stops_adding_window_apps_at_32_combined_apps_and_urls() {
     let grid_windows: &'static str = Box::leak(grid_windows.into_boxed_str());
     let runner = Commands(RefCell::new(vec![
         (
-            "aerospace list-workspaces --all --format %{workspace} %{workspace-is-focused} --json",
+            "/usr/local/bin/aerospace list-workspaces --all --format %{workspace} %{workspace-is-focused} --json",
             r#"[{"workspace":"M","workspace-is-focused":true}]"#,
         ),
         (
-            "aerospace list-windows --all --format %{workspace} %{window-id} %{app-bundle-id} %{window-layout} --json",
+            "/usr/local/bin/aerospace list-windows --all --format %{workspace} %{window-id} %{app-bundle-id} %{window-layout} --json",
             grid_windows,
         ),
     ]));

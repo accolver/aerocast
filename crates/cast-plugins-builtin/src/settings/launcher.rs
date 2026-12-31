@@ -131,11 +131,7 @@ impl Controls {
             let mut item = row(
                 "General",
                 "Launcher Hotkey",
-                if family == "macos" {
-                    "Restart to apply changes."
-                } else {
-                    "Show or hide AeroCast."
-                },
+                "Show or hide AeroCast.",
                 "general.hotkey",
                 actions,
             );

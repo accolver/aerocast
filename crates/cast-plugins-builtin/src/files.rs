@@ -64,11 +64,10 @@ impl FilesPlugin {
         if cancelled() || self.backend.is_session_locked() {
             return Ok(vec![]);
         }
-        let home = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .filter(|h| h.is_absolute() && h.parent().is_some());
+        let home = dirs::home_dir().filter(|h| h.is_absolute() && h.parent().is_some());
         Ok(paths
             .into_iter()
+            .take_while(|_| !cancelled())
             .filter(|p| valid(p))
             .take(limit)
             .map(|path| {
@@ -81,7 +80,7 @@ impl FilesPlugin {
                         if rel.as_os_str().is_empty() {
                             "~".into()
                         } else {
-                            format!("~/{}", rel.display())
+                            format!("~{}{}", std::path::MAIN_SEPARATOR, rel.display())
                         }
                     })
                     .unwrap_or_else(|| path.clone());
@@ -142,7 +141,11 @@ fn preview_actions() -> Vec<ActionNode> {
         action("copy-path", "Copy Path", Some("Mod+Enter"), false, None),
         action(
             "reveal",
-            "Reveal in Finder / File Manager",
+            if cfg!(windows) {
+                "Open Containing Folder in File Explorer"
+            } else {
+                "Reveal in Finder / File Manager"
+            },
             None,
             false,
             None,
@@ -262,11 +265,42 @@ fn file_actions(path: &Path, is_dir: bool, profile: OsProfile) -> Vec<ActionNode
         }
         actions.push(action("duplicate", "Duplicate", None, false, Some("File")));
     }
-    actions.extend([
-        action("compress", "Compress to ZIP", None, false, Some("File")),
-        action("trash", "Move to Trash", None, true, Some("Danger")),
-    ]);
+    if profile != OsProfile::Windows {
+        actions.extend([
+            action("compress", "Compress to ZIP", None, false, Some("File")),
+            action("trash", "Move to Trash", None, true, Some("Danger")),
+        ]);
+    }
     actions
+}
+
+fn allowed_action(options: &cast_platform::FileSearchOptions, path: &str) -> bool {
+    #[cfg(windows)]
+    {
+        // Match the index and directory walk even if a typed drive, scope
+        // or exclusion uses different casing from the returned path.
+        let mut folded = options.clone();
+        for root in &mut folded.scopes {
+            *root = root.to_string_lossy().to_lowercase().into();
+        }
+        for rule in &mut folded.ignores {
+            *rule = rule.to_lowercase();
+        }
+        folded.allows(Path::new(&path.to_lowercase()), true)
+    }
+    #[cfg(not(windows))]
+    options.allows(Path::new(path), true)
+}
+
+#[cfg(windows)]
+fn local_target(path: &str) -> bool {
+    use std::path::{Component, Prefix};
+    let p = Path::new(path);
+    matches!(p.components().next(), Some(Component::Prefix(d)) if matches!(d.kind(), Prefix::Disk(_)))
+        && !path[2..].contains(':')
+        && !path.split(['\\', '/']).any(|s| s.ends_with(['.', ' ']))
+        && p.symlink_metadata()
+            .is_ok_and(|m| m.is_file() || m.is_dir())
 }
 
 fn copy_file_value(path: &Path, action: &str) -> Option<String> {
@@ -839,6 +873,65 @@ fn audit_trash_dot_components() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_file_results_open_literal_existing_paths_within_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("Work");
+    std::fs::create_dir(&folder).unwrap();
+    let file = folder.join("Sales & costs (final).txt");
+    std::fs::write(&file, "").unwrap();
+    let backend = Arc::new(cast_platform::MockPlatformBackend {
+        profile: Some(OsProfile::Windows),
+        ..Default::default()
+    });
+    *backend.files.lock().unwrap() = vec![file.display().to_string()];
+    let mut plugin = FilesPlugin::new(
+        backend,
+        &AeroCastConfig::default_for_profile(OsProfile::Windows),
+    );
+    plugin
+        .options
+        .as_mut()
+        .unwrap()
+        .scopes
+        .push(temp.path().to_owned());
+    let row = plugin
+        .search_root("Sales", 12, &|| false)
+        .unwrap()
+        .remove(0);
+    plugin.options = Ok(cast_platform::FileSearchOptions {
+        scopes: vec![temp.path().join("WORK")],
+        ignores: vec!["*.TMP".into()],
+        ..Default::default()
+    });
+    let open = |path: &str| {
+        plugin.execute(
+            &row.stable_key,
+            "open",
+            &BTreeMap::from([("path".into(), path.into())]),
+            None,
+        )
+    };
+    let path = row.payload.get("path").unwrap();
+    assert!(
+        matches!(open(path), PluginActionOutcome::OpenTarget { target, .. } if target == *path)
+    );
+    let ignored = folder.join("ignored.tmp");
+    std::fs::write(&ignored, "").unwrap();
+    for invalid in [
+        ignored.to_str().unwrap(),
+        temp.path().to_str().unwrap(),
+        r"\\server\share\file",
+        r"\\.\NUL",
+        &format!("{path}:stream"),
+    ] {
+        assert!(matches!(open(invalid), PluginActionOutcome::Error(_)));
+    }
+    std::fs::remove_file(file).unwrap();
+    assert!(matches!(open(path), PluginActionOutcome::Error(_)));
+}
+
 fn is_safe_trash_target(path: &Path) -> bool {
     if !path.is_absolute()
         || path.parent().is_none()
@@ -974,15 +1067,22 @@ impl BuiltinPlugin for FilesPlugin {
         let Some(path) = payload.get("path").filter(|p| valid(p)) else {
             return PluginActionOutcome::Error("Invalid path".into());
         };
-        if matches!(
-            action,
-            "editor" | "terminal" | "email" | "open-preview" | "copy-text"
-        ) && !self
-            .options
-            .as_ref()
-            .is_ok_and(|options| options.allows(Path::new(path), true))
+        let check_scope = cfg!(windows)
+            || matches!(
+                action,
+                "editor" | "terminal" | "email" | "open-preview" | "copy-text"
+            );
+        if check_scope
+            && !self
+                .options
+                .as_ref()
+                .is_ok_and(|options| allowed_action(options, path))
         {
             return PluginActionOutcome::Error("Path outside file search settings".into());
+        }
+        #[cfg(windows)]
+        if !local_target(path) {
+            return PluginActionOutcome::Error("Choose an existing local file or folder".into());
         }
         match action {
             "open" => PluginActionOutcome::OpenTarget {
