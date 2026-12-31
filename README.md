@@ -47,7 +47,7 @@ See [Windows setup and checks](docs/windows-setup.md) for platform differences.
 - **Productivity** — **[Calendar](docs/calendar.md)** (macOS EventKit, local `.ics`, opt-in HTTPS `.ics` feeds, Create Calendar Event Form, and verified meeting links), **[Browser Search](docs/browser.md)**, **[Translate](docs/translate.md)**, **[Git Repositories](docs/repositories.md)**, and **[Pipelines](docs/pipelines.md)**.
 - **Hotkeys & Personalization** — Open [AeroCast Settings](docs/settings.md), [Manage Aliases & Hotkeys](docs/shortcuts.md) (standard chords, **Hyperkey** `hyper-k`, or **Meh** `meh-k`), [Theme Editor](docs/themes.md), or [Favorites](docs/favorites.md).
 - **[Settings Sync & Encrypted Backups](docs/sync.md)** — Export/import passphrase-encrypted `.aerocast-backup` archives (`aerocast backup` CLI or launcher Form) and manually sync scoped config, snippets, and workspaces with Git (`[sync] include`).
-- **[Extension Store](docs/store.md) & [Script Commands](docs/SCRIPT_COMMANDS.md)** — Review and install Script Commands and full Extension Packages from local or BLAKE3-pinned HTTPS catalogs.
+- **[Extension Store](docs/store.md) & [Script Commands](docs/SCRIPT_COMMANDS.md)** — Review bundled packages offline. Windows can install, update and remove Python commands from bundled or local catalogs. Linux and macOS also support extension packages and BLAKE3-pinned HTTPS catalogs.
 - **One Config, Every Machine** — Maintain one `~/.aerocast.toml` with `[os.<family>]` overrides validated across macOS, Linux (Wayland layer-shell, GNOME Wayland, X11), and Windows.
 
 ---

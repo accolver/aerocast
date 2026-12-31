@@ -16,12 +16,18 @@ const MAX_BYTES: u64 = 32 * 1024 + 160;
 const PREFIX: &str = "aerocast-store-";
 
 fn denied() -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, "Use a private, user-owned local NTFS scripts directory under your profile")
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "Use a private, user-owned local NTFS scripts directory under your profile",
+    )
 }
 
 fn filename(id: &str) -> io::Result<String> {
-    if !(1..=40).contains(&id.len()) || id.starts_with('-')
-        || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    if !(1..=40).contains(&id.len())
+        || id.starts_with('-')
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
         return Err(denied());
     }
@@ -31,7 +37,7 @@ fn filename(id: &str) -> io::Result<String> {
 fn pin(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0)
-        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .share_mode(FILE_SHARE_READ.0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)?;
     let meta = file.metadata()?;
@@ -50,7 +56,56 @@ fn check_file(file: &File) -> io::Result<()> {
     {
         return Err(denied());
     }
+    // Stamps cover only the default data stream. Replacing/removing a file
+    // with a user-added stream would destroy bytes we never reviewed.
+    let mut streams = [0u64; 16];
+    // SAFETY: aligned storage is large enough for one FILE_STREAM_INFO plus
+    // the unnamed stream's full name. Any larger result is rejected.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileStreamInfo,
+            streams.as_mut_ptr().cast(),
+            size_of_val(&streams) as u32,
+        )?;
+        let info = &*streams.as_ptr().cast::<FILE_STREAM_INFO>();
+        let name = streams
+            .as_ptr()
+            .cast::<u8>()
+            .add(std::mem::offset_of!(FILE_STREAM_INFO, StreamName));
+        if info.NextEntryOffset != 0
+            || info.StreamNameLength != 14
+            || !std::slice::from_raw_parts(name.cast::<u16>(), 7)
+                .iter()
+                .copied()
+                .eq("::$DATA".encode_utf16())
+        {
+            return Err(denied());
+        }
+    }
     security::private(file, false)
+}
+
+fn valid_component(name: &str) -> bool {
+    let device = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    !name
+        .chars()
+        .any(|c| c.is_control() || ":\\/*?\"<>|".contains(c))
+        && !name.ends_with([' ', '.'])
+        && !matches!(
+            device.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        && !["COM", "LPT"].iter().any(|prefix| {
+            device
+                .strip_prefix(prefix)
+                .is_some_and(|s| s.chars().count() == 1 && "0123456789¹²³".contains(s))
+        })
 }
 
 /// A fixed, local, user-owned root. All write operations are limited to a
@@ -63,10 +118,14 @@ pub struct Directory {
 impl Directory {
     pub fn open(profile: &Path, root: &Path, create: bool) -> io::Result<Option<Self>> {
         let mut parts = root.components();
-        let Some(Component::Prefix(prefix)) = parts.next() else { return Err(denied()) };
+        let Some(Component::Prefix(prefix)) = parts.next() else {
+            return Err(denied());
+        };
         if !matches!(prefix.kind(), Prefix::Disk(_)) || parts.next() != Some(Component::RootDir)
             || !profile.is_absolute() || profile.parent().is_none()
             || !root.starts_with(profile) || root == profile
+            || !root.to_str().is_some_and(cast_platform::valid_file_search_path)
+            || !parts.clone().all(|part| matches!(part, Component::Normal(s) if s.to_str().is_some_and(valid_component)))
         {
             return Err(denied());
         }
@@ -74,16 +133,15 @@ impl Directory {
         current.push(r"\");
         let drive: Vec<_> = current.as_os_str().encode_wide().chain([0]).collect();
         // SAFETY: drive is a NUL-terminated drive root, not a UNC/device path.
-        if unsafe { GetDriveTypeW(PCWSTR(drive.as_ptr())) } != 3 { // DRIVE_FIXED
+        if unsafe { GetDriveTypeW(PCWSTR(drive.as_ptr())) } != 3 {
+            // DRIVE_FIXED
             return Err(denied());
         }
         let mut parents = Vec::new();
         for part in parts {
-            let Component::Normal(name) = part else { return Err(denied()) };
-            let text = name.to_str().ok_or_else(denied)?;
-            if text.contains([':', '\0']) || text.ends_with([' ', '.']) {
+            let Component::Normal(name) = part else {
                 return Err(denied());
-            }
+            };
             current.push(name);
             let under_profile = current.starts_with(profile) && current != profile;
             let dir = match pin(&current) {
@@ -101,9 +159,17 @@ impl Directory {
                 let mut fs = [0u16; 32];
                 // SAFETY: dir remains open, and the binding passes the size of fs.
                 unsafe {
-                    GetVolumeInformationByHandleW(HANDLE(dir.as_raw_handle()), None, None, None, None, Some(&mut fs))
+                    GetVolumeInformationByHandleW(
+                        HANDLE(dir.as_raw_handle()),
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(&mut fs),
+                    )
                 }?;
-                if !fs.starts_with(&[78, 84, 70, 83, 0]) { // NTFS
+                if !fs.starts_with(&[78, 84, 70, 83, 0]) {
+                    // NTFS
                     return Err(denied());
                 }
             }
@@ -115,14 +181,19 @@ impl Directory {
         if current != root {
             return Err(denied());
         }
-        Ok(Some(Self { root: current, _parents: parents }))
+        Ok(Some(Self {
+            root: current,
+            _parents: parents,
+        }))
     }
 
     pub fn ids(&self) -> io::Result<Vec<String>> {
         let mut ids = Vec::new();
         for entry in self.root.read_dir()? {
             let name = entry?.file_name();
-            if let Some(id) = name.to_str().and_then(|s| s.strip_prefix(PREFIX))
+            if let Some(id) = name
+                .to_str()
+                .and_then(|s| s.strip_prefix(PREFIX))
                 .and_then(|s| s.strip_suffix(".py"))
                 && filename(id).is_ok()
             {
@@ -187,9 +258,10 @@ impl Directory {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
             .open(tmp)?;
         let publish = || -> io::Result<()> {
-            check_file(&stage)?;
+            security::private(&stage, false)?;
             stage.write_all(bytes)?;
             stage.sync_all()?;
+            check_file(&stage)?;
             if cancelled() {
                 return Err(io::Error::other("Action cancelled"));
             }
@@ -226,8 +298,10 @@ fn delete(file: &File) -> io::Result<()> {
     // FILE_DISPOSITION_INFO. Close deletes only this handle's file.
     unsafe {
         SetFileInformationByHandle(
-            HANDLE(file.as_raw_handle()), FileDispositionInfo,
-            (&raw const info).cast(), size_of_val(&info) as u32,
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            size_of_val(&info) as u32,
         )
     }?;
     Ok(())
@@ -244,8 +318,114 @@ fn rename_new(file: &File, dest: &Path) -> io::Result<()> {
     unsafe {
         let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
         (*info).FileNameLength = bytes as u32;
-        std::ptr::copy_nonoverlapping(name.as_ptr(), (&raw mut (*info).FileName).cast(), name.len());
-        SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileRenameInfo, info.cast(), size as u32)
+        let target = info
+            .cast::<u8>()
+            .add(std::mem::offset_of!(FILE_RENAME_INFO, FileName));
+        std::ptr::copy_nonoverlapping(name.as_ptr(), target.cast(), name.len());
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileRenameInfo,
+            info.cast(),
+            size as u32,
+        )
     }?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_simple_managed_names_under_the_profile() {
+        for id in ["../escape", "name.py", "id:stream", "-id", "x\\a", "A"] {
+            assert!(filename(id).is_err());
+        }
+        let profile = Path::new(r"C:\Users\owner");
+        for root in [
+            r"C:\Users\owner",
+            r"C:\Users\owner2\scripts",
+            r"C:\Users\owner\..\public",
+            r"C:\Users\owner\NUL.txt",
+            r"C:\Users\owner\scripts:stream",
+            r"C:\Users\owner\scripts.",
+            r"\\server\share\scripts",
+            r"\\?\C:\Users\owner\scripts",
+        ] {
+            assert!(
+                Directory::open(profile, Path::new(root), false).is_err(),
+                "{root}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_untrusted_write_grants_and_reparse_subdirectories() {
+        let profile = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+        let temp = tempfile::tempdir_in(&profile).unwrap();
+        let root = temp.path().join("scripts");
+        let dir = Directory::open(&profile, &root, true).unwrap().unwrap();
+        let dest = root.join(filename("demo").unwrap());
+        std::fs::write(&dest, "test").unwrap();
+        assert_eq!(dir.read("demo").unwrap().unwrap(), b"test");
+        let icacls =
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\icacls.exe");
+        // An additional Everyone write grant on this disposable file
+        // must invalidate its owner check even though our SID still owns it.
+        let grant = std::process::Command::new(icacls)
+            .arg(&dest)
+            .args(["/grant", "*S-1-1-0:W"])
+            .output()
+            .unwrap();
+        assert!(grant.status.success());
+        assert!(dir.read("demo").is_err());
+        let link = temp.path().join("redirect");
+        // Creating a symlink requires developer mode or a privilege.
+        if std::os::windows::fs::symlink_dir(&root, &link).is_ok() {
+            assert!(Directory::open(&profile, &link.join("escape"), true).is_err());
+            assert!(!root.join("escape").exists());
+        }
+    }
+
+    #[test]
+    fn publish_rejects_competing_files_tampering_and_linked_data() {
+        let profile = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+        let temp = tempfile::tempdir_in(&profile).unwrap();
+        let root = temp.path().join("scripts");
+        let dir = Directory::open(&profile, &root, true).unwrap().unwrap();
+        let dest = root.join(filename("demo").unwrap());
+        let checks = std::cell::Cell::new(0);
+        let cancel = || {
+            checks.set(checks.get() + 1);
+            checks.get() == 2
+        };
+        assert!(dir.commit("demo", None, Some(b"v1"), 0, &cancel).is_err());
+        assert_eq!(checks.get(), 2);
+        assert!(root.read_dir().unwrap().next().is_none());
+        let stage = root.join(format!(".aerocast-{:032x}.tmp", 1));
+        std::fs::write(&stage, "collision").unwrap();
+        assert!(dir.commit("demo", None, Some(b"v1"), 1, &|| false).is_err());
+        assert_eq!(std::fs::read(&stage).unwrap(), b"collision");
+        let calls = std::cell::Cell::new(0);
+        let race = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                std::fs::write(&dest, "competing").unwrap();
+            }
+            false
+        };
+        assert!(dir.commit("demo", None, Some(b"v1"), 2, &race).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"competing");
+        assert!(dir.commit("demo", Some(b"v1"), None, 3, &|| false).is_err());
+        let link = root.join("linked");
+        std::fs::hard_link(&dest, &link).unwrap();
+        assert!(dir.read("demo").is_err());
+        std::fs::remove_file(link).unwrap();
+        std::fs::write(format!("{}:notes", dest.display()), "extra").unwrap();
+        assert!(
+            dir.commit("demo", Some(b"competing"), None, 4, &|| false)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"competing");
+    }
 }

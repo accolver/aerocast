@@ -5,10 +5,10 @@ use std::io::Read;
 use std::path::Path;
 use std::process::Stdio;
 
-#[cfg(any(windows, test))]
-pub(super) mod windows;
 #[cfg(windows)]
 mod job;
+#[cfg(any(windows, test))]
+pub(super) mod windows;
 
 pub const ID: &str = "builtin.scripts";
 type Payload = BTreeMap<String, String>;
@@ -66,6 +66,8 @@ fn inspect(path: &Path) -> Option<(ScriptMetadata, String)> {
         return None;
     }
     let meta = parse_script_header(&source).ok()?;
+    #[cfg(windows)]
+    store::check_managed_script(path, &source)?;
     #[cfg(windows)]
     let meta = windows::manual_script(path, meta)?;
     Some((meta, blake3::hash(source.as_bytes()).to_hex().to_string()))

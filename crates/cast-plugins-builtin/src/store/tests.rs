@@ -95,6 +95,30 @@ fn activate(store: &dyn BuiltinPlugin, query: &str) -> PluginActionOutcome {
     store.execute(&row.stable_key, &row.actions[0].id.0, &row.payload, None)
 }
 
+fn assert_bundled_catalog(store: &dyn BuiltinPlugin) {
+    let rows = store.search("", 128, &|| false).unwrap();
+    let ids: std::collections::BTreeSet<_> = rows
+        .iter()
+        .map(|row| {
+            assert_eq!(row.actions[0].id.0, "review");
+            row.payload["id"].as_str()
+        })
+        .collect();
+    assert_eq!(rows.len(), ids.len());
+    for id in [
+        "utc",
+        "disk",
+        "base64",
+        "cidr",
+        "epoch",
+        "url-encode",
+        "uuid",
+        "time-tools",
+    ] {
+        assert!(ids.contains(id), "missing {id}");
+    }
+}
+
 fn sample_extension_files(version: &str, greeting: &str) -> BTreeMap<String, String> {
     let pkg_json = format!(
         r#"{{
@@ -125,7 +149,7 @@ fn lifecycle_requires_review_and_indexes_only_as_a_confirmed_script() {
         config: cfg.clone(),
     };
     assert!(store.search_on_empty());
-    assert_eq!(store.search("", 50, &|| false).unwrap().len(), 2);
+    assert_bundled_catalog(&*store);
     assert!(store.search("install utc", 1, &|| false).is_err());
     let row = store.search("utc", 1, &|| false).unwrap().remove(0);
     assert!(
@@ -489,6 +513,208 @@ fn digest_cannot_authorize_unconfirmed_or_inline_scripts() {
 }
 
 #[test]
+fn bundled_packages_have_only_manual_commands_and_install_as_reviewed() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    let store = provider(&cfg);
+    let scripts = ScriptsPlugin {
+        config: cfg.clone(),
+    };
+    let entries: Vec<Package> = serde_json::from_slice(EXAMPLES).unwrap();
+    for package in &entries {
+        let id = &package.id;
+        let row = store
+            .search(id, 20, &|| false)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.payload.get("id") == Some(id))
+            .unwrap();
+        let PluginActionOutcome::PushDetail { markdown, .. } =
+            store.execute(&row.stable_key, "review", &row.payload, None)
+        else {
+            panic!("review {id}")
+        };
+        assert!(markdown.contains(&package.blake3));
+        assert!(matches!(
+            activate(&*store, &format!("install {id}")),
+            PluginActionOutcome::ReloadConfig
+        ));
+        match package.kind {
+            PackageKind::Script => {
+                let meta = parse_script_header(&package.source).unwrap();
+                assert!(meta.needs_confirmation && meta.refresh_time_secs.is_none());
+                assert!(matches!(
+                    meta.mode,
+                    ScriptMode::Compact | ScriptMode::FullOutput
+                ));
+                let path = dir.path().join(format!("scripts/aerocast-store-{id}"));
+                assert_eq!(fs::read_to_string(path).unwrap(), package.stamped());
+            }
+            PackageKind::Extension => {
+                let manifest = package.validate_extension().unwrap();
+                assert!(manifest.capabilities.is_empty());
+                assert_eq!(manifest.commands.len(), 2);
+                for command in manifest.commands {
+                    assert_eq!(command.mode, CommandMode::View);
+                    assert!(command.interval_secs.is_none());
+                    assert!(
+                        package
+                            .files
+                            .contains_key(&format!("dist/{}.mjs", command.id))
+                    );
+                }
+                for (path, content) in &package.files {
+                    assert!(markdown.contains(content));
+                    let file = dir.path().join("plugins").join(id).join(path);
+                    assert_eq!(fs::read_to_string(file).unwrap(), *content);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        store.search("installed", 50, &|| false).unwrap().len(),
+        entries.len()
+    );
+    let indexed = scripts.root_items();
+    assert_eq!(
+        indexed.len(),
+        entries
+            .iter()
+            .filter(|p| p.kind == PackageKind::Script)
+            .count()
+    );
+    for item in indexed {
+        assert!(item.actions[0].destructive);
+        assert!(matches!(
+            scripts.execute(&item.stable_key, "run", &item.payload, None),
+            PluginActionOutcome::Error(_)
+        ));
+    }
+}
+
+#[test]
+fn bundled_time_views_render_with_the_host_shim_at_an_iso_year_boundary() {
+    let Ok(probe) = Command::new("node")
+        .args(["-p", "typeof require('node:module').register"])
+        .output()
+    else {
+        return;
+    };
+    if probe.stdout != b"function\n" {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = provider(&config(&dir));
+    activate(&*store, "time-tools");
+    assert!(matches!(
+        activate(&*store, "install time-tools"),
+        PluginActionOutcome::ReloadConfig
+    ));
+    let loader = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cast-ext-host/runtime/jsx.mjs");
+    let output = Command::new("node")
+        .current_dir(dir.path().join("plugins/time-tools"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("TZ", "UTC")
+        .args([
+            "--input-type=module",
+            "--eval",
+            r#"
+            import { register } from 'node:module';
+            import { pathToFileURL } from 'node:url';
+            register(pathToFileURL(process.argv[1]));
+            globalThis.Date = class extends Date {
+                constructor(...args) { super(...(args.length ? args : ['2021-01-01T00:00:00Z'])); }
+            };
+            for (const id of ['world-clock', 'iso-week']) {
+                const { default: render } = await import(`./dist/${id}.mjs`);
+                const view = render();
+                if (view.type !== 'Detail') throw Error('expected Detail');
+                console.log(view.props.markdown);
+            }
+        "#,
+        ])
+        .arg(loader)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("2020-W53"));
+    assert!(text.contains("Monday 2020-12-28 through Sunday 2021-01-03"));
+    assert!(text.contains("Tokyo") && text.contains("09:00"));
+    assert!(text.contains("Los Angeles") && text.contains("16:00"));
+}
+
+#[test]
+fn bundled_python_tools_transform_literal_arguments_offline() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    let store = provider(&cfg);
+    let scripts = ScriptsPlugin {
+        config: cfg.clone(),
+    };
+    for (id, input, expected) in [
+        (
+            "cidr",
+            Some("192.0.2.9/24"),
+            "Network: 192.0.2.0/24\nFirst: 192.0.2.0\nLast: 192.0.2.255\nAddresses: 256",
+        ),
+        ("epoch", Some("0"), "0 = 1970-01-01T00:00:00Z"),
+        ("base64", Some("hello"), "aGVsbG8="),
+        (
+            "url-encode",
+            Some("ü /?&$(id)"),
+            "%C3%BC%20%2F%3F%26%24%28id%29",
+        ),
+        ("uuid", None, ""),
+    ] {
+        activate(&*store, id);
+        assert!(matches!(
+            activate(&*store, &format!("install {id}")),
+            PluginActionOutcome::ReloadConfig
+        ));
+        let item = scripts
+            .root_items()
+            .into_iter()
+            .find(|row| row.payload["path"].ends_with(&format!("aerocast-store-{id}")))
+            .unwrap();
+        let args: Vec<_> = input
+            .into_iter()
+            .map(|val| cast_script::SecretString::new(val.into()))
+            .collect();
+        let text = match scripts::run(
+            &cfg.scripts,
+            &item.stable_key,
+            &item.payload,
+            &args,
+            &|| false,
+            &|_, _| {},
+        ) {
+            PluginActionOutcome::PushDetail {
+                markdown, title, ..
+            } if title.ends_with("Exit 0") => markdown,
+            PluginActionOutcome::Done {
+                toast: Some(text), ..
+            } => text,
+            other => panic!("{id}: {other:?}"),
+        };
+        if id == "uuid" {
+            assert_eq!(text.len(), 36);
+            assert_eq!(text.as_bytes()[14], b'4');
+        } else {
+            assert_eq!(text.trim(), expected, "{id}");
+        }
+    }
+}
+
+#[test]
 fn malformed_unverified_and_oversized_catalogs_fail_closed() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config(&dir);
@@ -575,7 +801,7 @@ fn uppercase_blake3_pin_matches_catalog() {
     prefs.insert("catalog".into(), path.display().to_string());
     prefs.insert("blake3".into(), digest(EXAMPLES).to_uppercase());
     let store = provider(&cfg);
-    assert_eq!(store.search("", 50, &|| false).unwrap().len(), 2);
+    assert_bundled_catalog(&*store);
 
     let mut wrong = digest(EXAMPLES).to_uppercase();
     let replacement = if wrong.starts_with('A') { 'B' } else { 'A' };

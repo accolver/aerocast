@@ -427,29 +427,6 @@ fn remove_tree_at(
     Ok(())
 }
 
-fn parse_installed(id: &str, bytes: Vec<u8>) -> Result<Package, String> {
-    let conflict = "Modified or unmanaged script";
-    let text = String::from_utf8(bytes).map_err(|_| conflict)?;
-    let (source, stamp) = text.rsplit_once("\n# AeroCast Store ").ok_or(conflict)?;
-    let mut fields = stamp.split_whitespace();
-    if fields.next() != Some(id) {
-        return Err(conflict.into());
-    }
-    let package = Package {
-        id: id.into(),
-        version: fields.next().and_then(|s| s.parse().ok()).ok_or(conflict)?,
-        blake3: fields.next().ok_or(conflict)?.into(),
-        kind: PackageKind::Script,
-        source: format!("{source}\n"),
-        files: BTreeMap::new(),
-    };
-    package.title()?;
-    if package.stamped() != text {
-        return Err(conflict.into());
-    }
-    Ok(package)
-}
-
 impl Store {
     pub(super) fn load(&self, cancelled: &dyn Fn() -> bool) -> Result<Vec<u8>, String> {
         if cancelled() {

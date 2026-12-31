@@ -18,8 +18,13 @@ pub(super) fn private(file: &File, ancestor: bool) -> io::Result<()> {
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
             return Err(io::Error::last_os_error());
         }
-        let ok = GetTokenInformation(token, TokenUser, user.as_mut_ptr().cast(),
-            size_of_val(&user) as u32, &mut len);
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            user.as_mut_ptr().cast(),
+            size_of_val(&user) as u32,
+            &mut len,
+        );
         CloseHandle(token);
         if ok == 0 || (len as usize) < size_of::<TOKEN_USER>() {
             return Err(denied());
@@ -35,18 +40,29 @@ pub(super) fn private(file: &File, ancestor: bool) -> io::Result<()> {
     // storage. The SID, ACL and ACE pointers below borrow those buffers only.
     unsafe {
         let me = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
-        if me.is_null() || IsValidSid(me) == 0
-            || GetKernelObjectSecurity(file.as_raw_handle(), OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                sd, size_of_val(storage.as_slice()) as u32, &mut len) == 0
+        if me.is_null()
+            || IsValidSid(me) == 0
+            || GetKernelObjectSecurity(
+                file.as_raw_handle(),
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                sd,
+                size_of_val(storage.as_slice()) as u32,
+                &mut len,
+            ) == 0
             || GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted) == 0
-            || owner.is_null() || IsValidSid(owner) == 0
+            || owner.is_null()
+            || IsValidSid(owner) == 0
             || GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) == 0
-            || present == 0 || dacl.is_null() || IsValidAcl(dacl) == 0
+            || present == 0
+            || dacl.is_null()
+            || IsValidAcl(dacl) == 0
         {
             return Err(denied());
         }
-        let system = |sid| IsWellKnownSid(sid, WinLocalSystemSid) != 0
-            || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0;
+        let system = |sid| {
+            IsWellKnownSid(sid, WinLocalSystemSid) != 0
+                || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+        };
         if EqualSid(me, owner) == 0 && !(ancestor && system(owner)) {
             return Err(denied());
         }
@@ -57,16 +73,16 @@ pub(super) fn private(file: &File, ancestor: bool) -> io::Result<()> {
             }
             let header = &*raw.cast::<ACE_HEADER>();
             match header.AceType {
-                1 => continue, // ACCESS_DENIED_ACE
+                1 => continue,                  // ACCESS_DENIED_ACE
                 0 if header.AceSize >= 16 => {} // ACCESS_ALLOWED_ACE with SID header
-                _ => return Err(denied()), // including conditional and object ACEs
+                _ => return Err(denied()),      // including conditional and object ACEs
             }
             let allow = &*raw.cast::<ACCESS_ALLOWED_ACE>();
             let read_only = FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0 | 0xa000_0000;
             if allow.Mask & !read_only == 0 {
                 continue;
             }
-            let sid = (&raw const allow.SidStart).cast_mut().cast();
+            let sid = raw.byte_add(std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart));
             if IsValidSid(sid) == 0 || GetLengthSid(sid) + 8 > u32::from(header.AceSize) {
                 return Err(denied());
             }

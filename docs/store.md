@@ -1,9 +1,10 @@
 # Extension Store
 
-Search for **Extension Store** (`builtin.store:browse`) on macOS or Linux to browse,
-inspect, install, update, and remove both **Script Commands** and full **Extension Packages**
-(`cast-ext-host`). The bundled catalog includes [two example Script Commands](../examples/store/catalog.json)
-that work offline.
+Search for **Extension Store** (`builtin.store:browse`) to browse the
+[offline catalog](../examples/store/README.md): seven Script Commands and
+one extension with two views. macOS and Linux can manage Script Commands
+and Extension Packages (`cast-ext-host`). Windows can manage the five
+Python Script Commands and review other packages.
 
 ## Review & Install Workflow
 
@@ -12,11 +13,64 @@ that work offline.
    - **Extension Packages**: displays the manifest (`Plugin ID`, `Name`, `Version`, `Runtime`, `Description`), declared commands, **Requested Capabilities** (default-deny summary), file list, and the full source of every file.
 2. Press **Esc** to return to the store, type `install <id>`, and press **Enter** on **Confirm install `<id>`**. Reviews expire after 5 minutes (300 s) or when you review another package.
 3. Installation atomically stages files, writes an integrity stamp, and reloads AeroCast automatically. It **never** executes code during install or auto-grants capabilities (external extensions requesting capabilities still require `aerocast plugin grant <id>`).
+4. For an **Extension Package**, review the installed files and approve execution
+   separately using the manifest plugin ID. For example:
+
+   ```sh
+   aerocast plugin review ext.time-tools
+   aerocast plugin approve ext.time-tools DIGEST
+   ```
+
+   Replace `DIGEST` with the full execution digest from the CLI after inspecting
+   the installation. This pin includes the installation path and integrity
+   stamp; neither the catalog digest nor a store review grants permission to run.
+   For custom installations pass `--path /absolute/path/to/package` to both
+   commands. The default execution policy requires Linux, Bubblewrap and Node.
+   Unsupported policies fail closed. See [execution modes and testing](extensions.md#execution-modes)
+   for prerequisites and limitations. **Script Commands are separate**: they
+   run through their interpreters with user privileges, outside this profile.
 
 For updates, review the newer version and enter `update <id>`. To manage or remove
 installed packages offline, type `installed` (or `installed <filter>`), review the
 package, and enter `remove <id>`. Modified or unmanaged files/directories are left
 untouched so you can inspect them manually.
+Re-review and approve each changed extension after an update. Before store
+removal, run `aerocast plugin unapprove <plugin-id>` to remove its execution pin
+even if identical contents are installed later. Use `aerocast plugin revoke <plugin-id>`
+with a running daemon to withdraw broker grants as well.
+
+## Windows Store
+
+Review **Base64 Encode Text**, **Inspect IP Subnet (CIDR)**, **Convert Unix
+Time to ISO 8601**, **URL Encode a Component** or **Generate a UUID v4**.
+For example, review `cidr`, return to search, type `install cidr` and confirm.
+Use the same review flow for `update cidr` or `remove cidr`. `installed`
+works offline even if the local catalog is missing. The Store does not install
+interpreters or run scripts. Launching a command requires confirmation and
+a trusted `python.exe` on `PATH` (Python 3.7+).
+
+- Bundled and local catalogs are supported. Local Script Commands must use
+  the exact first line `#!/usr/bin/env -S python3 -I -B -X utf8`, plus the
+  Script Command requirements below. Windows runs `python.exe -I -B -X utf8`
+  directly. Other interpreters and extension packages are **review only**.
+- Use the first `[scripts].directories` path, by default
+  `%USERPROFILE%\.config\aerocast\scripts`. It must be below the current
+  user profile on a fixed NTFS drive. AeroCast checks ownership and access
+  rules from the profile down and refuses reparse points, including junctions.
+  The scripts directory and files must be user-owned. Write grants to
+  other users besides SYSTEM and Administrators, unknown ACL forms, alternate
+  data streams and hard-linked files block changes. AeroCast never relaxes ACLs.
+- Files are named `aerocast-store-<id>.py`. The Store checks the stamp and
+  exact bytes before changes. It stages to an exclusive, non-script file
+  and publishes by handle without replacing an existing name. Updates move
+  the original to a `.bak` name before publishing; if publication fails the
+  Store attempts to restore it. If a competing file blocks restoration, the
+  error gives the backup path. An interrupted update can leave `.tmp` or
+  `.bak` files; inspect them manually. Neither extension is indexed.
+- Modified managed scripts are excluded on reload. For an editable, independent
+  copy, choose **Copy Reviewed Python Source** and save under a different name
+  without the reserved `aerocast-store-` prefix. Copying consumes the review.
+  See [Windows Script Commands](SCRIPT_COMMANDS.md#windows-script-commands).
 
 ## Configure Your Own Catalog
 
@@ -30,7 +84,7 @@ catalog = "~/.config/aerocast/catalog.json"
 ```
 
 - **Local files**: must be an absolute or `~/` path to a regular (non-symlink) file, ≤512 KiB.
-- **HTTPS URLs**: fetched on demand via `curl` (5 s timeout, no redirects, credentials, query, or fragment, ≤512 KiB), verified against `blake3`, and cached until reload. Compute the pin with `b3sum catalog.json`.
+- **HTTPS URLs** (macOS and Linux): fetched on demand via `curl` (5 s timeout, no redirects, credentials, query, or fragment, ≤512 KiB), verified against `blake3`, and cached until reload. Compute the pin with `b3sum catalog.json`.
 
 ## Catalog Format (1–128 Packages)
 
@@ -52,7 +106,7 @@ jq -n --rawfile source my-command.sh \
   '[{id:"my-command", kind:"script", version:1, source:$source, blake3:$hash}]' > catalog.json
 ```
 
-Installed as `aerocast-store-<id>` (mode `0700`) in the first `[scripts].directories`
+Installed as `aerocast-store-<id>` (mode `0700`) on Unix or `aerocast-store-<id>.py` on Windows in the first `[scripts].directories`
 entry (default `~/.config/aerocast/scripts`) with a trailing `# AeroCast Store <id> <version> <blake3>` stamp.
 
 ### Extension Package (`"kind": "extension"`)

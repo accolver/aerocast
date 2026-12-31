@@ -231,6 +231,10 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[expect(
+        clippy::zombie_processes,
+        reason = "The test leader must exit before its descendant for the Job Object to reap it"
+    )]
     fn job_ends_redirected_descendants_on_success() {
         use std::time::Duration;
         // Reuse this binary so the test doesn't depend on script execution

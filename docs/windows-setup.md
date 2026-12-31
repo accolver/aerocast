@@ -31,7 +31,9 @@ The configuration file is `$HOME\.aerocast.toml` in PowerShell.
   installed tools and applications. Capture targets the primary display.
 - [Now Playing](calendar.md) uses the current Windows media session. Enable
   the widget and use a player that publishes track metadata.
-- [Script Commands](SCRIPT_COMMANDS.md#windows-script-commands) require
+- In the [offline Store](store.md#windows-store), review and install a
+  Python command, such as **Generate a UUID v4**. Launching
+  [Script Commands](SCRIPT_COMMANDS.md#windows-script-commands) requires
   confirmation. [Extension approval](extensions.md#review-approve-and-test-a-package)
   is separate: only approve trusted Node packages for unsandboxed execution.
   A store review alone cannot run code.

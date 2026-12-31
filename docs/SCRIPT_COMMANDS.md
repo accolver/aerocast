@@ -1,7 +1,10 @@
 # Raycast v1 script commands
 
-On Linux and macOS, put an executable UTF-8 script in a trusted directory and
-reload config after adding or changing files. For example:
+Put UTF-8 scripts in a trusted directory and reload config after adding or
+changing files. Linux and macOS require an executable file. On Windows,
+see [Windows Script Commands](#windows-script-commands) below. The
+[offline Store catalog](../examples/store/README.md) includes ready-to-review
+commands. Example configuration:
 
 ```toml
 [scripts]
@@ -9,7 +12,7 @@ directories = ["~/.config/aerocast/scripts"]
 default-timeout-secs = 30 # 1–300
 ```
 
-Save as `~/.config/aerocast/scripts/greet.sh`, then `chmod +x` the file:
+On Linux or macOS save as `~/.config/aerocast/scripts/greet.sh`, then `chmod +x` the file:
 
 ```sh
 #!/bin/sh
@@ -35,10 +38,53 @@ If private input overflows the launcher queue, the form clears all values
 and blocks further typing and submission until Esc. Cancellation uses a
 session- and form-specific signal independent of that queue.
 
+## Windows Script Commands
+
+Open **Extension Store**, review a bundled Python command, then type the
+suggested install command (for example, `install uuid`) and confirm. To
+create a command yourself, save the following UTF-8 example for Python 3.7+
+as `%USERPROFILE%\.config\aerocast\scripts\greet.py` and reload:
+
+```python
+# @raycast.schemaVersion 1
+# @raycast.title Greet
+# @raycast.mode compact
+# @raycast.needsConfirmation true
+# @raycast.argument1 {"type":"text","placeholder":"Name"}
+import sys
+print("Hello, " + sys.argv[1])
+```
+
+- Use absolute local drive paths or `~/…` in config. File and directory
+  reparse points (including junctions and app execution aliases), alternate
+  streams, device names and UNC paths are rejected. Use a trusted local
+  interpreter installation and `PATH`.
+- `.py` uses `python.exe -I -B -X utf8`; `.js` and `.ts` use `node.exe --`
+  (TypeScript needs a compatible Node version). `.ps1` uses `pwsh.exe` or
+  the Windows system `powershell.exe` with
+  `-NoLogo -NoProfile -NonInteractive -File`. Execution policy still applies.
+  Arguments follow the script path as individual process arguments. The
+  interpreter may apply its own parameter rules, especially PowerShell.
+- AeroCast ignores interpreter paths in file contents. It never uses a shell
+  command string, `py.exe`, a file association or a batch launcher. `.sh`,
+  `.cmd` and `.bat` are not indexed; `allow-windows-batch` does not enable
+  execution. Windows always requires confirmation, including when a script
+  omits that tag. Inline mode and automatic refresh are unavailable.
+- Windows additionally passes `SystemRoot`, `USERPROFILE`, `TEMP` and `TMP`
+  when defined. The child starts suspended and only runs after assignment
+  to a kill-on-close Job Object. Completion, cancellation and timeout end
+  remaining job members. If assignment fails, the command fails.
+- The [Windows Store](store.md#windows-store) manages supported Python scripts
+  in a private NTFS scripts directory under your profile, including updates
+  and offline removal. The `aerocast-store-` prefix is reserved: edited,
+  unstamped or unsafe managed files are skipped on reload. For a separate
+  editable script, choose **Copy Reviewed Python Source** and save it with
+  your own name. The Store cannot install batch files or extensions on Windows.
+
 ## Contract
 
 - Discovery is nonrecursive, at startup and config reload. Duplicate roots
-  collapse by canonical path. Regular executable files only, no file symlinks,
+  collapse by canonical path. Regular files only, no file symlinks,
   up to 4 MiB. Put tags in a leading comment block within 256 lines; supported
   prefixes are `#`, `//`, `--`, `::` and `REM `. A script body is not scanned
   for metadata. `schemaVersion 1`, `title`, and `mode` are required.
@@ -60,7 +106,8 @@ session- and form-specific signal independent of that queue.
   **Raycast v1 passes passwords in
   argv, visible to OS process inspection while the script runs.** The script
   itself has the user's privileges and can record or disclose its arguments.
-- The launcher executes the absolute path directly with argv and null stdin.
+- The launcher executes the absolute path directly on Unix or passes it to
+  the selected Windows interpreter, with argv and null stdin.
   The working directory defaults to the script parent; `currentDirectoryPath`
   can be absolute, relative to the parent or home-relative (`~`, `~/…`).
   Inherited environment: `PATH HOME USER LANG LC_ALL TERM TZ` when defined.
@@ -76,7 +123,7 @@ session- and form-specific signal independent of that queue.
   grouped streams. `compact` shows the last nonblank retained stdout line;
   `silent` gives a success HUD. Failures show an error. Retention is bounded
   to the first 256 KiB per stream (180 characters for a compact result).
-- `inline` updates the search subtitle and forbids confirmation and arguments.
+- On Unix, `inline` updates the search subtitle and forbids confirmation and arguments.
   With `refreshTime` (`10s` minimum, units `s/m/h/d`), up to ten scripts in
   path order automatically run on show when stale, then after the interval
   from completion. Hidden overlays stop the timers and cancel in-flight work.
@@ -86,10 +133,7 @@ session- and form-specific signal independent of that queue.
   until termination, but only currently scheduled commands receive deadlines.
   Others run manually. Auto-refresh scripts run **without prompting**.
 
-Windows has no native daemon/Job Object supervisor in this checkout. Only
-pure interpreter selection and batch filtering are tested; Windows discovery
-and execution are disabled. This implementation is for the launcher, with no
-new CLI script RPC.
+Script Commands are launched through the launcher, with no CLI script RPC.
 
 ## Verification (Linux)
 

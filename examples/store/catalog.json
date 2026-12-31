@@ -10,5 +10,46 @@
     "version": 1,
     "blake3": "338c990abc28855576d5de03f06c689f9e1d57c993cd1d596808f24b0a935215",
     "source": "#!/bin/sh\n# @raycast.schemaVersion 1\n# @raycast.title Home Disk Usage\n# @raycast.mode fullOutput\n# @raycast.needsConfirmation true\ndf -h \"$HOME\"\n"
+  },
+  {
+    "id": "cidr",
+    "version": 1,
+    "blake3": "e7214313049a2b7a29517b41d14e596398735b1c9ee3a11140a7a0463830e570",
+    "source": "#!/usr/bin/env -S python3 -I -B -X utf8\n# @raycast.schemaVersion 1\n# @raycast.title Inspect IP Subnet (CIDR)\n# @raycast.description Show the network, address range and count for IPv4 or IPv6\n# @raycast.mode fullOutput\n# @raycast.needsConfirmation true\n# @raycast.argument1 {\"type\":\"text\",\"placeholder\":\"192.0.2.9/24 or 2001:db8::1/64\"}\nimport ipaddress, sys\ntry:\n    net = ipaddress.ip_network(sys.argv[1], strict=False)\nexcept ValueError:\n    sys.exit('Enter an IPv4 or IPv6 address with a prefix length.')\nprint('Network:', net)\nprint('First:', net.network_address)\nprint('Last:', net.broadcast_address)\nprint('Addresses:', net.num_addresses)\n"
+  },
+  {
+    "id": "epoch",
+    "version": 1,
+    "blake3": "49ec32c9c61da72e41d84a8721851a3bb7e25c578841b7bf6cc1ee251e5ae8a4",
+    "source": "#!/usr/bin/env -S python3 -I -B -X utf8\n# @raycast.schemaVersion 1\n# @raycast.title Convert Unix Time to ISO 8601\n# @raycast.description Show UTC for Unix seconds or leave blank for the current time\n# @raycast.mode compact\n# @raycast.needsConfirmation true\n# @raycast.argument1 {\"type\":\"text\",\"placeholder\":\"Unix seconds (optional)\",\"optional\":true}\nimport sys, time\nfrom datetime import datetime, timezone\ntry:\n    seconds = int(sys.argv[1] or time.time())\n    stamp = datetime.fromtimestamp(seconds, timezone.utc)\nexcept (ValueError, OverflowError, OSError):\n    sys.exit('Enter a valid Unix timestamp in whole seconds.')\nprint(seconds, '=', stamp.isoformat().replace('+00:00', 'Z'))\n"
+  },
+  {
+    "id": "base64",
+    "version": 1,
+    "blake3": "11141681a26a29789a239705cfc41656281a0f60ebd94815ddffa9ad70dab1ca",
+    "source": "#!/usr/bin/env -S python3 -I -B -X utf8\n# @raycast.schemaVersion 1\n# @raycast.title Base64 Encode Text\n# @raycast.description Encode a UTF-8 string without adding a newline\n# @raycast.mode fullOutput\n# @raycast.needsConfirmation true\n# @raycast.argument1 {\"type\":\"text\",\"placeholder\":\"Text to encode\"}\nimport base64, sys\nprint(base64.b64encode(sys.argv[1].encode('utf-8')).decode('ascii'))\n"
+  },
+  {
+    "id": "url-encode",
+    "version": 1,
+    "blake3": "3f14bdd5528d8343324c80c153b1a5b0f8716227d9907b369f6b659b38f9f34d",
+    "source": "#!/usr/bin/env -S python3 -I -B -X utf8\n# @raycast.schemaVersion 1\n# @raycast.title URL Encode a Component\n# @raycast.description Percent-encode a single query value or path segment\n# @raycast.mode fullOutput\n# @raycast.needsConfirmation true\n# @raycast.argument1 {\"type\":\"text\",\"placeholder\":\"Text to encode\",\"percentEncoded\":true}\nimport sys\nprint(sys.argv[1])\n"
+  },
+  {
+    "id": "uuid",
+    "version": 1,
+    "blake3": "efbbf830564606ef5d92a375f5dbdfa9015a50a2c20119c6b1eea5ee85f15273",
+    "source": "#!/usr/bin/env -S python3 -I -B -X utf8\n# @raycast.schemaVersion 1\n# @raycast.title Generate a UUID v4\n# @raycast.description Create a random identifier locally\n# @raycast.mode compact\n# @raycast.needsConfirmation true\nimport uuid\nprint(uuid.uuid4())\n"
+  },
+  {
+    "id": "time-tools",
+    "kind": "extension",
+    "version": 1,
+    "blake3": "e53439af6b0cdeae8611194007261ed76d096cd1a8d77a3e57e8526a92d34e4d",
+    "files": {
+      "package.json": "{\n  \"name\": \"time-tools\",\n  \"title\": \"World Clock and ISO Week\",\n  \"version\": \"1.0.0\",\n  \"description\": \"Compare time zones or look up this week's ISO number and date range offline.\",\n  \"commands\": [\n    {\"name\": \"world-clock\", \"title\": \"Compare World Clocks\", \"mode\": \"view\", \"keywords\": [\"time zones\", \"meeting\"]},\n    {\"name\": \"iso-week\", \"title\": \"Show ISO Calendar Week\", \"mode\": \"view\", \"keywords\": [\"week number\", \"sprint\"]}\n  ]\n}\n",
+      "dist/world-clock.mjs": "import { Detail } from '@raycast/api';\n\nexport default function Clock() {\n  const now = new Date();\n  const zones = ['UTC', 'America/Los_Angeles', 'America/New_York', 'Europe/London', 'Europe/Berlin', 'Asia/Kolkata', 'Asia/Tokyo', 'Australia/Sydney'];\n  const rows = zones.map(timeZone => {\n    const local = new Intl.DateTimeFormat('en-GB', {\n      timeZone, weekday: 'short', day: 'numeric', month: 'short',\n      hour: '2-digit', minute: '2-digit', hourCycle: 'h23'\n    }).format(now);\n    return `- **${timeZone.split('/').pop().replaceAll('_', ' ')}**: ${local}`;\n  });\n  return Detail({ markdown: '## World clock\\n\\n' + rows.join('\\n') });\n}\n",
+      "dist/iso-week.mjs": "import { Detail } from '@raycast/api';\n\nexport default function Week() {\n  const today = new Date();\n  const day = 86400000;\n  const midnight = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());\n  const monday = midnight - ((today.getDay() + 6) % 7) * day;\n  // ISO weeks belong to the year containing their Thursday.\n  const thursday = monday + 3 * day;\n  const year = new Date(thursday).getUTCFullYear();\n  const week = 1 + Math.floor((thursday - Date.UTC(year, 0, 1)) / (7 * day));\n  const date = ms => new Date(ms).toISOString().slice(0, 10);\n  return Detail({ markdown: `## ${year}-W${String(week).padStart(2, '0')}\\n\\nMonday ${date(monday)} through Sunday ${date(monday + 6 * day)}` });\n}\n"
+    }
   }
 ]
