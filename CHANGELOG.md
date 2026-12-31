@@ -4,7 +4,7 @@
 
 ### December 30, 2026
 
-- Search Files now favors matching folders, so searching for `documents` brings `~/Documents` to the top even when many project files match.
+- File search favors folders even when you type only part of their name. Press Enter on a folder to complete its path and browse its contents.
 - Toggle Actions with Ctrl+L in Vim or Ctrl+F in Emacs. Go back like Escape with Ctrl+H or Ctrl+B, respectively.
 - Search Home or open an app’s action menu to create an Obsidian note, compose email, or open Home and Downloads in supported file managers. Modified Enter shortcuts now run only explicitly assigned actions.
 - Calendar events now default to **Join Meeting** only when a meeting is ongoing or starting within 15 minutes; otherwise pressing Enter opens the event in its main calendar app (such as Google Calendar in your browser, Outlook Calendar, or Apple Calendar) or shows its details in AeroCast, with View Event, Join Meeting, Open Link, Open in Maps, Duplicate Event, and Copy options in the Actions (`⌘K`) menu.

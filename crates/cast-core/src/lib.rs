@@ -1796,7 +1796,7 @@ impl LauncherState {
                                         open_completed = Some(abs_path.clone());
                                     }
                                 }
-                                if open_completed.is_none() && is_path_query(query) {
+                                if open_completed.is_none() {
                                     let files_pid = PluginId::new("builtin.files");
                                     if self.plugins.is_active(&files_pid) {
                                         if let Some(item) = frame
@@ -5836,7 +5836,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_path_enter_autocompletes_then_second_enter_opens_folder() {
+    fn folder_name_or_path_enter_autocompletes_then_second_enter_opens_folder() {
         let mut state = LauncherState::new(
             AeroCastConfig::default_for_profile(OsProfile::Macos),
             BackendCapabilities::GLOBAL_HOTKEYS,
@@ -5897,12 +5897,12 @@ mod tests {
             payload: BTreeMap::from([("path".into(), path.into())]),
         };
 
-        // 1. Type partial path "~/Downlo" and populate Downloads dir result
+        // 1. A partial name without a path prefix also enters directory browsing.
         state.handle_intent(
             UiIntent::QueryChanged {
                 session_id: sid,
                 frame_id: fid,
-                query: "~/Downlo".into(),
+                query: "Downlo".into(),
             },
             SimInstant(2),
             SimWallTime(1000),
@@ -5931,7 +5931,7 @@ mod tests {
             SimInstant(3),
             SimWallTime(1000),
         );
-        assert!(fx1.is_empty(), "first Enter on partial path must autocomplete, not open");
+        assert!(fx1.is_empty(), "first Enter on a folder must autocomplete, not open");
         assert_eq!(state.active_root_query().unwrap().1, "~/Downloads/");
 
         // 3a. Non-empty dir whose row 0 is a file: second Enter opens /tmp/Downloads

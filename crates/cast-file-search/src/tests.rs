@@ -309,6 +309,30 @@ fn browse_path_expands_tilde_lists_exact_dir_and_handles_dotfiles() {
 }
 
 #[test]
+fn partial_folder_names_beat_files_inside_a_custom_search_scope() {
+    let home = tempfile::tempdir().unwrap();
+    let scope = home.path().join("work");
+    let folder = scope.join("client/Proposals");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = scope.join("prop");
+    std::fs::write(&file, "").unwrap();
+    let options = FileSearchOptions {
+        scopes: vec![scope],
+        ..Default::default()
+    };
+    let results = rank_name_matches(
+        vec![file.display().to_string(), folder.display().to_string()],
+        "prop",
+        Some(home.path()),
+        1,
+        &|| false,
+        &options,
+    )
+    .unwrap();
+    assert_eq!(results, [folder.to_str().unwrap()]);
+}
+
+#[test]
 fn home_folder_survives_a_full_native_result_set() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path();

@@ -219,11 +219,15 @@ pub fn linux_with_options(
             || find(query, &options),
             |binary| fd(binary, query, &options),
         );
-    let paths = collect_filtered(cmd, limit, cancelled, None, &options)?;
     if query.contains('/') {
-        return Ok(paths);
+        return collect_filtered(cmd, limit, cancelled, None, &options);
     }
+    let paths = collect_filtered(cmd, candidate_limit(limit), cancelled, None, &options)?;
     rank_name_matches(paths, query, Some(home), limit, cancelled, &options)
+}
+
+fn candidate_limit(limit: usize) -> usize {
+    (limit.saturating_mul(10)).clamp(150, 400)
 }
 
 fn find(query: &str, options: &FileSearchOptions) -> Command {
@@ -289,7 +293,7 @@ fn path_priority_tier(path: &str, home: Option<&Path>) -> u8 {
 }
 
 // Native searches can fill their candidate budget entirely inside a single
-// dependency tree. Include matching home folders independently of that budget.
+// dependency tree. Include matching folders at each search root independently.
 fn rank_name_matches(
     mut paths: Vec<String>,
     query: &str,
@@ -298,10 +302,15 @@ fn rank_name_matches(
     cancelled: &dyn Fn() -> bool,
     options: &FileSearchOptions,
 ) -> Results {
-    if let Some(root) = home.filter(|root| options.allows(root, false))
-        && let Ok(entries) = std::fs::read_dir(root)
-    {
-        let needle = query.to_lowercase();
+    let needle = query.to_lowercase();
+    let roots = options.scopes.iter().map(|p| p.as_path());
+    for root in roots.chain(home.filter(|_| options.scopes.is_empty())) {
+        if !options.allows(root, false) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
         for entry in entries.take(2000).flatten() {
             if cancelled() {
                 return Err(failed());
@@ -355,7 +364,7 @@ pub(crate) fn rank_search_paths(
             let depth = Path::new(&path).components().count();
             let directory = name_rank < 3 && Path::new(&path).is_dir();
             let lower = path.to_lowercase();
-            (tier, name_rank, !directory, depth, lower, path)
+            (tier, !directory, name_rank, depth, lower, path)
         })
         .collect();
     ranked.sort_unstable();
@@ -388,7 +397,7 @@ pub fn macos_with_options(
     }
     let path_filter = query.contains('/').then(|| query.to_lowercase());
     let contents = options.search_contents && path_filter.is_none();
-    let candidate_cap = (limit.saturating_mul(10)).clamp(150, 400);
+    let candidate_cap = candidate_limit(limit);
     let mut collected = Vec::new();
     let mut seen = HashSet::new();
 
