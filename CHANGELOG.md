@@ -4,6 +4,7 @@
 
 ### December 30, 2026
 
+- Extracting text with OCR from a clipboard image or screenshot now also saves the recognized text into Clipboard History and refreshes the list.
 - Copy an event’s title, start date or time, calendar name, or web link from its action menu.
 - Find more installed-app commands from Home, assign hotkeys and aliases in ⌘K, and use new actions tailored to browser tabs, files, clipboard items, contacts, tasks, and connected records.
 - File search favors folders even when you type only part of their name. Press Enter on a folder to complete its path and browse its contents.

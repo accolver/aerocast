@@ -712,7 +712,7 @@ impl BrainHost {
         // Publish the filter immediately, then fill this exact frame even if
         // the user typed before the encrypted history finished loading.
         let opening = op == "open";
-        if opening {
+        if opening && self.state.private_owner() != Some(PluginId::new(ID)) {
             self.state.show_private_list(PluginId::new(ID), vec![]);
         }
         let Some(ticket) = self.state.current_ticket() else {
@@ -916,9 +916,10 @@ impl BrainHost {
                 }
                 match result {
                     Ok(text) if !text.trim().is_empty() => {
-                        brain.clipboard(text, true, None);
+                        brain.clipboard(text, false, None);
                         brain.state.show_hud("Recognized text copied");
                         brain.state.mark_action_completed();
+                        brain.history_action(StableCommandKey::new(ID, "history"), "open".into());
                     }
                     Ok(_) => {
                         brain.state.show_toast(
