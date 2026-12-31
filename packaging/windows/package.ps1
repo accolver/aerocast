@@ -5,6 +5,7 @@ param(
 $ErrorActionPreference = 'Stop'
 if (!$env:VERSION) { throw 'Set VERSION to the workspace version' }
 $Bin = (Resolve-Path $Bin).Path
+$executables = @("$Bin\aerocast.exe", "$Bin\aerocast-daemon.exe", "$Bin\aerocast-browser-host.exe")
 $icon = (Resolve-Path 'target/icons/AeroCast.ico').Path
 $out = (New-Item -ItemType Directory -Path target/dist -Force).FullName
 $flags = @("/DVersion=$env:VERSION", "/DBin=$Bin", "/DIcon=$icon", "/O$out")
@@ -30,8 +31,8 @@ try {
         if (@($cert).Count -ne 1) { throw 'Expected one code signing identity' }
         $sign = @('sign', '/sha1', $cert.Thumbprint, '/fd', 'SHA256',
                   '/tr', 'http://timestamp.digicert.com', '/td', 'SHA256')
-        foreach ($file in 'aerocast.exe','aerocast-daemon.exe') {
-            & $tool @sign "$Bin\$file"
+        foreach ($file in $executables) {
+            & $tool @sign $file
             if ($LASTEXITCODE) { throw "Signing $file failed" }
         }
         # Inno substitutes $q (quote) and $f (quoted filename). Never pass a PFX password to ISCC.
@@ -41,7 +42,7 @@ try {
     & $Compiler @flags "$PSScriptRoot\AeroCast.iss"
     if ($LASTEXITCODE -or !(Test-Path $setup)) { throw 'Installer compilation failed' }
     if ($cert) {
-        foreach ($file in $setup,"$Bin\aerocast.exe","$Bin\aerocast-daemon.exe") {
+        foreach ($file in (@($setup) + $executables)) {
             $signature = Get-AuthenticodeSignature -FilePath $file
             if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate) {
                 throw "Invalid or untimestamped signature: $file"

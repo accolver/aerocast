@@ -48,9 +48,9 @@ unsigned download, build locally or choose a signed release.
 
 ## Windows
 
-1. Run the installer as your normal account. It installs both executables in
-   `%LOCALAPPDATA%\Programs\AeroCast` by default. No administrator prompt or
-   system-wide PATH change is needed.
+1. Run the installer as your normal account. It installs the launcher, CLI and
+   optional [browser host](browser.md) in `%LOCALAPPDATA%\Programs\AeroCast`
+   by default. No administrator prompt or system-wide PATH change is needed.
 2. Open **AeroCast** from Start. Use PowerShell for the CLI:
 
    ```powershell
@@ -160,7 +160,7 @@ needed to run from source.
   `fxc.exe`. Build in a Developer PowerShell:
 
   ```powershell
-  cargo build --release -p cast-cli -p cast-daemon
+  cargo build --release -p cast-cli -p cast-daemon -p cast-ipc --features cast-ipc/server
   Start-Process .\target\release\aerocast-daemon.exe
   .\target\release\aerocast.exe doctor
   ```

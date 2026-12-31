@@ -14,9 +14,10 @@ try {
     Invoke-Setup $installer
     if ((Get-ItemProperty $key).DisplayVersion -ne $env:VERSION) { throw 'Wrong installed version' }
     if (@(Get-ChildItem "$app\unins*.exe").Count -ne 1) { throw 'Expected one uninstaller' }
+    if (!(Test-Path "$app\aerocast-browser-host.exe")) { throw 'Missing browser host' }
     python packaging/smoke.py $app
     if ($LASTEXITCODE) { throw 'Installed desktop smoke failed' }
 } finally {
     Invoke-Setup "$app\unins000.exe"
 }
-if ((Test-Path "$app\aerocast.exe") -or (Test-Path $key)) { throw 'Uninstall failed' }
+if ((Test-Path "$app\aerocast*.exe") -or (Test-Path $key)) { throw 'Uninstall failed' }

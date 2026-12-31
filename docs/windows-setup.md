@@ -27,6 +27,9 @@ The configuration file is `$HOME\.aerocast.toml` in PowerShell.
 
 ## Optional features
 
+- To search browser tabs, bookmarks or history, [connect a browser profile](browser.md).
+  The installer includes the host executable. Registration and access to
+  each source are opt-in.
 - [Capture, OCR and Camera](screenshots.md#windows) depend on locally
   installed tools and applications. Capture targets the primary display.
 - [Now Playing](calendar.md) uses the current Windows media session. Enable

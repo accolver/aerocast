@@ -11,7 +11,9 @@ resolve different dependency versions. Keep the release run's lockfile.
 - Run `cargo +stable run --locked -p xtask -- verify-deps` for dependency and
   boundary checks. The native matrix builds and tests the full workspace on
   Ubuntu 24.04 x64, macOS 15 arm64 and Windows Server 2025 x64. This includes
-  tests gated on the actual target OS.
+  tests gated on the actual target OS. Linux also runs a Node extension
+  inside Bubblewrap and verifies that it cannot read a host test file,
+  modify its package or connect to a host loopback server.
 - `packaging/smoke.py` starts the compiled daemon hidden, waits for the CLI
   to connect over a private Unix socket or Windows named pipe, checks the
   version and hidden state, runs diagnostics, and exercises show, hide and
@@ -63,7 +65,7 @@ Only the final publishing job has `contents: write`.
 
 | Optional credentials | Result |
 | --- | --- |
-| `WIN_CERTIFICATE_BASE64`, `WIN_CERTIFICATE_PASSWORD` | Base64-encoded password-protected PFX with one code signing key. Windows SDK SignTool signs and timestamps the daemon, CLI, Inno uninstaller and installer. |
+| `WIN_CERTIFICATE_BASE64`, `WIN_CERTIFICATE_PASSWORD` | Base64-encoded password-protected PFX with one code signing key. Windows SDK SignTool signs and timestamps the daemon, CLI, browser host, Inno uninstaller and installer. |
 | `MAC_CERTIFICATE_BASE64`, `MAC_CERTIFICATE_PASSWORD` | Base64-encoded Developer ID Application `.p12` and password. The packaging script imports it into a temporary keychain and signs the CLI, hardened app and DMG. |
 | `MAC_NOTARY_KEY_BASE64`, `MAC_NOTARY_KEY_ID`, `MAC_NOTARY_ISSUER` | Base64-encoded App Store Connect team API `.p8` key, its key ID and issuer UUID. Requires the Developer ID pair. Submits the DMG with `notarytool`, staples and validates the ticket. |
 | `GPG_PRIVATE_KEY`, `GPG_PASSPHRASE` | ASCII-armored private signing key (not base64) and its passphrase, if any. Signs `SHA256SUMS` covering all installers, including Linux. Distribute the public key and fingerprint independently. |

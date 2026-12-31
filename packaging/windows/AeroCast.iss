@@ -26,6 +26,7 @@ SignedUninstaller=yes
 [Files]
 Source: "{#Bin}\aerocast.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Bin}\aerocast-daemon.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Bin}\aerocast-browser-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Icon}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

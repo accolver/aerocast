@@ -165,6 +165,8 @@ pub use pipe::local_pipe_name;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+pub use windows::browser;
+#[cfg(windows)]
 pub use windows::send_request_sync;
 #[cfg(all(feature = "server", windows))]
 pub mod server {

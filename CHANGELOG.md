@@ -10,6 +10,8 @@
 - Windows folder completion now keeps your choice of slash when you browse by path.
 - Fixed Windows connection failures when sending Todoist and Quick AI requests.
 - On Windows, use Process Killer to quit or force quit a verified app on your desktop.
+- Connect Chrome, Chromium, Edge or Firefox on Windows to search the tabs, bookmarks and history you allow.
+- Fixed Windows installation and startup for trusted Node extensions.
 - Search matches accented letters regardless of case and stays responsive while inline answers load.
 - Change the macOS launcher shortcut without restarting. If a replacement is taken, check the active shortcut in Settings.
 - Review and approve each extension version before running it. Linux Node extensions can run in isolation; trusted unsandboxed execution requires separate approval.

@@ -4,6 +4,9 @@ use tokio::net::windows::named_pipe::ClientOptions;
 
 use security::user_sid;
 
+#[path = "../../../integrations/browser/pipe.rs"]
+pub mod browser;
+
 pub(super) fn endpoint() -> io::Result<PathBuf> {
     let sid = user_sid()?;
     let session = security::session_id()?;

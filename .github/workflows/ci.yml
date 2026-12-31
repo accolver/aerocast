@@ -59,8 +59,17 @@ jobs:
       - run: cargo +stable build --locked --workspace
         id: build
       - run: cargo +stable test --locked --workspace --no-fail-fast
-        env:
-          AEROCAST_TEST_WIN32_HOTKEYS: "1"
+      - name: Check browser registration and host framing
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -m unittest discover -s integrations/browser -p "test_*.py"
+      - name: Check standalone Windows IPC and native messaging
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os == 'Windows' }}
+        run: cargo +stable test --locked -p cast-ipc --features server
+      - name: Verify isolated Node workers against host files and network
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os == 'Linux' }}
+        run: >-
+          cargo +stable test --locked -p cast-ext-host --test ext_host_e2e
+          isolated_node_cannot_access_host_files_or_host_network -- --ignored --exact
       - name: X11 desktop smoke (Mesa Vulkan)
         if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os == 'Linux' }}
         run: dbus-run-session -- xvfb-run -a /usr/bin/python3 packaging/linux/desktop.py target/debug
@@ -70,6 +79,9 @@ jobs:
       - name: Build release executables
         if: inputs.distribution
         run: cargo +stable build --locked --release -p cast-cli -p cast-daemon
+      - name: Build the optional Windows browser bridge
+        if: inputs.distribution && runner.os == 'Windows'
+        run: cargo +stable build --locked --release -p cast-ipc --features server --bin aerocast-browser-host
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: inputs.distribution
         with:
@@ -77,6 +89,7 @@ jobs:
           path: |
             target/release/aerocast${{ runner.os == 'Windows' && '.exe' || '' }}
             target/release/aerocast-daemon${{ runner.os == 'Windows' && '.exe' || '' }}
+            ${{ runner.os == 'Windows' && 'target/release/aerocast-browser-host.exe' || '' }}
           if-no-files-found: error
           retention-days: 3
 
