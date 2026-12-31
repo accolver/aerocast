@@ -68,12 +68,12 @@ pub(super) fn resolve_for_platform(
         return key;
     }
     match key {
-        "h" if vim(mode) => "left",
+        "h" if vim(mode) => "escape",
         "j" if vim(mode) => "down",
         "k" if vim(mode) => "up",
-        "l" if vim(mode) => "right",
-        "b" if matches!(mode, NavigationMode::Emacs | NavigationMode::Both) => "left",
-        "f" if matches!(mode, NavigationMode::Emacs | NavigationMode::Both) => "right",
+        "l" if vim(mode) => "actions",
+        "b" if matches!(mode, NavigationMode::Emacs | NavigationMode::Both) => "escape",
+        "f" if matches!(mode, NavigationMode::Emacs | NavigationMode::Both) => "actions",
         // Default retains the launcher's original previous/next bindings.
         "p" if mode != NavigationMode::Vim => "up",
         "n" if mode != NavigationMode::Vim => "down",
@@ -121,14 +121,14 @@ mod tests {
     fn navigation_modes_and_action_conflict_linux_windows() {
         for (mode, expected) in [
             (Default, ["h", "j", "actions", "l", "b", "f", "up", "down"]),
-            (Vim, ["left", "down", "up", "right", "b", "f", "p", "n"]),
+            (Vim, ["escape", "down", "up", "actions", "b", "f", "p", "n"]),
             (
                 Emacs,
-                ["h", "j", "actions", "l", "left", "right", "up", "down"],
+                ["h", "j", "actions", "l", "escape", "actions", "up", "down"],
             ),
             (
                 Both,
-                ["left", "down", "up", "right", "left", "right", "up", "down"],
+                ["escape", "down", "up", "actions", "escape", "actions", "up", "down"],
             ),
         ] {
             for (key, direction) in ["h", "j", "k", "l", "b", "f", "p", "n"]
@@ -148,14 +148,14 @@ mod tests {
     }
 
     #[test]
-    fn macos_opens_actions_only_with_cmd_k_never_ctrl_k() {
+    fn macos_navigation_and_cmd_k_actions() {
         for (mode, expected) in [
             (Default, ["h", "j", "k", "l", "b", "f", "up", "down"]),
-            (Vim, ["left", "down", "up", "right", "b", "f", "p", "n"]),
-            (Emacs, ["h", "j", "k", "l", "left", "right", "up", "down"]),
+            (Vim, ["escape", "down", "up", "actions", "b", "f", "p", "n"]),
+            (Emacs, ["h", "j", "k", "l", "escape", "actions", "up", "down"]),
             (
                 Both,
-                ["left", "down", "up", "right", "left", "right", "up", "down"],
+                ["escape", "down", "up", "actions", "escape", "actions", "up", "down"],
             ),
         ] {
             for (key, direction) in ["h", "j", "k", "l", "b", "f", "p", "n"]

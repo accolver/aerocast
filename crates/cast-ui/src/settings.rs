@@ -311,9 +311,9 @@ impl LauncherView {
                                 .child(if title == "Keyboard" {
                                     use cast_config::NavigationMode::*;
                                     match self.mailbox.navigation_mode() {
-                                        Vim => "Ctrl + H J K L   ·   ← ↓ ↑ →",
-                                        Emacs => "Ctrl + B N P F   ·   ← ↓ ↑ →",
-                                        Both => "Ctrl + H J K L  /  B N P F   ·   ← ↓ ↑ →",
+                                        Vim => "Ctrl + H J K L   ·   Esc ↓ ↑ Actions",
+                                        Emacs => "Ctrl + B N P F   ·   Esc ↓ ↑ Actions",
+                                        Both => "Ctrl + H J K L  /  B N P F   ·   Esc ↓ ↑ Actions",
                                         _ => "Ctrl + N P   ·   ↓ ↑",
                                     }
                                 } else {

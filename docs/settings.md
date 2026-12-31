@@ -43,14 +43,14 @@ doesn't grant it permissions.
 
 Choose **Keyboard Navigation**. Hold Control while pressing a letter:
 
-| Profile | Left | Down | Up | Right |
+| Profile | Back (Escape) | Down | Up | Toggle Actions |
 | --- | --- | --- | --- | --- |
 | Vim | H | J | K | L |
 | Emacs | B | N | P | F |
 | Both | H or B | J or N | K or P | L or F |
 
-Default retains Control+N/P. In Vim and Both, Control+Shift+K opens Actions
-because Control+K moves up. Command+K still opens Actions on macOS.
+Default retains Control+N/P. On Windows and Linux, Vim and Both use
+Control+Shift+K for Actions because Control+K moves up. Command+K still opens Actions on macOS.
 
 On macOS, **Switch Keyboard Input Source** temporarily switches keyboard layouts
 while the launcher is open. **Show Hyper** changes how shortcuts are displayed.

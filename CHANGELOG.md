@@ -4,6 +4,7 @@
 
 ### December 30, 2026
 
+- Toggle Actions with Ctrl+L in Vim or Ctrl+F in Emacs. Go back like Escape with Ctrl+H or Ctrl+B, respectively.
 - Search Home or open an app’s action menu to create an Obsidian note, compose email, or open Home and Downloads in supported file managers. Modified Enter shortcuts now run only explicitly assigned actions.
 - Calendar events now default to **Join Meeting** only when a meeting is ongoing or starting within 15 minutes; otherwise pressing Enter opens the event in its main calendar app (such as Google Calendar in your browser, Outlook Calendar, or Apple Calendar) or shows its details in AeroCast, with View Event, Join Meeting, Open Link, Open in Maps, Duplicate Event, and Copy options in the Actions (`⌘K`) menu.
 - Clipboard History metadata now stays anchored to the bottom of the preview pane (with image size shown immediately), and previously viewed clipboard images stay cached while browsing so returning to them renders instantaneously without refetching.
