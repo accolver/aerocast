@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The launcher opens centered horizontally with its top edge about 30% down the screen.
+
 ### December 30, 2026
 
 - On Windows, launch packaged apps, set global shortcuts, search files and windows, restore layouts, and use tray and startup settings.

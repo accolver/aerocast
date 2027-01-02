@@ -69,8 +69,8 @@ fn effective_window_background(
 
 const OVERLAY_WIDTH: f32 = 740.0;
 const OVERLAY_HEIGHT: f32 = 470.0;
-/// Vertical offset from the top of the visible display area (matches Raycast's upper-third placement).
-const OVERLAY_TOP_FRACTION: f32 = 0.13;
+/// Place the launcher's top edge slightly above the upper third of the usable screen.
+const OVERLAY_TOP_FRACTION: f32 = 0.30;
 const LINUX_APP_ID: &str = "io.aerocast.AeroCast";
 
 fn overlay_bounds(cx: &App, target: gpui::Size<Pixels>) -> Bounds<Pixels> {
