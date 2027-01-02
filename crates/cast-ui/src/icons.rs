@@ -1,4 +1,4 @@
-//! Bounded native icon cache for macOS apps and file types (`NSWorkspace::iconForFile`).
+//! Bounded native icon cache for Linux applications and macOS apps and file types.
 //! Evicts deterministically via `window.drop_image` and purges/zeroizes keys on session lock.
 
 use cast_protocol::IconSpec;
@@ -9,7 +9,12 @@ use std::path::Path;
 use std::sync::Arc;
 use zeroize::Zeroize;
 
-#[cfg(target_os = "macos")]
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::load_native_icon;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const MAX_CACHED_ICONS: usize = 256;
 
 #[derive(Default)]
@@ -49,12 +54,12 @@ impl IconCache {
         icon: &IconSpec,
         window: &mut Window,
     ) -> Option<Arc<RenderImage>> {
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = (icon, window);
             return None;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let (cache_key, lookup_path) = cache_key_for(icon)?;
             if let Some(existing) = self.entries.get(&cache_key).cloned() {
@@ -86,10 +91,11 @@ impl IconCache {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn cache_key_for(icon: &IconSpec) -> Option<(String, &str)> {
     match icon {
         IconSpec::AppPath(path) if !path.is_empty() => Some((format!("app:{path}"), path.as_str())),
+        #[cfg(target_os = "macos")]
         IconSpec::FilePath { path, is_dir } if !path.is_empty() => {
             let p = Path::new(path);
             let ext = p
@@ -203,10 +209,4 @@ fn load_native_icon(path: &str) -> Option<Arc<RenderImage>> {
             image::Frame::new(img)
         ])))
     })).ok().flatten()
-}
-
-#[cfg(not(target_os = "macos"))]
-#[allow(dead_code)]
-fn load_native_icon(_path: &str) -> Option<Arc<RenderImage>> {
-    None
 }

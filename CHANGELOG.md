@@ -3,6 +3,7 @@
 ## Unreleased
 
 - The launcher opens centered horizontally with its top edge about 30% down the screen.
+- Linux search results now show installed application icons, including icons exported by Flatpak.
 
 ### December 30, 2026
 
